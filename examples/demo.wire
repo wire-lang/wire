@@ -1,0 +1,136 @@
+use std::stream::{Stream, Valid};
+use std::cdc::*;
+use std::math::clog2 as log2;
+
+pub domain Sys { clock: clk, reset: rst sync high }
+domain Pix { clock: pclk, reset: prst async low, period: 40 }
+
+const WIDTH: uint = 32;
+type Word = u<WIDTH>;
+type Wide = u<WIDTH + 1>;
+type Shifted = u<{WIDTH << 1}>;
+
+struct Pixel { r: u<8>, g: u<8>, b: u<8> }
+
+struct Pair<T> {
+    #[packed]
+    first: T,
+    second: T,
+}
+
+enum Op: u<2> { Add, Sub, And = 3, Or }
+
+enum Instr {
+    Alu { op: Op, rd: u<5>, rs1: u<5>, rs2: u<5> },
+    Imm(u<5>, s<12>),
+    Nop,
+}
+
+interface Stream<T> {
+    valid: out bool,
+    ready: in bool,
+    data: out T,
+}
+
+#[verilog("PLLE2_BASE")]
+extern module Pll(clk_in: in clock) -> (clk_out: out clock, locked: out bool);
+
+module Alu<const W: uint = 8>(a: in u<W>, b: in u<W>, op: in Op) -> (y: out u<W>) {
+    y = match op {
+        Op::Add => a +% b,
+        Op::Sub => a -% b,
+        Op::And => a & b,
+        Op::Or => a | b,
+    };
+}
+
+module Counter<const W: uint, domain D>(en: in bool @D) -> (count: out u<W> @D, wrap: out bool) @D {
+    reg c: u<W> = 0;
+    wrap = en && c == (1 << W) - 1;
+    c.next = if en { c +% 1 } else { c };
+    count = c;
+    assert !(wrap && !en), "wrap without enable";
+    cover wrap;
+}
+
+module Decoder(raw: in u<32>) -> (instr: out Instr) {
+    instr = match raw[6:0] {
+        0b0110011 => Instr::Alu {
+            op: Op::Add,
+            rd: raw[11:7] as u<5>,
+            rs1: raw[19:15],
+            rs2: raw[24:20],
+        },
+        0b0010?11 if raw[14:12] == 0 => Instr::Imm(raw[11:7], raw[31:20] as s<12>),
+        _ => Instr::Nop,
+    };
+}
+
+module Fifo<T, const DEPTH: uint, domain D>(
+    input: in flip Stream<T> @D,
+) -> (
+    output: out Stream<T> @D,
+) @D {
+    #[read(sync), rdw(old)]
+    mem ram: [T; DEPTH];
+    reg head: u<log2(DEPTH)> = 0;
+    reg tail: u<log2(DEPTH)> = 0;
+    let full = (head +% 1) == tail;
+    input.ready = !full;
+    output.valid = head != tail;
+    output.data = ram.read(tail);
+    if input.valid && !full {
+        ram.write(head, input.data);
+        head.next = head +% 1;
+    }
+    comb {
+        let next: u<log2(DEPTH)>;
+        match (output.valid, output.ready) {
+            (true, true) => { next = tail +% 1; }
+            _ => { next = tail; }
+        }
+        tail.next = next;
+    }
+}
+
+module Top(btn: in bool @Sys, rgb: in Pixel) -> (leds: out u<8>) @Sys {
+    let ctr = Counter::<8, Sys>(en: btn);
+    let lanes = [0; 4];
+    let wide = ctr.count ++ 0b0000 ++ 0x0;
+    let (lo, hi) = (wide[3:0], wide[11:4]);
+    for i in 0..4 {
+        lanes[i] = ctr.count[i];
+    }
+    let fifo = Fifo::<Pixel, 16, Sys>();
+    fifo.input <> rgb_stream;
+    leds = ctr.count.trunc::<8>() | dontcare;
+}
+
+pipeline mul_add(a: u<16>, b: u<16>, c: u<32>) -> u<33> latency 2 @Sys {
+    let p = a * b;
+  stage;
+    let s = p + c;
+  stage;
+    s
+}
+
+fn clog2(n: uint) -> uint {
+    if n <= 1 { return 0; }
+    1 + clog2((n + 1) / 2)
+}
+
+fn pick(x: Instr) -> u<5> {
+    match x {
+        Instr::Alu { rd, .. } => rd,
+        Instr::Imm(rd, _) => rd,
+        Instr::Nop => 0,
+    }
+}
+
+fn classify(v: s<8>) -> u<2> {
+    match v {
+        -128..=-1 => 0,
+        0 => 1,
+        1..=127 | 0x7f => 2,
+    }
+}

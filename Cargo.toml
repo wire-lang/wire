@@ -1,0 +1,10 @@
+[package]
+name = "wire"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+logos = "0.16"
+num-bigint = "0.5"
+strum = { version = "0.28", features = ["derive"] }
+thiserror = "2"
