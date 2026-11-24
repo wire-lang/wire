@@ -1,4 +1,5 @@
 mod ast;
+mod compile;
 mod elab;
 mod ir;
 mod lexer;
@@ -9,7 +10,9 @@ mod verilog;
 
 use std::{env, error::Error, fs, process::ExitCode};
 
+use crate::compile::compile;
 use crate::ir::Module;
+use crate::source::SourceId;
 
 fn main() -> ExitCode {
     match run() {
@@ -27,7 +30,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("usage: wire <verilog|sim> <file> [cycles] [input=value ...]".into());
     };
 
-    let module = elab::lower_source(&fs::read_to_string(path)?)?;
+    let module = compile(SourceId::new(0), &fs::read_to_string(path)?)?;
 
     match command.as_str() {
         "verilog" => print!("{}", verilog::emit_verilog(&module)),

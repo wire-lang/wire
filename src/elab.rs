@@ -1,11 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::error::Error;
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, StmtKind, TypeKind, UnaryOperator};
 use crate::ir::{self, BinaryOp, Module, Node, NodeId, NodeKind, Output, Port};
-use crate::lexer::{IntLiteral, Symbol, lex};
-use crate::parser::parse_source_file;
-use crate::source::{SourceId, Span};
+use crate::lexer::{IntLiteral, Symbol};
+use crate::source::Span;
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 #[error("{kind}")]
@@ -56,12 +54,35 @@ struct OutputSlot {
     span: Span,
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Binding {
+    Node(NodeId),
+    Let(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum LetState {
+    Pending,
+    InProgress { wire: Option<NodeId> },
+    Done(NodeId),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingLet<'a> {
+    name: &'a ast::Ident,
+    ty: Option<&'a ast::Type>,
+    value: &'a ast::Expr,
+    state: LetState,
+}
+
 #[derive(Default)]
-struct Lowerer {
+struct Lowerer<'a> {
     nodes: Vec<Node>,
-    scope: HashMap<Symbol, NodeId>,
-    assigned_next: HashSet<NodeId>,
+    scope: HashMap<Symbol, Binding>,
     outputs: Vec<OutputSlot>,
+    assigned_next: HashSet<NodeId>,
+    lets: Vec<PendingLet<'a>>,
+    let_stack: Vec<usize>,
 }
 
 pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
@@ -76,7 +97,7 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
     for (index, port) in signature.inputs.iter().enumerate() {
         let width = lower_type(&port.ty)?;
         let id = lowerer.push(NodeKind::Input(index), width, port.span);
-        lowerer.define(&port.name, id)?;
+        lowerer.define(&port.name, Binding::Node(id))?;
         inputs.push(Port {
             name: port.name.value.clone(),
             width,
@@ -87,7 +108,7 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
         let width = lower_type(&port.ty)?;
         let id = lowerer.push_placeholder_wire(width, port.span);
 
-        lowerer.define(&port.name, id)?;
+        lowerer.define(&port.name, Binding::Node(id))?;
         lowerer.outputs.push(OutputSlot {
             name: port.name.value.clone(),
             width,
@@ -103,6 +124,10 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
 
     for statement in &item.body.statements {
         lowerer.connect(statement)?;
+    }
+
+    for index in 0..lowerer.lets.len() {
+        lowerer.force_let(index)?;
     }
 
     if let Some(tail) = &item.body.tail {
@@ -194,15 +219,15 @@ fn single_name(path: &ast::Path) -> ElabResult<&ast::Ident> {
         .ok_or_else(|| unsupported("qualified names", path.span))
 }
 
-impl Lowerer {
+impl<'a> Lowerer<'a> {
     fn push(&mut self, kind: NodeKind, width: u32, span: Span) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
         self.nodes.push(Node { kind, width, span });
         id
     }
 
-    fn define(&mut self, name: &ast::Ident, id: NodeId) -> ElabResult<()> {
-        if self.scope.insert(name.value.clone(), id).is_some() {
+    fn define(&mut self, name: &ast::Ident, binding: Binding) -> ElabResult<()> {
+        if self.scope.insert(name.value.clone(), binding).is_some() {
             return Err(error(
                 ElabErrorKind::DuplicateName(name.value.clone()),
                 name.span,
@@ -211,31 +236,64 @@ impl Lowerer {
         Ok(())
     }
 
-    fn declare(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
-        let StmtKind::Reg { name, ty, init } = &statement.kind else {
-            return Ok(());
-        };
+    fn declare(&mut self, statement: &'a ast::Stmt) -> ElabResult<()> {
+        match &statement.kind {
+            StmtKind::Reg { name, ty, init } => self.declare_register(statement, name, ty, init),
+            StmtKind::Let { pattern, ty, value } => {
+                let ast::PatternKind::Path(path) = &pattern.kind else {
+                    return Err(unsupported("destructuring let", pattern.span));
+                };
 
+                let name = single_name(path)?;
+
+                let Some(value) = value else {
+                    return Err(unsupported("let without a value", statement.span));
+                };
+
+                let index = self.lets.len();
+                self.lets.push(PendingLet {
+                    name,
+                    ty: ty.as_ref(),
+                    value,
+                    state: LetState::Pending,
+                });
+                self.define(name, Binding::Let(index))
+            }
+
+            _ => Ok(()),
+        }
+    }
+
+    fn declare_register(
+        &mut self,
+        statement: &ast::Stmt,
+        name: &ast::Ident,
+        ty: &ast::Type,
+        init: &Option<ast::Expr>,
+    ) -> ElabResult<()> {
         let width = lower_type(ty)?;
+
         let Some(init) = init else {
             return Err(unsupported(
                 "registers without a reset value",
                 statement.span,
             ));
         };
+
         let ExprKind::Int(literal) = &init.kind else {
             return Err(unsupported("non-literal reset values", init.span));
         };
+
         let init = literal_value(literal, width, init.span)?;
 
         let id = NodeId(self.nodes.len() as u32);
         self.push(NodeKind::Reg { init, next: id }, width, statement.span);
-        self.define(name, id)
+        self.define(name, Binding::Node(id))
     }
 
     fn connect(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
         match &statement.kind {
-            StmtKind::Reg { .. } => Ok(()),
+            StmtKind::Reg { .. } | StmtKind::Let { .. } => Ok(()),
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             _ => Err(unsupported("this statement", statement.span)),
         }
@@ -262,11 +320,67 @@ impl Lowerer {
         }
     }
 
-    fn lookup(&self, name: &ast::Ident) -> ElabResult<NodeId> {
-        self.scope
-            .get(&name.value)
-            .copied()
-            .ok_or_else(|| error(ElabErrorKind::UnknownName(name.value.clone()), name.span))
+    fn lookup(&mut self, name: &ast::Ident) -> ElabResult<NodeId> {
+        match self.scope.get(&name.value).copied() {
+            Some(Binding::Node(id)) => Ok(id),
+            Some(Binding::Let(index)) => self.force_let(index),
+            None => Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            )),
+        }
+    }
+
+    fn force_let(&mut self, index: usize) -> ElabResult<NodeId> {
+        let pending = self.lets[index];
+
+        match pending.state {
+            LetState::Done(wire) => return Ok(wire),
+            LetState::InProgress { wire: Some(wire) } => return Ok(wire),
+            LetState::InProgress { wire: None } => return Err(self.let_loop(index)),
+            LetState::Pending => (),
+        }
+
+        let wire = match pending.ty {
+            Some(ty) => Some(self.push_placeholder_wire(lower_type(ty)?, pending.name.span)),
+            None => None,
+        };
+        self.lets[index].state = LetState::InProgress { wire };
+        self.let_stack.push(index);
+
+        let expected = wire.map(|wire| self.width(wire));
+        let value = self.lower_expr(pending.value, expected);
+        self.let_stack.pop();
+        let value = value?;
+
+        let wire = match wire {
+            Some(wire) => {
+                self.expect_width(value, self.width(wire), pending.value.span)?;
+                self.nodes[wire.0 as usize].kind = NodeKind::Wire { driver: value };
+                wire
+            }
+            None => {
+                let width = self.width(value);
+                self.push(NodeKind::Wire { driver: value }, width, pending.name.span)
+            }
+        };
+
+        self.lets[index].state = LetState::Done(wire);
+        Ok(wire)
+    }
+
+    fn let_loop(&self, index: usize) -> ElabError {
+        let start = self
+            .let_stack
+            .iter()
+            .position(|&other| other == index)
+            .expect("an in-progress let is on the stack");
+        let path: Vec<Span> = self.let_stack[start..]
+            .iter()
+            .map(|&other| self.lets[other].name.span)
+            .collect();
+        let span = path[0];
+        error(ElabErrorKind::CombinationalLoop { path }, span)
     }
 
     fn lower_assign(&mut self, target: &ast::Expr, value: &ast::Expr) -> ElabResult<()> {
@@ -451,32 +565,24 @@ impl Lowerer {
     }
 }
 
-/// Lexes, parses and lowers the first module in `source`.
-pub fn lower_source(source: &str) -> Result<Module, Box<dyn Error>> {
-    let source_id = SourceId::new(0);
-    let tokens = lex(source_id, source)?;
-    let file = parse_source_file(source_id, tokens)?;
-    let item = file
-        .items
-        .iter()
-        .find_map(|item| match &item.kind {
-            ast::ItemKind::Module(module) => Some(module),
-            _ => None,
-        })
-        .ok_or("no module in file")?;
-
-    Ok(lower_module(item)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile::{CompileError, compile};
+    use crate::source::SourceId;
+
+    /// Lowers `source`, which must lex and parse.
+    fn lower_source(source: &str) -> ElabResult<Module> {
+        match compile(SourceId::new(0), source) {
+            Ok(module) => Ok(module),
+            Err(CompileError::Elab(error)) => Err(error),
+            Err(error) => panic!("source should lex and parse: {error}"),
+        }
+    }
 
     fn lower_error(source: &str) -> ElabErrorKind {
-        let error = lower_source(source).expect_err("source should fail to lower");
-        error
-            .downcast::<ElabError>()
-            .expect("expected an elaboration error")
+        lower_source(source)
+            .expect_err("source should fail to lower")
             .kind
     }
 
@@ -556,5 +662,75 @@ mod tests {
 
         let error = lower_error("module M(a: in bool, a: in bool) -> (y: out bool) { y = a; }");
         assert!(matches!(error, ElabErrorKind::DuplicateName(_)));
+    }
+
+    #[test]
+    fn lets_work_in_any_order() {
+        let module = lower_source(
+            "module Mask(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+                y = sum ^ mask;
+                let sum = a +% b;
+                let mask: u<4> = 0b1010;
+            }",
+        )
+        .unwrap();
+
+        let mut simulator = crate::sim::Simulator::new(&module);
+        assert_eq!(simulator.step(&[3, 4]), vec![(3 + 4) ^ 0b1010]);
+    }
+
+    #[test]
+    fn a_let_takes_its_width_from_its_definition() {
+        let error = lower_source(
+            "module M() -> (y: out u<4>) {
+                let unused = 5;
+                y = 0;
+            }",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind, ElabErrorKind::UnsizedLiteral);
+    }
+
+    #[test]
+    fn rejects_loops_through_lets() {
+        // Unannotated: caught while lowering, because neither width is known.
+        let error = lower_source(
+            "module M() -> (y: out bool) {
+                let p = !q;
+                let q = !p;
+                y = p;
+            }",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.kind,
+            ElabErrorKind::CombinationalLoop { path } if path.len() == 2
+        ));
+
+        let error = lower_source(
+            "module M() -> (y: out bool) {
+                let p: bool = !q;
+                let q: bool = !p;
+                y = p;
+            }",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.kind,
+            ElabErrorKind::CombinationalLoop { path } if path.len() == 4
+        ));
+    }
+
+    #[test]
+    fn lets_cannot_shadow() {
+        let error = lower_source(
+            "module M(a: in bool) -> (y: out bool) {
+                let x = a;
+                let x = !a;
+                y = x;
+            }",
+        )
+        .unwrap_err();
+        assert!(matches!(error.kind, ElabErrorKind::DuplicateName(_)));
     }
 }

@@ -103,11 +103,13 @@ fn mask(width: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::elab::lower_source;
+    use crate::compile::compile;
+    use crate::source::SourceId;
 
     #[test]
     fn free_running_counter_wraps() {
-        let module = lower_source(
+        let module = compile(
+            SourceId::new(0),
             "module Free() -> (count: out u<8>) { reg c: u<8> = 0; c.next = c +% 1; count = c; }",
         )
         .unwrap();
