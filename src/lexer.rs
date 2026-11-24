@@ -68,6 +68,13 @@ impl Radix {
 pub struct IntLiteral {
     pub value: BigUint,
     pub radix: Radix,
+    pub digits: u32,
+}
+
+impl IntLiteral {
+    pub fn written_width(&self) -> Option<u32> {
+        self.radix.bits_per_digit().map(|bits| bits * self.digits)
+    }
 }
 
 /// `0b10??_01??`, `0o7?`, `0x?F`: each `?` digit is don't-care.
@@ -412,7 +419,11 @@ fn lex_int(lexer: &mut LogosLexer<'_, Token>, radix: Radix) -> Result<IntLiteral
 
     let value = BigUint::parse_bytes(&digits, radix.value()).ok_or(LexErrorKind::InvalidNumber)?;
 
-    Ok(IntLiteral { value, radix })
+    Ok(IntLiteral {
+        value,
+        radix,
+        digits: digits.len() as u32,
+    })
 }
 
 fn lex_bit_pattern(
@@ -615,15 +626,16 @@ mod tests {
         Token::Ident(Symbol::from(name))
     }
 
-    fn int(value: u64, radix: Radix) -> Token {
+    fn int(value: u64, radix: Radix, digits: u32) -> Token {
         Token::Int(IntLiteral {
             value: BigUint::from(value),
             radix,
+            digits,
         })
     }
 
     fn dec(value: u64) -> Token {
-        int(value, Radix::Decimal)
+        int(value, Radix::Decimal, value.to_string().len() as u32)
     }
 
     fn span(start: u32, end: u32) -> Span {
@@ -727,12 +739,12 @@ mod tests {
         assert_eq!(
             tokens("0 1_000 0xff 0o17 0b0000 0x00_ff"),
             vec![
-                int(0, Radix::Decimal),
-                int(1000, Radix::Decimal),
-                int(255, Radix::Hex),
-                int(15, Radix::Octal),
-                int(0, Radix::Binary),
-                int(255, Radix::Hex),
+                int(0, Radix::Decimal, 1),
+                int(1000, Radix::Decimal, 4),
+                int(255, Radix::Hex, 2),
+                int(15, Radix::Octal, 2),
+                int(0, Radix::Binary, 4),
+                int(255, Radix::Hex, 4),
                 Token::Eof,
             ]
         );
@@ -746,6 +758,7 @@ mod tests {
                 Token::Int(IntLiteral {
                     value: BigUint::from(1_u8) << 128_u32,
                     radix: Radix::Hex,
+                    digits: 33
                 }),
                 Token::Eof,
             ]

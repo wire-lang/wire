@@ -33,6 +33,14 @@ pub fn emit_verilog(module: &Module) -> String {
     writeln!(out, "    {}", ports.join(",\n    ")).unwrap();
     writeln!(out, ");").unwrap();
 
+    if module
+        .nodes
+        .iter()
+        .any(|node| matches!(node.kind, NodeKind::Slice { .. }))
+    {
+        writeln!(out, "    /* verilator lint_off UNUSEDSIGNAL */").unwrap();
+    }
+
     for (index, node) in module.nodes.iter().enumerate() {
         if matches!(node.kind, NodeKind::Reg { .. }) {
             let reg = name(module, NodeId(index as u32));
@@ -46,6 +54,17 @@ pub fn emit_verilog(module: &Module) -> String {
             NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
             NodeKind::Const(value) => format!("{}'d{value}", node.width),
             NodeKind::Not(operand) => format!("~{}", name(module, operand)),
+            NodeKind::Extend(value) => {
+                let pad = node.width - module.node(value).width;
+                format!("{{{pad}'d0, {}}}", name(module, value))
+            }
+            NodeKind::Slice { value, lo } => {
+                if node.width == 1 {
+                    format!("{}[{lo}]", name(module, value))
+                } else {
+                    format!("{}[{}:{lo}]", name(module, value), lo + node.width - 1)
+                }
+            }
             NodeKind::Wire { driver } => name(module, driver),
             NodeKind::Binary(op, left, right) => format!(
                 "{} {} {}",
@@ -117,8 +136,9 @@ fn operator(op: BinaryOp) -> &'static str {
         BinaryOp::And => "&",
         BinaryOp::Or => "|",
         BinaryOp::Xor => "^",
-        BinaryOp::WrappingAdd => "+",
-        BinaryOp::WrappingSub => "-",
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
         BinaryOp::Eq => "==",
         BinaryOp::Ne => "!=",
     }

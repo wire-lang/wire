@@ -43,12 +43,13 @@ pub struct Node {
 pub enum NodeKind {
     Input(usize),
     Const(u64),
-    Reg {
-        init: u64,
-        next: NodeId,
-    },
     Not(NodeId),
     Binary(BinaryOp, NodeId, NodeId),
+    Extend(NodeId),
+    Slice {
+        value: NodeId,
+        lo: u32,
+    },
     Mux {
         select: NodeId,
         then: NodeId,
@@ -57,15 +58,20 @@ pub enum NodeKind {
     Wire {
         driver: NodeId,
     },
+    Reg {
+        init: u64,
+        next: NodeId,
+    },
 }
 
 impl NodeKind {
     pub fn operands(self) -> impl Iterator<Item = NodeId> {
         let operands = match self {
             NodeKind::Input(_) | NodeKind::Const(_) | NodeKind::Reg { .. } => [None, None, None],
-            NodeKind::Not(operand) | NodeKind::Wire { driver: operand } => {
-                [Some(operand), None, None]
-            }
+            NodeKind::Not(operand)
+            | NodeKind::Wire { driver: operand }
+            | NodeKind::Extend(operand)
+            | NodeKind::Slice { value: operand, .. } => [Some(operand), None, None],
             NodeKind::Binary(_, left, right) => [Some(left), Some(right), None],
             NodeKind::Mux {
                 select,
@@ -82,8 +88,9 @@ pub enum BinaryOp {
     And,
     Or,
     Xor,
-    WrappingAdd,
-    WrappingSub,
+    Add,
+    Sub,
+    Mul,
     Eq,
     Ne,
 }

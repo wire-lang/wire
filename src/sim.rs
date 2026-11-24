@@ -32,6 +32,8 @@ impl<'a> Simulator<'a> {
                 NodeKind::Input(port) => inputs[port],
                 NodeKind::Const(value) => value,
                 NodeKind::Not(operand) => !self.get(operand),
+                NodeKind::Extend(value) => self.get(value),
+                NodeKind::Slice { value, lo } => self.get(value) >> lo,
                 NodeKind::Wire { driver } => self.get(driver),
                 NodeKind::Binary(op, left, right) => eval(op, self.get(left), self.get(right)),
                 NodeKind::Mux {
@@ -85,8 +87,9 @@ fn eval(op: BinaryOp, left: u64, right: u64) -> u64 {
         BinaryOp::And => left & right,
         BinaryOp::Or => left | right,
         BinaryOp::Xor => left ^ right,
-        BinaryOp::WrappingAdd => left.wrapping_add(right),
-        BinaryOp::WrappingSub => left.wrapping_sub(right),
+        BinaryOp::Add => left.wrapping_add(right),
+        BinaryOp::Sub => left.wrapping_sub(right),
+        BinaryOp::Mul => left.wrapping_mul(right),
         BinaryOp::Eq => u64::from(left == right),
         BinaryOp::Ne => u64::from(left != right),
     }
