@@ -1,3 +1,5 @@
+use std::ops::RangeInclusive;
+
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -23,12 +25,14 @@ impl Module {
 pub struct Port {
     pub name: Symbol,
     pub width: u32,
+    pub signed: bool,
 }
 
 #[derive(Debug, Clone)]
 pub struct Output {
     pub name: Symbol,
     pub width: u32,
+    pub signed: bool,
     pub driver: NodeId,
 }
 
@@ -45,7 +49,10 @@ pub enum NodeKind {
     Const(u64),
     Not(NodeId),
     Binary(BinaryOp, NodeId, NodeId),
-    Extend(NodeId),
+    Extend {
+        value: NodeId,
+        signed: bool,
+    },
     Slice {
         value: NodeId,
         lo: u32,
@@ -70,7 +77,7 @@ impl NodeKind {
             NodeKind::Input(_) | NodeKind::Const(_) | NodeKind::Reg { .. } => [None, None, None],
             NodeKind::Not(operand)
             | NodeKind::Wire { driver: operand }
-            | NodeKind::Extend(operand)
+            | NodeKind::Extend { value: operand, .. }
             | NodeKind::Slice { value: operand, .. } => [Some(operand), None, None],
             NodeKind::Binary(_, left, right) => [Some(left), Some(right), None],
             NodeKind::Mux {
@@ -93,6 +100,10 @@ pub enum BinaryOp {
     Mul,
     Eq,
     Ne,
+    LtU,
+    LeU,
+    LtS,
+    LeS,
 }
 
 /// Orders nodes so each one comes after its `operands()`. If there is a
@@ -192,5 +203,52 @@ fn find_cycle(nodes: &[Node], component: &[NodeId]) -> Vec<NodeId> {
         }
 
         path.push(next);
+    }
+}
+
+pub fn mask(width: u32) -> u64 {
+    if width == 64 {
+        u64::MAX
+    } else {
+        (1 << width) - 1
+    }
+}
+
+pub fn to_signed(value: u64, width: u32) -> i64 {
+    let shift = 64 - width;
+    ((value << shift) as i64) >> shift
+}
+
+/// The values a `width`-bit integer can hold.
+pub fn value_range(width: u32, signed: bool) -> RangeInclusive<i128> {
+    if signed {
+        -(1 << (width - 1))..=(1 << (width - 1)) - 1
+    } else {
+        0..=(1 << width) - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_signed_reads_the_top_bit_as_the_sign() {
+        assert_eq!(to_signed(0b1000, 4), -8);
+        assert_eq!(to_signed(0b0111, 4), 7);
+        assert_eq!(to_signed(1, 1), -1);
+        assert_eq!(to_signed(1 << 63, 64), i64::MIN);
+    }
+
+    #[test]
+    fn value_range_covers_every_width() {
+        assert_eq!(value_range(4, false), 0..=15);
+        assert_eq!(value_range(4, true), -8..=7);
+        assert_eq!(value_range(1, true), -1..=0);
+        assert_eq!(value_range(64, false), 0..=i128::from(u64::MAX));
+        assert_eq!(
+            value_range(64, true),
+            i128::from(i64::MIN)..=i128::from(i64::MAX)
+        );
     }
 }

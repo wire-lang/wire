@@ -18,12 +18,18 @@ pub fn emit_verilog(module: &Module) -> String {
     }
 
     for port in &module.inputs {
-        ports.push(format!("input wire {}{}", range(port.width), port.name));
+        ports.push(format!(
+            "input wire {}{}{}",
+            signedness(port.signed),
+            range(port.width),
+            port.name
+        ));
     }
 
     for output in &module.outputs {
         ports.push(format!(
-            "output wire {}{}",
+            "output wire {}{}{}",
+            signedness(output.signed),
             range(output.width),
             output.name
         ));
@@ -51,12 +57,26 @@ pub fn emit_verilog(module: &Module) -> String {
     for &id in &module.order {
         let node = module.node(id);
         let value = match node.kind {
+            NodeKind::Input(port) if module.inputs[port].signed => {
+                format!("$unsigned({})", module.inputs[port].name)
+            }
             NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
             NodeKind::Const(value) => format!("{}'d{value}", node.width),
             NodeKind::Not(operand) => format!("~{}", name(module, operand)),
-            NodeKind::Extend(value) => {
-                let pad = node.width - module.node(value).width;
-                format!("{{{pad}'d0, {}}}", name(module, value))
+            NodeKind::Extend { value, signed } => {
+                let source = module.node(value).width;
+                let pad = node.width - source;
+                let operand = name(module, value);
+                if signed {
+                    let sign = if source == 1 {
+                        operand.clone()
+                    } else {
+                        format!("{operand}[{}]", source - 1)
+                    };
+                    format!("{{{{{pad}{{{sign}}}}}, {operand}}}")
+                } else {
+                    format!("{{{pad}'d0, {operand}}}")
+                }
             }
             NodeKind::Slice { value, lo } => {
                 if node.width == 1 {
@@ -66,6 +86,12 @@ pub fn emit_verilog(module: &Module) -> String {
                 }
             }
             NodeKind::Wire { driver } => name(module, driver),
+            NodeKind::Binary(op @ (BinaryOp::LtS | BinaryOp::LeS), left, right) => format!(
+                "$signed({}) {} $signed({})",
+                name(module, left),
+                operator(op),
+                name(module, right)
+            ),
             NodeKind::Binary(op, left, right) => format!(
                 "{} {} {}",
                 name(module, left),
@@ -103,13 +129,13 @@ pub fn emit_verilog(module: &Module) -> String {
     }
 
     for output in &module.outputs {
-        writeln!(
-            out,
-            "    assign {} = {};",
-            output.name,
-            name(module, output.driver)
-        )
-        .unwrap();
+        let driver = name(module, output.driver);
+        let value = if output.signed {
+            format!("$signed({driver})")
+        } else {
+            driver
+        };
+        writeln!(out, "    assign {} = {value};", output.name).unwrap();
     }
 
     writeln!(out, "endmodule").unwrap();
@@ -118,7 +144,9 @@ pub fn emit_verilog(module: &Module) -> String {
 
 fn name(module: &Module, id: NodeId) -> String {
     match module.node(id).kind {
-        NodeKind::Input(port) => module.inputs[port].name.to_string(),
+        NodeKind::Input(port) if !module.inputs[port].signed => {
+            module.inputs[port].name.to_string()
+        }
         _ => format!("n{}", id.0),
     }
 }
@@ -141,5 +169,75 @@ fn operator(op: BinaryOp) -> &'static str {
         BinaryOp::Mul => "*",
         BinaryOp::Eq => "==",
         BinaryOp::Ne => "!=",
+        BinaryOp::LtU | BinaryOp::LtS => "<",
+        BinaryOp::LeU | BinaryOp::LeS => "<=",
+    }
+}
+
+fn signedness(signed: bool) -> &'static str {
+    if signed { "signed " } else { "" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::compile;
+    use crate::source::SourceId;
+
+    fn verilog(source: &str) -> String {
+        emit_verilog(&compile(SourceId::new(0), source).unwrap())
+    }
+
+    #[test]
+    fn sign_extension_replicates_the_top_bit() {
+        let out = verilog(
+            "module M(a: in s<4>, b: in s<1>, c: in u<4>)
+                -> (x: out s<8>, y: out s<4>, z: out u<8>) {
+                x = a as s<8>;
+                y = b as s<4>;
+                z = c as u<8>;
+            }",
+        );
+        // Signed inputs are read through unsigned copies. Inputs come first.
+        assert!(out.contains("wire [3:0] n0 = $unsigned(a);"), "{out}");
+        assert!(out.contains("wire n1 = $unsigned(b);"), "{out}");
+        assert!(out.contains("= {{4{n0[3]}}, n0};"), "{out}");
+        assert!(out.contains("= {{3{n1}}, n1};"), "{out}");
+        assert!(out.contains("= {4'd0, c};"), "{out}");
+    }
+
+    #[test]
+    fn only_signed_comparisons_use_signed() {
+        let out = verilog(
+            "module M(a: in s<4>, b: in s<4>, c: in u<4>, d: in u<4>)
+                -> (signed_less: out bool, unsigned_less: out bool, greater: out bool) {
+                signed_less = a < b;
+                unsigned_less = c < d;
+                greater = a > b;
+            }",
+        );
+        assert!(out.contains("= $signed(n0) < $signed(n1);"), "{out}");
+        assert!(out.contains("= c < d;"), "{out}");
+        assert!(out.contains("= $signed(n1) < $signed(n0);"), "{out}");
+    }
+
+    #[test]
+    fn signed_ports_convert_explicitly_at_the_boundary() {
+        let out = verilog(
+            "module M(a: in s<4>, b: in u<4>) -> (y: out s<5>, z: out u<4>) {
+                y = a as s<5>;
+                z = b;
+            }",
+        );
+
+        assert!(out.contains("input wire signed [3:0] a,"));
+        assert!(out.contains("input wire [3:0] b,"));
+        assert!(out.contains("output wire signed [4:0] y,"));
+        assert!(out.contains("output wire [3:0] z\n"));
+
+        assert!(out.contains("wire [3:0] n0 = $unsigned(a);"));
+        assert!(out.contains("wire [4:0] n4 = {{1{n0[3]}}, n0};"));
+        assert!(out.contains("assign y = $signed(n2);"));
+        assert!(out.contains("assign z = n3;"));
     }
 }

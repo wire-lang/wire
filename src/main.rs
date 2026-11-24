@@ -11,7 +11,7 @@ mod verilog;
 use std::{env, error::Error, fs, process::ExitCode};
 
 use crate::compile::compile;
-use crate::ir::Module;
+use crate::ir::{Module, Port, mask, to_signed, value_range};
 use crate::source::SourceId;
 
 fn main() -> ExitCode {
@@ -58,19 +58,86 @@ fn simulate(module: &Module, args: &[String]) -> Result<(), Box<dyn Error>> {
             .iter()
             .position(|port| port.name.as_str() == name)
             .ok_or_else(|| format!("no input named `{name}`"))?;
-        inputs[index] = value.parse()?;
+        let port = &module.inputs[index];
+        let number: i128 = value
+            .parse()
+            .map_err(|_| format!("`{value}` is not a number (input `{name}`)"))?;
+        let (bits, fits) = input_bits(port, number);
+        if !fits {
+            eprintln!(
+                "warning: `{assignment}` does not fit in {}, using {}",
+                port_type(port),
+                shown(bits, port.width, port.signed)
+            );
+        }
+        inputs[index] = bits;
     }
 
     let mut simulator = sim::Simulator::new(module);
     for cycle in 0..cycles {
         let outputs = simulator.step(&inputs);
-        let shown: Vec<String> = module
+        let values: Vec<String> = module
             .outputs
             .iter()
             .zip(&outputs)
-            .map(|(output, value)| format!("{}={value}", output.name))
+            .map(|(output, &value)| {
+                format!(
+                    "{}={}",
+                    output.name,
+                    shown(value, output.width, output.signed)
+                )
+            })
             .collect();
-        println!("{cycle:>4}: {}", shown.join(" "));
+        println!("{cycle:>4}: {}", values.join(" "));
     }
     Ok(())
+}
+
+/// The low bits of `value` for `port`, and whether `value` fits in it.
+fn input_bits(port: &Port, value: i128) -> (u64, bool) {
+    let fits = value_range(port.width, port.signed).contains(&value);
+    (value as u64 & mask(port.width), fits)
+}
+
+fn port_type(port: &Port) -> String {
+    let prefix = if port.signed { 's' } else { 'u' };
+    format!("{prefix}<{}>", port.width)
+}
+
+fn shown(bits: u64, width: u32, signed: bool) -> String {
+    if signed {
+        to_signed(bits, width).to_string()
+    } else {
+        bits.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn port(width: u32, signed: bool) -> Port {
+        Port {
+            name: "a".into(),
+            width,
+            signed,
+        }
+    }
+
+    #[test]
+    fn inputs_wrap_and_report_whether_they_fit() {
+        let unsigned = port(4, false);
+        assert_eq!(input_bits(&unsigned, 15), (15, true));
+        assert_eq!(input_bits(&unsigned, 16), (0, false));
+        assert_eq!(input_bits(&unsigned, -1), (15, false));
+
+        let signed = port(4, true);
+        assert_eq!(input_bits(&signed, -8), (0b1000, true));
+        assert_eq!(input_bits(&signed, 7), (7, true));
+        assert_eq!(input_bits(&signed, 8), (0b1000, false));
+
+        let wide = port(64, true);
+        assert_eq!(input_bits(&wide, i128::from(i64::MIN)), (1 << 63, true));
+        assert_eq!(input_bits(&wide, 1 << 63), (1 << 63, false));
+    }
 }

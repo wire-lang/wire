@@ -26,8 +26,8 @@ pub enum ElabErrorKind {
     NotAssignable(Symbol),
     #[error("expected {expected}, found {actual}")]
     TypeMismatch { expected: Ty, actual: Ty },
-    #[error("arithmetic needs unsigned operands, found {0}")]
-    NotArithmetic(Ty),
+    #[error("expected an integer, found {0}")]
+    NotInteger(Ty),
     #[error("logical operators need bool operands, found {0}")]
     NotBool(Ty),
     #[error("cannot cast {from} to {to}")]
@@ -36,8 +36,10 @@ pub enum ElabErrorKind {
     InvalidTruncation { from: Ty, width: u32 },
     #[error("an integer literal cannot be a bool; use true or false")]
     IntegerAsBool,
-    #[error("literal does not fit in {width} bits")]
-    LiteralTooWide { width: u32 },
+    #[error("cannot mix {left} and {right}{}", widen_hint(*.left, *.right))]
+    SignednessMismatch { left: Ty, right: Ty },
+    #[error("literal does not fit in {ty}")]
+    LiteralOutOfRange { ty: Ty },
     #[error("cannot infer the width of this literal")]
     UnsizedLiteral,
     #[error("`{0}` is defined more than once")]
@@ -54,6 +56,17 @@ fn error(kind: ElabErrorKind, span: Span) -> ElabError {
 
 fn unsupported(what: &'static str, span: Span) -> ElabError {
     error(ElabErrorKind::Unsupported(what), span)
+}
+
+/// Signed can't be cast to unsigned, so suggest widening the unsigned side.
+/// A `u<64>` has no wider signed type.
+fn widen_hint(left: Ty, right: Ty) -> String {
+    match (left, right) {
+        (Ty::U(width), _) | (_, Ty::U(width)) if width < 64 => {
+            format!("; widen the unsigned side with `as s<{}>`", width + 1)
+        }
+        _ => String::new(),
+    }
 }
 
 struct OutputSlot {
@@ -99,22 +112,28 @@ struct Lowerer<'a> {
 pub enum Ty {
     Bool,
     U(u32),
+    S(u32),
 }
 
 impl Ty {
     pub fn width(self) -> u32 {
         match self {
-            Ty::Bool => 1,
-            Ty::U(width) => width,
+            Self::Bool => 1,
+            Self::U(width) | Self::S(width) => width,
         }
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, Self::S(_))
     }
 }
 
 impl std::fmt::Display for Ty {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Ty::Bool => f.write_str("bool"),
-            Ty::U(width) => write!(f, "u<{width}>"),
+            Self::Bool => f.write_str("bool"),
+            Self::U(width) => write!(f, "u<{width}>"),
+            Self::S(width) => write!(f, "s<{width}>"),
         }
     }
 }
@@ -142,6 +161,7 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
         inputs.push(Port {
             name: port.name.value.clone(),
             width: ty.width(),
+            signed: ty.is_signed(),
         });
     }
 
@@ -188,6 +208,7 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
         outputs.push(Output {
             name: slot.name,
             width: slot.ty.width(),
+            signed: slot.ty.is_signed(),
             driver: slot.node,
         });
     }
@@ -221,37 +242,37 @@ fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
     match (name.value.as_str(), arguments.as_slice()) {
         ("bool", []) => Ok(Ty::Bool),
         (
-            "u",
+            prefix @ ("u" | "s"),
             [
                 GenericArg::Const(ast::Expr {
                     kind: ExprKind::Int(literal),
                     ..
                 }),
             ],
-        ) => {
-            let width = literal_u64(literal)
-                .and_then(|width| u32::try_from(width).ok())
-                .ok_or_else(|| unsupported("this width", ty.span))?;
-            unsigned(width, ty.span)
-        }
-        _ => Err(unsupported("types other than bool and u<N>", ty.span)),
+        ) => integer(prefix == "s", literal_width(literal, ty.span)?, ty.span),
+        _ => Err(unsupported("types other than bool, u<N> and s<N>", ty.span)),
     }
 }
 
 fn constant(expr: &ast::Expr, ty: Ty) -> ElabResult<u64> {
-    match (&expr.kind, ty) {
-        (ExprKind::Bool(value), Ty::Bool) => Ok(u64::from(*value)),
-        (ExprKind::Int(_), Ty::Bool) => Err(error(ElabErrorKind::IntegerAsBool, expr.span)),
-        (ExprKind::Int(literal), Ty::U(width)) => literal_value(literal, width, expr.span),
-        (ExprKind::Bool(_), Ty::U(_)) => Err(error(
-            ElabErrorKind::TypeMismatch {
-                expected: ty,
-                actual: Ty::Bool,
-            },
-            expr.span,
-        )),
-        _ => Err(unsupported("non-literal reset values", expr.span)),
+    if let ExprKind::Bool(value) = &expr.kind {
+        return if ty == Ty::Bool {
+            Ok(u64::from(*value))
+        } else {
+            Err(error(
+                ElabErrorKind::TypeMismatch {
+                    expected: ty,
+                    actual: Ty::Bool,
+                },
+                expr.span,
+            ))
+        };
     }
+
+    let Some((literal, negative)) = integer_literal(expr) else {
+        return Err(unsupported("non-literal reset values", expr.span));
+    };
+    literal_bits(literal, negative, ty, expr.span)
 }
 
 fn literal_u64(literal: &IntLiteral) -> Option<u64> {
@@ -262,29 +283,82 @@ fn literal_u64(literal: &IntLiteral) -> Option<u64> {
     }
 }
 
-fn literal_value(literal: &IntLiteral, width: u32, span: Span) -> ElabResult<u64> {
+fn literal_width(literal: &IntLiteral, span: Span) -> ElabResult<u32> {
     literal_u64(literal)
-        .filter(|value| width == 64 || *value < 1_u64 << width)
-        .ok_or_else(|| error(ElabErrorKind::LiteralTooWide { width }, span))
+        .and_then(|width| u32::try_from(width).ok())
+        .ok_or_else(|| unsupported("this width", span))
 }
 
-fn unsigned(width: u32, span: Span) -> ElabResult<Ty> {
+/// `5` or `-5`.
+fn integer_literal(expr: &ast::Expr) -> Option<(&IntLiteral, bool)> {
+    match &expr.kind {
+        ExprKind::Int(literal) => Some((literal, false)),
+        ExprKind::Unary {
+            operator: UnaryOperator::Negate,
+            operand,
+        } => match &operand.kind {
+            ExprKind::Int(literal) => Some((literal, true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The bits of a literal in `ty`, if its value is in range.
+fn literal_bits(literal: &IntLiteral, negative: bool, ty: Ty, span: Span) -> ElabResult<u64> {
+    if ty == Ty::Bool {
+        return Err(error(ElabErrorKind::IntegerAsBool, span));
+    }
+
+    let out_of_range = || error(ElabErrorKind::LiteralOutOfRange { ty }, span);
+    let magnitude = literal_u64(literal).ok_or_else(out_of_range)?;
+    let value = if negative {
+        -i128::from(magnitude)
+    } else {
+        i128::from(magnitude)
+    };
+    if !ir::value_range(ty.width(), ty.is_signed()).contains(&value) {
+        return Err(out_of_range());
+    }
+
+    Ok((value as u64) & ir::mask(ty.width()))
+}
+
+fn integer(signed: bool, width: u32, span: Span) -> ElabResult<Ty> {
     if !(1..=64).contains(&width) {
         return Err(unsupported("widths outside 1..=64", span));
     }
-    Ok(Ty::U(width))
-}
-
-fn unsigned_width(value: Value, span: Span) -> ElabResult<u32> {
-    match value.ty {
-        Ty::U(width) => Ok(width),
-        other => Err(error(ElabErrorKind::NotArithmetic(other), span)),
-    }
+    Ok(if signed { Ty::S(width) } else { Ty::U(width) })
 }
 
 fn single_name(path: &ast::Path) -> ElabResult<&ast::Ident> {
     path.as_single()
         .ok_or_else(|| unsupported("qualified names", path.span))
+}
+
+/// An integer's signedness and width.
+fn integer_parts(value: Value, span: Span) -> ElabResult<(bool, u32)> {
+    match value.ty {
+        Ty::U(width) => Ok((false, width)),
+        Ty::S(width) => Ok((true, width)),
+        Ty::Bool => Err(error(ElabErrorKind::NotInteger(Ty::Bool), span)),
+    }
+}
+
+/// Both integers with the same signedness. Widths may differ.
+fn matching_integers(left: Value, right: Value, span: Span) -> ElabResult<(bool, u32, u32)> {
+    let (left_signed, left_width) = integer_parts(left, span)?;
+    let (right_signed, right_width) = integer_parts(right, span)?;
+    if left_signed != right_signed {
+        return Err(error(
+            ElabErrorKind::SignednessMismatch {
+                left: left.ty,
+                right: right.ty,
+            },
+            span,
+        ));
+    }
+    Ok((left_signed, left_width, right_width))
 }
 
 impl<'a> Lowerer<'a> {
@@ -348,7 +422,7 @@ impl<'a> Lowerer<'a> {
         };
         let init = constant(init, ty)?;
 
-        // `next` points at itself until `c.next = ...` replaces it: hold.
+        // Reads itself as `next`, so it holds unless `.next` is assigned.
         let node = NodeId(self.nodes.len() as u32);
         self.push(
             NodeKind::Reg { init, next: node },
@@ -375,18 +449,6 @@ impl<'a> Lowerer<'a> {
         let id = NodeId(self.nodes.len() as u32);
         self.push_value(NodeKind::Wire { driver: id }, ty, span)
     }
-
-    // fn expect_width(&self, id: NodeId, expected: u32, span: Span) -> ElabResult<()> {
-    //     let actual = self.width(id);
-    //     if actual == expected {
-    //         Ok(())
-    //     } else {
-    //         Err(error(
-    //             ElabErrorKind::WidthMismatch { expected, actual },
-    //             span,
-    //         ))
-    //     }
-    // }
 
     fn expect_type(&self, value: Value, expected: Ty, span: Span) -> ElabResult<()> {
         if value.ty == expected {
@@ -540,7 +602,7 @@ impl<'a> Lowerer<'a> {
             ExprKind::Bool(value) => {
                 Ok(self.push_value(NodeKind::Const(u64::from(*value)), Ty::Bool, expr.span))
             }
-            ExprKind::Int(literal) => self.lower_literal(literal, expected, expr.span),
+            ExprKind::Int(literal) => self.lower_literal(literal, false, expected, expr.span),
             ExprKind::Parenthesized(inner) => self.lower_expr(inner, expected),
             ExprKind::Unary {
                 operator: UnaryOperator::Not,
@@ -549,6 +611,15 @@ impl<'a> Lowerer<'a> {
                 let operand = self.lower_expr(operand, expected)?;
                 Ok(self.push_value(NodeKind::Not(operand.node), operand.ty, expr.span))
             }
+            ExprKind::Unary {
+                operator: UnaryOperator::Negate,
+                operand,
+            } => match integer_literal(expr) {
+                Some((literal, negative)) => {
+                    self.lower_literal(literal, negative, expected, expr.span)
+                }
+                None => self.lower_negation(operand, expr.span),
+            },
             ExprKind::Binary {
                 left,
                 operator,
@@ -589,19 +660,20 @@ impl<'a> Lowerer<'a> {
     fn lower_literal(
         &mut self,
         literal: &IntLiteral,
+        negative: bool,
         expected: Option<Ty>,
         span: Span,
     ) -> ElabResult<Value> {
         let ty = match expected {
-            Some(Ty::Bool) => return Err(error(ElabErrorKind::IntegerAsBool, span)),
             Some(ty) => ty,
+            None if negative => return Err(error(ElabErrorKind::UnsizedLiteral, span)),
             None => match literal.written_width() {
-                Some(width) => unsigned(width, span)?,
+                Some(width) => integer(false, width, span)?,
                 None => return Err(error(ElabErrorKind::UnsizedLiteral, span)),
             },
         };
-        let value = literal_value(literal, ty.width(), span)?;
-        Ok(self.push_value(NodeKind::Const(value), ty, span))
+        let bits = literal_bits(literal, negative, ty, span)?;
+        Ok(self.push_value(NodeKind::Const(bits), ty, span))
     }
 
     fn lower_value_block(&mut self, block: &ast::Block, expected: Option<Ty>) -> ElabResult<Value> {
@@ -637,6 +709,7 @@ impl<'a> Lowerer<'a> {
                 | Op::Or
                 | Op::WrappingAdd
                 | Op::WrappingSubtract
+                | Op::WrappingMultiply
         );
         let operand_expected = if shares_type { expected } else { None };
         let (left, right) = self.lower_operands(left, right, operand_expected)?;
@@ -664,48 +737,46 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(self.push_value(NodeKind::Binary(op, left.node, right.node), Ty::Bool, span))
             }
-            Op::WrappingAdd | Op::WrappingSubtract => {
-                unsigned_width(left, span)?;
+            Op::WrappingAdd | Op::WrappingSubtract | Op::WrappingMultiply => {
+                integer_parts(left, span)?;
                 self.expect_type(right, left.ty, span)?;
-                let op = if operator == Op::WrappingAdd {
-                    BinaryOp::Add
-                } else {
-                    BinaryOp::Sub
+                let op = match operator {
+                    Op::WrappingAdd => BinaryOp::Add,
+                    Op::WrappingSubtract => BinaryOp::Sub,
+                    _ => BinaryOp::Mul,
                 };
                 Ok(self.push_value(NodeKind::Binary(op, left.node, right.node), left.ty, span))
             }
-            Op::Add => {
-                let width = unsigned_width(left, span)?.max(unsigned_width(right, span)?) + 1;
-                self.extended_binary(BinaryOp::Add, left, right, width, span)
-            }
-            Op::Multiply => {
-                let width = unsigned_width(left, span)? + unsigned_width(right, span)?;
-                self.extended_binary(BinaryOp::Mul, left, right, width, span)
-            }
-            Op::Equal | Op::NotEqual => {
-                let op = if operator == Op::Equal {
-                    BinaryOp::Eq
-                } else {
-                    BinaryOp::Ne
+            Op::Add | Op::Subtract | Op::Multiply => {
+                let (signed, left_width, right_width) = matching_integers(left, right, span)?;
+                let (op, width, result_signed) = match operator {
+                    Op::Add => (BinaryOp::Add, left_width.max(right_width) + 1, signed),
+                    // Unsigned subtraction can go negative, so its result is signed.
+                    Op::Subtract => (BinaryOp::Sub, left_width.max(right_width) + 1, true),
+                    _ => (BinaryOp::Mul, left_width + right_width, signed),
                 };
-                let (left, right) = match (left.ty, right.ty) {
-                    // Different widths compare values: extend the narrower side.
-                    (Ty::U(left_width), Ty::U(right_width)) => {
-                        let width = left_width.max(right_width);
-                        (
-                            self.extend(left, width, span),
-                            self.extend(right, width, span),
-                        )
-                    }
-                    _ => {
-                        self.expect_type(right, left.ty, span)?;
-                        (left.node, right.node)
-                    }
-                };
-                Ok(self.push_value(NodeKind::Binary(op, left, right), Ty::Bool, span))
+                let ty = integer(result_signed, width, span)?;
+                let left = self.extend(left, width, span);
+                let right = self.extend(right, width, span);
+                Ok(self.push_value(NodeKind::Binary(op, left, right), ty, span))
             }
+            Op::Equal
+            | Op::NotEqual
+            | Op::Less
+            | Op::LessEqual
+            | Op::Greater
+            | Op::GreaterEqual => self.lower_comparison(operator, left, right, span),
             _ => Err(unsupported("this operator", span)),
         }
+    }
+
+    fn lower_negation(&mut self, operand: &ast::Expr, span: Span) -> ElabResult<Value> {
+        let operand = self.lower_expr(operand, None)?;
+        let (_, width) = integer_parts(operand, span)?;
+        let ty = integer(true, width + 1, span)?;
+        let zero = self.push(NodeKind::Const(0), ty.width(), span);
+        let operand = self.extend(operand, ty.width(), span);
+        Ok(self.push_value(NodeKind::Binary(BinaryOp::Sub, zero, operand), ty, span))
     }
 
     /// Lowers the non-literal side first, so a literal takes its type.
@@ -715,7 +786,7 @@ impl<'a> Lowerer<'a> {
         right: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<(Value, Value)> {
-        if matches!(left.kind, ExprKind::Int(_)) {
+        if integer_literal(left).is_some() {
             let right = self.lower_expr(right, expected)?;
             let left = self.lower_expr(left, Some(right.ty))?;
             Ok((left, right))
@@ -726,50 +797,83 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// Zero-extends `value` to `width` bits and creates no node if it's
-    /// already that wide.
-    fn extend(&mut self, value: Value, width: u32, span: Span) -> NodeId {
-        if value.ty.width() == width {
-            value.node
-        } else {
-            self.push(NodeKind::Extend(value.node), width, span)
-        }
-    }
-
-    /// Extends both operands to `width`, then applies a modular `op` there.
-    fn extended_binary(
+    fn lower_comparison(
         &mut self,
-        op: BinaryOp,
+        operator: BinaryOperator,
         left: Value,
         right: Value,
-        width: u32,
         span: Span,
     ) -> ElabResult<Value> {
-        let ty = unsigned(width, span)?;
-        let left = self.extend(left, width, span);
-        let right = self.extend(right, width, span);
-        Ok(self.push_value(NodeKind::Binary(op, left, right), ty, span))
+        use BinaryOperator as Op;
+
+        let equality = matches!(operator, Op::Equal | Op::NotEqual);
+        let (left, right, signed) = if equality && left.ty == Ty::Bool {
+            self.expect_type(right, Ty::Bool, span)?;
+            (left.node, right.node, false)
+        } else {
+            let (signed, left_width, right_width) = matching_integers(left, right, span)?;
+            let width = left_width.max(right_width);
+            (
+                self.extend(left, width, span),
+                self.extend(right, width, span),
+                signed,
+            )
+        };
+
+        let less = if signed { BinaryOp::LtS } else { BinaryOp::LtU };
+        let less_equal = if signed { BinaryOp::LeS } else { BinaryOp::LeU };
+
+        let (op, first, second) = match operator {
+            Op::Equal => (BinaryOp::Eq, left, right),
+            Op::NotEqual => (BinaryOp::Ne, left, right),
+            Op::Less => (less, left, right),
+            Op::LessEqual => (less_equal, left, right),
+            Op::Greater => (less, right, left),
+            _ => (less_equal, right, left),
+        };
+        Ok(self.push_value(NodeKind::Binary(op, first, second), Ty::Bool, span))
+    }
+
+    /// Extends `value` to `width` bits, sign-filling signed values.
+    fn extend(&mut self, value: Value, width: u32, span: Span) -> NodeId {
+        if value.ty.width() == width {
+            return value.node;
+        }
+        self.push(
+            NodeKind::Extend {
+                value: value.node,
+                signed: value.ty.is_signed(),
+            },
+            width,
+            span,
+        )
     }
 
     fn lower_cast(&mut self, span: Span, value: &ast::Expr, ty: &ast::Type) -> ElabResult<Value> {
         let to = lower_type(ty)?;
-        if matches!(value.kind, ExprKind::Int(_)) {
+        if integer_literal(value).is_some() {
             return self.lower_expr(value, Some(to));
         }
 
         let value = self.lower_expr(value, None)?;
-        match (value.ty, to) {
-            (from, target) if from == target => Ok(value),
-            (Ty::U(from), Ty::U(width)) if width > from => Ok(Value {
-                node: self.extend(value, width, span),
-                ty: to,
-            }),
-            (Ty::Bool, Ty::U(width)) => Ok(Value {
-                node: self.extend(value, width, span),
-                ty: to,
-            }),
-            (from, _) => Err(error(ElabErrorKind::InvalidCast { from, to }, span)),
+        let widens = match (value.ty, to) {
+            (from, target) if from == target => return Ok(value),
+            (Ty::U(from), Ty::U(width) | Ty::S(width)) => width > from,
+            (Ty::S(from), Ty::S(width)) => width > from,
+            (Ty::Bool, Ty::U(_)) => true,
+            _ => false,
+        };
+        if !widens {
+            return Err(error(
+                ElabErrorKind::InvalidCast { from: value.ty, to },
+                span,
+            ));
         }
+
+        Ok(Value {
+            node: self.extend(value, to.width(), span),
+            ty: to,
+        })
     }
 
     fn lower_call(
@@ -810,26 +914,36 @@ impl<'a> Lowerer<'a> {
         else {
             return Err(unsupported("a non-literal width", span));
         };
-        let width = literal_u64(literal)
-            .and_then(|width| u32::try_from(width).ok())
-            .ok_or_else(|| unsupported("this width", span))?;
+        let width = literal_width(literal, span)?;
 
         let receiver = self.lower_expr(receiver, None)?;
-        match receiver.ty {
-            Ty::U(from) if width == from => Ok(receiver),
-            Ty::U(from) if (1..from).contains(&width) => Ok(self.push_value(
-                NodeKind::Slice {
-                    value: receiver.node,
-                    lo: 0,
+        let invalid = || {
+            error(
+                ElabErrorKind::InvalidTruncation {
+                    from: receiver.ty,
+                    width,
                 },
-                Ty::U(width),
                 span,
-            )),
-            from => Err(error(
-                ElabErrorKind::InvalidTruncation { from, width },
-                span,
-            )),
+            )
+        };
+        let (signed, from) = integer_parts(receiver, span).map_err(|_| invalid())?;
+
+        if width == from {
+            return Ok(receiver);
         }
+        if !(1..from).contains(&width) {
+            return Err(invalid());
+        }
+
+        let ty = integer(signed, width, span)?;
+        Ok(self.push_value(
+            NodeKind::Slice {
+                value: receiver.node,
+                lo: 0,
+            },
+            ty,
+            span,
+        ))
     }
 }
 
@@ -852,6 +966,16 @@ mod tests {
         lower_source(source)
             .expect_err("source should fail to lower")
             .kind
+    }
+
+    fn simulate(source: &str, inputs: &[u64]) -> Vec<u64> {
+        let module = lower_source(source).unwrap();
+        crate::sim::Simulator::new(&module).step(inputs)
+    }
+
+    /// `value` as a `width`-bit two's-complement pattern.
+    fn bits(value: i64, width: u32) -> u64 {
+        value as u64 & ir::mask(width)
     }
 
     #[test]
@@ -934,77 +1058,66 @@ mod tests {
 
     #[test]
     fn lets_work_in_any_order() {
-        let module = lower_source(
+        let outputs = simulate(
             "module Mask(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
                 y = sum ^ mask;
                 let sum = a +% b;
                 let mask: u<4> = 0b1010;
             }",
-        )
-        .unwrap();
-
-        let mut simulator = crate::sim::Simulator::new(&module);
-        assert_eq!(simulator.step(&[3, 4]), vec![(3 + 4) ^ 0b1010]);
+            &[3, 4],
+        );
+        assert_eq!(outputs, vec![(3 + 4) ^ 0b1010]);
     }
 
     #[test]
     fn a_let_takes_its_width_from_its_definition() {
-        let error = lower_source(
+        let error = lower_error(
             "module M() -> (y: out u<4>) {
                 let unused = 5;
                 y = 0;
             }",
-        )
-        .unwrap_err();
-        assert_eq!(error.kind, ElabErrorKind::UnsizedLiteral);
+        );
+        assert_eq!(error, ElabErrorKind::UnsizedLiteral);
     }
 
     #[test]
     fn rejects_loops_through_lets() {
         // Unannotated: caught while lowering, because neither width is known.
-        let error = lower_source(
+        let error = lower_error(
             "module M() -> (y: out bool) {
                 let p = !q;
                 let q = !p;
                 y = p;
             }",
-        )
-        .unwrap_err();
+        );
         assert!(matches!(
-            error.kind,
+            error,
             ElabErrorKind::CombinationalLoop { path } if path.len() == 2
         ));
 
-        let error = lower_source(
+        let error = lower_error(
             "module M() -> (y: out bool) {
                 let p: bool = !q;
                 let q: bool = !p;
                 y = p;
             }",
-        )
-        .unwrap_err();
+        );
         assert!(matches!(
-            error.kind,
+            error,
             ElabErrorKind::CombinationalLoop { path } if path.len() == 4
         ));
     }
 
     #[test]
     fn lets_cannot_shadow() {
-        let error = lower_source(
+        let error = lower_error(
             "module M(a: in bool) -> (y: out bool) {
                 let x = a;
                 let x = !a;
                 y = x;
             }",
-        )
-        .unwrap_err();
-        assert!(matches!(error.kind, ElabErrorKind::DuplicateName(_)));
-    }
-
-    fn simulate(source: &str, inputs: &[u64]) -> Vec<u64> {
-        let module = lower_source(source).unwrap();
-        crate::sim::Simulator::new(&module).step(inputs)
+        );
+        assert!(matches!(error, ElabErrorKind::DuplicateName(_)));
     }
 
     #[test]
@@ -1047,15 +1160,14 @@ mod tests {
 
     #[test]
     fn hex_literals_have_their_written_width() {
-        let error = lower_source(
+        let error = lower_error(
             "module M(a: in u<8>) -> (y: out u<8>) {
                 let mask = 0xF;
                 y = a & mask;
             }",
-        )
-        .unwrap_err();
+        );
         assert_eq!(
-            error.kind,
+            error,
             ElabErrorKind::TypeMismatch {
                 expected: Ty::U(8),
                 actual: Ty::U(4),
@@ -1089,7 +1201,7 @@ mod tests {
             ),
             (
                 "module M(f: in bool) -> (y: out u<2>) { y = f + f; }",
-                ElabErrorKind::NotArithmetic(Ty::Bool),
+                ElabErrorKind::NotInteger(Ty::Bool),
             ),
             (
                 "module M() -> (y: out bool) { y = 1; }",
@@ -1098,7 +1210,172 @@ mod tests {
         ];
 
         for (source, expected) in cases {
-            assert_eq!(lower_source(source).unwrap_err().kind, expected, "{source}");
+            assert_eq!(lower_error(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn signed_arithmetic_grows_and_sign_extends() {
+        let outputs = simulate(
+            "module M(a: in s<4>, b: in s<4>) -> (
+                sum: out s<5>,
+                difference: out s<5>,
+                product: out s<8>,
+                wide: out s<8>,
+                low: out s<2>,
+            ) {
+                sum = a + b;
+                difference = a - b;
+                product = a * b;
+                wide = a as s<8>;
+                low = b.trunc::<2>();
+            }",
+            &[bits(-8, 4), 7],
+        );
+        assert_eq!(
+            outputs,
+            vec![
+                bits(-1, 5),
+                bits(-15, 5),
+                bits(-56, 8),
+                bits(-8, 8),
+                bits(-1, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsigned_subtraction_and_negation_are_signed() {
+        let outputs = simulate(
+            "module M(a: in u<4>, b: in u<4>)
+                -> (difference: out s<5>, negated: out s<5>, widened: out s<5>) {
+                difference = a - b;
+                negated = -a;
+                widened = b as s<5>;
+            }",
+            &[3, 15],
+        );
+        assert_eq!(outputs, vec![bits(-12, 5), bits(-3, 5), 15]);
+    }
+
+    #[test]
+    fn comparisons_follow_signedness() {
+        // 0b1000 is 8 as a u<4> but -8 as an s<4>.
+        let outputs = simulate(
+            "module M(ua: in u<4>, ub: in u<4>, sa: in s<4>, sb: in s<4>, wide: in s<8>) -> (
+                unsigned_less: out bool,
+                signed_less: out bool,
+                greater: out bool,
+                at_least: out bool,
+                extended: out bool,
+            ) {
+                unsigned_less = ua < ub;
+                signed_less = sa < sb;
+                greater = sb > sa;
+                at_least = sa >= -8;
+                extended = sa > wide;
+            }",
+            &[0b1000, 0b0111, 0b1000, 0b0111, bits(-5, 8)],
+        );
+        assert_eq!(outputs, vec![0, 1, 1, 1, 0]);
+    }
+
+    #[test]
+    fn signed_literals_are_range_checked() {
+        let outputs = simulate(
+            "module M() -> (low: out s<4>, high: out s<4>, one: out s<1>, min: out s<64>) {
+                low = -8;
+                high = 7;
+                one = -1;
+                min = -9223372036854775808;
+            }",
+            &[],
+        );
+        assert_eq!(outputs, vec![bits(-8, 4), 7, 1, 1 << 63]);
+
+        let cases = [
+            (
+                "module M() -> (y: out s<4>) { y = -9; }",
+                ElabErrorKind::LiteralOutOfRange { ty: Ty::S(4) },
+            ),
+            (
+                "module M() -> (y: out s<4>) { y = 8; }",
+                ElabErrorKind::LiteralOutOfRange { ty: Ty::S(4) },
+            ),
+            (
+                "module M(a: in u<4>) -> (y: out u<4>) { y = a +% -1; }",
+                ElabErrorKind::LiteralOutOfRange { ty: Ty::U(4) },
+            ),
+            (
+                "module M() -> (y: out bool) { let x = -1; y = true; }",
+                ElabErrorKind::UnsizedLiteral,
+            ),
+            (
+                "module M() -> (y: out bool) { y = 99999999999999999999999; }",
+                ElabErrorKind::IntegerAsBool,
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(lower_error(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn signedness_errors_suggest_a_widening_cast() {
+        let message = |source| lower_source(source).unwrap_err().to_string();
+
+        assert_eq!(
+            message("module M(a: in u<4>, b: in s<4>) -> (y: out bool) { y = a < b; }"),
+            "cannot mix u<4> and s<4>; widen the unsigned side with `as s<5>`"
+        );
+        assert_eq!(
+            message("module M(a: in s<8>, b: in u<4>) -> (y: out bool) { y = a < b; }"),
+            "cannot mix s<8> and u<4>; widen the unsigned side with `as s<5>`"
+        );
+        assert_eq!(
+            message("module M(a: in u<64>, b: in s<4>) -> (y: out bool) { y = a < b; }"),
+            "cannot mix u<64> and s<4>"
+        );
+    }
+
+    #[test]
+    fn rejects_mixed_signedness_and_lossy_signed_casts() {
+        let cases = [
+            (
+                "module M(a: in u<4>, b: in s<4>) -> (y: out bool) { y = a < b; }",
+                ElabErrorKind::SignednessMismatch {
+                    left: Ty::U(4),
+                    right: Ty::S(4),
+                },
+            ),
+            (
+                "module M(a: in s<4>, b: in u<4>) -> (y: out s<5>) { y = a + b; }",
+                ElabErrorKind::SignednessMismatch {
+                    left: Ty::S(4),
+                    right: Ty::U(4),
+                },
+            ),
+            (
+                "module M(a: in u<4>) -> (y: out s<4>) { y = a as s<4>; }",
+                ElabErrorKind::InvalidCast {
+                    from: Ty::U(4),
+                    to: Ty::S(4),
+                },
+            ),
+            (
+                "module M(a: in s<4>) -> (y: out u<8>) { y = a as u<8>; }",
+                ElabErrorKind::InvalidCast {
+                    from: Ty::S(4),
+                    to: Ty::U(8),
+                },
+            ),
+            (
+                "module M(a: in bool) -> (y: out bool) { y = a < a; }",
+                ElabErrorKind::NotInteger(Ty::Bool),
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(lower_error(source), expected, "{source}");
         }
     }
 }
