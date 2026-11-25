@@ -73,6 +73,8 @@ pub enum ElabErrorKind {
     ShiftOutOfRange { amount: u64, ty: Ty },
     #[error("Index<{0}> needs at least two values")]
     InvalidIndexBound(u32),
+    #[error("`{0}` is reserved for the clock and reset of a module with registers")]
+    ReservedPortName(Symbol),
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;
@@ -252,6 +254,25 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
 
     for statement in &item.body.statements {
         lowerer.declare(statement)?;
+    }
+
+    // Registers get implicit `clk` and `rst` ports in Verilog.
+    if let Some(register) = lowerer
+        .nodes
+        .iter()
+        .find(|node| matches!(node.kind, NodeKind::Reg { .. }))
+    {
+        let ports = signature.inputs.iter().chain(&signature.outputs);
+        if let Some(port) = ports
+            .into_iter()
+            .find(|port| matches!(port.name.value.as_str(), "clk" | "rst"))
+        {
+            return Err(error(
+                ElabErrorKind::ReservedPortName(port.name.value.clone()),
+                port.name.span,
+            )
+            .with_label(register.span, "this register adds `clk` and `rst` ports"));
+        }
     }
 
     for statement in &item.body.statements {
@@ -1427,6 +1448,22 @@ mod tests {
 
         let error = lower_error("module M() -> (havled: out bool) { halved = true; }");
         assert_eq!(error, ElabErrorKind::UnknownName(Symbol::from("halved")));
+    }
+
+    #[test]
+    fn clk_and_rst_are_reserved_with_registers() {
+        let error = lower_error(
+            "module M(clk: in bool) -> (q: out bool) { reg r: bool = false; r.next = clk; q = r; }",
+        );
+        assert_eq!(error, ElabErrorKind::ReservedPortName(Symbol::from("clk")));
+
+        let error = lower_error(
+            "module M(a: in bool) -> (rst: out bool) { reg r: bool = false; r.next = a; rst = r; }",
+        );
+        assert_eq!(error, ElabErrorKind::ReservedPortName(Symbol::from("rst")));
+
+        // Without registers there are no implicit ports to clash with.
+        lower_source("module M(clk: in bool) -> (rst: out bool) { rst = clk; }").unwrap();
     }
 
     #[test]

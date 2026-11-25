@@ -1,9 +1,21 @@
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::ir::{BinaryOp, Module, NodeId, NodeKind, ShiftKind};
+use crate::lexer::Symbol;
 
 pub fn emit_verilog(module: &Module) -> String {
     let mut out = String::new();
+
+    let mut taken: HashSet<String> = module
+        .inputs
+        .iter()
+        .map(|port| port.name.to_string())
+        .chain(module.outputs.iter().map(|output| output.name.to_string()))
+        .collect();
+    let names = node_names(module, &mut taken);
+    let name = |id: NodeId| names[id.0 as usize].as_str();
 
     let has_registers = module
         .nodes
@@ -22,7 +34,7 @@ pub fn emit_verilog(module: &Module) -> String {
             "input wire {}{}{}",
             signedness(port.signed),
             range(port.width),
-            port.name
+            ident(&port.name)
         ));
     }
 
@@ -31,11 +43,17 @@ pub fn emit_verilog(module: &Module) -> String {
             "output wire {}{}{}",
             signedness(output.signed),
             range(output.width),
-            output.name
+            ident(&output.name)
         ));
     }
 
-    writeln!(out, "module {} (", module.name).unwrap();
+    // An escaped name's terminating space is redundant before a space or a
+    // line break, so those positions use `trim_end`.
+    if let Some(last) = ports.last_mut() {
+        last.truncate(last.trim_end().len());
+    }
+
+    writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
     writeln!(out, "    {}", ports.join(",\n    ")).unwrap();
     writeln!(out, ");").unwrap();
 
@@ -49,7 +67,7 @@ pub fn emit_verilog(module: &Module) -> String {
 
     for (index, node) in module.nodes.iter().enumerate() {
         if matches!(node.kind, NodeKind::Reg { .. }) {
-            let reg = name(module, NodeId(index as u32));
+            let reg = name(NodeId(index as u32));
             writeln!(out, "    reg {}{reg};", range(node.width)).unwrap();
         }
     }
@@ -58,18 +76,18 @@ pub fn emit_verilog(module: &Module) -> String {
         let node = module.node(id);
         let value = match node.kind {
             NodeKind::Input(port) if module.inputs[port].signed => {
-                format!("$unsigned({})", module.inputs[port].name)
+                format!("$unsigned({})", ident(&module.inputs[port].name))
             }
             NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
             NodeKind::Const(value) => format!("{}'d{value}", node.width),
-            NodeKind::Not(operand) => format!("~{}", name(module, operand)),
+            NodeKind::Not(operand) => format!("~{}", name(operand)),
             NodeKind::Extend { value, signed } => {
                 let source = module.node(value).width;
                 let pad = node.width - source;
-                let operand = name(module, value);
+                let operand = name(value);
                 if signed {
                     let sign = if source == 1 {
-                        operand.clone()
+                        operand.to_string()
                     } else {
                         format!("{operand}[{}]", source - 1)
                     };
@@ -80,9 +98,9 @@ pub fn emit_verilog(module: &Module) -> String {
             }
             NodeKind::Slice { value, lo } => {
                 if node.width == 1 {
-                    format!("{}[{lo}]", name(module, value))
+                    format!("{}[{lo}]", name(value))
                 } else {
-                    format!("{}[{}:{lo}]", name(module, value), lo + node.width - 1)
+                    format!("{}[{}:{lo}]", name(value), lo + node.width - 1)
                 }
             }
             NodeKind::Shift {
@@ -90,8 +108,8 @@ pub fn emit_verilog(module: &Module) -> String {
                 value,
                 amount,
             } => {
-                let value = name(module, value);
-                let amount = name(module, amount);
+                let value = name(value).trim_end();
+                let amount = name(amount);
                 match kind {
                     ShiftKind::Left => format!("{value} << {amount}"),
                     ShiftKind::RightLogical => format!("{value} >> {amount}"),
@@ -101,73 +119,135 @@ pub fn emit_verilog(module: &Module) -> String {
                 }
             }
             NodeKind::Concat { high, low } => {
-                format!("{{{}, {}}}", name(module, high), name(module, low))
+                format!("{{{}, {}}}", name(high), name(low))
             }
-            NodeKind::Wire { driver } => name(module, driver),
+            NodeKind::Wire { driver } => name(driver).to_string(),
             NodeKind::Binary(op @ (BinaryOp::LtS | BinaryOp::LeS), left, right) => format!(
                 "$signed({}) {} $signed({})",
-                name(module, left),
+                name(left),
                 operator(op),
-                name(module, right)
+                name(right)
             ),
-            NodeKind::Binary(op, left, right) => format!(
-                "{} {} {}",
-                name(module, left),
-                operator(op),
-                name(module, right)
-            ),
+            NodeKind::Binary(op, left, right) => {
+                format!("{} {} {}", name(left).trim_end(), operator(op), name(right))
+            }
             NodeKind::Mux {
                 select,
                 then,
                 otherwise,
             } => format!(
                 "{} ? {} : {}",
-                name(module, select),
-                name(module, then),
-                name(module, otherwise)
+                name(select).trim_end(),
+                name(then).trim_end(),
+                name(otherwise)
             ),
         };
-        writeln!(
-            out,
-            "    wire {}{} = {value};",
-            range(node.width),
-            name(module, id)
-        )
-        .unwrap();
+        writeln!(out, "    wire {}{} = {value};", range(node.width), name(id)).unwrap();
     }
 
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Reg { init, next } = node.kind {
-            let reg = name(module, NodeId(index as u32));
+            let reg = name(NodeId(index as u32));
             writeln!(out, "    always @(posedge clk) begin").unwrap();
             writeln!(out, "        if (rst) {reg} <= {}'d{init};", node.width).unwrap();
-            writeln!(out, "        else {reg} <= {};", name(module, next)).unwrap();
+            writeln!(out, "        else {reg} <= {};", name(next)).unwrap();
             writeln!(out, "    end").unwrap();
         }
     }
 
     for output in &module.outputs {
-        let driver = name(module, output.driver);
+        let driver = name(output.driver);
         let value = if output.signed {
             format!("$signed({driver})")
         } else {
-            driver
+            driver.to_string()
         };
-        writeln!(out, "    assign {} = {value};", output.name).unwrap();
+        writeln!(
+            out,
+            "    assign {} = {value};",
+            ident(&output.name).trim_end()
+        )
+        .unwrap();
     }
 
     writeln!(out, "endmodule").unwrap();
     out
 }
 
-fn name(module: &Module, id: NodeId) -> String {
-    match module.node(id).kind {
-        NodeKind::Input(port) if !module.inputs[port].signed => {
-            module.inputs[port].name.to_string()
-        }
-        _ => format!("n{}", id.0),
+/// The Verilog name of every node. Unsigned inputs are read by their port
+/// name. Everything else is an internal `n<id>` wire, suffixed if a port
+/// already uses that name.
+fn node_names(module: &Module, taken: &mut HashSet<String>) -> Vec<String> {
+    let mut names = Vec::with_capacity(module.nodes.len());
+    for (index, node) in module.nodes.iter().enumerate() {
+        let name = match node.kind {
+            NodeKind::Input(port) if !module.inputs[port].signed => {
+                ident(&module.inputs[port].name).into_owned()
+            }
+            _ => fresh(taken, format!("n{index}")),
+        };
+        names.push(name);
+    }
+    names
+}
+
+/// `base`, or `base_1`, `base_2`, ... if that name is taken. Marks the result taken.
+fn fresh(taken: &mut HashSet<String>, base: String) -> String {
+    let mut name = base.clone();
+    let mut suffix = 1;
+    while taken.contains(&name) {
+        name = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    taken.insert(name.clone());
+    name
+}
+
+/// Escapes names that are reserved in Verilog or SystemVerilog, e.g. `bit`
+/// becomes `\bit `. The trailing space ends the escaped identifier.
+fn ident(name: &Symbol) -> Cow<'_, str> {
+    let name = name.as_str();
+    if KEYWORDS.binary_search(&name).is_ok() {
+        Cow::Owned(format!("\\{name} "))
+    } else {
+        Cow::Borrowed(name)
     }
 }
+
+/// Sorted list of reserved keywords (IEEE 1800-2017, a superset of IEEE 1364-2005).
+#[rustfmt::skip]
+const KEYWORDS: &[&str] = &[
+    "accept_on", "alias", "always", "always_comb", "always_ff", "always_latch", "and", "assert",
+    "assign", "assume", "automatic", "before", "begin", "bind", "bins", "binsof", "bit", "break",
+    "buf", "bufif0", "bufif1", "byte", "case", "casex", "casez", "cell", "chandle", "checker",
+    "class", "clocking", "cmos", "config", "const", "constraint", "context", "continue", "cover",
+    "covergroup", "coverpoint", "cross", "deassign", "default", "defparam", "design", "disable",
+    "dist", "do", "edge", "else", "end", "endcase", "endchecker", "endclass", "endclocking",
+    "endconfig", "endfunction", "endgenerate", "endgroup", "endinterface", "endmodule",
+    "endpackage", "endprimitive", "endprogram", "endproperty", "endsequence", "endspecify",
+    "endtable", "endtask", "enum", "event", "eventually", "expect", "export", "extends", "extern",
+    "final", "first_match", "for", "force", "foreach", "forever", "fork", "forkjoin", "function",
+    "generate", "genvar", "global", "highz0", "highz1", "if", "iff", "ifnone", "ignore_bins",
+    "illegal_bins", "implements", "implies", "import", "incdir", "include", "initial", "inout",
+    "input", "inside", "instance", "int", "integer", "interconnect", "interface", "intersect",
+    "join", "join_any", "join_none", "large", "let", "liblist", "library", "local", "localparam",
+    "logic", "longint", "macromodule", "matches", "medium", "modport", "module", "nand", "negedge",
+    "nettype", "new", "nexttime", "nmos", "nor", "noshowcancelled", "not", "notif0", "notif1",
+    "null", "or", "output", "package", "packed", "parameter", "pmos", "posedge", "primitive",
+    "priority", "program", "property", "protected", "pull0", "pull1", "pulldown", "pullup",
+    "pulsestyle_ondetect", "pulsestyle_onevent", "pure", "rand", "randc", "randcase",
+    "randsequence", "rcmos", "real", "realtime", "ref", "reg", "reject_on", "release", "repeat",
+    "restrict", "return", "rnmos", "rpmos", "rtran", "rtranif0", "rtranif1", "s_always",
+    "s_eventually", "s_nexttime", "s_until", "s_until_with", "scalared", "sequence", "shortint",
+    "shortreal", "showcancelled", "signed", "small", "soft", "solve", "specify", "specparam",
+    "static", "string", "strong", "strong0", "strong1", "struct", "super", "supply0", "supply1",
+    "sync_accept_on", "sync_reject_on", "table", "tagged", "task", "this", "throughout", "time",
+    "timeprecision", "timeunit", "tran", "tranif0", "tranif1", "tri", "tri0", "tri1", "triand",
+    "trior", "trireg", "type", "typedef", "union", "unique", "unique0", "unsigned", "until",
+    "until_with", "untyped", "use", "uwire", "var", "vectored", "virtual", "void", "wait",
+    "wait_order", "wand", "weak", "weak0", "weak1", "while", "wildcard", "wire", "with", "within",
+    "wor", "xnor", "xor",
+];
 
 fn range(width: u32) -> String {
     if width == 1 {
@@ -286,5 +366,69 @@ mod tests {
         assert!(out.contains("input wire [3:0] at,"), "{out}");
         assert!(out.contains("output wire [3:0] ahead\n"), "{out}");
         assert!(out.contains("= 4'd10;"), "{out}");
+    }
+
+    #[test]
+    fn keyword_names_are_escaped() {
+        let out = verilog(
+            "module M(wire: in u<4>, logic: in s<4>) -> (bit: out bool, ok: out s<4>) {
+                bit = wire[0];
+                ok = logic;
+            }",
+        );
+        assert!(out.contains("input wire [3:0] \\wire ,"), "{out}");
+        assert!(out.contains("= $unsigned(\\logic );"), "{out}");
+        assert!(out.contains("output wire \\bit ,"), "{out}");
+        assert!(out.contains("= \\wire [0];"), "{out}");
+        assert!(out.contains("assign \\bit = "), "{out}");
+        assert!(out.contains("assign ok = "), "{out}");
+    }
+
+    #[test]
+    fn escaped_names_have_one_terminating_space() {
+        let out = verilog(
+            "module logic(bit: in bool, byte: in u<4>, int: in u<2>, begin: in bool)
+                -> (wire: out u<4>, end: out bool) {
+                wire = if bit { byte } else { byte << int };
+                end = bit & begin;
+            }",
+        );
+        assert!(out.starts_with("module \\logic (\n"), "{out}");
+        assert!(out.contains("output wire \\end\n);"), "{out}");
+        assert!(out.contains("= \\bit ? \\byte : "), "{out}");
+        assert!(out.contains("= \\byte << \\int ;"), "{out}");
+        assert!(out.contains("= \\bit & \\begin ;"), "{out}");
+        assert!(out.contains("assign \\wire = "), "{out}");
+        for line in out.lines() {
+            assert!(!line.ends_with(' '), "trailing space in {line:?}");
+            assert!(
+                !line.trim_start().contains("  "),
+                "double space in {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn keyword_list_is_sorted() {
+        assert!(KEYWORDS.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn internal_names_avoid_port_names() {
+        // Node 2 is the wire for `y`. It would be `n2`, like the input.
+        let out = verilog(
+            "module M(n2: in u<4>, b: in u<4>) -> (y: out u<4>) {
+                y = n2 +% b;
+            }",
+        );
+        assert!(out.contains("input wire [3:0] n2,"), "{out}");
+        assert!(out.contains("= n2 + b;"), "{out}");
+        assert!(out.contains("wire [3:0] n2_1 = "), "{out}");
+        assert!(out.contains("assign y = n2_1;"), "{out}");
+
+        // Node 1 is the wire for the output `n1`.
+        let out = verilog("module M(a: in u<4>) -> (n1: out u<4>) { n1 = a; }");
+        assert!(out.contains("wire [3:0] n1_1 = a;"), "{out}");
+        assert!(out.contains("assign n1 = n1_1;"), "{out}");
     }
 }
