@@ -43,6 +43,13 @@ pub struct Node {
     pub span: Span,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShiftKind {
+    Left,
+    RightLogical,
+    RightArithmetic,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum NodeKind {
     Input(usize),
@@ -56,6 +63,15 @@ pub enum NodeKind {
     Slice {
         value: NodeId,
         lo: u32,
+    },
+    Shift {
+        kind: ShiftKind,
+        value: NodeId,
+        amount: NodeId,
+    },
+    Concat {
+        high: NodeId,
+        low: NodeId,
     },
     Mux {
         select: NodeId,
@@ -80,6 +96,15 @@ impl NodeKind {
             | NodeKind::Extend { value: operand, .. }
             | NodeKind::Slice { value: operand, .. } => [Some(operand), None, None],
             NodeKind::Binary(_, left, right) => [Some(left), Some(right), None],
+            NodeKind::Shift {
+                value: first,
+                amount: second,
+                ..
+            }
+            | NodeKind::Concat {
+                high: first,
+                low: second,
+            } => [Some(first), Some(second), None],
             NodeKind::Mux {
                 select,
                 then,

@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::ir::{BinaryOp, Module, NodeId, NodeKind};
+use crate::ir::{BinaryOp, Module, NodeId, NodeKind, ShiftKind};
 
 pub fn emit_verilog(module: &Module) -> String {
     let mut out = String::new();
@@ -84,6 +84,24 @@ pub fn emit_verilog(module: &Module) -> String {
                 } else {
                     format!("{}[{}:{lo}]", name(module, value), lo + node.width - 1)
                 }
+            }
+            NodeKind::Shift {
+                kind,
+                value,
+                amount,
+            } => {
+                let value = name(module, value);
+                let amount = name(module, amount);
+                match kind {
+                    ShiftKind::Left => format!("{value} << {amount}"),
+                    ShiftKind::RightLogical => format!("{value} >> {amount}"),
+                    ShiftKind::RightArithmetic => {
+                        format!("$unsigned($signed({value}) >>> {amount})")
+                    }
+                }
+            }
+            NodeKind::Concat { high, low } => {
+                format!("{{{}, {}}}", name(module, high), name(module, low))
             }
             NodeKind::Wire { driver } => name(module, driver),
             NodeKind::Binary(op @ (BinaryOp::LtS | BinaryOp::LeS), left, right) => format!(
@@ -239,5 +257,22 @@ mod tests {
         assert!(out.contains("wire [4:0] n4 = {{1{n0[3]}}, n0};"));
         assert!(out.contains("assign y = $signed(n2);"));
         assert!(out.contains("assign z = n3;"));
+    }
+
+    #[test]
+    fn shifts_and_concatenation() {
+        let out = verilog(
+            "module M(a: in u<4>, b: in s<4>, n: in u<2>)
+                -> (left: out u<4>, right: out u<4>, arithmetic: out s<4>, both: out u<8>) {
+                left = a << n;
+                right = a >> n;
+                arithmetic = b >> n;
+                both = a ++ a;
+            }",
+        );
+        assert!(out.contains("= a << n;"), "{out}");
+        assert!(out.contains("= a >> n;"), "{out}");
+        assert!(out.contains("= $unsigned($signed(n1) >>> n);"), "{out}");
+        assert!(out.contains("= {a, a};"), "{out}");
     }
 }

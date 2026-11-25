@@ -1,4 +1,4 @@
-use crate::ir::{BinaryOp, Module, NodeId, NodeKind, mask, to_signed};
+use crate::ir::{BinaryOp, Module, NodeId, NodeKind, ShiftKind, mask, to_signed};
 
 pub struct Simulator<'a> {
     module: &'a Module,
@@ -40,6 +40,19 @@ impl<'a> Simulator<'a> {
                     }
                 }
                 NodeKind::Slice { value, lo } => self.get(value) >> lo,
+                NodeKind::Shift {
+                    kind,
+                    value,
+                    amount,
+                } => shift(
+                    kind,
+                    self.get(value),
+                    self.get(amount),
+                    self.module.node(value).width,
+                ),
+                NodeKind::Concat { high, low } => {
+                    (self.get(high) << self.module.node(low).width) | self.get(low)
+                }
                 NodeKind::Wire { driver } => self.get(driver),
                 NodeKind::Binary(op, left, right) => eval(
                     op,
@@ -107,6 +120,17 @@ fn eval(op: BinaryOp, left: u64, right: u64, width: u32) -> u64 {
         BinaryOp::LeU => u64::from(left <= right),
         BinaryOp::LtS => u64::from(to_signed(left, width) < to_signed(right, width)),
         BinaryOp::LeS => u64::from(to_signed(left, width) <= to_signed(right, width)),
+    }
+}
+
+fn shift(kind: ShiftKind, value: u64, amount: u64, width: u32) -> u64 {
+    let width = u64::from(width);
+    match kind {
+        ShiftKind::Left if amount >= width => 0,
+        ShiftKind::Left => value << amount,
+        ShiftKind::RightLogical if amount >= width => 0,
+        ShiftKind::RightLogical => value >> amount,
+        ShiftKind::RightArithmetic => (to_signed(value, width as u32) >> amount.min(63)) as u64,
     }
 }
 

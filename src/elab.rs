@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, StmtKind, TypeKind, UnaryOperator};
-use crate::ir::{self, BinaryOp, Module, Node, NodeId, NodeKind, Output, Port};
+use crate::ir::{self, BinaryOp, Module, Node, NodeId, NodeKind, Output, Port, ShiftKind};
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
@@ -46,6 +46,25 @@ pub enum ElabErrorKind {
     DuplicateName(Symbol),
     #[error("combinational loop through {} nodes", path.len())]
     CombinationalLoop { path: Vec<Span> },
+    #[error("cannot take bits of {0}")]
+    NotBits(Ty),
+    #[error("bit {index} is out of range for {ty}")]
+    BitOutOfRange { index: i128, ty: Ty },
+    #[error("bit range [{high}:{low}] is invalid for {ty}")]
+    InvalidBitRange { high: i128, low: i128, ty: Ty },
+    // Once Index<N> exists, suggest "use Index<{width}>" here.
+    #[error("{0} cannot be indexed dynamically: its width is not a power of two")]
+    NotDynamicallyIndexable(Ty),
+    #[error("an index into {ty} must be u<M> with 2^M <= {width}, found {index}")]
+    InvalidIndexType { ty: Ty, width: u32, index: Ty },
+    #[error("`++` takes u or bool operands, found {0}; use `.bits()` for signed values")]
+    NotConcatenable(Ty),
+    #[error("shift amounts must be unsigned, found {0}")]
+    InvalidShiftAmount(Ty),
+    #[error("shift amounts cannot be negative")]
+    NegativeShiftAmount,
+    #[error("a shift by {amount} is not less than the width of {ty}")]
+    ShiftOutOfRange { amount: u64, ty: Ty },
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;
@@ -361,6 +380,21 @@ fn matching_integers(left: Value, right: Value, span: Span) -> ElabResult<(bool,
     Ok((left_signed, left_width, right_width))
 }
 
+/// The width of a value whose bits can be addressed.
+fn bit_width(value: Value, span: Span) -> ElabResult<u32> {
+    match value.ty {
+        Ty::U(width) | Ty::S(width) => Ok(width),
+        Ty::Bool => Err(error(ElabErrorKind::NotBits(Ty::Bool), span)),
+    }
+}
+
+/// A literal index or bound: `3` or `-3`.
+fn comptime_integer(expr: &ast::Expr) -> Option<i128> {
+    let (literal, negative) = integer_literal(expr)?;
+    let magnitude = i128::from(literal_u64(literal)?);
+    Some(if negative { -magnitude } else { magnitude })
+}
+
 impl<'a> Lowerer<'a> {
     fn push(&mut self, kind: NodeKind, width: u32, span: Span) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
@@ -532,10 +566,12 @@ impl<'a> Lowerer<'a> {
                 let name = single_name(path)?;
                 let Some(index) = self.outputs.iter().position(|slot| slot.name == name.value)
                 else {
-                    return Err(error(
-                        ElabErrorKind::NotAssignable(name.value.clone()),
-                        name.span,
-                    ));
+                    let kind = if self.scope.contains_key(&name.value) {
+                        ElabErrorKind::NotAssignable(name.value.clone())
+                    } else {
+                        ElabErrorKind::UnknownName(name.value.clone())
+                    };
+                    return Err(error(kind, name.span));
                 };
                 if self.outputs[index].driven {
                     return Err(error(
@@ -625,6 +661,10 @@ impl<'a> Lowerer<'a> {
                 operator,
                 right,
             } => self.lower_binary(expr.span, left, *operator, right, expected),
+            ExprKind::Index { value, index } => self.lower_index(expr.span, value, index),
+            ExprKind::Slice { value, high, low } => {
+                self.lower_bit_range(expr.span, value, high, low)
+            }
             ExprKind::Cast { value, ty } => self.lower_cast(expr.span, value, ty),
             ExprKind::Call { callee, arguments } => self.lower_call(expr.span, callee, arguments),
             ExprKind::Block(block) => self.lower_value_block(block, expected),
@@ -698,6 +738,14 @@ impl<'a> Lowerer<'a> {
         expected: Option<Ty>,
     ) -> ElabResult<Value> {
         use BinaryOperator as Op;
+
+        match operator {
+            Op::Concat => return self.lower_concat(span, left, right),
+            Op::ShiftLeft | Op::ShiftRight => {
+                return self.lower_shift(span, left, operator, right, expected);
+            }
+            _ => (),
+        }
 
         // Only operators whose operands have the result's type pass it down.
         let shares_type = matches!(
@@ -882,12 +930,9 @@ impl<'a> Lowerer<'a> {
         callee: &ast::Expr,
         arguments: &[ast::Argument],
     ) -> ElabResult<Value> {
-        let ExprKind::Generic {
-            target,
-            arguments: generic_arguments,
-        } = &callee.kind
-        else {
-            return Err(unsupported("calls", span));
+        let (target, generic_arguments): (&ast::Expr, &[GenericArg]) = match &callee.kind {
+            ExprKind::Generic { target, arguments } => (target.as_ref(), arguments.as_slice()),
+            _ => (callee, &[]),
         };
         let ExprKind::Field {
             value: receiver,
@@ -896,21 +941,32 @@ impl<'a> Lowerer<'a> {
         else {
             return Err(unsupported("calls", span));
         };
-
-        let is_trunc = matches!(
-            &field.value,
-            ast::FieldName::Named(name) if name.as_str() == "trunc"
-        );
-        if !is_trunc || !arguments.is_empty() {
-            return Err(unsupported("this method", span));
+        let ast::FieldName::Named(method) = &field.value else {
+            return Err(unsupported("calls", span));
+        };
+        if !arguments.is_empty() {
+            return Err(unsupported("method arguments", span));
         }
 
+        match method.as_str() {
+            "trunc" => self.lower_trunc(span, receiver, generic_arguments),
+            "bits" if generic_arguments.is_empty() => self.lower_bits(receiver),
+            _ => Err(unsupported("this method", span)),
+        }
+    }
+
+    fn lower_trunc(
+        &mut self,
+        span: Span,
+        receiver: &ast::Expr,
+        generic_arguments: &[GenericArg],
+    ) -> ElabResult<Value> {
         let [
             GenericArg::Const(ast::Expr {
                 kind: ExprKind::Int(literal),
                 ..
             }),
-        ] = generic_arguments.as_slice()
+        ] = generic_arguments
         else {
             return Err(unsupported("a non-literal width", span));
         };
@@ -927,21 +983,209 @@ impl<'a> Lowerer<'a> {
             )
         };
         let (signed, from) = integer_parts(receiver, span).map_err(|_| invalid())?;
-
-        if width == from {
-            return Ok(receiver);
-        }
-        if !(1..from).contains(&width) {
+        if !(1..=from).contains(&width) {
             return Err(invalid());
         }
 
         let ty = integer(signed, width, span)?;
-        Ok(self.push_value(
+        Ok(self.slice(receiver, 0, ty, span))
+    }
+
+    fn lower_bits(&mut self, receiver: &ast::Expr) -> ElabResult<Value> {
+        let receiver = self.lower_expr(receiver, None)?;
+        Ok(Value {
+            node: receiver.node,
+            ty: Ty::U(receiver.ty.width()),
+        })
+    }
+
+    fn lower_index(
+        &mut self,
+        span: Span,
+        value: &ast::Expr,
+        index: &ast::Expr,
+    ) -> ElabResult<Value> {
+        let value = self.lower_expr(value, None)?;
+        let width = bit_width(value, span)?;
+
+        if let Some(position) = comptime_integer(index) {
+            if !(0..i128::from(width)).contains(&position) {
+                return Err(error(
+                    ElabErrorKind::BitOutOfRange {
+                        index: position,
+                        ty: value.ty,
+                    },
+                    index.span,
+                ));
+            }
+            return Ok(self.slice(value, position as u32, Ty::Bool, span));
+        }
+
+        if !width.is_power_of_two() {
+            return Err(error(
+                ElabErrorKind::NotDynamicallyIndexable(value.ty),
+                span,
+            ));
+        }
+        let index_span = index.span;
+        let index = self.lower_expr(index, None)?;
+        match index.ty {
+            Ty::U(bits) if bits < 32 && (1u64 << bits) <= u64::from(width) => (),
+            other => {
+                return Err(error(
+                    ElabErrorKind::InvalidIndexType {
+                        ty: value.ty,
+                        width,
+                        index: other,
+                    },
+                    index_span,
+                ));
+            }
+        }
+
+        let shifted = self.push_value(
+            NodeKind::Shift {
+                kind: ShiftKind::RightLogical,
+                value: value.node,
+                amount: index.node,
+            },
+            Ty::U(width),
+            span,
+        );
+
+        Ok(self.slice(shifted, 0, Ty::Bool, span))
+    }
+
+    /// Bits `lo .. lo + width(ty)` of `value` retyped.
+    fn slice(&mut self, value: Value, lo: u32, ty: Ty, span: Span) -> Value {
+        if lo == 0 && ty.width() == value.ty.width() {
+            return Value {
+                node: value.node,
+                ty,
+            };
+        }
+        self.push_value(
             NodeKind::Slice {
-                value: receiver.node,
-                lo: 0,
+                value: value.node,
+                lo,
             },
             ty,
+            span,
+        )
+    }
+
+    fn lower_bit_range(
+        &mut self,
+        span: Span,
+        value: &ast::Expr,
+        high: &ast::Expr,
+        low: &ast::Expr,
+    ) -> ElabResult<Value> {
+        let value = self.lower_expr(value, None)?;
+        let width = bit_width(value, span)?;
+
+        let (Some(high), Some(low)) = (comptime_integer(high), comptime_integer(low)) else {
+            return Err(unsupported("non-literal bit ranges", span));
+        };
+        if !(0 <= low && low <= high && high < i128::from(width)) {
+            return Err(error(
+                ElabErrorKind::InvalidBitRange {
+                    high,
+                    low,
+                    ty: value.ty,
+                },
+                span,
+            ));
+        }
+
+        let ty = integer(false, (high - low + 1) as u32, span)?;
+        Ok(self.slice(value, low as u32, ty, span))
+    }
+
+    fn lower_concat(
+        &mut self,
+        span: Span,
+        left: &ast::Expr,
+        right: &ast::Expr,
+    ) -> ElabResult<Value> {
+        let high = self.lower_expr(left, None)?;
+        let low = self.lower_expr(right, None)?;
+
+        for operand in [high, low] {
+            if operand.ty.is_signed() {
+                return Err(error(ElabErrorKind::NotConcatenable(operand.ty), span));
+            }
+        }
+
+        let ty = integer(false, high.ty.width() + low.ty.width(), span)?;
+
+        Ok(self.push_value(
+            NodeKind::Concat {
+                high: high.node,
+                low: low.node,
+            },
+            ty,
+            span,
+        ))
+    }
+
+    fn lower_shift(
+        &mut self,
+        span: Span,
+        value: &ast::Expr,
+        operator: BinaryOperator,
+        amount_expr: &ast::Expr,
+        expected: Option<Ty>,
+    ) -> ElabResult<Value> {
+        let value = self.lower_expr(value, expected)?;
+        let (signed, width) = integer_parts(value, span)?;
+
+        let amount = match integer_literal(amount_expr) {
+            Some((_, true)) => {
+                return Err(error(ElabErrorKind::NegativeShiftAmount, amount_expr.span));
+            }
+            Some((literal, false)) => {
+                let amount = literal_u64(literal)
+                    .ok_or_else(|| unsupported("this shift amount", amount_expr.span))?;
+                if amount >= u64::from(width) {
+                    return Err(error(
+                        ElabErrorKind::ShiftOutOfRange {
+                            amount,
+                            ty: value.ty,
+                        },
+                        amount_expr.span,
+                    ));
+                }
+                let bits = (64 - amount.leading_zeros()).max(1);
+                self.push(NodeKind::Const(amount), bits, amount_expr.span)
+            }
+            None => {
+                let amount = self.lower_expr(amount_expr, None)?;
+                match amount.ty {
+                    Ty::U(_) => amount.node,
+                    other => {
+                        return Err(error(
+                            ElabErrorKind::InvalidShiftAmount(other),
+                            amount_expr.span,
+                        ));
+                    }
+                }
+            }
+        };
+
+        let kind = match (operator, signed) {
+            (BinaryOperator::ShiftLeft, _) => ShiftKind::Left,
+            (_, false) => ShiftKind::RightLogical,
+            (_, true) => ShiftKind::RightArithmetic,
+        };
+
+        Ok(self.push_value(
+            NodeKind::Shift {
+                kind,
+                value: value.node,
+                amount,
+            },
+            value.ty,
             span,
         ))
     }
@@ -951,6 +1195,7 @@ impl<'a> Lowerer<'a> {
 mod tests {
     use super::*;
     use crate::compile::{CompileError, compile};
+    use crate::ir::to_signed;
     use crate::source::SourceId;
 
     /// Lowers `source`, which must lex and parse.
@@ -1045,6 +1290,15 @@ mod tests {
             }",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn only_outputs_can_be_assigned() {
+        let error = lower_error("module M(a: in bool) -> (y: out bool) { a = true; y = a; }");
+        assert_eq!(error, ElabErrorKind::NotAssignable(Symbol::from("a")));
+
+        let error = lower_error("module M() -> (havled: out bool) { halved = true; }");
+        assert_eq!(error, ElabErrorKind::UnknownName(Symbol::from("halved")));
     }
 
     #[test]
@@ -1376,6 +1630,121 @@ mod tests {
         ];
         for (source, expected) in cases {
             assert_eq!(lower_error(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn bit_access_concatenation_and_shifts() {
+        // word = 0b1011_0010, sel = 4, sample = -7
+        let outputs = simulate(
+            "module Bits(word: in u<8>, sel: in u<3>, sample: in s<8>)
+                -> (top: out bool, picked: out bool, nibble: out u<4>,
+                    swapped: out u<8>, scaled: out u<8>, halved: out s<8>) {
+                top = word[7];
+                picked = word[sel];
+                nibble = word[7:4];
+                swapped = word[3:0] ++ word[7:4];
+                scaled = word << 2;
+                halved = sample >> 1;
+            }",
+            &[0b1011_0010, 4, bits(-7, 8)],
+        );
+        assert_eq!(&outputs[..5], &[1, 1, 0b1011, 0b0010_1011, 0b1100_1000]);
+        assert_eq!(to_signed(outputs[5], 8), -4);
+    }
+
+    #[test]
+    fn concatenated_literals_keep_their_written_width() {
+        let outputs = simulate(
+            "module M(word: in u<8>, flag: in bool, raw: in s<4>)
+                -> (shifted: out u<12>, packed: out u<6>) {
+                shifted = word ++ 0b0000;
+                packed = flag ++ flag ++ raw.bits();
+            }",
+            &[0xAB, 1, 0b1001],
+        );
+        assert_eq!(outputs, vec![0xAB0, 0b11_1001]);
+    }
+
+    #[test]
+    fn dynamic_shifts_saturate() {
+        let outputs = simulate(
+            "module M(x: in u<8>, s: in s<8>, n: in u<4>, wide: in s<64>, far: in u<7>)
+                -> (left: out u<8>, right: out s<8>, wide_left: out s<64>, wide_right: out s<64>) {
+                left = x << n;
+                right = s >> n;
+                wide_left = wide << far;
+                wide_right = wide >> far;
+            }",
+            &[0xFF, 0x80, 9, bits(-100, 64), 64],
+        );
+        assert_eq!(outputs[0], 0);
+        assert_eq!(to_signed(outputs[1], 8), -1);
+        assert_eq!(outputs[2], 0);
+        assert_eq!(to_signed(outputs[3], 64), -1);
+    }
+
+    #[test]
+    fn rejects_invalid_bit_access_concatenation_and_shifts() {
+        let module = |body: &str| {
+            format!(
+                "module M(word: in u<8>, wide: in u<4>, sample: in s<8>, odd: in u<6>, flag: in bool)
+                    -> (y: out u<16>, b: out bool) {{ {body} }}"
+            )
+        };
+        let cases = [
+            (
+                "b = word[8]; y = 0;",
+                ElabErrorKind::BitOutOfRange {
+                    index: 8,
+                    ty: Ty::U(8),
+                },
+            ),
+            (
+                "b = word[wide]; y = 0;",
+                ElabErrorKind::InvalidIndexType {
+                    ty: Ty::U(8),
+                    width: 8,
+                    index: Ty::U(4),
+                },
+            ),
+            (
+                "b = odd[wide[1:0]]; y = 0;",
+                ElabErrorKind::NotDynamicallyIndexable(Ty::U(6)),
+            ),
+            ("b = flag[0]; y = 0;", ElabErrorKind::NotBits(Ty::Bool)),
+            (
+                "y = word[2:5] as u<16>; b = false;",
+                ElabErrorKind::InvalidBitRange {
+                    high: 2,
+                    low: 5,
+                    ty: Ty::U(8),
+                },
+            ),
+            (
+                "y = sample ++ word; b = false;",
+                ElabErrorKind::NotConcatenable(Ty::S(8)),
+            ),
+            (
+                "y = (word << sample) as u<16>; b = false;",
+                ElabErrorKind::InvalidShiftAmount(Ty::S(8)),
+            ),
+            (
+                "y = (word << -1) as u<16>; b = false;",
+                ElabErrorKind::NegativeShiftAmount,
+            ),
+            (
+                "y = (word >> 8) as u<16>; b = false;",
+                ElabErrorKind::ShiftOutOfRange {
+                    amount: 8,
+                    ty: Ty::U(8),
+                },
+            ),
+        ];
+
+        for (body, expected) in cases {
+            let source = module(body);
+            assert_eq!(lower_error(&source), expected, "{source}");
         }
     }
 }
