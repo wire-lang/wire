@@ -275,4 +275,16 @@ mod tests {
         assert!(out.contains("= $unsigned($signed(n1) >>> n);"), "{out}");
         assert!(out.contains("= {a, a};"), "{out}");
     }
+
+    #[test]
+    fn index_ports_are_plain_vectors() {
+        let out = verilog(
+            "module M(at: in Index<10>) -> (ahead: out Index<10>) {
+                ahead = at +% 1;
+            }",
+        );
+        assert!(out.contains("input wire [3:0] at,"), "{out}");
+        assert!(out.contains("output wire [3:0] ahead\n"), "{out}");
+        assert!(out.contains("= 4'd10;"), "{out}");
+    }
 }

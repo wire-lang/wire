@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::RangeInclusive;
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, StmtKind, TypeKind, UnaryOperator};
 use crate::ir::{self, BinaryOp, Module, Node, NodeId, NodeKind, Output, Port, ShiftKind};
@@ -34,7 +35,7 @@ pub enum ElabErrorKind {
     NotAssignable(Symbol),
     #[error("expected {expected}, found {actual}")]
     TypeMismatch { expected: Ty, actual: Ty },
-    #[error("expected an integer, found {0}")]
+    #[error("expected an integer, found {}{}", .0, .index_hint(*.0))]
     NotInteger(Ty),
     #[error("logical operators need bool operands, found {0}")]
     NotBool(Ty),
@@ -60,12 +61,9 @@ pub enum ElabErrorKind {
     BitOutOfRange { index: i128, ty: Ty },
     #[error("bit range [{high}:{low}] is invalid for {ty}")]
     InvalidBitRange { high: i128, low: i128, ty: Ty },
-    // Once Index<N> exists, suggest "use Index<{width}>" here.
-    #[error("{0} cannot be indexed dynamically: its width is not a power of two")]
-    NotDynamicallyIndexable(Ty),
-    #[error("an index into {ty} must be u<M> with 2^M <= {width}, found {index}")]
+    #[error("an index into {ty} must be Index<{width}> or u<M> with 2^M <= {width}, found {index}")]
     InvalidIndexType { ty: Ty, width: u32, index: Ty },
-    #[error("`++` takes u or bool operands, found {0}; use `.bits()` for signed values")]
+    #[error("`++` takes u or bool operands, found {0}; use `.bits()` first")]
     NotConcatenable(Ty),
     #[error("shift amounts must be unsigned, found {0}")]
     InvalidShiftAmount(Ty),
@@ -73,6 +71,8 @@ pub enum ElabErrorKind {
     NegativeShiftAmount,
     #[error("a shift by {amount} is not less than the width of {ty}")]
     ShiftOutOfRange { amount: u64, ty: Ty },
+    #[error("Index<{0}> needs at least two values")]
+    InvalidIndexBound(u32),
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;
@@ -108,6 +108,22 @@ fn widen_hint(left: Ty, right: Ty) -> String {
             format!("; widen the unsigned side with `as s<{}>`", width + 1)
         }
         _ => String::new(),
+    }
+}
+
+/// An `Index` becomes an integer once converted.
+fn index_hint(ty: Ty) -> String {
+    match ty {
+        Ty::Index(_) => format!("; convert it with `as u<{}>` first", ty.width()),
+        _ => String::new(),
+    }
+}
+
+/// Bitwise operations can leave `0..N`, so they don't take an `Index`.
+fn reject_index(value: Value, span: Span) -> ElabResult<()> {
+    match value.ty {
+        Ty::Index(_) => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
+        _ => Ok(()),
     }
 }
 
@@ -156,6 +172,7 @@ pub enum Ty {
     Bool,
     U(u32),
     S(u32),
+    Index(u32),
 }
 
 impl Ty {
@@ -163,11 +180,21 @@ impl Ty {
         match self {
             Self::Bool => 1,
             Self::U(width) | Self::S(width) => width,
+            Self::Index(bound) => u32::BITS - (bound - 1).leading_zeros(),
         }
     }
 
     pub fn is_signed(self) -> bool {
         matches!(self, Self::S(_))
+    }
+
+    pub fn values(self) -> RangeInclusive<i128> {
+        match self {
+            Ty::Bool => 0..=1,
+            Ty::U(width) => ir::value_range(width, false),
+            Ty::S(width) => ir::value_range(width, true),
+            Ty::Index(bound) => 0..=(i128::from(bound) - 1),
+        }
     }
 }
 
@@ -177,6 +204,7 @@ impl std::fmt::Display for Ty {
             Self::Bool => f.write_str("bool"),
             Self::U(width) => write!(f, "u<{width}>"),
             Self::S(width) => write!(f, "s<{width}>"),
+            Self::Index(bound) => write!(f, "Index<{bound}>"),
         }
     }
 }
@@ -293,6 +321,21 @@ fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
                 }),
             ],
         ) => integer(prefix == "s", literal_width(literal, ty.span)?, ty.span),
+        (
+            "Index",
+            [
+                GenericArg::Const(ast::Expr {
+                    kind: ExprKind::Int(literal),
+                    ..
+                }),
+            ],
+        ) => {
+            let bound = literal_width(literal, ty.span)?;
+            if bound < 2 {
+                return Err(error(ElabErrorKind::InvalidIndexBound(bound), ty.span));
+            }
+            Ok(Ty::Index(bound))
+        }
         _ => Err(unsupported("types other than bool, u<N> and s<N>", ty.span)),
     }
 }
@@ -360,7 +403,7 @@ fn literal_bits(literal: &IntLiteral, negative: bool, ty: Ty, span: Span) -> Ela
     } else {
         i128::from(magnitude)
     };
-    if !ir::value_range(ty.width(), ty.is_signed()).contains(&value) {
+    if !ty.values().contains(&value) {
         return Err(out_of_range());
     }
 
@@ -385,6 +428,7 @@ fn integer_parts(value: Value, span: Span) -> ElabResult<(bool, u32)> {
         Ty::U(width) => Ok((false, width)),
         Ty::S(width) => Ok((true, width)),
         Ty::Bool => Err(error(ElabErrorKind::NotInteger(Ty::Bool), span)),
+        other => Err(error(ElabErrorKind::NotInteger(other), span)),
     }
 }
 
@@ -409,6 +453,7 @@ fn bit_width(value: Value, span: Span) -> ElabResult<u32> {
     match value.ty {
         Ty::U(width) | Ty::S(width) => Ok(width),
         Ty::Bool => Err(error(ElabErrorKind::NotBits(Ty::Bool), span)),
+        Ty::Index(_) => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
     }
 }
 
@@ -673,6 +718,7 @@ impl<'a> Lowerer<'a> {
                 operand,
             } => {
                 let operand = self.lower_expr(operand, expected)?;
+                reject_index(operand, expr.span)?;
                 Ok(self.push_value(NodeKind::Not(operand.node), operand.ty, expr.span))
             }
             ExprKind::Unary {
@@ -792,6 +838,7 @@ impl<'a> Lowerer<'a> {
 
         match operator {
             Op::BitAnd | Op::BitOr | Op::BitXor => {
+                reject_index(left, span)?;
                 self.expect_type(right, left.ty, span)?;
                 let op = match operator {
                     Op::BitAnd => BinaryOp::And,
@@ -814,13 +861,22 @@ impl<'a> Lowerer<'a> {
                 Ok(self.push_value(NodeKind::Binary(op, left.node, right.node), Ty::Bool, span))
             }
             Op::WrappingAdd | Op::WrappingSubtract | Op::WrappingMultiply => {
-                integer_parts(left, span)?;
-                self.expect_type(right, left.ty, span)?;
                 let op = match operator {
                     Op::WrappingAdd => BinaryOp::Add,
                     Op::WrappingSubtract => BinaryOp::Sub,
                     _ => BinaryOp::Mul,
                 };
+
+                if let Ty::Index(bound) = left.ty {
+                    if op == BinaryOp::Mul {
+                        return Err(error(ElabErrorKind::NotInteger(left.ty), span));
+                    }
+                    self.expect_type(right, left.ty, span)?;
+                    return Ok(self.lower_index_wrapping(op, bound, left, right, span));
+                }
+
+                integer_parts(left, span)?;
+                self.expect_type(right, left.ty, span)?;
                 Ok(self.push_value(NodeKind::Binary(op, left.node, right.node), left.ty, span))
             }
             Op::Add | Op::Subtract | Op::Multiply => {
@@ -883,17 +939,24 @@ impl<'a> Lowerer<'a> {
         use BinaryOperator as Op;
 
         let equality = matches!(operator, Op::Equal | Op::NotEqual);
-        let (left, right, signed) = if equality && left.ty == Ty::Bool {
-            self.expect_type(right, Ty::Bool, span)?;
-            (left.node, right.node, false)
-        } else {
-            let (signed, left_width, right_width) = matching_integers(left, right, span)?;
-            let width = left_width.max(right_width);
-            (
-                self.extend(left, width, span),
-                self.extend(right, width, span),
-                signed,
-            )
+        let (left, right, signed) = match left.ty {
+            Ty::Bool if equality => {
+                self.expect_type(right, Ty::Bool, span)?;
+                (left.node, right.node, false)
+            }
+            Ty::Index(_) => {
+                self.expect_type(right, left.ty, span)?;
+                (left.node, right.node, false)
+            }
+            _ => {
+                let (signed, left_width, right_width) = matching_integers(left, right, span)?;
+                let width = left_width.max(right_width);
+                (
+                    self.extend(left, width, span),
+                    self.extend(right, width, span),
+                    signed,
+                )
+            }
         };
 
         let less = if signed { BinaryOp::LtS } else { BinaryOp::LtU };
@@ -937,6 +1000,7 @@ impl<'a> Lowerer<'a> {
             (Ty::U(from), Ty::U(width) | Ty::S(width)) => width > from,
             (Ty::S(from), Ty::S(width)) => width > from,
             (Ty::Bool, Ty::U(_)) => true,
+            (Ty::Index(_), Ty::U(width)) => width >= value.ty.width(),
             _ => false,
         };
         if !widens {
@@ -1049,26 +1113,22 @@ impl<'a> Lowerer<'a> {
             return Ok(self.slice(value, position as u32, Ty::Bool, span));
         }
 
-        if !width.is_power_of_two() {
-            return Err(error(
-                ElabErrorKind::NotDynamicallyIndexable(value.ty),
-                span,
-            ));
-        }
         let index_span = index.span;
         let index = self.lower_expr(index, None)?;
-        match index.ty {
-            Ty::U(bits) if bits < 32 && (1u64 << bits) <= u64::from(width) => (),
-            other => {
-                return Err(error(
-                    ElabErrorKind::InvalidIndexType {
-                        ty: value.ty,
-                        width,
-                        index: other,
-                    },
-                    index_span,
-                ));
-            }
+        let in_range = match index.ty {
+            Ty::Index(bound) => bound == width,
+            Ty::U(bits) => bits < 32 && (1u64 << bits) <= u64::from(width),
+            _ => false,
+        };
+        if !in_range {
+            return Err(error(
+                ElabErrorKind::InvalidIndexType {
+                    ty: value.ty,
+                    width,
+                    index: index.ty,
+                },
+                index_span,
+            ));
         }
 
         let shifted = self.push_value(
@@ -1082,6 +1142,46 @@ impl<'a> Lowerer<'a> {
         );
 
         Ok(self.slice(shifted, 0, Ty::Bool, span))
+    }
+
+    /// `+%` or `-%` on `Index<bound>`: modulo `bound`, not 2^width.
+    fn lower_index_wrapping(
+        &mut self,
+        op: BinaryOp,
+        bound: u32,
+        left: Value,
+        right: Value,
+        span: Span,
+    ) -> Value {
+        let (a, b) = (left.node, right.node);
+        if bound.is_power_of_two() {
+            return self.push_value(NodeKind::Binary(op, a, b), left.ty, span);
+        }
+
+        let width = left.ty.width();
+        let n = self.push(NodeKind::Const(u64::from(bound)), width, span);
+        let (wraps, wrapped, plain) = if op == BinaryOp::Add {
+            let room = self.push(NodeKind::Binary(BinaryOp::Sub, n, b), width, span);
+            let wraps = self.push(NodeKind::Binary(BinaryOp::LeU, room, a), 1, span);
+            let wrapped = self.push(NodeKind::Binary(BinaryOp::Sub, a, room), width, span);
+            let sum = self.push(NodeKind::Binary(BinaryOp::Add, a, b), width, span);
+            (wraps, wrapped, sum)
+        } else {
+            let borrows = self.push(NodeKind::Binary(BinaryOp::LtU, a, b), 1, span);
+            let difference = self.push(NodeKind::Binary(BinaryOp::Sub, a, b), width, span);
+            let wrapped = self.push(NodeKind::Binary(BinaryOp::Add, difference, n), width, span);
+            (borrows, wrapped, difference)
+        };
+
+        self.push_value(
+            NodeKind::Mux {
+                select: wraps,
+                then: wrapped,
+                otherwise: plain,
+            },
+            left.ty,
+            span,
+        )
     }
 
     /// Bits `lo .. lo + width(ty)` of `value` retyped.
@@ -1140,7 +1240,7 @@ impl<'a> Lowerer<'a> {
         let low = self.lower_expr(right, None)?;
 
         for operand in [high, low] {
-            if operand.ty.is_signed() {
+            if matches!(operand.ty, Ty::S(_) | Ty::Index(_)) {
                 return Err(error(ElabErrorKind::NotConcatenable(operand.ty), span));
             }
         }
@@ -1737,8 +1837,12 @@ mod tests {
                 },
             ),
             (
-                "b = odd[wide[1:0]]; y = 0;",
-                ElabErrorKind::NotDynamicallyIndexable(Ty::U(6)),
+                "b = odd[wide[2:0]]; y = 0;",
+                ElabErrorKind::InvalidIndexType {
+                    ty: Ty::U(6),
+                    width: 6,
+                    index: Ty::U(3),
+                },
             ),
             ("b = flag[0]; y = 0;", ElabErrorKind::NotBits(Ty::Bool)),
             (
@@ -1774,5 +1878,141 @@ mod tests {
             let source = module(body);
             assert_eq!(lower_error(&source), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn an_index_has_the_width_of_its_largest_value() {
+        for (bound, width) in [(2, 1), (3, 2), (8, 3), (9, 4), (10, 4), (16, 4), (17, 5)] {
+            assert_eq!(Ty::Index(bound).width(), width, "Index<{bound}>");
+        }
+    }
+
+    #[test]
+    fn index_arithmetic_wraps_at_its_bound() {
+        for bound in [2_u64, 3, 8, 10, 17] {
+            let module = lower_source(&format!(
+                "module M(a: in Index<{bound}>, b: in Index<{bound}>)
+                    -> (sum: out Index<{bound}>, difference: out Index<{bound}>) {{
+                    sum = a +% b;
+                    difference = a -% b;
+                }}"
+            ))
+            .unwrap();
+            let mut simulator = crate::sim::Simulator::new(&module);
+
+            for a in 0..bound {
+                for b in 0..bound {
+                    assert_eq!(
+                        simulator.step(&[a, b]),
+                        vec![(a + b) % bound, (a + bound - b) % bound],
+                        "Index<{bound}>: a = {a}, b = {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_index_register_counts_modulo_its_bound() {
+        let module = lower_source(
+            "module Decade(en: in bool) -> (count: out u<4>, done: out bool) {
+                reg c: Index<10> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c as u<4>;
+                done = c == 9;
+            }",
+        )
+        .unwrap();
+        let mut simulator = crate::sim::Simulator::new(&module);
+
+        for cycle in 0..25 {
+            let count = cycle % 10;
+            assert_eq!(
+                simulator.step(&[1]),
+                vec![count, u64::from(count == 9)],
+                "cycle {cycle}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_index_selects_bits_of_any_width() {
+        let word = 0b10_1100_1010_u64;
+        for at in 0..10 {
+            let outputs = simulate(
+                "module M(word: in u<10>, at: in Index<10>) -> (bit: out bool) {
+                    bit = word[at];
+                }",
+                &[word, at],
+            );
+            assert_eq!(outputs, vec![(word >> at) & 1], "at = {at}");
+        }
+    }
+
+    #[test]
+    fn rejects_operations_that_could_leave_an_index_range() {
+        let module = |body: &str| {
+            format!(
+                "module M(i: in Index<10>, j: in Index<12>, n: in u<4>)
+                    -> (y: out Index<10>, b: out bool, w: out u<4>) {{ {body} }}"
+            )
+        };
+        let index = Ty::Index(10);
+        let cases = [
+            (
+                "y = i +% 10;",
+                ElabErrorKind::LiteralOutOfRange { ty: index },
+            ),
+            (
+                "y = i +% j;",
+                ElabErrorKind::TypeMismatch {
+                    expected: index,
+                    actual: Ty::Index(12),
+                },
+            ),
+            ("w = i + n;", ElabErrorKind::NotInteger(index)),
+            ("w = i & n;", ElabErrorKind::NotInteger(index)),
+            ("y = i *% i;", ElabErrorKind::NotInteger(index)),
+            ("y = !i;", ElabErrorKind::NotInteger(index)),
+            ("b = i[0];", ElabErrorKind::NotInteger(index)),
+            ("w = i ++ n;", ElabErrorKind::NotConcatenable(index)),
+            (
+                "b = i < n;",
+                ElabErrorKind::TypeMismatch {
+                    expected: index,
+                    actual: Ty::U(4),
+                },
+            ),
+            (
+                "y = n as Index<10>;",
+                ElabErrorKind::InvalidCast {
+                    from: Ty::U(4),
+                    to: index,
+                },
+            ),
+            (
+                "w = i as u<3>;",
+                ElabErrorKind::InvalidCast {
+                    from: index,
+                    to: Ty::U(3),
+                },
+            ),
+            (
+                "b = n[i];",
+                ElabErrorKind::InvalidIndexType {
+                    ty: Ty::U(4),
+                    width: 4,
+                    index,
+                },
+            ),
+        ];
+
+        for (body, expected) in cases {
+            let source = module(body);
+            assert_eq!(lower_error(&source), expected, "{source}");
+        }
+
+        let error = lower_error("module M(i: in Index<1>) -> (y: out bool) { y = false; }");
+        assert_eq!(error, ElabErrorKind::InvalidIndexBound(1));
     }
 }
