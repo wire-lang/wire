@@ -1,5 +1,6 @@
 mod ast;
 mod compile;
+mod diagnostics;
 mod elab;
 mod ir;
 mod lexer;
@@ -11,14 +12,18 @@ mod verilog;
 use std::{env, error::Error, fs, process::ExitCode};
 
 use crate::compile::compile;
+use crate::diagnostics::Diagnostic;
 use crate::ir::{Module, Port, mask, to_signed, value_range};
-use crate::source::SourceId;
+use crate::source::SourceMap;
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            match error.downcast_ref::<Rendered>() {
+                Some(Rendered(text)) => eprint!("{text}"),
+                None => eprintln!("error: {error}"),
+            }
             ExitCode::FAILURE
         }
     }
@@ -30,7 +35,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         return Err("usage: wire <verilog|sim> <file> [cycles] [input=value ...]".into());
     };
 
-    let module = compile(SourceId::new(0), &fs::read_to_string(path)?)?;
+    let text = fs::read_to_string(path)?;
+    let mut sources = SourceMap::default();
+    let source_id = sources.add(path.as_str(), text);
+    let module = compile(source_id, &sources.file(source_id).text)
+        .map_err(|error| Rendered(Diagnostic::from(error).render(&sources)))?;
 
     match command.as_str() {
         "verilog" => print!("{}", verilog::emit_verilog(&module)),
@@ -111,6 +120,11 @@ fn shown(bits: u64, width: u32, signed: bool) -> String {
         bits.to_string()
     }
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+/// A compile error, already rendered with its source location.
+struct Rendered(String);
 
 #[cfg(test)]
 mod tests {

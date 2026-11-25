@@ -267,6 +267,90 @@ pub enum Token {
     Eof,
 }
 
+impl TokenKind {
+    pub fn describe(self) -> &'static str {
+        match self {
+            TokenKind::Ident => "identifier",
+            TokenKind::Int => "integer",
+            TokenKind::BitPattern => "bit pattern",
+            TokenKind::String => "string",
+            TokenKind::Use => "`use`",
+            TokenKind::Pub => "`pub`",
+            TokenKind::Const => "`const`",
+            TokenKind::Type => "`type`",
+            TokenKind::Domain => "`domain`",
+            TokenKind::Struct => "`struct`",
+            TokenKind::Enum => "`enum`",
+            TokenKind::Interface => "`interface`",
+            TokenKind::Module => "`module`",
+            TokenKind::Extern => "`extern`",
+            TokenKind::Pipeline => "`pipeline`",
+            TokenKind::Latency => "`latency`",
+            TokenKind::Fn => "`fn`",
+            TokenKind::Let => "`let`",
+            TokenKind::Reg => "`reg`",
+            TokenKind::Mem => "`mem`",
+            TokenKind::Comb => "`comb`",
+            TokenKind::Stage => "`stage`",
+            TokenKind::Flip => "`flip`",
+            TokenKind::If => "`if`",
+            TokenKind::Else => "`else`",
+            TokenKind::Match => "`match`",
+            TokenKind::For => "`for`",
+            TokenKind::Return => "`return`",
+            TokenKind::As => "`as`",
+            TokenKind::Assert => "`assert`",
+            TokenKind::Assume => "`assume`",
+            TokenKind::Cover => "`cover`",
+            TokenKind::True => "`true`",
+            TokenKind::False => "`false`",
+            TokenKind::Dontcare => "`dontcare`",
+            TokenKind::Underscore => "`_`",
+            TokenKind::Plus => "`+`",
+            TokenKind::PlusPercent => "`+%`",
+            TokenKind::PlusPlus => "`++`",
+            TokenKind::Minus => "`-`",
+            TokenKind::MinusPercent => "`-%`",
+            TokenKind::Star => "`*`",
+            TokenKind::StarPercent => "`*%`",
+            TokenKind::Slash => "`/`",
+            TokenKind::Percent => "`%`",
+            TokenKind::Ampersand => "`&`",
+            TokenKind::AmpersandAmpersand => "`&&`",
+            TokenKind::Pipe => "`|`",
+            TokenKind::PipePipe => "`||`",
+            TokenKind::Caret => "`^`",
+            TokenKind::Bang => "`!`",
+            TokenKind::BangEqual => "`!=`",
+            TokenKind::Less => "`<`",
+            TokenKind::LessEqual => "`<=`",
+            TokenKind::ShiftLeft => "`<<`",
+            TokenKind::Connect => "`<>`",
+            TokenKind::Greater => "`>`",
+            TokenKind::Equal => "`=`",
+            TokenKind::EqualEqual => "`==`",
+            TokenKind::FatArrow => "`=>`",
+            TokenKind::Arrow => "`->`",
+            TokenKind::DotDot => "`..`",
+            TokenKind::DotDotEqual => "`..=`",
+            TokenKind::Dot => "`.`",
+            TokenKind::At => "`@`",
+            TokenKind::Hash => "`#`",
+            TokenKind::LeftParen => "`(`",
+            TokenKind::RightParen => "`)`",
+            TokenKind::LeftBrace => "`{`",
+            TokenKind::RightBrace => "`}`",
+            TokenKind::LeftBracket => "`[`",
+            TokenKind::RightBracket => "`]`",
+            TokenKind::DoubleColon => "`::`",
+            TokenKind::Colon => "`:`",
+            TokenKind::Semicolon => "`;`",
+            TokenKind::Comma => "`,`",
+            TokenKind::Eof => "end of file",
+        }
+    }
+}
+
 impl std::fmt::Display for TokenKind {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
@@ -358,7 +442,7 @@ pub struct LexError {
     pub span: Span,
 }
 
-#[derive(Debug, thiserror::Error, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error, Default, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum LexErrorKind {
     #[default]
     #[error("unexpected character")]

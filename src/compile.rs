@@ -14,7 +14,7 @@ pub enum CompileError {
     #[error(transparent)]
     Elab(#[from] ElabError),
     #[error("no module in file")]
-    NoModule,
+    NoModule(SourceId),
 }
 
 /// Lexes, parses and lowers the first module in `source`.
@@ -28,7 +28,7 @@ pub fn compile(source_id: SourceId, source: &str) -> Result<Module, CompileError
             ItemKind::Module(module) => Some(module),
             _ => None,
         })
-        .ok_or(CompileError::NoModule)?;
+        .ok_or(CompileError::NoModule(source_id))?;
 
     Ok(lower_module(item)?)
 }

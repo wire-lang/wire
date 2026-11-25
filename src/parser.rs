@@ -13,27 +13,27 @@ pub struct ParseError {
     pub span: Span,
 }
 
-#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum ParseErrorKind {
-    #[error("expected {expected}, but found {}", found(.actual))]
+    #[error("expected {}, found {}", .expected.describe(), found(.actual))]
     ExpectedToken {
         expected: TokenKind,
         actual: Option<TokenKind>,
     },
-    #[error("expected `{expected}`, but found {}", found(.actual))]
+    #[error("expected `{expected}`, found {}", found(.actual))]
     ExpectedKeyword {
         expected: &'static str,
         actual: Option<TokenKind>,
     },
-    #[error("expected an item, but found {}", found(.actual))]
+    #[error("expected an item, found {}", found(.actual))]
     ExpectedItem { actual: Option<TokenKind> },
-    #[error("expected an expression, but found {}", found(.actual))]
+    #[error("expected an expression, found {}", found(.actual))]
     ExpectedExpression { actual: Option<TokenKind> },
-    #[error("expected a type, but found {}", found(.actual))]
+    #[error("expected a type, found {}", found(.actual))]
     ExpectedType { actual: Option<TokenKind> },
-    #[error("expected a pattern, but found {}", found(.actual))]
+    #[error("expected a pattern, found {}", found(.actual))]
     ExpectedPattern { actual: Option<TokenKind> },
-    #[error("expected a field name or tuple index, but found {}", found(.actual))]
+    #[error("expected a field name or tuple index, found {}", found(.actual))]
     ExpectedField { actual: Option<TokenKind> },
     #[error("invalid assignment target")]
     InvalidAssignmentTarget,
@@ -49,9 +49,8 @@ pub enum ParseErrorKind {
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
-/// `None` means the parser ran past the end of the tokens.
-fn found(actual: &Option<TokenKind>) -> TokenKind {
-    actual.unwrap_or(TokenKind::Eof)
+fn found(actual: &Option<TokenKind>) -> &'static str {
+    actual.map_or("end of file", TokenKind::describe)
 }
 
 pub fn parse_source_file(
@@ -2134,13 +2133,13 @@ mod tests {
 
         assert_eq!(
             message("fn f() { a b }"),
-            "expected `;`, but found an identifier"
+            "expected `;`, found identifier"
         );
         assert_eq!(
             message("fn f() { a = ; }"),
-            "expected an expression, but found `;`"
+            "expected an expression, found `;`"
         );
-        assert_eq!(message("fn f() {"), "expected `}`, but found end of file");
+        assert_eq!(message("fn f() {"), "expected `}`, found end of file");
     }
 
     #[test]

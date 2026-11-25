@@ -1,0 +1,192 @@
+use std::fmt::Write;
+
+use crate::compile::CompileError;
+use crate::elab::ElabError;
+use crate::lexer::LexError;
+use crate::parser::ParseError;
+use crate::source::{SourceMap, Span};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub code: &'static str,
+    pub message: String,
+    pub span: Span,
+    pub labels: Vec<(Span, String)>,
+}
+
+impl Diagnostic {
+    pub fn new(code: &'static str, message: impl Into<String>, span: Span) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            span,
+            labels: Vec::new(),
+        }
+    }
+
+    pub fn render(&self, sources: &SourceMap) -> String {
+        let mut out = String::new();
+        let header = format!("error[{}]: {}", self.code, self.message);
+        write_snippet(&mut out, sources, self.span, &header);
+        for (span, label) in &self.labels {
+            write_snippet(&mut out, sources, *span, &format!("note: {label}"));
+        }
+        out
+    }
+}
+
+/// `file:line:column: header`, then the source line with the span underlined.
+/// A span that runs past its first line is underlined to the end of that line.
+fn write_snippet(out: &mut String, sources: &SourceMap, span: Span, header: &str) {
+    let file = sources.file(span.source);
+    let (line, column) = file.location(span.start);
+    let text = file.line_text(line - 1);
+    let line_start = file.line_start(line - 1);
+
+    let start = (span.start - line_start) as usize;
+    let end = ((span.end - line_start) as usize).clamp(start, text.len());
+    let indent = display_width(&text[..start]);
+    let carets = display_width(&text[start..end]).max(1);
+
+    let number = line.to_string();
+    let gutter = " ".repeat(number.len());
+
+    writeln!(out, "{}:{line}:{column}: {header}", file.name).unwrap();
+    writeln!(out, "{gutter} |").unwrap();
+    writeln!(out, "{number} | {}", text.replace('\t', "    ")).unwrap();
+    writeln!(
+        out,
+        "{gutter} | {}{}",
+        " ".repeat(indent),
+        "^".repeat(carets)
+    )
+    .unwrap();
+}
+
+fn display_width(text: &str) -> usize {
+    text.chars()
+        .map(|character| if character == '\t' { 4 } else { 1 })
+        .sum()
+}
+
+impl From<LexError> for Diagnostic {
+    fn from(error: LexError) -> Self {
+        Self::new((&error.kind).into(), error.to_string(), error.span)
+    }
+}
+
+impl From<ParseError> for Diagnostic {
+    fn from(error: ParseError) -> Self {
+        Self::new((&error.kind).into(), error.to_string(), error.span)
+    }
+}
+
+impl From<ElabError> for Diagnostic {
+    fn from(error: ElabError) -> Self {
+        Self {
+            code: (&error.kind).into(),
+            message: error.to_string(),
+            span: error.span,
+            labels: error.labels,
+        }
+    }
+}
+
+impl From<CompileError> for Diagnostic {
+    fn from(error: CompileError) -> Self {
+        match error {
+            CompileError::Lex(error) => error.into(),
+            CompileError::Parse(error) => error.into(),
+            CompileError::Elab(error) => error.into(),
+            CompileError::NoModule(source) => {
+                Self::new("NoModule", "no module in file", Span::new(source, 0, 0))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compile::compile;
+
+    fn render(source: &str) -> String {
+        let mut sources = SourceMap::default();
+        let id = sources.add("test.wire", source.to_string());
+        let error = compile(id, &sources.file(id).text).expect_err("source should fail");
+        Diagnostic::from(error).render(&sources)
+    }
+
+    #[test]
+    fn locates_offsets_by_line_and_character() {
+        let mut sources = SourceMap::default();
+        let text = "ab\r\n\tü x\n";
+        let id = sources.add("t.wire", text.to_string());
+        let file = sources.file(id);
+
+        assert_eq!(file.location(0), (1, 1));
+        assert_eq!(file.location(4), (2, 1));
+        assert_eq!(file.location(text.find('x').unwrap() as u32), (2, 4));
+        assert_eq!(file.line_text(0), "ab");
+    }
+
+    #[test]
+    fn renders_secondary_spans() {
+        assert_eq!(
+            render("module M(a: in bool) -> (y: out bool) {\n    y = a;\n    y = !a;\n}\n"),
+            "\
+test.wire:3:5: error[MultipleDrivers]: `y` is assigned more than once
+  |
+3 |     y = !a;
+  |     ^
+test.wire:2:5: note: first driven here
+  |
+2 |     y = a;
+  |     ^
+"
+        );
+    }
+
+    #[test]
+    fn aligns_underlines_under_tabs() {
+        assert_eq!(
+            render("module M() -> () {\n\t$\n}\n"),
+            "\
+test.wire:2:2: error[UnexpectedCharacter]: unexpected character
+  |
+2 |     $
+  |     ^
+"
+        );
+    }
+
+    #[test]
+    fn names_tokens_in_parse_errors() {
+        assert_eq!(
+            render("module M() { a b }"),
+            "\
+test.wire:1:16: error[ExpectedToken]: expected `;`, found identifier
+  |
+1 | module M() { a b }
+  |                ^
+"
+        );
+    }
+
+    #[test]
+    fn labels_every_step_of_a_loop() {
+        let rendered = render(
+            "module L(a: in bool) -> (x: out bool, y: out bool) {\n    x = y ^ a;\n    y = !x;\n}\n",
+        );
+        assert!(rendered.starts_with("test.wire:"));
+        assert!(rendered.contains("error[CombinationalLoop]: combinational loop through 4 nodes"));
+        assert_eq!(rendered.matches(": note: step ").count(), 3);
+    }
+
+    #[test]
+    fn points_at_the_first_definition() {
+        let rendered = render("module M(a: in bool) -> (a: out bool) { a = a; }");
+        assert!(rendered.contains("1:26: error[DuplicateName]"));
+        assert!(rendered.contains("1:10: note: first defined here"));
+    }
+}

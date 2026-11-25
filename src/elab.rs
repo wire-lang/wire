@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, StmtKind, TypeKind, UnaryOperator};
 use crate::ir::{self, BinaryOp, Module, Node, NodeId, NodeKind, Output, Port, ShiftKind};
@@ -10,9 +10,17 @@ use crate::source::Span;
 pub struct ElabError {
     pub kind: ElabErrorKind,
     pub span: Span,
+    pub labels: Vec<(Span, String)>,
 }
 
-#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+impl ElabError {
+    fn with_label(mut self, span: Span, label: impl Into<String>) -> Self {
+        self.labels.push((span, label.into()));
+        self
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum ElabErrorKind {
     #[error("not supported yet: {0}")]
     Unsupported(&'static str),
@@ -70,7 +78,22 @@ pub enum ElabErrorKind {
 pub type ElabResult<T> = Result<T, ElabError>;
 
 fn error(kind: ElabErrorKind, span: Span) -> ElabError {
-    ElabError { kind, span }
+    ElabError {
+        kind,
+        span,
+        labels: Vec::new(),
+    }
+}
+
+fn loop_error(path: Vec<Span>) -> ElabError {
+    let mut result = error(
+        ElabErrorKind::CombinationalLoop { path: path.clone() },
+        path[0],
+    );
+    for (step, span) in path.iter().enumerate().skip(1) {
+        result = result.with_label(*span, format!("step {} of the loop", step + 1));
+    }
+    result
 }
 
 fn unsupported(what: &'static str, span: Span) -> ElabError {
@@ -92,7 +115,7 @@ struct OutputSlot {
     name: Symbol,
     ty: Ty,
     node: NodeId,
-    driven: bool,
+    driven_at: Option<Span>,
     span: Span,
 }
 
@@ -122,7 +145,8 @@ struct Lowerer<'a> {
     nodes: Vec<Node>,
     scope: HashMap<Symbol, Binding>,
     outputs: Vec<OutputSlot>,
-    assigned_next: HashSet<NodeId>,
+    definitions: HashMap<Symbol, Span>,
+    assigned_next: HashMap<NodeId, Span>,
     lets: Vec<PendingLet<'a>>,
     let_stack: Vec<usize>,
 }
@@ -193,7 +217,7 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
             name: port.name.value.clone(),
             ty,
             node: wire.node,
-            driven: false,
+            driven_at: None,
             span: port.span,
         });
     }
@@ -220,7 +244,7 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
     let mut outputs = vec![];
 
     for slot in lowerer.outputs {
-        if !slot.driven {
+        if slot.driven_at.is_none() {
             return Err(error(ElabErrorKind::UndrivenOutput(slot.name), slot.span));
         }
 
@@ -233,12 +257,12 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
     }
 
     let order = ir::schedule(&lowerer.nodes).map_err(|cycle| {
-        let path: Vec<Span> = cycle
-            .iter()
-            .map(|id| lowerer.nodes[id.0 as usize].span)
-            .collect();
-        let span = path[0];
-        error(ElabErrorKind::CombinationalLoop { path }, span)
+        loop_error(
+            cycle
+                .iter()
+                .map(|id| lowerer.nodes[id.0 as usize].span)
+                .collect(),
+        )
     })?;
 
     Ok(Module {
@@ -403,12 +427,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn define(&mut self, name: &ast::Ident, binding: Binding) -> ElabResult<()> {
-        if self.scope.insert(name.value.clone(), binding).is_some() {
-            return Err(error(
-                ElabErrorKind::DuplicateName(name.value.clone()),
-                name.span,
-            ));
+        if let Some(&previous) = self.definitions.get(&name.value) {
+            return Err(
+                error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
+                    .with_label(previous, "first defined here"),
+            );
         }
+        self.definitions.insert(name.value.clone(), name.span);
+        self.scope.insert(name.value.clone(), binding);
         Ok(())
     }
 
@@ -556,8 +582,7 @@ impl<'a> Lowerer<'a> {
             .iter()
             .map(|&other| self.lets[other].name.span)
             .collect();
-        let span = path[0];
-        error(ElabErrorKind::CombinationalLoop { path }, span)
+        loop_error(path)
     }
 
     fn lower_assign(&mut self, target: &ast::Expr, value: &ast::Expr) -> ElabResult<()> {
@@ -573,13 +598,14 @@ impl<'a> Lowerer<'a> {
                     };
                     return Err(error(kind, name.span));
                 };
-                if self.outputs[index].driven {
+                if let Some(first) = self.outputs[index].driven_at {
                     return Err(error(
                         ElabErrorKind::MultipleDrivers(name.value.clone()),
                         target.span,
-                    ));
+                    )
+                    .with_label(first, "first driven here"));
                 }
-                self.outputs[index].driven = true;
+                self.outputs[index].driven_at = Some(target.span);
 
                 let wire = self.outputs[index].node;
                 let ty = self.outputs[index].ty;
@@ -613,12 +639,14 @@ impl<'a> Lowerer<'a> {
                         name.span,
                     ));
                 };
-                if !self.assigned_next.insert(register.node) {
+                if let Some(&first) = self.assigned_next.get(&register.node) {
                     return Err(error(
                         ElabErrorKind::MultipleDrivers(name.value.clone()),
                         target.span,
-                    ));
+                    )
+                    .with_label(first, "first driven here"));
                 }
+                self.assigned_next.insert(register.node, target.span);
 
                 let next = self.lower_expr(value, Some(register.ty))?;
                 self.expect_type(next, register.ty, value.span)?;
