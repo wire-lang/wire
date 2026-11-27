@@ -8,16 +8,19 @@ use crate::lexer::Symbol;
 pub fn emit_verilog(module: &Module) -> String {
     let mut out = String::new();
 
+    let has_registers = module.has_registers();
+
     let mut taken: HashSet<String> = module
         .inputs
         .iter()
         .map(|port| port.name.to_string())
         .chain(module.outputs.iter().map(|output| output.name.to_string()))
         .collect();
+    if has_registers {
+        taken.extend(["clk".to_string(), "rst".to_string()]);
+    }
     let names = node_names(module, &mut taken);
     let name = |id: NodeId| names[id.0 as usize].as_str();
-
-    let has_registers = module.has_registers();
 
     let mut ports = Vec::new();
 
@@ -141,12 +144,18 @@ pub fn emit_verilog(module: &Module) -> String {
                 name(otherwise)
             ),
         };
-        writeln!(out, "    wire {}{} = {value};", range(node.width), name(id)).unwrap();
+        writeln!(
+            out,
+            "    wire {}{} = {value};",
+            range(node.width),
+            name(id).trim_end()
+        )
+        .unwrap();
     }
 
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Reg { init, next } = node.kind {
-            let reg = name(NodeId(index as u32));
+            let reg = name(NodeId(index as u32)).trim_end();
             writeln!(out, "    always @(posedge clk) begin").unwrap();
             writeln!(
                 out,
@@ -180,20 +189,39 @@ pub fn emit_verilog(module: &Module) -> String {
 }
 
 /// The Verilog name of every node. Unsigned inputs are read by their port
-/// name. Everything else is an internal `n<id>` wire, suffixed if a port
-/// already uses that name.
+/// name, registers and `let`s by their source name, and everything else is a
+/// temporary `_t<id>`. Source names are reserved before any name is suffixed,
+/// so a suffixed name never displaces one written in the source.
 fn node_names(module: &Module, taken: &mut HashSet<String>) -> Vec<String> {
-    let mut names = Vec::with_capacity(module.nodes.len());
+    let mut names: Vec<Option<String>> = vec![None; module.nodes.len()];
+    let mut duplicates = Vec::new();
+
     for (index, node) in module.nodes.iter().enumerate() {
-        let name = match node.kind {
-            NodeKind::Input(port) if !module.inputs[port].signed => {
-                ident(&module.inputs[port].name).into_owned()
+        match (&node.kind, &node.name) {
+            (&NodeKind::Input(port), _) if !module.inputs[port].signed => {
+                names[index] = Some(ident(&module.inputs[port].name).into_owned());
             }
-            _ => fresh(taken, format!("n{index}")),
-        };
-        names.push(name);
+            (_, Some(source)) => {
+                if taken.insert(source.to_string()) {
+                    names[index] = Some(ident(source).into_owned());
+                } else {
+                    duplicates.push((index, source));
+                }
+            }
+            _ => {}
+        }
     }
+
+    for (index, source) in duplicates {
+        let unique = Symbol::from(fresh(taken, source.to_string()).as_str());
+        names[index] = Some(ident(&unique).into_owned());
+    }
+
     names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| name.unwrap_or_else(|| fresh(taken, format!("_t{index}"))))
+        .collect()
 }
 
 /// `base`, or `base_1`, `base_2`, ... if that name is taken. Marks the result taken.
@@ -302,10 +330,10 @@ mod tests {
             }",
         );
         // Signed inputs are read through unsigned copies. Inputs come first.
-        assert!(out.contains("wire [3:0] n0 = $unsigned(a);"), "{out}");
-        assert!(out.contains("wire n1 = $unsigned(b);"), "{out}");
-        assert!(out.contains("= {{4{n0[3]}}, n0};"), "{out}");
-        assert!(out.contains("= {{3{n1}}, n1};"), "{out}");
+        assert!(out.contains("wire [3:0] _t0 = $unsigned(a);"), "{out}");
+        assert!(out.contains("wire _t1 = $unsigned(b);"), "{out}");
+        assert!(out.contains("= {{4{_t0[3]}}, _t0};"), "{out}");
+        assert!(out.contains("= {{3{_t1}}, _t1};"), "{out}");
         assert!(out.contains("= {4'd0, c};"), "{out}");
     }
 
@@ -319,9 +347,9 @@ mod tests {
                 greater = a > b;
             }",
         );
-        assert!(out.contains("= $signed(n0) < $signed(n1);"), "{out}");
+        assert!(out.contains("= $signed(_t0) < $signed(_t1);"), "{out}");
         assert!(out.contains("= c < d;"), "{out}");
-        assert!(out.contains("= $signed(n1) < $signed(n0);"), "{out}");
+        assert!(out.contains("= $signed(_t1) < $signed(_t0);"), "{out}");
     }
 
     #[test]
@@ -338,10 +366,10 @@ mod tests {
         assert!(out.contains("output wire signed [4:0] y,"));
         assert!(out.contains("output wire [3:0] z\n"));
 
-        assert!(out.contains("wire [3:0] n0 = $unsigned(a);"));
-        assert!(out.contains("wire [4:0] n4 = {{1{n0[3]}}, n0};"));
-        assert!(out.contains("assign y = $signed(n2);"));
-        assert!(out.contains("assign z = n3;"));
+        assert!(out.contains("wire [3:0] _t0 = $unsigned(a);"));
+        assert!(out.contains("wire [4:0] _t4 = {{1{_t0[3]}}, _t0};"));
+        assert!(out.contains("assign y = $signed(_t2);"));
+        assert!(out.contains("assign z = _t3;"));
     }
 
     #[test]
@@ -357,7 +385,7 @@ mod tests {
         );
         assert!(out.contains("= a << n;"), "{out}");
         assert!(out.contains("= a >> n;"), "{out}");
-        assert!(out.contains("= $unsigned($signed(n1) >>> n);"), "{out}");
+        assert!(out.contains("= $unsigned($signed(_t1) >>> n);"), "{out}");
         assert!(out.contains("= {a, a};"), "{out}");
     }
 
@@ -420,21 +448,77 @@ mod tests {
 
     #[test]
     fn internal_names_avoid_port_names() {
-        // Node 2 is the wire for `y`. It would be `n2`, like the input.
+        // Node 2 is the wire for `y`. It would be `_t2`, like the input.
         let out = verilog(
-            "module M(n2: in u<4>, b: in u<4>) -> (y: out u<4>) {
-                y = n2 +% b;
+            "module M(_t2: in u<4>, b: in u<4>) -> (y: out u<4>) {
+                y = _t2 +% b;
             }",
         );
-        assert!(out.contains("input wire [3:0] n2,"), "{out}");
-        assert!(out.contains("= n2 + b;"), "{out}");
-        assert!(out.contains("wire [3:0] n2_1 = "), "{out}");
-        assert!(out.contains("assign y = n2_1;"), "{out}");
+        assert!(out.contains("input wire [3:0] _t2,"), "{out}");
+        assert!(out.contains("= _t2 + b;"), "{out}");
+        assert!(out.contains("wire [3:0] _t2_1 = "), "{out}");
+        assert!(out.contains("assign y = _t2_1;"), "{out}");
 
-        // Node 1 is the wire for the output `n1`.
-        let out = verilog("module M(a: in u<4>) -> (n1: out u<4>) { n1 = a; }");
-        assert!(out.contains("wire [3:0] n1_1 = a;"), "{out}");
-        assert!(out.contains("assign n1 = n1_1;"), "{out}");
+        // Node 1 is the wire for the output `_t1`.
+        let out = verilog("module M(a: in u<4>) -> (_t1: out u<4>) { _t1 = a; }");
+        assert!(out.contains("wire [3:0] _t1_1 = a;"), "{out}");
+        assert!(out.contains("assign _t1 = _t1_1;"), "{out}");
+    }
+
+    #[test]
+    fn registers_and_lets_keep_their_names() {
+        let out = verilog(
+            "module M(a: in u<4>) -> (y: out u<4>) {
+                reg count: u<4> = 0;
+                let sum: u<4> = count +% a;
+                let wire = sum;
+                count.next = wire;
+                y = count;
+            }",
+        );
+        assert!(out.contains("    reg [3:0] count;\n"), "{out}");
+        assert!(out.contains("wire [3:0] sum = _t"), "{out}");
+        assert!(out.contains("wire [3:0] \\wire = sum;"), "{out}");
+        assert!(out.contains("else count <= \\wire ;"), "{out}");
+        assert!(out.contains("assign y = _t1;"), "{out}");
+
+        let out = verilog(
+            "module M(a: in bool) -> (y: out bool) {
+                reg logic: bool = false;
+                let wire = logic ^ a;
+                logic.next = wire;
+                y = wire;
+            }",
+        );
+        assert!(out.contains("    reg \\logic ;\n"), "{out}");
+        assert!(out.contains("wire \\wire = "), "{out}");
+        assert!(out.contains("if (rst) \\logic <= 1'd0;"), "{out}");
+        assert!(out.contains("else \\logic <= \\wire ;"), "{out}");
+        for line in out.lines() {
+            assert!(
+                !line.trim_start().contains("  "),
+                "double space in {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn source_names_avoid_clock_and_reset_ports() {
+        // `_t3` is reserved before temporaries, which then avoid it.
+        let out = verilog(
+            "module M(a: in u<4>) -> (y: out u<4>) {
+                reg clk: u<4> = 0;
+                let rst = clk +% a;
+                let _t3 = rst;
+                clk.next = _t3;
+                y = clk;
+            }",
+        );
+        assert!(out.contains("    reg [3:0] clk_1;\n"), "{out}");
+        assert!(out.contains("wire [3:0] rst_1 = "), "{out}");
+        assert!(out.contains("wire [3:0] _t3 = rst_1;"), "{out}");
+        assert!(out.contains("always @(posedge clk) begin"), "{out}");
+        assert!(out.contains("if (rst) clk_1 <= 4'd0;"), "{out}");
     }
 
     #[test]
@@ -455,10 +539,10 @@ mod tests {
         );
         assert!(out.contains("input wire [31:0] words,"), "{out}");
         // A power-of-two element width scales the index by appending zeros.
-        assert!(out.contains("wire [2:0] n3 = 3'd0;"), "{out}");
-        assert!(out.contains("wire [4:0] n4 = {at, n3};"), "{out}");
-        assert!(out.contains("wire [31:0] n5 = words >> n4;"), "{out}");
-        assert!(out.contains("wire [7:0] n6 = n5[7:0];"), "{out}");
+        assert!(out.contains("wire [2:0] _t3 = 3'd0;"), "{out}");
+        assert!(out.contains("wire [4:0] _t4 = {at, _t3};"), "{out}");
+        assert!(out.contains("wire [31:0] _t5 = words >> _t4;"), "{out}");
+        assert!(out.contains("wire [7:0] _t6 = _t5[7:0];"), "{out}");
     }
 
     #[test]
@@ -469,10 +553,10 @@ mod tests {
             }",
         );
         assert!(out.contains("input wire [14:0] words,"), "{out}");
-        assert!(out.contains("wire [4:0] n3 = {2'd0, at};"), "{out}");
-        assert!(out.contains("wire [4:0] n4 = 5'd3;"), "{out}");
-        assert!(out.contains("wire [4:0] n5 = n3 * n4;"), "{out}");
-        assert!(out.contains("wire [14:0] n6 = words >> n5;"), "{out}");
-        assert!(out.contains("wire [2:0] n7 = n6[2:0];"), "{out}");
+        assert!(out.contains("wire [4:0] _t3 = {2'd0, at};"), "{out}");
+        assert!(out.contains("wire [4:0] _t4 = 5'd3;"), "{out}");
+        assert!(out.contains("wire [4:0] _t5 = _t3 * _t4;"), "{out}");
+        assert!(out.contains("wire [14:0] _t6 = words >> _t5;"), "{out}");
+        assert!(out.contains("wire [2:0] _t7 = _t6[2:0];"), "{out}");
     }
 }

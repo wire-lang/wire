@@ -55,6 +55,8 @@ pub struct Node {
     pub kind: NodeKind,
     pub width: u32,
     pub span: Span,
+    /// The source name of a register or `let`, or `None` for temporaries.
+    pub name: Option<Symbol>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -187,7 +187,12 @@ fn is_next(field: &ast::FieldName) -> bool {
 impl<'a> Lowerer<'a> {
     fn push(&mut self, kind: NodeKind, width: u32, span: Span) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(Node { kind, width, span });
+        self.nodes.push(Node {
+            kind,
+            width,
+            span,
+            name: None,
+        });
         id
     }
 
@@ -265,6 +270,7 @@ impl<'a> Lowerer<'a> {
             ty.width(),
             statement.span,
         );
+        self.nodes[node.0 as usize].name = Some(name.value.clone());
         self.define(name, Binding::Value(Value { node, ty }))
     }
 
@@ -364,6 +370,7 @@ impl<'a> Lowerer<'a> {
             ),
         };
 
+        self.nodes[wire.node.0 as usize].name = Some(pending.name.value.clone());
         self.lets[index].state = LetState::Done(wire);
         Ok(wire)
     }
