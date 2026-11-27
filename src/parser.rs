@@ -2131,10 +2131,7 @@ mod tests {
     fn error_messages_name_tokens() {
         let message = |source| parse_error(source).to_string();
 
-        assert_eq!(
-            message("fn f() { a b }"),
-            "expected `;`, found identifier"
-        );
+        assert_eq!(message("fn f() { a b }"), "expected `;`, found identifier");
         assert_eq!(
             message("fn f() { a = ; }"),
             "expected an expression, found `;`"
