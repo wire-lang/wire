@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use num_bigint::{BigInt, Sign};
@@ -11,16 +12,23 @@ use crate::source::Span;
 pub const MAX_WIDTH: u32 = 1 << 16;
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
-#[error("{kind}")]
+#[error("{message}")]
 pub struct ElabError {
     pub kind: ElabErrorKind,
     pub span: Span,
     pub labels: Vec<(Span, String)>,
+    pub message: String,
 }
 
 impl ElabError {
     fn with_label(mut self, span: Span, label: impl Into<String>) -> Self {
         self.labels.push((span, label.into()));
+        self
+    }
+
+    /// Writes the message while the array types it names still exist.
+    fn rendered(mut self) -> Self {
+        self.message = self.kind.to_string();
         self
     }
 }
@@ -85,6 +93,12 @@ pub enum ElabErrorKind {
     ReadBeforeAssignment(Symbol),
     #[error("`if` and `match` statements are only allowed inside `comb` blocks")]
     HardwareControlOutsideComb,
+    #[error("an integer literal cannot be an array, write `[value; N]`")]
+    IntegerAsArray,
+    #[error("an array needs at least one element")]
+    EmptyArray,
+    #[error("index {index} is out of range for {ty}")]
+    IndexOutOfRange { index: i128, ty: Ty },
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;
@@ -94,6 +108,7 @@ fn error(kind: ElabErrorKind, span: Span) -> ElabError {
         kind,
         span,
         labels: Vec::new(),
+        message: String::new(),
     }
 }
 
@@ -131,10 +146,11 @@ fn index_hint(ty: Ty) -> String {
     }
 }
 
-/// Bitwise operations can leave `0..N`, so they don't take an `Index`.
-fn reject_index(value: Value, span: Span) -> ElabResult<()> {
+/// Bitwise operators work on bool, u and s only. On an `Index` they could
+/// leave `0..N`, and arrays aren't integers.
+fn require_bitwise(value: Value, span: Span) -> ElabResult<()> {
     match value.ty {
-        Ty::Index(_) => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
+        Ty::Index(_) | Ty::Array { .. } => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
         _ => Ok(()),
     }
 }
@@ -145,6 +161,15 @@ struct OutputSlot {
     node: NodeId,
     driven_at: Option<Span>,
     span: Span,
+}
+
+/// Where an index points.
+#[derive(Debug, Clone, Copy)]
+enum Position {
+    /// Known at compile time.
+    Fixed(u32),
+    /// Computed in hardware.
+    Dynamic(Value),
 }
 
 /// Something a `comb` block assigns.
@@ -241,20 +266,63 @@ struct Lowerer<'a> {
     constants: Vec<Bits>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ty {
     Bool,
     U(u32),
     S(u32),
     Index(u32),
+    Array { id: TypeId, width: u32 },
+}
+
+thread_local! {
+    /// The array types of the elaboration running on this thread.
+    static TYPES: RefCell<Option<Types>> = const { RefCell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TypeId(u32);
+
+/// `[element; length]`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Array {
+    pub element: Ty,
+    pub length: u32,
 }
 
 impl Ty {
+    /// `[element; length]`. Equal array types share an id, so comparing `Ty`s
+    /// compares structure.
+    pub fn array(element: Ty, length: u32) -> Self {
+        let array = Array { element, length };
+        let id = Types::with(|types| match types.ids.get(&array) {
+            Some(&id) => id,
+            None => {
+                let id = TypeId(types.arrays.len() as u32);
+                types.arrays.push(array);
+                types.ids.insert(array, id);
+                id
+            }
+        });
+        Self::Array {
+            id,
+            width: element.width().saturating_mul(length),
+        }
+    }
+
+    pub fn as_array(self) -> Option<Array> {
+        match self {
+            Self::Array { id, .. } => Some(Types::with(|types| types.arrays[id.0 as usize])),
+            _ => None,
+        }
+    }
+
     pub fn width(self) -> u32 {
         match self {
             Self::Bool => 1,
             Self::U(width) | Self::S(width) => width,
             Self::Index(bound) => u32::BITS - (bound - 1).leading_zeros(),
+            Self::Array { width, .. } => width,
         }
     }
 
@@ -269,6 +337,7 @@ impl Ty {
             Self::U(width) => crate::bits::fits(value, width, false),
             Self::S(width) => crate::bits::fits(value, width, true),
             Self::Index(bound) => value.sign() != Sign::Minus && *value < BigInt::from(bound),
+            Self::Array { .. } => false,
         }
     }
 }
@@ -280,7 +349,43 @@ impl std::fmt::Display for Ty {
             Self::U(width) => write!(f, "u<{width}>"),
             Self::S(width) => write!(f, "s<{width}>"),
             Self::Index(bound) => write!(f, "Index<{bound}>"),
+            Self::Array { .. } => {
+                let array = self.as_array().expect("an array type");
+                write!(f, "[{}; {}]", array.element, array.length)
+            }
         }
+    }
+}
+
+/// The array types of one elaboration.
+#[derive(Debug, Default)]
+struct Types {
+    arrays: Vec<Array>,
+    ids: HashMap<Array, TypeId>,
+}
+
+impl Types {
+    /// Runs `f` with a fresh table installed for this thread.
+    fn scope<R>(f: impl FnOnce() -> R) -> R {
+        struct Uninstall;
+        impl Drop for Uninstall {
+            fn drop(&mut self) {
+                TYPES.set(None);
+            }
+        }
+
+        let previous = TYPES.replace(Some(Types::default()));
+        assert!(previous.is_none(), "elaboration is already running");
+        let _uninstall = Uninstall;
+        f()
+    }
+
+    fn with<R>(f: impl FnOnce(&mut Types) -> R) -> R {
+        TYPES.with_borrow_mut(|types| {
+            f(types
+                .as_mut()
+                .expect("array types only exist during elaboration"))
+        })
     }
 }
 
@@ -291,6 +396,10 @@ struct Value {
 }
 
 pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
+    Types::scope(|| lower(item).map_err(ElabError::rendered))
+}
+
+fn lower(item: &ast::ModuleItem) -> ElabResult<Module> {
     let signature = &item.signature;
     if !signature.generics.is_empty() {
         return Err(unsupported("generic modules", signature.name.span));
@@ -395,8 +504,13 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
 }
 
 fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
-    let TypeKind::Path { path, arguments } = &ty.kind else {
-        return Err(unsupported("this kind of type", ty.span));
+    let (path, arguments) = match &ty.kind {
+        TypeKind::Path { path, arguments } => (path, arguments),
+        TypeKind::Array { element, length } => {
+            let element = lower_type(element)?;
+            return array_type(element, array_length(length)?, ty.span);
+        }
+        _ => return Err(unsupported("this kind of type", ty.span)),
     };
     let Some(name) = path.as_single() else {
         return Err(unsupported("qualified type names", ty.span));
@@ -428,11 +542,18 @@ fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
             }
             Ok(Ty::Index(bound))
         }
-        _ => Err(unsupported("types other than bool, u<N> and s<N>", ty.span)),
+        _ => Err(unsupported(
+            "types other than bool, u<N>, s<N>, Index<N> and arrays",
+            ty.span,
+        )),
     }
 }
 
 fn constant(expr: &ast::Expr, ty: Ty) -> ElabResult<Bits> {
+    if let Some(array) = ty.as_array() {
+        return array_constant(expr, array);
+    }
+
     if let ExprKind::Bool(value) = &expr.kind {
         return if ty == Ty::Bool {
             Ok(Bits::from_bool(*value))
@@ -451,6 +572,44 @@ fn constant(expr: &ast::Expr, ty: Ty) -> ElabResult<Bits> {
         return Err(unsupported("non-literal reset values", expr.span));
     };
     literal_bits(literal, negative, ty, expr.span)
+}
+
+/// An array reset value: `[a, b, ...]` or `[v; N]` of constants.
+fn array_constant(expr: &ast::Expr, array: Array) -> ElabResult<Bits> {
+    let mismatch = |length: usize| {
+        error(
+            ElabErrorKind::TypeMismatch {
+                expected: Ty::array(array.element, array.length),
+                actual: Ty::array(array.element, length as u32),
+            },
+            expr.span,
+        )
+    };
+
+    let elements: Vec<Bits> = match &expr.kind {
+        ExprKind::Array(elements) => {
+            if elements.len() != array.length as usize {
+                return Err(mismatch(elements.len()));
+            }
+            elements
+                .iter()
+                .map(|element| constant(element, array.element))
+                .collect::<ElabResult<_>>()?
+        }
+        ExprKind::ArrayRepeat { value, length } => {
+            let count = array_length(length)?;
+            if count != array.length {
+                return Err(mismatch(count as usize));
+            }
+            vec![constant(value, array.element)?; count as usize]
+        }
+        _ => return Err(unsupported("non-literal reset values", expr.span)),
+    };
+
+    Ok(elements
+        .into_iter()
+        .reduce(|low, high| Bits::concat(&high, &low))
+        .expect("an array has at least one element"))
 }
 
 fn literal_u64(literal: &IntLiteral) -> Option<u64> {
@@ -484,8 +643,10 @@ fn integer_literal(expr: &ast::Expr) -> Option<(&IntLiteral, bool)> {
 
 /// The bits of a literal in `ty`, if its value is in range.
 fn literal_bits(literal: &IntLiteral, negative: bool, ty: Ty, span: Span) -> ElabResult<Bits> {
-    if ty == Ty::Bool {
-        return Err(error(ElabErrorKind::IntegerAsBool, span));
+    match ty {
+        Ty::Bool => return Err(error(ElabErrorKind::IntegerAsBool, span)),
+        Ty::Array { .. } => return Err(error(ElabErrorKind::IntegerAsArray, span)),
+        _ => {}
     }
 
     let sign = if negative { Sign::Minus } else { Sign::Plus };
@@ -501,6 +662,31 @@ fn integer(signed: bool, width: u32, span: Span) -> ElabResult<Ty> {
         return Err(unsupported("widths outside 1..=65536", span));
     }
     Ok(if signed { Ty::S(width) } else { Ty::U(width) })
+}
+
+fn array_length(length: &ast::Expr) -> ElabResult<u32> {
+    let ExprKind::Int(literal) = &length.kind else {
+        return Err(unsupported("non-literal array lengths", length.span));
+    };
+    literal_width(literal, length.span)
+}
+
+/// The element type an array literal should have.
+fn expected_element(expected: Option<Ty>) -> Option<Ty> {
+    Some(expected?.as_array()?.element)
+}
+
+/// `[element; length]`, if it has elements and fits the width limit.
+fn array_type(element: Ty, length: u32, span: Span) -> ElabResult<Ty> {
+    if length == 0 {
+        return Err(error(ElabErrorKind::EmptyArray, span));
+    }
+
+    if u64::from(element.width()) * u64::from(length) > u64::from(MAX_WIDTH) {
+        return Err(unsupported("widths outside 1..=65536", span));
+    }
+
+    Ok(Ty::array(element, length))
 }
 
 fn single_name(path: &ast::Path) -> ElabResult<&ast::Ident> {
@@ -560,8 +746,27 @@ fn bit_width(value: Value, span: Span) -> ElabResult<u32> {
     match value.ty {
         Ty::U(width) | Ty::S(width) => Ok(width),
         Ty::Bool => Err(error(ElabErrorKind::NotBits(Ty::Bool), span)),
-        Ty::Index(_) => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
+        Ty::Index(_) | Ty::Array { .. } => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
     }
+}
+
+/// `[high:low]` of `value`.
+fn bit_range(value: Value, high: &ast::Expr, low: &ast::Expr, span: Span) -> ElabResult<(u32, Ty)> {
+    let width = bit_width(value, span)?;
+    let (Some(high), Some(low)) = (comptime_integer(high), comptime_integer(low)) else {
+        return Err(unsupported("non-literal bit ranges", span));
+    };
+    if !(0 <= low && low <= high && high < i128::from(width)) {
+        return Err(error(
+            ElabErrorKind::InvalidBitRange {
+                high,
+                low,
+                ty: value.ty,
+            },
+            span,
+        ));
+    }
+    Ok((low as u32, integer(false, (high - low + 1) as u32, span)?))
 }
 
 /// A literal index or bound: `3` or `-3`.
@@ -878,6 +1083,11 @@ impl<'a> Lowerer<'a> {
     /// Anything other than an output or a `.next` is checked when the
     /// assignment is lowered.
     fn claim_target(&mut self, assigned: &ast::Expr, slots: &mut Vec<Slot>) -> ElabResult<()> {
+        let mut assigned = assigned;
+        while let ExprKind::Index { value, .. } | ExprKind::Slice { value, .. } = &assigned.kind {
+            assigned = value;
+        }
+
         let (name, target, ty) = match &assigned.kind {
             ExprKind::Path(path) => {
                 let Some(name) = path.as_single() else {
@@ -976,6 +1186,10 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(())
             }
+            ExprKind::Index { .. } | ExprKind::Slice { .. } => Err(unsupported(
+                "assigning part of a signal outside a `comb` block",
+                target.span,
+            )),
             _ => Err(unsupported("this assignment target", target.span)),
         }
     }
@@ -994,7 +1208,7 @@ impl<'a> Lowerer<'a> {
                 operand,
             } => {
                 let operand = self.lower_expr(operand, expected)?;
-                reject_index(operand, expr.span)?;
+                require_bitwise(operand, expr.span)?;
                 Ok(self.push_value(NodeKind::Not(operand.node), operand.ty, expr.span))
             }
             ExprKind::Unary {
@@ -1045,6 +1259,10 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Field { value, field } if is_next(&field.value) => {
                 self.lower_next_read(value, expr.span)
+            }
+            ExprKind::Array(elements) => self.lower_array(expr.span, elements, expected),
+            ExprKind::ArrayRepeat { value, length } => {
+                self.lower_array_repeat(expr.span, value, length, expected)
             }
             _ => Err(unsupported("this expression", expr.span)),
         }
@@ -1120,7 +1338,7 @@ impl<'a> Lowerer<'a> {
 
         match operator {
             Op::BitAnd | Op::BitOr | Op::BitXor => {
-                reject_index(left, span)?;
+                require_bitwise(left, span)?;
                 self.expect_type(right, left.ty, span)?;
                 let op = match operator {
                     Op::BitAnd => BinaryOp::And,
@@ -1222,8 +1440,8 @@ impl<'a> Lowerer<'a> {
 
         let equality = matches!(operator, Op::Equal | Op::NotEqual);
         let (left, right, signed) = match left.ty {
-            Ty::Bool if equality => {
-                self.expect_type(right, Ty::Bool, span)?;
+            Ty::Bool | Ty::Array { .. } if equality => {
+                self.expect_type(right, left.ty, span)?;
                 (left.node, right.node, false)
             }
             Ty::Index(_) => {
@@ -1380,50 +1598,8 @@ impl<'a> Lowerer<'a> {
         index: &ast::Expr,
     ) -> ElabResult<Value> {
         let value = self.lower_expr(value, None)?;
-        let width = bit_width(value, span)?;
-
-        if let Some(position) = comptime_integer(index) {
-            if !(0..i128::from(width)).contains(&position) {
-                return Err(error(
-                    ElabErrorKind::BitOutOfRange {
-                        index: position,
-                        ty: value.ty,
-                    },
-                    index.span,
-                ));
-            }
-            return Ok(self.slice(value, position as u32, Ty::Bool, span));
-        }
-
-        let index_span = index.span;
-        let index = self.lower_expr(index, None)?;
-        let in_range = match index.ty {
-            Ty::Index(bound) => bound == width,
-            Ty::U(bits) => bits < 32 && (1u64 << bits) <= u64::from(width),
-            _ => false,
-        };
-        if !in_range {
-            return Err(error(
-                ElabErrorKind::InvalidIndexType {
-                    ty: value.ty,
-                    width,
-                    index: index.ty,
-                },
-                index_span,
-            ));
-        }
-
-        let shifted = self.push_value(
-            NodeKind::Shift {
-                kind: ShiftKind::RightLogical,
-                value: value.node,
-                amount: index.node,
-            },
-            Ty::U(width),
-            span,
-        );
-
-        Ok(self.slice(shifted, 0, Ty::Bool, span))
+        let (element, position) = self.lower_position(value, index, span)?;
+        Ok(self.element_at(value, element, position, span))
     }
 
     /// `+%` or `-%` on `Index<bound>`: modulo `bound`, not 2^width.
@@ -1492,24 +1668,8 @@ impl<'a> Lowerer<'a> {
         low: &ast::Expr,
     ) -> ElabResult<Value> {
         let value = self.lower_expr(value, None)?;
-        let width = bit_width(value, span)?;
-
-        let (Some(high), Some(low)) = (comptime_integer(high), comptime_integer(low)) else {
-            return Err(unsupported("non-literal bit ranges", span));
-        };
-        if !(0 <= low && low <= high && high < i128::from(width)) {
-            return Err(error(
-                ElabErrorKind::InvalidBitRange {
-                    high,
-                    low,
-                    ty: value.ty,
-                },
-                span,
-            ));
-        }
-
-        let ty = integer(false, (high - low + 1) as u32, span)?;
-        Ok(self.slice(value, low as u32, ty, span))
+        let (lo, ty) = bit_range(value, high, low, span)?;
+        Ok(self.slice(value, lo, ty, span))
     }
 
     fn lower_concat(
@@ -1522,21 +1682,13 @@ impl<'a> Lowerer<'a> {
         let low = self.lower_expr(right, None)?;
 
         for operand in [high, low] {
-            if matches!(operand.ty, Ty::S(_) | Ty::Index(_)) {
+            if matches!(operand.ty, Ty::S(_) | Ty::Index(_) | Ty::Array { .. }) {
                 return Err(error(ElabErrorKind::NotConcatenable(operand.ty), span));
             }
         }
 
-        let ty = integer(false, high.ty.width() + low.ty.width(), span)?;
-
-        Ok(self.push_value(
-            NodeKind::Concat {
-                high: high.node,
-                low: low.node,
-            },
-            ty,
-            span,
-        ))
+        integer(false, high.ty.width() + low.ty.width(), span)?;
+        Ok(self.concat(high, low, span))
     }
 
     fn lower_shift(
@@ -1695,12 +1847,46 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_comb_assign(&mut self, target: &ast::Expr, value: &ast::Expr) -> ElabResult<()> {
-        let slot = self.comb_target(target)?;
-        let ty = self.comb().slots[slot].ty;
-        let lowered = self.lower_expr(value, Some(ty))?;
-        self.expect_type(lowered, ty, value.span)?;
-        self.comb().set(slot, lowered.node);
-        Ok(())
+        self.store(target, &mut |lowerer, ty| {
+            let lowered = lowerer.lower_expr(value, Some(ty))?;
+            lowerer.expect_type(lowered, ty, value.span)?;
+            Ok(lowered)
+        })
+    }
+
+    /// Assigns the value `produce` makes for the target's type. A projection
+    /// reads the whole target, replaces its part, and stores the result.
+    fn store(
+        &mut self,
+        target: &ast::Expr,
+        produce: &mut dyn FnMut(&mut Self, Ty) -> ElabResult<Value>,
+    ) -> ElabResult<()> {
+        let (base, whole) = match &target.kind {
+            ExprKind::Index { value: base, index } => {
+                let old = self.lower_expr(base, None)?;
+                let (element, position) = self.lower_position(old, index, target.span)?;
+                let part = produce(self, element)?;
+                (base, self.splice_at(old, position, part, target.span))
+            }
+            ExprKind::Slice {
+                value: base,
+                high,
+                low,
+            } => {
+                let old = self.lower_expr(base, None)?;
+                let (lo, ty) = bit_range(old, high, low, target.span)?;
+                let part = produce(self, ty)?;
+                (base, self.splice(old, lo, part, target.span))
+            }
+            _ => {
+                let slot = self.comb_target(target)?;
+                let ty = self.comb().slots[slot].ty;
+                let value = produce(self, ty)?;
+                self.comb().set(slot, value.node);
+                return Ok(());
+            }
+        };
+        self.store(base, &mut |_, _| Ok(whole))
     }
 
     /// The slot an assignment inside a `comb` block writes.
@@ -1847,6 +2033,229 @@ impl<'a> Lowerer<'a> {
             }));
         }
         merged
+    }
+
+    /// `high` above `low`, as a `u` of their combined width.
+    fn concat(&mut self, high: Value, low: Value, span: Span) -> Value {
+        self.push_value(
+            NodeKind::Concat {
+                high: high.node,
+                low: low.node,
+            },
+            Ty::U(high.ty.width() + low.ty.width()),
+            span,
+        )
+    }
+
+    /// `[a, b, c]`
+    fn lower_array(
+        &mut self,
+        span: Span,
+        elements: &[ast::Expr],
+        expected: Option<Ty>,
+    ) -> ElabResult<Value> {
+        let Some((first, rest)) = elements.split_first() else {
+            return Err(error(ElabErrorKind::EmptyArray, span));
+        };
+        let first = self.lower_expr(first, expected_element(expected))?;
+        let ty = array_type(first.ty, elements.len() as u32, span)?;
+        let mut array = first;
+        for element in rest {
+            let value = self.lower_expr(element, Some(first.ty))?;
+            self.expect_type(value, first.ty, element.span)?;
+            array = self.concat(value, array, span);
+        }
+        Ok(Value {
+            node: array.node,
+            ty,
+        })
+    }
+
+    /// `[value; length]`
+    fn lower_array_repeat(
+        &mut self,
+        span: Span,
+        value: &ast::Expr,
+        length: &ast::Expr,
+        expected: Option<Ty>,
+    ) -> ElabResult<Value> {
+        let length = array_length(length)?;
+        let element = self.lower_expr(value, expected_element(expected))?;
+        let ty = array_type(element.ty, length, span)?;
+
+        let mut result: Option<Value> = None;
+        let mut power = element;
+        let mut remaining = length;
+        loop {
+            if remaining & 1 == 1 {
+                result = Some(match result {
+                    Some(low) => self.concat(power, low, span),
+                    None => power,
+                });
+            }
+            remaining >>= 1;
+            if remaining == 0 {
+                break;
+            }
+            power = self.concat(power, power, span);
+        }
+
+        Ok(Value {
+            node: result.expect("an array has at least one element").node,
+            ty,
+        })
+    }
+
+    /// Checks an index into `value`. Returns the element type and where it points.
+    fn lower_position(
+        &mut self,
+        value: Value,
+        index: &ast::Expr,
+        span: Span,
+    ) -> ElabResult<(Ty, Position)> {
+        let (count, element) = match value.ty.as_array() {
+            Some(array) => (array.length, array.element),
+            None => (bit_width(value, span)?, Ty::Bool),
+        };
+
+        if let Some(position) = comptime_integer(index) {
+            if !(0..i128::from(count)).contains(&position) {
+                let kind = match value.ty {
+                    Ty::Array { .. } => ElabErrorKind::IndexOutOfRange {
+                        index: position,
+                        ty: value.ty,
+                    },
+                    _ => ElabErrorKind::BitOutOfRange {
+                        index: position,
+                        ty: value.ty,
+                    },
+                };
+                return Err(error(kind, index.span));
+            }
+            return Ok((element, Position::Fixed(position as u32)));
+        }
+
+        let index_span = index.span;
+        let index = self.lower_expr(index, None)?;
+        let in_range = match index.ty {
+            Ty::Index(bound) => bound == count,
+            Ty::U(bits) => bits < 32 && (1u64 << bits) <= u64::from(count),
+            _ => false,
+        };
+        if !in_range {
+            return Err(error(
+                ElabErrorKind::InvalidIndexType {
+                    ty: value.ty,
+                    width: count,
+                    index: index.ty,
+                },
+                index_span,
+            ));
+        }
+        Ok((element, Position::Dynamic(index)))
+    }
+
+    /// `index * factor`, wide enough that it cannot overflow.
+    fn scale(&mut self, index: Value, factor: u32, span: Span) -> NodeId {
+        if factor == 1 {
+            return index.node;
+        }
+        if factor.is_power_of_two() {
+            let shift = factor.trailing_zeros();
+            let zeros = self.push_const(Bits::zero(shift), span);
+            return self.push(
+                NodeKind::Concat {
+                    high: index.node,
+                    low: zeros,
+                },
+                index.ty.width() + shift,
+                span,
+            );
+        }
+        let width = index.ty.width() + (u32::BITS - factor.leading_zeros());
+        let index = self.extend(index, width, span);
+        let factor = self.push_const(Bits::from_u64(u64::from(factor), width), span);
+        self.push(NodeKind::Binary(BinaryOp::Mul, index, factor), width, span)
+    }
+
+    /// The `element`-typed element of `value` at `position`.
+    fn element_at(&mut self, value: Value, element: Ty, position: Position, span: Span) -> Value {
+        match position {
+            Position::Fixed(index) => self.slice(value, index * element.width(), element, span),
+            Position::Dynamic(index) => {
+                let amount = self.scale(index, element.width(), span);
+                let shifted = self.push_value(
+                    NodeKind::Shift {
+                        kind: ShiftKind::RightLogical,
+                        value: value.node,
+                        amount,
+                    },
+                    Ty::U(value.ty.width()),
+                    span,
+                );
+                self.slice(shifted, 0, element, span)
+            }
+        }
+    }
+
+    /// `old` with bits `lo .. lo + width(part)` replaced by `part`.
+    fn splice(&mut self, old: Value, lo: u32, part: Value, span: Span) -> Value {
+        let width = old.ty.width();
+        let top = lo + part.ty.width();
+        let mut spliced = part;
+        if lo > 0 {
+            let below = self.slice(old, 0, Ty::U(lo), span);
+            spliced = self.concat(spliced, below, span);
+        }
+        if top < width {
+            let above = self.slice(old, top, Ty::U(width - top), span);
+            spliced = self.concat(above, spliced, span);
+        }
+        Value {
+            node: spliced.node,
+            ty: old.ty,
+        }
+    }
+
+    /// `old` with the part-sized slot at `index` replaced by `part`.
+    fn splice_dynamic(&mut self, old: Value, index: Value, part: Value, span: Span) -> Value {
+        let width = old.ty.width();
+        let amount = self.scale(index, part.ty.width(), span);
+
+        let ones = Bits::zero(part.ty.width()).not().extend(width, false);
+        let ones = self.push_const(ones, span);
+        let hole = self.push(
+            NodeKind::Shift {
+                kind: ShiftKind::Left,
+                value: ones,
+                amount,
+            },
+            width,
+            span,
+        );
+        let keep = self.push(NodeKind::Not(hole), width, span);
+        let kept = self.push(NodeKind::Binary(BinaryOp::And, old.node, keep), width, span);
+
+        // Zero-extended, so a negative element doesn't spill over its neighbours
+        let part = self.slice(part, 0, Ty::U(part.ty.width()), span);
+        let part = self.extend(part, width, span);
+        let placed = self.push(
+            NodeKind::Shift {
+                kind: ShiftKind::Left,
+                value: part,
+                amount,
+            },
+            width,
+            span,
+        );
+        self.push_value(NodeKind::Binary(BinaryOp::Or, kept, placed), old.ty, span)
+    }
+
+    fn splice_at(&mut self, old: Value, position: Position, part: Value, span: Span) -> Value {
+        match position {
+            Position::Fixed(index) => self.splice(old, index * part.ty.width(), part, span),
+            Position::Dynamic(index) => self.splice_dynamic(old, index, part, span),
+        }
     }
 }
 
@@ -2829,5 +3238,217 @@ mod tests {
             error,
             ElabErrorKind::Unsupported("widths outside 1..=65536")
         );
+    }
+
+    #[test]
+    fn arrays_put_element_zero_in_the_low_bits() {
+        let source = "module M(a: in u<8>, b: in u<8>)
+            -> (pair: out [u<8>; 2], same: out [u<4>; 3], flat: out u<16>) {
+            pair = [a, b];
+            same = [5; 3];
+            flat = [a, b].bits();
+        }";
+        assert_eq!(simulate(source, &[0x12, 0x34]), vec![0x3412, 0x555, 0x3412]);
+    }
+
+    #[test]
+    fn elements_are_read_by_literal_and_hardware_indices() {
+        let source = "module M(table: in [u<8>; 3], at: in Index<3>, low: in u<1>)
+            -> (first: out u<8>, picked: out u<8>, either: out u<8>) {
+            first = table[0];
+            picked = table[at];
+            either = table[low];
+        }";
+        let table = 0x33_22_11;
+        let element = |index: u64| (table >> (8 * index)) & 0xFF;
+        for at in 0..3 {
+            assert_eq!(
+                simulate(source, &[table, at, at & 1]),
+                vec![0x11, element(at), element(at & 1)],
+                "at = {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn indexing_scales_by_any_element_width() {
+        let source = "module M(table: in [u<3>; 5], at: in Index<5>) -> (picked: out u<3>) {
+            picked = table[at];
+        }";
+        // Elements 2, 3, 4, 5, 6.
+        let table: u64 = (0..5).map(|index| (index + 2) << (3 * index)).sum();
+        for at in 0..5 {
+            assert_eq!(simulate(source, &[table, at]), vec![at + 2], "at = {at}");
+        }
+    }
+
+    #[test]
+    fn nested_arrays_index_twice() {
+        let source = "module M(grid: in [[u<4>; 2]; 2], row: in Index<2>, column: in Index<2>)
+            -> (cell: out u<4>) {
+            cell = grid[row][column];
+        }";
+        // Row 0 is [0xA, 0xB], row 1 is [0xC, 0xD].
+        for (row, column, cell) in [(0, 0, 0xA), (0, 1, 0xB), (1, 0, 0xC), (1, 1, 0xD)] {
+            assert_eq!(simulate(source, &[0xDCBA, row, column]), vec![cell]);
+        }
+    }
+
+    #[test]
+    fn arrays_compare_for_equality() {
+        let source = "module M(a: in [u<4>; 2], b: in [u<4>; 2]) -> (same: out bool) {
+            same = a == b;
+        }";
+        assert_eq!(simulate(source, &[0x12, 0x12]), vec![1]);
+        assert_eq!(simulate(source, &[0x12, 0x21]), vec![0]);
+    }
+
+    #[test]
+    fn comb_blocks_assign_elements_and_bits() {
+        let source = "module M(v: in [u<4>; 3], at: in Index<3>, x: in u<4>, n: in u<4>)
+            -> (set: out [u<4>; 3], fixed: out [u<4>; 3], word: out u<8>) {
+            comb {
+                set = v;
+                set[at] = x;
+                fixed = v;
+                fixed[0] = 0;
+                fixed[2] = fixed[0] +% 1;
+                word = 0;
+                word[7:4] = n;
+                word[0] = true;
+            }
+        }";
+        let v = 0x321;
+        for at in 0..3 {
+            let set = (v & !(0xF << (4 * at))) | (0xA << (4 * at));
+            assert_eq!(
+                simulate(source, &[v, at, 0xA, 0x5]),
+                vec![set, 0x120, 0x51],
+                "at = {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn array_registers_reset_and_update_elements() {
+        let module = lower_source(
+            "module Taps(d: in u<4>) -> (taps: out [u<4>; 3]) {
+                reg r: [u<4>; 3] = [1, 2, 3];
+                taps = r;
+                comb {
+                    r.next[0] = d;
+                    r.next[1] = r[0];
+                    r.next[2] = r[1];
+                }
+            }",
+        )
+        .unwrap();
+        let mut simulator = crate::sim::Simulator::new(&module);
+
+        assert_eq!(step_u64(&mut simulator, &[4]), vec![0x321]);
+        assert_eq!(step_u64(&mut simulator, &[5]), vec![0x214]);
+        assert_eq!(step_u64(&mut simulator, &[6]), vec![0x145]);
+    }
+
+    #[test]
+    fn arrays_can_be_wider_than_64_bits() {
+        let module = lower_source(
+            "module M(words: in [u<64>; 3], at: in Index<3>) -> (picked: out u<64>) {
+                picked = words[at];
+            }",
+        )
+        .unwrap();
+        let words = (BigInt::from(3) << 128) | (BigInt::from(2) << 64) | BigInt::from(1);
+        let mut simulator = crate::sim::Simulator::new(&module);
+
+        for at in 0..3 {
+            let outputs = simulator.step(&[Bits::from_bigint(&words, 192), Bits::from_u64(at, 2)]);
+            assert_eq!(
+                outputs[0].to_bigint(false),
+                BigInt::from(at + 1),
+                "at = {at}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_arrays_and_element_access() {
+        let module = |body: &str| {
+            format!(
+                "module M(a: in [u<4>; 3], i: in u<2>, n: in u<4>, g: in [[u<4>; 2]; 2])
+                    -> (y: out [u<4>; 3], e: out u<4>, b: out bool, h: out [[u<4>; 2]; 2]) {{ {body} }}"
+            )
+        };
+        let message = |body: &str| lower_source(&module(body)).unwrap_err().to_string();
+
+        let messages = [
+            ("e = a[3];", "index 3 is out of range for [u<4>; 3]"),
+            (
+                "e = a[i];",
+                "an index into [u<4>; 3] must be Index<3> or u<M> with 2^M <= 3, found u<2>",
+            ),
+            ("y = [n, n];", "expected [u<4>; 3], found [u<4>; 2]"),
+            (
+                "h = [[n, n]];",
+                "expected [[u<4>; 2]; 2], found [[u<4>; 2]; 1]",
+            ),
+            ("b = a < a;", "expected an integer, found [u<4>; 3]"),
+            ("y = !a;", "expected an integer, found [u<4>; 3]"),
+            ("e = a[3:0];", "expected an integer, found [u<4>; 3]"),
+            (
+                "e = a ++ n;",
+                "`++` takes u or bool operands, found [u<4>; 3]; use `.bits()` first",
+            ),
+        ];
+        for (body, expected) in messages {
+            assert_eq!(message(body), expected, "{body}");
+        }
+
+        let kinds = [
+            ("y = 0;", ElabErrorKind::IntegerAsArray),
+            (
+                "y = [n, true, n];",
+                ElabErrorKind::TypeMismatch {
+                    expected: Ty::U(4),
+                    actual: Ty::Bool,
+                },
+            ),
+            (
+                "comb { y[0] = n; }",
+                ElabErrorKind::ReadBeforeAssignment(Symbol::from("y")),
+            ),
+            (
+                "y[0] = n;",
+                ElabErrorKind::Unsupported("assigning part of a signal outside a `comb` block"),
+            ),
+        ];
+        for (body, expected) in kinds {
+            let source = module(body);
+            assert_eq!(lower_error(&source), expected, "{source}");
+        }
+
+        assert_eq!(
+            lower_error("module M() -> (y: out [bool; 0]) { }"),
+            ElabErrorKind::EmptyArray
+        );
+    }
+
+    #[test]
+    fn each_compilation_names_its_own_array_types() {
+        let first = lower_source("module M(a: in [u<8>; 2]) -> (y: out u<8>) { y = a; }")
+            .unwrap_err()
+            .to_string();
+        let second = lower_source("module M(a: in [bool; 5]) -> (y: out u<8>) { y = a; }")
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(first, "expected u<8>, found [u<8>; 2]");
+        assert_eq!(second, "expected u<8>, found [bool; 5]");
+    }
+
+    #[test]
+    #[should_panic(expected = "array types only exist during elaboration")]
+    fn array_types_only_exist_during_elaboration() {
+        Ty::array(Ty::Bool, 2);
     }
 }

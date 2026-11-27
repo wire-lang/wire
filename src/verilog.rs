@@ -448,4 +448,34 @@ mod tests {
             "{out}"
         );
     }
+
+    #[test]
+    fn array_ports_are_flat_vectors() {
+        let out = verilog(
+            "module M(words: in [u<8>; 4], at: in Index<4>) -> (picked: out u<8>) {
+                picked = words[at];
+            }",
+        );
+        assert!(out.contains("input wire [31:0] words,"), "{out}");
+        // A power-of-two element width scales the index by appending zeros.
+        assert!(out.contains("wire [2:0] n3 = 3'd0;"), "{out}");
+        assert!(out.contains("wire [4:0] n4 = {at, n3};"), "{out}");
+        assert!(out.contains("wire [31:0] n5 = words >> n4;"), "{out}");
+        assert!(out.contains("wire [7:0] n6 = n5[7:0];"), "{out}");
+    }
+
+    #[test]
+    fn other_element_widths_scale_the_index_by_multiplying() {
+        let out = verilog(
+            "module M(words: in [u<3>; 5], at: in Index<5>) -> (picked: out u<3>) {
+                picked = words[at];
+            }",
+        );
+        assert!(out.contains("input wire [14:0] words,"), "{out}");
+        assert!(out.contains("wire [4:0] n3 = {2'd0, at};"), "{out}");
+        assert!(out.contains("wire [4:0] n4 = 5'd3;"), "{out}");
+        assert!(out.contains("wire [4:0] n5 = n3 * n4;"), "{out}");
+        assert!(out.contains("wire [14:0] n6 = words >> n5;"), "{out}");
+        assert!(out.contains("wire [2:0] n7 = n6[2:0];"), "{out}");
+    }
 }
