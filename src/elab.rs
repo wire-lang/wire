@@ -75,6 +75,12 @@ pub enum ElabErrorKind {
     InvalidIndexBound(u32),
     #[error("`{0}` is reserved for the clock and reset of a module with registers")]
     ReservedPortName(Symbol),
+    #[error("`{0}` is not assigned on every path through its `comb` block")]
+    IncompleteAssignment(Symbol),
+    #[error("`{0}` is read before it is assigned on every path")]
+    ReadBeforeAssignment(Symbol),
+    #[error("`if` and `match` statements are only allowed inside `comb` blocks")]
+    HardwareControlOutsideComb,
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;
@@ -137,6 +143,66 @@ struct OutputSlot {
     span: Span,
 }
 
+/// Something a `comb` block assigns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Output(usize),
+    Next(NodeId),
+    Local,
+}
+
+#[derive(Debug, Clone)]
+struct Slot {
+    target: Target,
+    name: Symbol,
+    ty: Ty,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Local {
+    Value(Value),
+    Slot(usize),
+}
+
+struct Comb {
+    slots: Vec<Slot>,
+    env: Vec<Option<NodeId>>,
+    scopes: Vec<HashMap<Symbol, Local>>,
+}
+
+impl Comb {
+    fn slot(&self, target: Target) -> Option<usize> {
+        self.slots.iter().position(|slot| slot.target == target)
+    }
+
+    fn local(&self, name: &Symbol) -> Option<Local> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn read(&self, slot: usize, name: &ast::Ident) -> ElabResult<Value> {
+        match self.env.get(slot).copied().flatten() {
+            Some(node) => Ok(Value {
+                node,
+                ty: self.slots[slot].ty,
+            }),
+            None => Err(error(
+                ElabErrorKind::ReadBeforeAssignment(name.value.clone()),
+                name.span,
+            )),
+        }
+    }
+
+    fn set(&mut self, slot: usize, node: NodeId) {
+        if self.env.len() <= slot {
+            self.env.resize(slot + 1, None);
+        }
+        self.env[slot] = Some(node);
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Binding {
     Value(Value),
@@ -167,6 +233,7 @@ struct Lowerer<'a> {
     assigned_next: HashMap<NodeId, Span>,
     lets: Vec<PendingLet<'a>>,
     let_stack: Vec<usize>,
+    comb: Option<Comb>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,15 +346,12 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
         lowerer.connect(statement)?;
     }
 
-    for index in 0..lowerer.lets.len() {
-        lowerer.force_let(index)?;
+    if let Some(tail) = &item.body.tail {
+        lowerer.connect_expr(tail)?;
     }
 
-    if let Some(tail) = &item.body.tail {
-        return Err(unsupported(
-            "a value at the end of a module body",
-            tail.span,
-        ));
+    for index in 0..lowerer.lets.len() {
+        lowerer.force_let(index)?;
     }
 
     let mut outputs = vec![];
@@ -443,6 +507,27 @@ fn single_name(path: &ast::Path) -> ElabResult<&ast::Ident> {
         .ok_or_else(|| unsupported("qualified names", path.span))
 }
 
+fn is_next(field: &ast::FieldName) -> bool {
+    matches!(field, ast::FieldName::Named(name) if name.as_str() == "next")
+}
+
+/// Whether `expr` is built only from literals. Until constants exist, every
+/// name is hardware, so anything else counts as a hardware condition.
+fn is_comptime(expr: &ast::Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Int(_) | ExprKind::Bool(_) => true,
+        ExprKind::Parenthesized(inner)
+        | ExprKind::Unary { operand: inner, .. }
+        | ExprKind::Cast { value: inner, .. } => is_comptime(inner),
+        ExprKind::Binary { left, right, .. } => is_comptime(left) && is_comptime(right),
+        ExprKind::Index { value, index } => is_comptime(value) && is_comptime(index),
+        ExprKind::Slice { value, high, low } => {
+            is_comptime(value) && is_comptime(high) && is_comptime(low)
+        }
+        _ => false,
+    }
+}
+
 /// An integer's signedness and width.
 fn integer_parts(value: Value, span: Span) -> ElabResult<(bool, u32)> {
     match value.ty {
@@ -560,9 +645,23 @@ impl<'a> Lowerer<'a> {
 
     fn connect(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
         match &statement.kind {
-            StmtKind::Reg { .. } | StmtKind::Let { .. } => Ok(()),
+            StmtKind::Reg { .. } | StmtKind::Let { .. } | StmtKind::Empty => Ok(()),
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
+            StmtKind::Expr(expr) => self.connect_expr(expr),
             _ => Err(unsupported("this statement", statement.span)),
+        }
+    }
+
+    /// A block-like statement in a module body.
+    fn connect_expr(&mut self, expr: &ast::Expr) -> ElabResult<()> {
+        match &expr.kind {
+            ExprKind::Comb(block) => self.lower_comb(block, expr.span),
+            ExprKind::If { condition, .. } if is_comptime(condition) => {
+                Err(unsupported("compile-time `if`", expr.span))
+            }
+            ExprKind::If { .. } => Err(error(ElabErrorKind::HardwareControlOutsideComb, expr.span)),
+            ExprKind::Match { .. } => Err(unsupported("`match`", expr.span)),
+            _ => Err(unsupported("this statement", expr.span)),
         }
     }
 
@@ -591,6 +690,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lookup(&mut self, name: &ast::Ident) -> ElabResult<Value> {
+        if let Some(value) = self.lookup_comb(name)? {
+            return Ok(value);
+        }
         match self.scope.get(&name.value).copied() {
             Some(Binding::Value(value)) => Ok(value),
             Some(Binding::Let(index)) => self.force_let(index),
@@ -599,6 +701,24 @@ impl<'a> Lowerer<'a> {
                 name.span,
             )),
         }
+    }
+
+    fn lookup_comb(&self, name: &ast::Ident) -> ElabResult<Option<Value>> {
+        let Some(comb) = &self.comb else {
+            return Ok(None);
+        };
+        let slot = match comb.local(&name.value) {
+            Some(Local::Value(value)) => return Ok(Some(value)),
+            Some(Local::Slot(slot)) => slot,
+            None => {
+                let output = self.outputs.iter().position(|slot| slot.name == name.value);
+                match output.and_then(|index| comb.slot(Target::Output(index))) {
+                    Some(slot) => slot,
+                    None => return Ok(None),
+                }
+            }
+        };
+        comb.read(slot, name).map(Some)
     }
 
     fn force_let(&mut self, index: usize) -> ElabResult<Value> {
@@ -617,7 +737,10 @@ impl<'a> Lowerer<'a> {
         self.lets[index].state = LetState::InProgress { wire };
         self.let_stack.push(index);
 
+        let comb = self.comb.take();
         let value = self.lower_expr(pending.value, wire.map(|wire| wire.ty));
+        self.comb = comb;
+
         self.let_stack.pop();
         let value = value?;
 
@@ -651,6 +774,142 @@ impl<'a> Lowerer<'a> {
         loop_error(path)
     }
 
+    fn comb(&mut self) -> &mut Comb {
+        self.comb
+            .as_mut()
+            .expect("only called inside a `comb` block")
+    }
+
+    /// The slot of `register.next` in the current block, if the block assigns it.
+    fn next_slot(&mut self, register: &ast::Expr) -> ElabResult<Option<usize>> {
+        let ExprKind::Path(path) = &register.kind else {
+            return Err(unsupported("this register expression", register.span));
+        };
+        let name = single_name(path)?;
+        let value = self.lookup(name)?;
+        if !matches!(self.nodes[value.node.0 as usize].kind, NodeKind::Reg { .. }) {
+            return Err(error(
+                ElabErrorKind::NotAssignable(name.value.clone()),
+                name.span,
+            ));
+        }
+        Ok(self.comb().slot(Target::Next(value.node)))
+    }
+
+    fn lower_next_read(&mut self, register: &ast::Expr, span: Span) -> ElabResult<Value> {
+        if self.comb.is_none() {
+            return Err(unsupported("reading `.next` outside a `comb` block", span));
+        }
+        let Some(slot) = self.next_slot(register)? else {
+            return Err(unsupported(
+                "reading the `.next` of a register this block doesn't assign",
+                span,
+            ));
+        };
+        let comb = self.comb();
+        let node = comb.env[slot].expect("a `.next` always has a value");
+        Ok(Value {
+            node,
+            ty: comb.slots[slot].ty,
+        })
+    }
+
+    fn claim_driver(&mut self, target: Target, name: &ast::Ident, span: Span) -> ElabResult<()> {
+        let first = match target {
+            Target::Output(index) => self.outputs[index].driven_at.replace(span),
+            Target::Next(register) => self.assigned_next.insert(register, span),
+            Target::Local => unreachable!("block-local lets have no driver to claim"),
+        };
+
+        match first {
+            Some(first) => Err(
+                error(ElabErrorKind::MultipleDrivers(name.value.clone()), span)
+                    .with_label(first, "first driven here"),
+            ),
+            None => Ok(()),
+        }
+    }
+
+    /// Claims every output and `.next` assigned anywhere in `block`.
+    fn claim_targets(&mut self, block: &ast::Block, slots: &mut Vec<Slot>) -> ElabResult<()> {
+        for statement in &block.statements {
+            match &statement.kind {
+                StmtKind::Assign { target, .. } => self.claim_target(target, slots)?,
+                StmtKind::Expr(expr) => self.claim_nested_targets(expr, slots)?,
+                _ => {}
+            }
+        }
+        match &block.tail {
+            Some(tail) => self.claim_nested_targets(tail, slots),
+            None => Ok(()),
+        }
+    }
+
+    fn claim_nested_targets(&mut self, expr: &ast::Expr, slots: &mut Vec<Slot>) -> ElabResult<()> {
+        match &expr.kind {
+            ExprKind::Block(block) => self.claim_targets(block, slots),
+            ExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.claim_targets(then_branch, slots)?;
+                match else_branch {
+                    Some(otherwise) => self.claim_nested_targets(otherwise, slots),
+                    None => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Anything other than an output or a `.next` is checked when the
+    /// assignment is lowered.
+    fn claim_target(&mut self, assigned: &ast::Expr, slots: &mut Vec<Slot>) -> ElabResult<()> {
+        let (name, target, ty) = match &assigned.kind {
+            ExprKind::Path(path) => {
+                let Some(name) = path.as_single() else {
+                    return Ok(());
+                };
+                let Some(index) = self.outputs.iter().position(|slot| slot.name == name.value)
+                else {
+                    return Ok(());
+                };
+                (name, Target::Output(index), self.outputs[index].ty)
+            }
+            ExprKind::Field { value, field } if is_next(&field.value) => {
+                let ExprKind::Path(path) = &value.kind else {
+                    return Ok(());
+                };
+                let Some(name) = path.as_single() else {
+                    return Ok(());
+                };
+                let Some(&Binding::Value(register)) = self.scope.get(&name.value) else {
+                    return Ok(());
+                };
+                if !matches!(
+                    self.nodes[register.node.0 as usize].kind,
+                    NodeKind::Reg { .. }
+                ) {
+                    return Ok(());
+                }
+                (name, Target::Next(register.node), register.ty)
+            }
+            _ => return Ok(()),
+        };
+
+        if slots.iter().any(|slot| slot.target == target) {
+            return Ok(());
+        }
+        self.claim_driver(target, name, assigned.span)?;
+        slots.push(Slot {
+            target,
+            name: name.value.clone(),
+            ty,
+        });
+        Ok(())
+    }
+
     fn lower_assign(&mut self, target: &ast::Expr, value: &ast::Expr) -> ElabResult<()> {
         match &target.kind {
             ExprKind::Path(path) => {
@@ -664,14 +923,8 @@ impl<'a> Lowerer<'a> {
                     };
                     return Err(error(kind, name.span));
                 };
-                if let Some(first) = self.outputs[index].driven_at {
-                    return Err(error(
-                        ElabErrorKind::MultipleDrivers(name.value.clone()),
-                        target.span,
-                    )
-                    .with_label(first, "first driven here"));
-                }
-                self.outputs[index].driven_at = Some(target.span);
+
+                self.claim_driver(Target::Output(index), name, target.span)?;
 
                 let wire = self.outputs[index].node;
                 let ty = self.outputs[index].ty;
@@ -686,14 +939,10 @@ impl<'a> Lowerer<'a> {
                 value: register,
                 field,
             } => {
-                let is_next = matches!(
-                    &field.value,
-                    ast::FieldName::Named(name) if name.as_str() == "next"
-                );
                 let ExprKind::Path(path) = &register.kind else {
                     return Err(unsupported("this assignment target", target.span));
                 };
-                if !is_next {
+                if !is_next(&field.value) {
                     return Err(unsupported("assigning to fields", target.span));
                 }
 
@@ -705,14 +954,7 @@ impl<'a> Lowerer<'a> {
                         name.span,
                     ));
                 };
-                if let Some(&first) = self.assigned_next.get(&register.node) {
-                    return Err(error(
-                        ElabErrorKind::MultipleDrivers(name.value.clone()),
-                        target.span,
-                    )
-                    .with_label(first, "first driven here"));
-                }
-                self.assigned_next.insert(register.node, target.span);
+                self.claim_driver(Target::Next(register.node), name, target.span)?;
 
                 let next = self.lower_expr(value, Some(register.ty))?;
                 self.expect_type(next, register.ty, value.span)?;
@@ -787,6 +1029,9 @@ impl<'a> Lowerer<'a> {
                     then.ty,
                     expr.span,
                 ))
+            }
+            ExprKind::Field { value, field } if is_next(&field.value) => {
+                self.lower_next_read(value, expr.span)
             }
             _ => Err(unsupported("this expression", expr.span)),
         }
@@ -1337,6 +1582,255 @@ impl<'a> Lowerer<'a> {
             value.ty,
             span,
         ))
+    }
+
+    /// Lowers a `comb` block by symbolic execution.
+    fn lower_comb(&mut self, block: &ast::Block, span: Span) -> ElabResult<()> {
+        let mut slots = Vec::new();
+        self.claim_targets(block, &mut slots)?;
+
+        let env = slots
+            .iter()
+            .map(|slot| match slot.target {
+                Target::Next(register) => Some(register),
+                _ => None,
+            })
+            .collect();
+        self.comb = Some(Comb {
+            slots,
+            env,
+            scopes: Vec::new(),
+        });
+
+        let lowered = self.lower_comb_block(block);
+        let comb = self.comb.take().expect("the block's state is still there");
+        lowered?;
+
+        for (slot, value) in comb.slots.iter().zip(&comb.env) {
+            match (slot.target, *value) {
+                (Target::Output(index), Some(driver)) => {
+                    let wire = self.outputs[index].node;
+                    self.nodes[wire.0 as usize].kind = NodeKind::Wire { driver };
+                }
+                (Target::Output(index), None) => {
+                    let first = self.outputs[index]
+                        .driven_at
+                        .expect("claimed when the block was scanned");
+                    return Err(error(
+                        ElabErrorKind::IncompleteAssignment(slot.name.clone()),
+                        first,
+                    )
+                    .with_label(span, "in this `comb` block"));
+                }
+                (Target::Next(register), Some(next)) => {
+                    let NodeKind::Reg { init, .. } = self.nodes[register.0 as usize].kind else {
+                        unreachable!("a `.next` target is a register");
+                    };
+                    self.nodes[register.0 as usize].kind = NodeKind::Reg { init, next };
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn lower_comb_block(&mut self, block: &ast::Block) -> ElabResult<()> {
+        self.comb().scopes.push(HashMap::new());
+
+        for statement in &block.statements {
+            self.lower_comb_statement(statement)?;
+        }
+
+        if let Some(tail) = &block.tail {
+            self.lower_comb_control(tail)?;
+        }
+
+        self.comb().scopes.pop();
+
+        Ok(())
+    }
+
+    fn lower_comb_statement(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
+        match &statement.kind {
+            StmtKind::Empty => Ok(()),
+            StmtKind::Assign { target, value } => self.lower_comb_assign(target, value),
+            StmtKind::Let { pattern, ty, value } => {
+                self.lower_comb_let(statement, pattern, ty.as_ref(), value.as_ref())
+            }
+            StmtKind::Expr(expr) => self.lower_comb_control(expr),
+            _ => Err(unsupported(
+                "this statement in a `comb` block",
+                statement.span,
+            )),
+        }
+    }
+
+    fn lower_comb_control(&mut self, expr: &ast::Expr) -> ElabResult<()> {
+        match &expr.kind {
+            ExprKind::Block(block) => self.lower_comb_block(block),
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => self.lower_comb_if(expr.span, condition, then_branch, else_branch.as_deref()),
+            ExprKind::Match { .. } => Err(unsupported("`match`", expr.span)),
+            _ => Err(unsupported("this statement in a `comb` block", expr.span)),
+        }
+    }
+
+    fn lower_comb_assign(&mut self, target: &ast::Expr, value: &ast::Expr) -> ElabResult<()> {
+        let slot = self.comb_target(target)?;
+        let ty = self.comb().slots[slot].ty;
+        let lowered = self.lower_expr(value, Some(ty))?;
+        self.expect_type(lowered, ty, value.span)?;
+        self.comb().set(slot, lowered.node);
+        Ok(())
+    }
+
+    /// The slot an assignment inside a `comb` block writes.
+    fn comb_target(&mut self, target: &ast::Expr) -> ElabResult<usize> {
+        match &target.kind {
+            ExprKind::Path(path) => {
+                let name = single_name(path)?;
+                match self.comb().local(&name.value) {
+                    Some(Local::Slot(slot)) => return Ok(slot),
+                    Some(Local::Value(_)) => {
+                        return Err(error(
+                            ElabErrorKind::NotAssignable(name.value.clone()),
+                            name.span,
+                        ));
+                    }
+                    None => {}
+                }
+                let output = self.outputs.iter().position(|slot| slot.name == name.value);
+                if let Some(slot) = output.and_then(|index| self.comb().slot(Target::Output(index)))
+                {
+                    return Ok(slot);
+                }
+                let kind = if self.scope.contains_key(&name.value) {
+                    ElabErrorKind::NotAssignable(name.value.clone())
+                } else {
+                    ElabErrorKind::UnknownName(name.value.clone())
+                };
+                Err(error(kind, name.span))
+            }
+            ExprKind::Field {
+                value: register,
+                field,
+            } if is_next(&field.value) => Ok(self
+                .next_slot(register)?
+                .expect("every `.next` assigned in a block is claimed by it")),
+            ExprKind::Field { .. } => Err(unsupported("assigning to fields", target.span)),
+            _ => Err(unsupported("this assignment target", target.span)),
+        }
+    }
+
+    fn lower_comb_let(
+        &mut self,
+        statement: &ast::Stmt,
+        pattern: &ast::Pattern,
+        ty: Option<&ast::Type>,
+        value: Option<&ast::Expr>,
+    ) -> ElabResult<()> {
+        let ast::PatternKind::Path(path) = &pattern.kind else {
+            return Err(unsupported("destructuring let", pattern.span));
+        };
+        let name = single_name(path)?;
+        if let Some(&previous) = self.definitions.get(&name.value) {
+            return Err(
+                error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
+                    .with_label(previous, "defined in the module body here"),
+            );
+        }
+
+        let ty = ty.map(lower_type).transpose()?;
+        let local = match (ty, value) {
+            (_, Some(value)) => {
+                let lowered = self.lower_expr(value, ty)?;
+                if let Some(ty) = ty {
+                    self.expect_type(lowered, ty, value.span)?;
+                }
+                Local::Value(lowered)
+            }
+            (Some(ty), None) => {
+                let comb = self.comb();
+                comb.slots.push(Slot {
+                    target: Target::Local,
+                    name: name.value.clone(),
+                    ty,
+                });
+                Local::Slot(comb.slots.len() - 1)
+            }
+            (None, None) => {
+                return Err(unsupported(
+                    "a let without a type or a value",
+                    statement.span,
+                ));
+            }
+        };
+        self.comb()
+            .scopes
+            .last_mut()
+            .expect("a block is open")
+            .insert(name.value.clone(), local);
+        Ok(())
+    }
+
+    fn lower_comb_if(
+        &mut self,
+        span: Span,
+        condition: &ast::Expr,
+        then_branch: &ast::Block,
+        else_branch: Option<&ast::Expr>,
+    ) -> ElabResult<()> {
+        let select = self.lower_expr(condition, Some(Ty::Bool))?;
+        self.expect_type(select, Ty::Bool, condition.span)?;
+
+        let before = self.comb().env.clone();
+        self.lower_comb_block(then_branch)?;
+        let then_env = std::mem::replace(&mut self.comb().env, before);
+        if let Some(otherwise) = else_branch {
+            self.lower_comb_control(otherwise)?;
+        }
+        let else_env = std::mem::take(&mut self.comb().env);
+
+        let merged = self.merge(select.node, &then_env, &else_env, span);
+        self.comb().env = merged;
+        Ok(())
+    }
+
+    /// Joins the two paths of an `if`. A target with different values gets a
+    /// mux. A target unassigned on either path stays unassigned.
+    fn merge(
+        &mut self,
+        select: NodeId,
+        then: &[Option<NodeId>],
+        otherwise: &[Option<NodeId>],
+        span: Span,
+    ) -> Vec<Option<NodeId>> {
+        let length = then.len().max(otherwise.len());
+        let mut merged = Vec::with_capacity(length);
+        for slot in 0..length {
+            let then = then.get(slot).copied().flatten();
+            let otherwise = otherwise.get(slot).copied().flatten();
+            merged.push(then.zip(otherwise).map(|(then, otherwise)| {
+                if then == otherwise {
+                    then
+                } else {
+                    let width = self.comb().slots[slot].ty.width();
+                    self.push(
+                        NodeKind::Mux {
+                            select,
+                            then,
+                            otherwise,
+                        },
+                        width,
+                        span,
+                    )
+                }
+            }));
+        }
+        merged
     }
 }
 
@@ -2051,5 +2545,235 @@ mod tests {
 
         let error = lower_error("module M(i: in Index<1>) -> (y: out bool) { y = false; }");
         assert_eq!(error, ElabErrorKind::InvalidIndexBound(1));
+    }
+
+    #[test]
+    fn comb_paths_merge_through_muxes() {
+        let source = "module M(a: in bool, s: in u<2>, b: in u<4>) -> (y: out u<4>, z: out u<4>) {
+            comb {
+                if a { y = b; } else { y = 0; }
+                if s == 0 { z = 1; } else if s == 1 { z = 2; } else { z = 3; }
+            }
+        }";
+        assert_eq!(simulate(source, &[1, 0, 7]), vec![7, 1]);
+        assert_eq!(simulate(source, &[0, 1, 7]), vec![0, 2]);
+        assert_eq!(simulate(source, &[0, 3, 7]), vec![0, 3]);
+    }
+
+    #[test]
+    fn comb_reads_see_earlier_assignments() {
+        // Inside the block `y` changes, but outside it `z` sees the final value.
+        let source = "module M(a: in u<4>) -> (y: out u<4>, w: out u<4>, z: out u<4>) {
+            z = y;
+            comb {
+                y = a;
+                w = y +% 1;
+                y = y +% 2;
+            }
+        }";
+        assert_eq!(simulate(source, &[5]), vec![7, 6, 7]);
+    }
+
+    #[test]
+    fn comb_locals_shadow_and_merge() {
+        let source = "module M(a: in bool, b: in bool) -> (y: out bool, z: out bool) {
+            comb {
+                let t = a;
+                let t = !t;
+                y = t;
+                let u: bool;
+                if b { u = a; } else { u = true; }
+                z = u;
+            }
+        }";
+        assert_eq!(simulate(source, &[1, 1]), vec![0, 1]);
+        assert_eq!(simulate(source, &[1, 0]), vec![0, 1]);
+        assert_eq!(simulate(source, &[0, 1]), vec![1, 0]);
+    }
+
+    #[test]
+    fn an_unassigned_next_holds() {
+        let module = lower_source(
+            "module Count(en: in bool, clear: in bool) -> (count: out u<4>, upcoming: out u<4>) {
+                reg c: u<4> = 0;
+                count = c;
+                comb {
+                    if en { c.next = c +% 1; }
+                    if clear { c.next = 0; }
+                    upcoming = c.next;
+                }
+            }",
+        )
+        .unwrap();
+        let mut simulator = crate::sim::Simulator::new(&module);
+
+        assert_eq!(simulator.step(&[1, 0]), vec![0, 1]);
+        assert_eq!(simulator.step(&[0, 0]), vec![1, 1]);
+        assert_eq!(simulator.step(&[1, 0]), vec![1, 2]);
+        assert_eq!(simulator.step(&[1, 1]), vec![2, 0]);
+        assert_eq!(simulator.step(&[0, 0]), vec![0, 0]);
+    }
+
+    #[test]
+    fn rejects_latches_early_reads_and_extra_drivers() {
+        let module = |body: &str| {
+            format!("module M(a: in bool, b: in bool) -> (y: out bool, z: out bool) {{ {body} }}")
+        };
+        let y = || Symbol::from("y");
+        let cases = [
+            (
+                "comb { if a { y = b; } z = a; }",
+                ElabErrorKind::IncompleteAssignment(y()),
+            ),
+            (
+                "comb { z = y; y = a; }",
+                ElabErrorKind::ReadBeforeAssignment(y()),
+            ),
+            (
+                "comb { if a { y = b; } z = y; y = a; }",
+                ElabErrorKind::ReadBeforeAssignment(y()),
+            ),
+            (
+                "comb { let t: bool; y = t; z = a; }",
+                ElabErrorKind::ReadBeforeAssignment(Symbol::from("t")),
+            ),
+            (
+                "comb { let t = a; t = b; y = t; z = a; }",
+                ElabErrorKind::NotAssignable(Symbol::from("t")),
+            ),
+            (
+                "comb { let a = b; y = a; z = a; }",
+                ElabErrorKind::DuplicateName(Symbol::from("a")),
+            ),
+            (
+                "y = a; comb { y = b; z = a; }",
+                ElabErrorKind::MultipleDrivers(y()),
+            ),
+            (
+                "comb { y = b; z = a; } y = a;",
+                ElabErrorKind::MultipleDrivers(y()),
+            ),
+            (
+                "comb { y = a; } comb { y = b; z = a; }",
+                ElabErrorKind::MultipleDrivers(y()),
+            ),
+            (
+                "if a { y = b; } else { y = a; } z = a;",
+                ElabErrorKind::HardwareControlOutsideComb,
+            ),
+            (
+                "z = a; if a { y = b; } else { y = a; }",
+                ElabErrorKind::HardwareControlOutsideComb,
+            ),
+        ];
+
+        for (body, expected) in cases {
+            let source = module(body);
+            assert_eq!(lower_error(&source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn loops_through_comb_blocks_are_found() {
+        let error = lower_error(
+            "module M() -> (y: out bool, z: out bool) {
+                comb { y = !z; }
+                comb { z = !y; }
+            }",
+        );
+        assert!(
+            matches!(error, ElabErrorKind::CombinationalLoop { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn next_follows_the_first_true_branch() {
+        let module = lower_source(
+            "module M(load: in bool, up: in bool, down: in bool, value: in u<4>)
+                -> (count: out u<4>) {
+                reg c: u<4> = 0;
+                count = c;
+                comb {
+                    if load { c.next = value; }
+                    else if up { c.next = c +% 1; }
+                    else if down { c.next = c -% 1; }
+                }
+            }",
+        )
+        .unwrap();
+        let mut simulator = crate::sim::Simulator::new(&module);
+
+        // load wins over up and down, up wins over down, and nothing set holds.
+        assert_eq!(simulator.step(&[1, 1, 1, 9]), vec![0]);
+        assert_eq!(simulator.step(&[0, 1, 1, 0]), vec![9]);
+        assert_eq!(simulator.step(&[0, 0, 1, 0]), vec![10]);
+        assert_eq!(simulator.step(&[0, 0, 0, 0]), vec![9]);
+        assert_eq!(simulator.step(&[0, 0, 0, 0]), vec![9]);
+    }
+
+    #[test]
+    fn next_reads_as_the_register_until_assigned() {
+        let module = lower_source(
+            "module M(en: in bool) -> (before: out u<4>, after: out u<4>) {
+                reg c: u<4> = 3;
+                comb {
+                    before = c.next;
+                    if en { c.next = c +% 1; }
+                    after = c.next;
+                }
+            }",
+        )
+        .unwrap();
+        let mut simulator = crate::sim::Simulator::new(&module);
+
+        assert_eq!(simulator.step(&[1]), vec![3, 4]);
+        assert_eq!(simulator.step(&[0]), vec![4, 4]);
+    }
+
+    #[test]
+    fn unread_value_less_locals_need_no_value() {
+        // Rule 3 only constrains reads. These locals produce no hardware.
+        for body in [
+            "comb { let u: bool; if a { u = b; } y = a; }",
+            "comb { { let u: bool; } y = a; }",
+        ] {
+            let source = format!("module M(a: in bool, b: in bool) -> (y: out bool) {{ {body} }}");
+            lower_source(&source).unwrap();
+        }
+    }
+
+    #[test]
+    fn control_flow_errors_point_somewhere_useful() {
+        let module =
+            |body: &str| format!("module M(a: in bool, b: in bool) -> (y: out bool) {{ {body} }}");
+        let cases = [
+            (
+                "if true { y = a; } else { y = b; }",
+                ElabErrorKind::Unsupported("compile-time `if`"),
+            ),
+            (
+                "if !(1 == 2) { y = a; } else { y = b; }",
+                ElabErrorKind::Unsupported("compile-time `if`"),
+            ),
+            (
+                "if (a) { y = a; } else { y = b; }",
+                ElabErrorKind::HardwareControlOutsideComb,
+            ),
+            (
+                "if { a } { y = a; } else { y = b; }",
+                ElabErrorKind::HardwareControlOutsideComb,
+            ),
+            ("match a { _ => {} }", ElabErrorKind::Unsupported("`match`")),
+            (
+                "comb { match a { _ => {} } y = a; }",
+                ElabErrorKind::Unsupported("`match`"),
+            ),
+        ];
+
+        for (body, expected) in cases {
+            let source = module(body);
+            assert_eq!(lower_error(&source), expected, "{source}");
+        }
     }
 }
