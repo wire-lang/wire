@@ -79,7 +79,9 @@ pub fn emit_verilog(module: &Module) -> String {
                 format!("$unsigned({})", ident(&module.inputs[port].name))
             }
             NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
-            NodeKind::Const(value) => format!("{}'d{value}", node.width),
+            NodeKind::Const(constant) => {
+                format!("{}'d{}", node.width, module.constant(constant).to_biguint())
+            }
             NodeKind::Not(operand) => format!("~{}", name(operand)),
             NodeKind::Extend { value, signed } => {
                 let source = module.node(value).width;
@@ -149,7 +151,13 @@ pub fn emit_verilog(module: &Module) -> String {
         if let NodeKind::Reg { init, next } = node.kind {
             let reg = name(NodeId(index as u32));
             writeln!(out, "    always @(posedge clk) begin").unwrap();
-            writeln!(out, "        if (rst) {reg} <= {}'d{init};", node.width).unwrap();
+            writeln!(
+                out,
+                "        if (rst) {reg} <= {}'d{};",
+                node.width,
+                module.constant(init).to_biguint()
+            )
+            .unwrap();
             writeln!(out, "        else {reg} <= {};", name(next)).unwrap();
             writeln!(out, "    end").unwrap();
         }
@@ -430,5 +438,14 @@ mod tests {
         let out = verilog("module M(a: in u<4>) -> (n1: out u<4>) { n1 = a; }");
         assert!(out.contains("wire [3:0] n1_1 = a;"), "{out}");
         assert!(out.contains("assign n1 = n1_1;"), "{out}");
+    }
+
+    #[test]
+    fn wide_constants_are_written_in_full() {
+        let out = verilog("module M() -> (y: out u<100>) { y = 0x8000000000000000000000001; }");
+        assert!(
+            out.contains("= 100'd633825300114114700748351602689;"),
+            "{out}"
+        );
     }
 }

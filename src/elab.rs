@@ -1,10 +1,14 @@
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
+
+use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, StmtKind, TypeKind, UnaryOperator};
-use crate::ir::{self, BinaryOp, Module, Node, NodeId, NodeKind, Output, Port, ShiftKind};
+use crate::bits::Bits;
+use crate::ir::{self, BinaryOp, ConstId, Module, Node, NodeId, NodeKind, Output, Port, ShiftKind};
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
+
+pub const MAX_WIDTH: u32 = 1 << 16;
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 #[error("{kind}")]
@@ -109,10 +113,10 @@ fn unsupported(what: &'static str, span: Span) -> ElabError {
 }
 
 /// Signed can't be cast to unsigned, so suggest widening the unsigned side.
-/// A `u<64>` has no wider signed type.
+/// The widest `u` has no wider signed type.
 fn widen_hint(left: Ty, right: Ty) -> String {
     match (left, right) {
-        (Ty::U(width), _) | (_, Ty::U(width)) if width < 64 => {
+        (Ty::U(width), _) | (_, Ty::U(width)) if width < MAX_WIDTH => {
             format!("; widen the unsigned side with `as s<{}>`", width + 1)
         }
         _ => String::new(),
@@ -234,6 +238,7 @@ struct Lowerer<'a> {
     lets: Vec<PendingLet<'a>>,
     let_stack: Vec<usize>,
     comb: Option<Comb>,
+    constants: Vec<Bits>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,12 +262,13 @@ impl Ty {
         matches!(self, Self::S(_))
     }
 
-    pub fn values(self) -> RangeInclusive<i128> {
+    /// Whether `value` is one of this type's values.
+    pub fn fits(self, value: &BigInt) -> bool {
         match self {
-            Ty::Bool => 0..=1,
-            Ty::U(width) => ir::value_range(width, false),
-            Ty::S(width) => ir::value_range(width, true),
-            Ty::Index(bound) => 0..=(i128::from(bound) - 1),
+            Self::Bool => crate::bits::fits(value, 1, false),
+            Self::U(width) => crate::bits::fits(value, width, false),
+            Self::S(width) => crate::bits::fits(value, width, true),
+            Self::Index(bound) => value.sign() != Sign::Minus && *value < BigInt::from(bound),
         }
     }
 }
@@ -384,6 +390,7 @@ pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
         outputs,
         nodes: lowerer.nodes,
         order,
+        constants: lowerer.constants,
     })
 }
 
@@ -425,10 +432,10 @@ fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
     }
 }
 
-fn constant(expr: &ast::Expr, ty: Ty) -> ElabResult<u64> {
+fn constant(expr: &ast::Expr, ty: Ty) -> ElabResult<Bits> {
     if let ExprKind::Bool(value) = &expr.kind {
         return if ty == Ty::Bool {
-            Ok(u64::from(*value))
+            Ok(Bits::from_bool(*value))
         } else {
             Err(error(
                 ElabErrorKind::TypeMismatch {
@@ -476,28 +483,22 @@ fn integer_literal(expr: &ast::Expr) -> Option<(&IntLiteral, bool)> {
 }
 
 /// The bits of a literal in `ty`, if its value is in range.
-fn literal_bits(literal: &IntLiteral, negative: bool, ty: Ty, span: Span) -> ElabResult<u64> {
+fn literal_bits(literal: &IntLiteral, negative: bool, ty: Ty, span: Span) -> ElabResult<Bits> {
     if ty == Ty::Bool {
         return Err(error(ElabErrorKind::IntegerAsBool, span));
     }
 
-    let out_of_range = || error(ElabErrorKind::LiteralOutOfRange { ty }, span);
-    let magnitude = literal_u64(literal).ok_or_else(out_of_range)?;
-    let value = if negative {
-        -i128::from(magnitude)
-    } else {
-        i128::from(magnitude)
-    };
-    if !ty.values().contains(&value) {
-        return Err(out_of_range());
+    let sign = if negative { Sign::Minus } else { Sign::Plus };
+    let value = BigInt::from_biguint(sign, literal.value.clone());
+    if !ty.fits(&value) {
+        return Err(error(ElabErrorKind::LiteralOutOfRange { ty }, span));
     }
-
-    Ok((value as u64) & ir::mask(ty.width()))
+    Ok(Bits::from_bigint(&value, ty.width()))
 }
 
 fn integer(signed: bool, width: u32, span: Span) -> ElabResult<Ty> {
-    if !(1..=64).contains(&width) {
-        return Err(unsupported("widths outside 1..=64", span));
+    if !(1..=MAX_WIDTH).contains(&width) {
+        return Err(unsupported("widths outside 1..=65536", span));
     }
     Ok(if signed { Ty::S(width) } else { Ty::U(width) })
 }
@@ -577,6 +578,17 @@ impl<'a> Lowerer<'a> {
         id
     }
 
+    fn push_const(&mut self, bits: Bits, span: Span) -> NodeId {
+        let width = bits.width();
+        let constant = self.add_constant(bits);
+        self.push(NodeKind::Const(constant), width, span)
+    }
+
+    fn add_constant(&mut self, bits: Bits) -> ConstId {
+        self.constants.push(bits);
+        ConstId(self.constants.len() as u32 - 1)
+    }
+
     fn define(&mut self, name: &ast::Ident, binding: Binding) -> ElabResult<()> {
         if let Some(&previous) = self.definitions.get(&name.value) {
             return Err(
@@ -631,7 +643,7 @@ impl<'a> Lowerer<'a> {
                 statement.span,
             ));
         };
-        let init = constant(init, ty)?;
+        let init = self.add_constant(constant(init, ty)?);
 
         // Reads itself as `next`, so it holds unless `.next` is assigned.
         let node = NodeId(self.nodes.len() as u32);
@@ -971,9 +983,10 @@ impl<'a> Lowerer<'a> {
     fn lower_expr(&mut self, expr: &ast::Expr, expected: Option<Ty>) -> ElabResult<Value> {
         match &expr.kind {
             ExprKind::Path(path) => self.lookup(single_name(path)?),
-            ExprKind::Bool(value) => {
-                Ok(self.push_value(NodeKind::Const(u64::from(*value)), Ty::Bool, expr.span))
-            }
+            ExprKind::Bool(value) => Ok(Value {
+                node: self.push_const(Bits::from_bool(*value), expr.span),
+                ty: Ty::Bool,
+            }),
             ExprKind::Int(literal) => self.lower_literal(literal, false, expected, expr.span),
             ExprKind::Parenthesized(inner) => self.lower_expr(inner, expected),
             ExprKind::Unary {
@@ -1053,7 +1066,10 @@ impl<'a> Lowerer<'a> {
             },
         };
         let bits = literal_bits(literal, negative, ty, span)?;
-        Ok(self.push_value(NodeKind::Const(bits), ty, span))
+        Ok(Value {
+            node: self.push_const(bits, span),
+            ty,
+        })
     }
 
     fn lower_value_block(&mut self, block: &ast::Block, expected: Option<Ty>) -> ElabResult<Value> {
@@ -1172,7 +1188,7 @@ impl<'a> Lowerer<'a> {
         let operand = self.lower_expr(operand, None)?;
         let (_, width) = integer_parts(operand, span)?;
         let ty = integer(true, width + 1, span)?;
-        let zero = self.push(NodeKind::Const(0), ty.width(), span);
+        let zero = self.push_const(Bits::zero(ty.width()), span);
         let operand = self.extend(operand, ty.width(), span);
         Ok(self.push_value(NodeKind::Binary(BinaryOp::Sub, zero, operand), ty, span))
     }
@@ -1425,7 +1441,7 @@ impl<'a> Lowerer<'a> {
         }
 
         let width = left.ty.width();
-        let n = self.push(NodeKind::Const(u64::from(bound)), width, span);
+        let n = self.push_const(Bits::from_u64(u64::from(bound), width), span);
         let (wraps, wrapped, plain) = if op == BinaryOp::Add {
             let room = self.push(NodeKind::Binary(BinaryOp::Sub, n, b), width, span);
             let wraps = self.push(NodeKind::Binary(BinaryOp::LeU, room, a), 1, span);
@@ -1551,7 +1567,7 @@ impl<'a> Lowerer<'a> {
                     ));
                 }
                 let bits = (64 - amount.leading_zeros()).max(1);
-                self.push(NodeKind::Const(amount), bits, amount_expr.span)
+                self.push_const(Bits::from_u64(amount, bits), amount_expr.span)
             }
             None => {
                 let amount = self.lower_expr(amount_expr, None)?;
@@ -1838,7 +1854,7 @@ impl<'a> Lowerer<'a> {
 mod tests {
     use super::*;
     use crate::compile::{CompileError, compile};
-    use crate::ir::to_signed;
+    use crate::sim::tests::{mask, step_u64, to_signed};
     use crate::source::SourceId;
 
     /// Lowers `source`, which must lex and parse.
@@ -1858,12 +1874,12 @@ mod tests {
 
     fn simulate(source: &str, inputs: &[u64]) -> Vec<u64> {
         let module = lower_source(source).unwrap();
-        crate::sim::Simulator::new(&module).step(inputs)
+        step_u64(&mut crate::sim::Simulator::new(&module), inputs)
     }
 
     /// `value` as a `width`-bit two's-complement pattern.
     fn bits(value: i64, width: u32) -> u64 {
-        value as u64 & ir::mask(width)
+        value as u64 & mask(width)
     }
 
     #[test]
@@ -2247,7 +2263,11 @@ mod tests {
         );
         assert_eq!(
             message("module M(a: in u<64>, b: in s<4>) -> (y: out bool) { y = a < b; }"),
-            "cannot mix u<64> and s<4>"
+            "cannot mix u<64> and s<4>; widen the unsigned side with `as s<65>`"
+        );
+        assert_eq!(
+            message("module M(a: in u<65536>, b: in s<4>) -> (y: out bool) { y = a < b; }"),
+            "cannot mix u<65536> and s<4>"
         );
     }
 
@@ -2434,7 +2454,7 @@ mod tests {
             for a in 0..bound {
                 for b in 0..bound {
                     assert_eq!(
-                        simulator.step(&[a, b]),
+                        step_u64(&mut simulator, &[a, b]),
                         vec![(a + b) % bound, (a + bound - b) % bound],
                         "Index<{bound}>: a = {a}, b = {b}"
                     );
@@ -2459,7 +2479,7 @@ mod tests {
         for cycle in 0..25 {
             let count = cycle % 10;
             assert_eq!(
-                simulator.step(&[1]),
+                step_u64(&mut simulator, &[1]),
                 vec![count, u64::from(count == 9)],
                 "cycle {cycle}"
             );
@@ -2607,11 +2627,11 @@ mod tests {
         .unwrap();
         let mut simulator = crate::sim::Simulator::new(&module);
 
-        assert_eq!(simulator.step(&[1, 0]), vec![0, 1]);
-        assert_eq!(simulator.step(&[0, 0]), vec![1, 1]);
-        assert_eq!(simulator.step(&[1, 0]), vec![1, 2]);
-        assert_eq!(simulator.step(&[1, 1]), vec![2, 0]);
-        assert_eq!(simulator.step(&[0, 0]), vec![0, 0]);
+        assert_eq!(step_u64(&mut simulator, &[1, 0]), vec![0, 1]);
+        assert_eq!(step_u64(&mut simulator, &[0, 0]), vec![1, 1]);
+        assert_eq!(step_u64(&mut simulator, &[1, 0]), vec![1, 2]);
+        assert_eq!(step_u64(&mut simulator, &[1, 1]), vec![2, 0]);
+        assert_eq!(step_u64(&mut simulator, &[0, 0]), vec![0, 0]);
     }
 
     #[test]
@@ -2705,11 +2725,11 @@ mod tests {
         let mut simulator = crate::sim::Simulator::new(&module);
 
         // load wins over up and down, up wins over down, and nothing set holds.
-        assert_eq!(simulator.step(&[1, 1, 1, 9]), vec![0]);
-        assert_eq!(simulator.step(&[0, 1, 1, 0]), vec![9]);
-        assert_eq!(simulator.step(&[0, 0, 1, 0]), vec![10]);
-        assert_eq!(simulator.step(&[0, 0, 0, 0]), vec![9]);
-        assert_eq!(simulator.step(&[0, 0, 0, 0]), vec![9]);
+        assert_eq!(step_u64(&mut simulator, &[1, 1, 1, 9]), vec![0]);
+        assert_eq!(step_u64(&mut simulator, &[0, 1, 1, 0]), vec![9]);
+        assert_eq!(step_u64(&mut simulator, &[0, 0, 1, 0]), vec![10]);
+        assert_eq!(step_u64(&mut simulator, &[0, 0, 0, 0]), vec![9]);
+        assert_eq!(step_u64(&mut simulator, &[0, 0, 0, 0]), vec![9]);
     }
 
     #[test]
@@ -2727,8 +2747,8 @@ mod tests {
         .unwrap();
         let mut simulator = crate::sim::Simulator::new(&module);
 
-        assert_eq!(simulator.step(&[1]), vec![3, 4]);
-        assert_eq!(simulator.step(&[0]), vec![4, 4]);
+        assert_eq!(step_u64(&mut simulator, &[1]), vec![3, 4]);
+        assert_eq!(step_u64(&mut simulator, &[0]), vec![4, 4]);
     }
 
     #[test]
@@ -2775,5 +2795,39 @@ mod tests {
             let source = module(body);
             assert_eq!(lower_error(&source), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn values_can_be_wider_than_64_bits() {
+        let module = lower_source(
+            "module Wide(a: in u<64>, b: in u<64>)
+                -> (sum: out u<65>, product: out u<128>, big: out u<100>) {
+                sum = a + b;
+                product = a * b;
+                big = 0x8000000000000000000000001;
+            }",
+        )
+        .unwrap();
+        let mut simulator = crate::sim::Simulator::new(&module);
+
+        let max = Bits::from_u64(u64::MAX, 64);
+        let outputs = simulator.step(&[max.clone(), max]);
+        let m = BigInt::from(u64::MAX);
+        assert_eq!(outputs[0].to_bigint(false), &m + &m);
+        assert_eq!(outputs[1].to_bigint(false), &m * &m);
+        assert_eq!(outputs[2].to_bigint(false), (BigInt::from(1) << 99) + 1);
+    }
+
+    #[test]
+    fn wide_literals_are_range_checked() {
+        let error =
+            lower_error("module M() -> (y: out u<99>) { y = 0x8000000000000000000000001; }");
+        assert_eq!(error, ElabErrorKind::LiteralOutOfRange { ty: Ty::U(99) });
+
+        let error = lower_error("module M() -> (y: out u<65537>) { y = 0; }");
+        assert_eq!(
+            error,
+            ElabErrorKind::Unsupported("widths outside 1..=65536")
+        );
     }
 }

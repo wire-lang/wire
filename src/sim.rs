@@ -1,17 +1,19 @@
-use crate::ir::{BinaryOp, Module, NodeId, NodeKind, ShiftKind, mask, to_signed};
+use crate::bits::Bits;
+use crate::ir::{BinaryOp, Module, NodeId, NodeKind, ShiftKind};
 
 pub struct Simulator<'a> {
     module: &'a Module,
-    values: Vec<u64>,
+    values: Vec<Bits>,
 }
 
 impl<'a> Simulator<'a> {
     pub fn new(module: &'a Module) -> Self {
-        let mut simulator = Self {
-            module,
-            values: vec![0; module.nodes.len()],
-        };
-
+        let values = module
+            .nodes
+            .iter()
+            .map(|node| Bits::zero(node.width))
+            .collect();
+        let mut simulator = Self { module, values };
         simulator.reset();
         simulator
     }
@@ -19,126 +21,137 @@ impl<'a> Simulator<'a> {
     pub fn reset(&mut self) {
         for (index, node) in self.module.nodes.iter().enumerate() {
             if let NodeKind::Reg { init, .. } = node.kind {
-                self.values[index] = init;
+                self.values[index] = self.module.constant(init).clone();
             }
         }
     }
 
     /// One clock cycle. Returns the outputs as seen before the clock edge.
-    pub fn step(&mut self, inputs: &[u64]) -> Vec<u64> {
+    pub fn step(&mut self, inputs: &[Bits]) -> Vec<Bits> {
         for &id in &self.module.order {
             let node = self.module.node(id);
             let value = match node.kind {
-                NodeKind::Input(port) => inputs[port],
-                NodeKind::Const(value) => value,
-                NodeKind::Not(operand) => !self.get(operand),
-                NodeKind::Extend { value, signed } => {
-                    if signed {
-                        to_signed(self.get(value), self.module.node(value).width) as u64
-                    } else {
-                        self.get(value)
-                    }
-                }
-                NodeKind::Slice { value, lo } => self.get(value) >> lo,
+                NodeKind::Input(port) => inputs[port].clone(),
+                NodeKind::Const(constant) => self.module.constant(constant).clone(),
+                NodeKind::Not(operand) => self.get(operand).not(),
+                NodeKind::Extend { value, signed } => self.get(value).extend(node.width, signed),
+                NodeKind::Slice { value, lo } => self.get(value).slice(lo, node.width),
                 NodeKind::Shift {
                     kind,
                     value,
                     amount,
-                } => shift(
-                    kind,
-                    self.get(value),
-                    self.get(amount),
-                    self.module.node(value).width,
-                ),
-                NodeKind::Concat { high, low } => {
-                    (self.get(high) << self.module.node(low).width) | self.get(low)
-                }
-                NodeKind::Wire { driver } => self.get(driver),
-                NodeKind::Binary(op, left, right) => eval(
-                    op,
-                    self.get(left),
-                    self.get(right),
-                    self.module.node(left).width,
-                ),
+                } => shift(kind, self.get(value), self.get(amount)),
+                NodeKind::Concat { high, low } => Bits::concat(self.get(high), self.get(low)),
+                NodeKind::Wire { driver } => self.get(driver).clone(),
+                NodeKind::Binary(op, left, right) => eval(op, self.get(left), self.get(right)),
                 NodeKind::Mux {
                     select,
                     then,
                     otherwise,
                 } => {
-                    if self.get(select) != 0 {
-                        self.get(then)
+                    let chosen = if self.get(select).bit(0) {
+                        then
                     } else {
-                        self.get(otherwise)
-                    }
+                        otherwise
+                    };
+                    self.get(chosen).clone()
                 }
                 NodeKind::Reg { .. } => continue,
             };
-            self.values[id.0 as usize] = value & mask(node.width);
+            debug_assert_eq!(value.width(), node.width, "node {id:?}");
+            self.values[id.0 as usize] = value;
         }
 
         let outputs = self
             .module
             .outputs
             .iter()
-            .map(|output| self.get(output.driver))
+            .map(|output| self.get(output.driver).clone())
             .collect();
 
-        let next: Vec<(usize, u64)> = self
+        let next: Vec<(usize, Bits)> = self
             .module
             .nodes
             .iter()
             .enumerate()
             .filter_map(|(index, node)| match node.kind {
-                NodeKind::Reg { next, .. } => Some((index, self.get(next))),
+                NodeKind::Reg { next, .. } => Some((index, self.get(next).clone())),
                 _ => None,
             })
             .collect();
-
         for (index, value) in next {
-            self.values[index] = value
+            self.values[index] = value;
         }
 
         outputs
     }
 
-    fn get(&self, id: NodeId) -> u64 {
-        self.values[id.0 as usize]
+    fn get(&self, id: NodeId) -> &Bits {
+        &self.values[id.0 as usize]
     }
 }
 
-fn eval(op: BinaryOp, left: u64, right: u64, width: u32) -> u64 {
+fn eval(op: BinaryOp, left: &Bits, right: &Bits) -> Bits {
     match op {
-        BinaryOp::And => left & right,
-        BinaryOp::Or => left | right,
-        BinaryOp::Xor => left ^ right,
-        BinaryOp::Add => left.wrapping_add(right),
-        BinaryOp::Sub => left.wrapping_sub(right),
-        BinaryOp::Mul => left.wrapping_mul(right),
-        BinaryOp::Eq => u64::from(left == right),
-        BinaryOp::Ne => u64::from(left != right),
-        BinaryOp::LtU => u64::from(left < right),
-        BinaryOp::LeU => u64::from(left <= right),
-        BinaryOp::LtS => u64::from(to_signed(left, width) < to_signed(right, width)),
-        BinaryOp::LeS => u64::from(to_signed(left, width) <= to_signed(right, width)),
+        BinaryOp::And => left.and(right),
+        BinaryOp::Or => left.or(right),
+        BinaryOp::Xor => left.xor(right),
+        BinaryOp::Add => left.add(right),
+        BinaryOp::Sub => left.sub(right),
+        BinaryOp::Mul => left.mul(right),
+        BinaryOp::Eq => Bits::from_bool(left == right),
+        BinaryOp::Ne => Bits::from_bool(left != right),
+        BinaryOp::LtU => Bits::from_bool(left.lt_unsigned(right)),
+        BinaryOp::LeU => Bits::from_bool(!right.lt_unsigned(left)),
+        BinaryOp::LtS => Bits::from_bool(left.lt_signed(right)),
+        BinaryOp::LeS => Bits::from_bool(!right.lt_signed(left)),
     }
 }
 
-fn shift(kind: ShiftKind, value: u64, amount: u64, width: u32) -> u64 {
-    let width = u64::from(width);
-    match kind {
-        ShiftKind::Left if amount >= width => 0,
-        ShiftKind::Left => value << amount,
-        ShiftKind::RightLogical if amount >= width => 0,
-        ShiftKind::RightLogical => value >> amount,
-        ShiftKind::RightArithmetic => (to_signed(value, width as u32) >> amount.min(63)) as u64,
+/// Amounts of at least the width shift every bit out.
+fn shift(kind: ShiftKind, value: &Bits, amount: &Bits) -> Bits {
+    let width = value.width();
+    let amount = amount.to_u32().filter(|&amount| amount < width);
+    match (kind, amount) {
+        (ShiftKind::Left, Some(amount)) => value.shl(amount),
+        (ShiftKind::RightLogical, Some(amount)) => value.lshr(amount),
+        (ShiftKind::RightArithmetic, Some(amount)) => value.ashr(amount),
+        (ShiftKind::RightArithmetic, None) => value.ashr(width - 1),
+        (_, None) => Bits::zero(width),
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::compile::compile;
     use crate::source::SourceId;
+
+    /// `Simulator::step` with every port's bits in a `u64`.
+    pub(crate) fn step_u64(simulator: &mut Simulator, inputs: &[u64]) -> Vec<u64> {
+        let inputs: Vec<Bits> = simulator
+            .module
+            .inputs
+            .iter()
+            .zip(inputs)
+            .map(|(port, &value)| Bits::from_u64(value, port.width))
+            .collect();
+        simulator
+            .step(&inputs)
+            .iter()
+            .map(|value| u64::try_from(value.to_biguint()).expect("output fits in a u64"))
+            .collect()
+    }
+
+    pub(crate) fn mask(width: u32) -> u64 {
+        u64::MAX >> (64 - width)
+    }
+
+    /// The low `width` bits of `value` as two's complement.
+    pub(crate) fn to_signed(value: u64, width: u32) -> i64 {
+        let shift = 64 - width;
+        ((value << shift) as i64) >> shift
+    }
 
     #[test]
     fn free_running_counter_wraps() {
@@ -149,7 +162,7 @@ mod tests {
         .unwrap();
         let mut simulator = Simulator::new(&module);
 
-        let counts: Vec<u64> = (0..257).map(|_| simulator.step(&[])[0]).collect();
+        let counts: Vec<u64> = (0..257).map(|_| step_u64(&mut simulator, &[])[0]).collect();
         assert_eq!(&counts[..3], &[0, 1, 2]);
         assert_eq!(counts[255], 255);
         assert_eq!(counts[256], 0);
@@ -184,7 +197,7 @@ mod tests {
 
         for a in -8_i64..8 {
             for b in -8_i64..8 {
-                let outputs = simulator.step(&[a as u64 & mask(4), b as u64 & mask(4)]);
+                let outputs = step_u64(&mut simulator, &[a as u64 & mask(4), b as u64 & mask(4)]);
                 let signed: Vec<i64> = outputs
                     .iter()
                     .zip(&module.outputs)

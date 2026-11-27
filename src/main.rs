@@ -1,4 +1,5 @@
 mod ast;
+mod bits;
 mod compile;
 mod diagnostics;
 mod elab;
@@ -11,9 +12,12 @@ mod verilog;
 
 use std::{env, error::Error, fs, process::ExitCode};
 
+use num_bigint::BigInt;
+
+use crate::bits::Bits;
 use crate::compile::compile;
 use crate::diagnostics::Diagnostic;
-use crate::ir::{Module, Port, mask, to_signed, value_range};
+use crate::ir::{Module, Port};
 use crate::source::SourceMap;
 
 fn main() -> ExitCode {
@@ -57,7 +61,12 @@ fn simulate(module: &Module, args: &[String]) -> Result<(), Box<dyn Error>> {
         .transpose()?
         .unwrap_or(8);
 
-    let mut inputs = vec![0; module.inputs.len()];
+    let mut inputs: Vec<Bits> = module
+        .inputs
+        .iter()
+        .map(|port| Bits::zero(port.width))
+        .collect();
+
     for assignment in args.iter().skip(1) {
         let (name, value) = assignment
             .split_once('=')
@@ -68,15 +77,15 @@ fn simulate(module: &Module, args: &[String]) -> Result<(), Box<dyn Error>> {
             .position(|port| port.name.as_str() == name)
             .ok_or_else(|| format!("no input named `{name}`"))?;
         let port = &module.inputs[index];
-        let number: i128 = value
+        let number = value
             .parse()
             .map_err(|_| format!("`{value}` is not a number (input `{name}`)"))?;
-        let (bits, fits) = input_bits(port, number);
+        let (bits, fits) = input_bits(port, &number);
         if !fits {
             eprintln!(
                 "warning: `{assignment}` does not fit in {}, using {}",
                 port_type(port),
-                shown(bits, port.width, port.signed)
+                shown(&bits, port.signed)
             );
         }
         inputs[index] = bits;
@@ -89,13 +98,7 @@ fn simulate(module: &Module, args: &[String]) -> Result<(), Box<dyn Error>> {
             .outputs
             .iter()
             .zip(&outputs)
-            .map(|(output, &value)| {
-                format!(
-                    "{}={}",
-                    output.name,
-                    shown(value, output.width, output.signed)
-                )
-            })
+            .map(|(output, value)| format!("{}={}", output.name, shown(value, output.signed)))
             .collect();
         println!("{cycle:>4}: {}", values.join(" "));
     }
@@ -103,9 +106,11 @@ fn simulate(module: &Module, args: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 /// The low bits of `value` for `port`, and whether `value` fits in it.
-fn input_bits(port: &Port, value: i128) -> (u64, bool) {
-    let fits = value_range(port.width, port.signed).contains(&value);
-    (value as u64 & mask(port.width), fits)
+fn input_bits(port: &Port, value: &BigInt) -> (Bits, bool) {
+    (
+        Bits::from_bigint(value, port.width),
+        crate::bits::fits(value, port.width, port.signed),
+    )
 }
 
 fn port_type(port: &Port) -> String {
@@ -113,12 +118,8 @@ fn port_type(port: &Port) -> String {
     format!("{prefix}<{}>", port.width)
 }
 
-fn shown(bits: u64, width: u32, signed: bool) -> String {
-    if signed {
-        to_signed(bits, width).to_string()
-    } else {
-        bits.to_string()
-    }
+fn shown(bits: &Bits, signed: bool) -> String {
+    bits.to_bigint(signed).to_string()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -140,18 +141,31 @@ mod tests {
 
     #[test]
     fn inputs_wrap_and_report_whether_they_fit() {
+        let input = |port: &Port, value: i128| {
+            let (bits, fits) = input_bits(port, &BigInt::from(value));
+            (u64::try_from(bits.to_biguint()).unwrap(), fits)
+        };
+
         let unsigned = port(4, false);
-        assert_eq!(input_bits(&unsigned, 15), (15, true));
-        assert_eq!(input_bits(&unsigned, 16), (0, false));
-        assert_eq!(input_bits(&unsigned, -1), (15, false));
+        assert_eq!(input(&unsigned, 15), (15, true));
+        assert_eq!(input(&unsigned, 16), (0, false));
+        assert_eq!(input(&unsigned, -1), (15, false));
 
         let signed = port(4, true);
-        assert_eq!(input_bits(&signed, -8), (0b1000, true));
-        assert_eq!(input_bits(&signed, 7), (7, true));
-        assert_eq!(input_bits(&signed, 8), (0b1000, false));
+        assert_eq!(input(&signed, -8), (0b1000, true));
+        assert_eq!(input(&signed, 7), (7, true));
+        assert_eq!(input(&signed, 8), (0b1000, false));
 
         let wide = port(64, true);
-        assert_eq!(input_bits(&wide, i128::from(i64::MIN)), (1 << 63, true));
-        assert_eq!(input_bits(&wide, 1 << 63), (1 << 63, false));
+        assert_eq!(input(&wide, i128::from(i64::MIN)), (1 << 63, true));
+        assert_eq!(input(&wide, 1 << 63), (1 << 63, false));
+
+        let huge = port(100, false);
+        let (bits, fits) = input_bits(&huge, &(BigInt::from(1) << 99));
+        assert!(fits);
+        assert_eq!(bits.to_bigint(false), BigInt::from(1) << 99);
+        let (bits, fits) = input_bits(&huge, &(BigInt::from(1) << 100));
+        assert!(!fits);
+        assert_eq!(bits, Bits::zero(100));
     }
 }

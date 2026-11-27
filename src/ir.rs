@@ -1,10 +1,12 @@
-use std::ops::RangeInclusive;
-
+use crate::bits::Bits;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ConstId(pub u32);
 
 #[derive(Debug, Clone)]
 pub struct Module {
@@ -13,11 +15,16 @@ pub struct Module {
     pub outputs: Vec<Output>,
     pub nodes: Vec<Node>,
     pub order: Vec<NodeId>,
+    pub constants: Vec<Bits>,
 }
 
 impl Module {
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0 as usize]
+    }
+
+    pub fn constant(&self, id: ConstId) -> &Bits {
+        &self.constants[id.0 as usize]
     }
 }
 
@@ -53,7 +60,7 @@ pub enum ShiftKind {
 #[derive(Debug, Clone, Copy)]
 pub enum NodeKind {
     Input(usize),
-    Const(u64),
+    Const(ConstId),
     Not(NodeId),
     Binary(BinaryOp, NodeId, NodeId),
     Extend {
@@ -82,7 +89,7 @@ pub enum NodeKind {
         driver: NodeId,
     },
     Reg {
-        init: u64,
+        init: ConstId,
         next: NodeId,
     },
 }
@@ -228,52 +235,5 @@ fn find_cycle(nodes: &[Node], component: &[NodeId]) -> Vec<NodeId> {
         }
 
         path.push(next);
-    }
-}
-
-pub fn mask(width: u32) -> u64 {
-    if width == 64 {
-        u64::MAX
-    } else {
-        (1 << width) - 1
-    }
-}
-
-pub fn to_signed(value: u64, width: u32) -> i64 {
-    let shift = 64 - width;
-    ((value << shift) as i64) >> shift
-}
-
-/// The values a `width`-bit integer can hold.
-pub fn value_range(width: u32, signed: bool) -> RangeInclusive<i128> {
-    if signed {
-        -(1 << (width - 1))..=(1 << (width - 1)) - 1
-    } else {
-        0..=(1 << width) - 1
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn to_signed_reads_the_top_bit_as_the_sign() {
-        assert_eq!(to_signed(0b1000, 4), -8);
-        assert_eq!(to_signed(0b0111, 4), 7);
-        assert_eq!(to_signed(1, 1), -1);
-        assert_eq!(to_signed(1 << 63, 64), i64::MIN);
-    }
-
-    #[test]
-    fn value_range_covers_every_width() {
-        assert_eq!(value_range(4, false), 0..=15);
-        assert_eq!(value_range(4, true), -8..=7);
-        assert_eq!(value_range(1, true), -1..=0);
-        assert_eq!(value_range(64, false), 0..=i128::from(u64::MAX));
-        assert_eq!(
-            value_range(64, true),
-            i128::from(i64::MIN)..=i128::from(i64::MAX)
-        );
     }
 }
