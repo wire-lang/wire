@@ -1,0 +1,139 @@
+use crate::lexer::Symbol;
+use crate::source::Span;
+
+use super::types::{MAX_WIDTH, Ty};
+
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[error("{message}")]
+pub struct ElabError {
+    pub kind: ElabErrorKind,
+    pub span: Span,
+    pub labels: Vec<(Span, String)>,
+    pub message: String,
+}
+
+impl ElabError {
+    pub(super) fn with_label(mut self, span: Span, label: impl Into<String>) -> Self {
+        self.labels.push((span, label.into()));
+        self
+    }
+
+    /// Writes the message while the array types it names still exist.
+    pub(super) fn rendered(mut self) -> Self {
+        self.message = self.kind.to_string();
+        self
+    }
+}
+
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq, strum::IntoStaticStr)]
+pub enum ElabErrorKind {
+    #[error("not supported yet: {0}")]
+    Unsupported(&'static str),
+    #[error("unknown name `{0}`")]
+    UnknownName(Symbol),
+    #[error("`{0}` is assigned more than once")]
+    MultipleDrivers(Symbol),
+    #[error("output `{0}` is never assigned")]
+    UndrivenOutput(Symbol),
+    #[error("`{0}` cannot be assigned")]
+    NotAssignable(Symbol),
+    #[error("expected {expected}, found {actual}")]
+    TypeMismatch { expected: Ty, actual: Ty },
+    #[error("expected an integer, found {}{}", .0, .index_hint(*.0))]
+    NotInteger(Ty),
+    #[error("logical operators need bool operands, found {0}")]
+    NotBool(Ty),
+    #[error("cannot cast {from} to {to}")]
+    InvalidCast { from: Ty, to: Ty },
+    #[error("cannot truncate {from} to {width} bits")]
+    InvalidTruncation { from: Ty, width: u32 },
+    #[error("an integer literal cannot be a bool; use true or false")]
+    IntegerAsBool,
+    #[error("cannot mix {left} and {right}{}", widen_hint(*.left, *.right))]
+    SignednessMismatch { left: Ty, right: Ty },
+    #[error("literal does not fit in {ty}")]
+    LiteralOutOfRange { ty: Ty },
+    #[error("cannot infer the width of this literal")]
+    UnsizedLiteral,
+    #[error("`{0}` is defined more than once")]
+    DuplicateName(Symbol),
+    #[error("combinational loop through {} nodes", path.len())]
+    CombinationalLoop { path: Vec<Span> },
+    #[error("cannot take bits of {0}")]
+    NotBits(Ty),
+    #[error("bit {index} is out of range for {ty}")]
+    BitOutOfRange { index: i128, ty: Ty },
+    #[error("bit range [{high}:{low}] is invalid for {ty}")]
+    InvalidBitRange { high: i128, low: i128, ty: Ty },
+    #[error("an index into {ty} must be Index<{width}> or u<M> with 2^M <= {width}, found {index}")]
+    InvalidIndexType { ty: Ty, width: u32, index: Ty },
+    #[error("`++` takes u or bool operands, found {0}; use `.bits()` first")]
+    NotConcatenable(Ty),
+    #[error("shift amounts must be unsigned, found {0}")]
+    InvalidShiftAmount(Ty),
+    #[error("shift amounts cannot be negative")]
+    NegativeShiftAmount,
+    #[error("a shift by {amount} is not less than the width of {ty}")]
+    ShiftOutOfRange { amount: u64, ty: Ty },
+    #[error("Index<{0}> needs at least two values")]
+    InvalidIndexBound(u32),
+    #[error("`{0}` is reserved for the clock and reset of a module with registers")]
+    ReservedPortName(Symbol),
+    #[error("`{0}` is not assigned on every path through its `comb` block")]
+    IncompleteAssignment(Symbol),
+    #[error("`{0}` is read before it is assigned on every path")]
+    ReadBeforeAssignment(Symbol),
+    #[error("`if` and `match` statements are only allowed inside `comb` blocks")]
+    HardwareControlOutsideComb,
+    #[error("an integer literal cannot be an array, write `[value; N]`")]
+    IntegerAsArray,
+    #[error("an array needs at least one element")]
+    EmptyArray,
+    #[error("index {index} is out of range for {ty}")]
+    IndexOutOfRange { index: i128, ty: Ty },
+}
+
+pub type ElabResult<T> = Result<T, ElabError>;
+
+pub(super) fn error(kind: ElabErrorKind, span: Span) -> ElabError {
+    ElabError {
+        kind,
+        span,
+        labels: Vec::new(),
+        message: String::new(),
+    }
+}
+
+pub(super) fn loop_error(path: Vec<Span>) -> ElabError {
+    let mut result = error(
+        ElabErrorKind::CombinationalLoop { path: path.clone() },
+        path[0],
+    );
+    for (step, span) in path.iter().enumerate().skip(1) {
+        result = result.with_label(*span, format!("step {} of the loop", step + 1));
+    }
+    result
+}
+
+pub(super) fn unsupported(what: &'static str, span: Span) -> ElabError {
+    error(ElabErrorKind::Unsupported(what), span)
+}
+
+/// Signed can't be cast to unsigned, so suggest widening the unsigned side.
+/// The widest `u` has no wider signed type.
+fn widen_hint(left: Ty, right: Ty) -> String {
+    match (left, right) {
+        (Ty::U(width), _) | (_, Ty::U(width)) if width < MAX_WIDTH => {
+            format!("; widen the unsigned side with `as s<{}>`", width + 1)
+        }
+        _ => String::new(),
+    }
+}
+
+/// An `Index` becomes an integer once converted.
+fn index_hint(ty: Ty) -> String {
+    match ty {
+        Ty::Index(_) => format!("; convert it with `as u<{}>` first", ty.width()),
+        _ => String::new(),
+    }
+}

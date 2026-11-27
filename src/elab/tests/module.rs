@@ -1,0 +1,104 @@
+use super::*;
+
+#[test]
+fn lowers_combinational_logic() {
+    let module = lower_source(
+        "module Mix(a: in u<4>, b: in u<4>) -> (y: out u<4>, same: out bool) {
+            y = (a ^ b) +% 1;
+            same = a == b;
+        }",
+    )
+    .unwrap();
+
+    assert_eq!(module.outputs.len(), 2);
+    assert_eq!(module.node(module.outputs[1].driver).width, 1);
+}
+
+#[test]
+fn rejects_double_and_missing_drivers() {
+    let twice = lower_error("module M(a: in bool) -> (y: out bool) { y = a; y = a; }");
+    assert!(matches!(twice, ElabErrorKind::MultipleDrivers(_)));
+
+    let missing = lower_error("module M(a: in bool) -> (y: out bool) {}");
+    assert!(matches!(missing, ElabErrorKind::UndrivenOutput(_)));
+}
+
+#[test]
+fn statement_order_does_not_matter() {
+    let module = lower_source(
+        "module M(a: in bool) -> (y: out bool, z: out bool) {
+            y = !z;
+            z = a;
+        }",
+    )
+    .unwrap();
+
+    let position = |id: NodeId| module.order.iter().position(|&other| other == id).unwrap();
+    assert!(position(module.outputs[1].driver) < position(module.outputs[0].driver));
+}
+
+#[test]
+fn rejects_combinational_loops() {
+    let error = lower_error(
+        "module Loop(a: in bool) -> (x: out bool, y: out bool) {
+            x = y ^ a;
+            y = !x;
+        }",
+    );
+    let ElabErrorKind::CombinationalLoop { path } = error else {
+        panic!("expected a loop, got {error:?}")
+    };
+    assert_eq!(path.len(), 4);
+
+    let error = lower_error("module M() -> (y: out bool) { y = y; }");
+    assert!(matches!(
+        error,
+        ElabErrorKind::CombinationalLoop { path } if path.len() == 1
+    ));
+}
+
+#[test]
+fn a_register_breaks_a_loop() {
+    lower_source(
+        "module M() -> (count: out u<8>) {
+            count = c;
+            c.next = count +% 1;
+            reg c: u<8> = 0;
+        }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn only_outputs_can_be_assigned() {
+    let error = lower_error("module M(a: in bool) -> (y: out bool) { a = true; y = a; }");
+    assert_eq!(error, ElabErrorKind::NotAssignable(Symbol::from("a")));
+
+    let error = lower_error("module M() -> (havled: out bool) { halved = true; }");
+    assert_eq!(error, ElabErrorKind::UnknownName(Symbol::from("halved")));
+}
+
+#[test]
+fn clk_and_rst_are_reserved_with_registers() {
+    let error = lower_error(
+        "module M(clk: in bool) -> (q: out bool) { reg r: bool = false; r.next = clk; q = r; }",
+    );
+    assert_eq!(error, ElabErrorKind::ReservedPortName(Symbol::from("clk")));
+
+    let error = lower_error(
+        "module M(a: in bool) -> (rst: out bool) { reg r: bool = false; r.next = a; rst = r; }",
+    );
+    assert_eq!(error, ElabErrorKind::ReservedPortName(Symbol::from("rst")));
+
+    // Without registers there are no implicit ports to clash with.
+    lower_source("module M(clk: in bool) -> (rst: out bool) { rst = clk; }").unwrap();
+}
+
+#[test]
+fn rejects_duplicate_names() {
+    let error = lower_error("module M(a: in bool) -> (a: out bool) { a = a; }");
+    assert!(matches!(error, ElabErrorKind::DuplicateName(_)));
+
+    let error = lower_error("module M(a: in bool, a: in bool) -> (y: out bool) { y = a; }");
+    assert!(matches!(error, ElabErrorKind::DuplicateName(_)));
+}
