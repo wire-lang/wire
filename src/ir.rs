@@ -26,6 +26,13 @@ impl Module {
     pub fn constant(&self, id: ConstId) -> &Bits {
         &self.constants[id.0 as usize]
     }
+
+    /// Whether the module has registers, and so `clk` and `rst` ports.
+    pub fn has_registers(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(node.kind, NodeKind::Reg { .. }))
+    }
 }
 
 #[derive(Debug, Clone)]

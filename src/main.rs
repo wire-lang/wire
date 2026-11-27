@@ -10,6 +10,9 @@ mod sim;
 mod source;
 mod verilog;
 
+#[cfg(test)]
+mod testbench;
+
 use std::{env, error::Error, fs, process::ExitCode};
 
 use num_bigint::BigInt;

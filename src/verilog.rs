@@ -17,10 +17,7 @@ pub fn emit_verilog(module: &Module) -> String {
     let names = node_names(module, &mut taken);
     let name = |id: NodeId| names[id.0 as usize].as_str();
 
-    let has_registers = module
-        .nodes
-        .iter()
-        .any(|node| matches!(node.kind, NodeKind::Reg { .. }));
+    let has_registers = module.has_registers();
 
     let mut ports = Vec::new();
 
@@ -213,7 +210,7 @@ fn fresh(taken: &mut HashSet<String>, base: String) -> String {
 
 /// Escapes names that are reserved in Verilog or SystemVerilog, e.g. `bit`
 /// becomes `\bit `. The trailing space ends the escaped identifier.
-fn ident(name: &Symbol) -> Cow<'_, str> {
+pub fn ident(name: &Symbol) -> Cow<'_, str> {
     let name = name.as_str();
     if KEYWORDS.binary_search(&name).is_ok() {
         Cow::Owned(format!("\\{name} "))
@@ -257,7 +254,7 @@ const KEYWORDS: &[&str] = &[
     "wor", "xnor", "xor",
 ];
 
-fn range(width: u32) -> String {
+pub fn range(width: u32) -> String {
     if width == 1 {
         String::new()
     } else {
