@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+bpaf = { version = "0.9", features = ["derive"] }
 logos = "0.16"
 num-bigint = "0.5"
 smallvec = "1"

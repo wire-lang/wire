@@ -13,8 +13,15 @@ mod verilog;
 #[cfg(test)]
 mod testbench;
 
-use std::{env, error::Error, fs, process::ExitCode};
+use std::{
+    error::Error,
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    str::FromStr,
+};
 
+use bpaf::Bpaf;
 use num_bigint::BigInt;
 
 use crate::bits::Bits;
@@ -23,8 +30,67 @@ use crate::diagnostics::Diagnostic;
 use crate::ir::{Design, Port};
 use crate::source::SourceMap;
 
+/// Compile and simulate wire designs
+#[derive(Debug, Clone, Bpaf)]
+#[bpaf(options, version)]
+enum Command {
+    /// Emit Verilog for the top module and everything it instantiates
+    #[bpaf(command)]
+    Verilog {
+        /// Write each module to DIR/Name.v instead of printing them
+        #[bpaf(long, argument("DIR"))]
+        out: Option<PathBuf>,
+
+        /// Source file
+        #[bpaf(positional("FILE"))]
+        file: PathBuf,
+    },
+
+    /// Simulate the top module with constant inputs
+    #[bpaf(command)]
+    Sim {
+        /// Clock edges to simulate
+        #[bpaf(short, long, argument("N"), fallback(8), display_fallback)]
+        cycles: usize,
+
+        /// Drive an input or reset port
+        #[bpaf(short, long, argument("PORT=VALUE"))]
+        set: Vec<Assignment>,
+
+        /// Source file
+        #[bpaf(positional("FILE"))]
+        file: PathBuf,
+    },
+}
+
+/// A `--set PORT=VALUE` argument.
+#[derive(Debug, Clone)]
+struct Assignment {
+    name: String,
+    value: BigInt,
+}
+
+impl FromStr for Assignment {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        let (name, value) = text
+            .split_once('=')
+            .ok_or_else(|| format!("`{text}` is not of the form PORT=VALUE"))?;
+
+        let value = value
+            .parse()
+            .map_err(|_| format!("`{value}` is not a number (port `{name}`)"))?;
+
+        Ok(Assignment {
+            name: name.to_owned(),
+            value,
+        })
+    }
+}
+
 fn main() -> ExitCode {
-    match run() {
+    match run(command().run()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             match error.downcast_ref::<Rendered>() {
@@ -36,68 +102,55 @@ fn main() -> ExitCode {
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let [command, path, rest @ ..] = args.as_slice() else {
-        return Err("usage: wire <verilog|sim> <file> [edges] [port=value ...]".into());
-    };
+fn run(command: Command) -> Result<(), Box<dyn Error>> {
+    match command {
+        Command::Verilog { out, file } => emit(&load(&file)?, out.as_deref()),
+        Command::Sim { cycles, set, file } => simulate(&load(&file)?, cycles, &set),
+    }
+}
 
-    let text = fs::read_to_string(path)?;
+/// Reads and compiles the design in `path`.
+fn load(path: &Path) -> Result<Design, Box<dyn Error>> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
+
     let mut sources = SourceMap::default();
-    let source_id = sources.add(path.as_str(), text);
+    let source_id = sources.add(path.display().to_string(), text);
+
     let design = compile(source_id, &sources.file(source_id).text)
         .map_err(|error| Rendered(Diagnostic::from(error).render(&sources)))?;
 
-    match command.as_str() {
-        "verilog" => emit(&design, rest)?,
-        "sim" => simulate(&design, rest)?,
-        _ => return Err(format!("unknown command `{command}`").into()),
-    }
-
-    Ok(())
+    Ok(design)
 }
 
-/// Prints every module, or with `--out DIR` writes each to `DIR/Name.v`,
-/// the layout Verilator's `DECLFILENAME` expects.
-fn emit(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
+/// Prints every module, or writes each to `out/Name.v`.
+fn emit(design: &Design, out: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let modules = verilog::emit_verilog(design);
-    match args {
-        [] => {
-            for (_, text) in &modules {
-                print!("{text}");
-            }
+
+    let Some(directory) = out else {
+        for (_, text) in &modules {
+            print!("{text}");
         }
-        [flag, directory] if flag == "--out" => {
-            let directory = std::path::Path::new(directory);
-            fs::create_dir_all(directory)?;
-            for (name, text) in &modules {
-                fs::write(directory.join(format!("{name}.v")), text)?;
-            }
-        }
-        _ => return Err("usage: wire verilog <file> [--out DIR]".into()),
+        return Ok(());
+    };
+
+    fs::create_dir_all(directory)?;
+    for (name, text) in &modules {
+        fs::write(directory.join(format!("{name}.v")), text)?;
     }
+
     Ok(())
 }
 
-fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
+fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Box<dyn Error>> {
     let module = design.top();
     let mut simulator = sim::Simulator::new(design);
 
-    let edges: usize = args
-        .first()
-        .map(|edges| edges.parse())
-        .transpose()?
-        .unwrap_or(8);
-
-    for assignment in args.iter().skip(1) {
-        let (name, value) = assignment
-            .split_once('=')
-            .ok_or("inputs are given as name=value")?;
-
+    for Assignment { name, value } in set {
         if simulator.is_reset_port(name) {
-            let level = match value {
-                "0" => false,
-                "1" => true,
+            let level = match u8::try_from(value) {
+                Ok(0) => false,
+                Ok(1) => true,
                 _ => {
                     return Err(format!("`{value}` is not a level for `{name}`; use 0 or 1").into());
                 }
@@ -112,15 +165,11 @@ fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
             .find(|port| port.name.as_str() == name)
             .ok_or_else(|| format!("no input named `{name}`"))?;
 
-        let number = value
-            .parse()
-            .map_err(|_| format!("`{value}` is not a number (input `{name}`)"))?;
-
-        let (bits, fits) = input_bits(port, &number);
+        let (bits, fits) = input_bits(port, value);
 
         if !fits {
             eprintln!(
-                "warning: `{assignment}` does not fit in {}, using {}",
+                "warning: `{name}={value}` does not fit in {}, using {}",
                 port_type(port),
                 shown(&bits, port.signed)
             );
@@ -128,7 +177,7 @@ fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
         simulator.set(name, bits)?;
     }
 
-    for _ in 0..edges {
+    for _ in 0..cycles {
         let mut values = Vec::new();
 
         for output in &module.outputs {
