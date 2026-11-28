@@ -13,14 +13,18 @@ fn values_can_be_wider_than_64_bits() {
         }",
     )
     .unwrap();
-    let mut simulator = crate::sim::Simulator::new(&module).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&module);
 
     let max = Bits::from_u64(u64::MAX, 64);
-    let outputs = simulator.step(&[max.clone(), max]);
+    simulator.set("a", max.clone()).unwrap();
+    simulator.set("b", max).unwrap();
     let m = BigInt::from(u64::MAX);
-    assert_eq!(outputs[0].to_bigint(false), &m + &m);
-    assert_eq!(outputs[1].to_bigint(false), &m * &m);
-    assert_eq!(outputs[2].to_bigint(false), (BigInt::from(1) << 99) + 1);
+    assert_eq!(simulator.peek("sum").unwrap().to_bigint(false), &m + &m);
+    assert_eq!(simulator.peek("product").unwrap().to_bigint(false), &m * &m);
+    assert_eq!(
+        simulator.peek("big").unwrap().to_bigint(false),
+        (BigInt::from(1) << 99) + 1
+    );
 }
 
 #[test]

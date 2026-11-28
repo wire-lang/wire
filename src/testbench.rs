@@ -1,19 +1,20 @@
-//! Self-checking Verilog testbenches. Each one drives a module with fixed
-//! inputs and compares every output, every cycle, with expected values.
+//! Self-checking Verilog testbenches. Each one drives a module through a
+//! fixed sequence of edges and compares every output with expected values.
 
 use std::fmt::Write;
 
 use crate::bits::Bits;
-use crate::ir::{Design, Domain, Edge, Reset, ResetPolarity};
+use crate::ir::{Design, Domain, DomainId, Edge, Reset, ResetPolarity};
 use crate::verilog::{ident, range};
 
-/// One clock cycle: the inputs and resets to apply and the outputs they
-/// must produce.
-pub struct Cycle {
+/// One edge time: the inputs and resets to apply, the outputs they must
+/// produce before the edge, and the domains with an active edge.
+pub struct Event {
     pub inputs: Vec<Bits>,
     /// Whether each domain's reset is asserted, by id.
     pub resets: Vec<bool>,
     pub outputs: Vec<Bits>,
+    pub edges: Vec<DomainId>,
 }
 
 /// A sized hex literal: `9'h1ff`.
@@ -21,34 +22,40 @@ fn literal(bits: &Bits) -> String {
     format!("{}'h{:x}", bits.width(), bits.to_biguint())
 }
 
-/// A testbench module `wire_testbench` that applies `cycles` to the top
+/// A testbench module `wire_testbench` that applies `events` to the top
 /// module of `design` and prints `PASS` if every output matched, or each
-/// mismatch and `FAIL`. Each cycle is one active edge of the top's domain, and
-/// the top may use at most one.
-pub fn testbench(design: &Design, cycles: &[Cycle]) -> String {
+/// mismatch and `FAIL`.
+pub fn testbench(design: &Design, events: &[Event]) -> String {
     let module = design.top();
-    let domain = match module.domains.as_slice() {
-        [] => None,
-        &[id] => Some((id, design.domain(id))),
-        _ => unimplemented!("testbenches for more than one domain"),
-    };
+
+    let domains: Vec<(DomainId, &Domain)> = module
+        .domains
+        .iter()
+        .map(|&id| (id, design.domain(id)))
+        .collect();
+
     let mut out = String::new();
 
-    // The clock and reset take their port names. Names in wire source
-    // can't contain `$`, so `tb$errors` can't collide with a port.
+    // Names in wire source can't contain `$`, so `tb$errors` can't collide
+    // with a port.
     writeln!(out, "module wire_testbench;").unwrap();
-    if let Some((_, domain)) = domain {
+
+    for &(_, domain) in &domains {
         let (_, idle) = clock_levels(domain);
+
         writeln!(out, "    reg {} = {idle};", ident(&domain.clock).trim_end()).unwrap();
+
         if let Some(reset) = &domain.reset {
-            let level = level(reset, false);
+            let level = u8::from(level(reset, false));
             writeln!(out, "    reg {} = {level};", ident(&reset.name).trim_end()).unwrap();
         }
     }
     writeln!(out, "    integer tb$errors = 0;").unwrap();
+
     for port in &module.inputs {
         writeln!(out, "    reg {}{};", range(port.width), ident(&port.name)).unwrap();
     }
+
     for output in &module.outputs {
         writeln!(
             out,
@@ -60,7 +67,8 @@ pub fn testbench(design: &Design, cycles: &[Cycle]) -> String {
     }
 
     let mut connections = Vec::new();
-    if let Some((_, domain)) = domain {
+
+    for &(_, domain) in &domains {
         let clock = ident(&domain.clock);
         connections.push(format!(".{clock}({clock})"));
         if let Some(reset) = &domain.reset {
@@ -68,15 +76,18 @@ pub fn testbench(design: &Design, cycles: &[Cycle]) -> String {
             connections.push(format!(".{reset}({reset})"));
         }
     }
+
     let names = module
         .inputs
         .iter()
         .map(|port| &port.name)
         .chain(module.outputs.iter().map(|output| &output.name));
+
     for name in names {
         let name = ident(name);
         connections.push(format!(".{name}({name})"));
     }
+
     writeln!(
         out,
         "    {} tb$dut ({});",
@@ -86,40 +97,55 @@ pub fn testbench(design: &Design, cycles: &[Cycle]) -> String {
     .unwrap();
 
     // The DUT's `initial` blocks give it the power-on state the simulator
-    // starts in, so no reset is needed first.
+    // starts in.
     writeln!(out, "    initial begin").unwrap();
-    for (index, cycle) in cycles.iter().enumerate() {
-        if let Some((id, domain)) = domain
-            && let Some(reset) = &domain.reset
-        {
-            let level = level(reset, cycle.resets[id.0 as usize]);
-            writeln!(out, "        {} = {level};", ident(&reset.name).trim_end()).unwrap();
+    for (index, event) in events.iter().enumerate() {
+        for &(id, domain) in &domains {
+            if let Some(reset) = &domain.reset {
+                let level = u8::from(level(reset, event.resets[id.0 as usize]));
+                writeln!(out, "        {} = {level};", ident(&reset.name).trim_end()).unwrap();
+            }
         }
-        for (port, value) in module.inputs.iter().zip(&cycle.inputs) {
+
+        for (port, value) in module.inputs.iter().zip(&event.inputs) {
             writeln!(out, "        {} = {};", ident(&port.name), literal(value)).unwrap();
         }
-        // Let the combinational logic settle, then check it before the edge,
-        // like `Simulator::step`.
+
+        // Let the logic settle, then check the outputs before the edge.
         writeln!(out, "        #1;").unwrap();
-        for (output, value) in module.outputs.iter().zip(&cycle.outputs) {
+
+        for (output, value) in module.outputs.iter().zip(&event.outputs) {
             let name = ident(&output.name);
             let expected = literal(value);
             writeln!(out, "        if ({name} !== {expected}) begin").unwrap();
             writeln!(
                 out,
-                "            $display(\"cycle {index}: {} = %h, expected %h\", {name}, {expected});",
+                "            $display(\"event {index}: {} = %h, expected %h\", {name}, {expected});",
                 output.name
             )
             .unwrap();
             writeln!(out, "            tb$errors = tb$errors + 1;").unwrap();
             writeln!(out, "        end").unwrap();
         }
-        if let Some((_, domain)) = domain {
-            let (active, idle) = clock_levels(domain);
-            let clock = ident(&domain.clock);
-            let clock = clock.trim_end();
-            writeln!(out, "        {clock} = {active};").unwrap();
-            writeln!(out, "        #1 {clock} = {idle};").unwrap();
+
+        let ticking: Vec<&Domain> = event.edges.iter().map(|&id| design.domain(id)).collect();
+        if !ticking.is_empty() {
+            for domain in &ticking {
+                let (active, _) = clock_levels(domain);
+                writeln!(
+                    out,
+                    "        {} = {active};",
+                    ident(&domain.clock).trim_end()
+                )
+                .unwrap();
+            }
+
+            writeln!(out, "        #1;").unwrap();
+
+            for domain in &ticking {
+                let (_, idle) = clock_levels(domain);
+                writeln!(out, "        {} = {idle};", ident(&domain.clock).trim_end()).unwrap();
+            }
         }
     }
     writeln!(out, "        if (tb$errors == 0) $display(\"PASS\");").unwrap();
@@ -145,8 +171,8 @@ fn clock_levels(domain: &Domain) -> (u8, u8) {
 }
 
 /// The level of `reset`'s port when it is `asserted`.
-fn level(reset: &Reset, asserted: bool) -> u8 {
-    u8::from(asserted == (reset.polarity == ResetPolarity::High))
+fn level(reset: &Reset, asserted: bool) -> bool {
+    asserted == (reset.polarity == ResetPolarity::High)
 }
 
 #[cfg(test)]
@@ -160,7 +186,6 @@ mod tests {
 
     use super::*;
     use crate::compile::compile;
-    use crate::ir::DomainId;
     use crate::sim::Simulator;
     use crate::source::SourceId;
     use crate::verilog::emit_verilog;
@@ -270,33 +295,55 @@ mod tests {
         }
     }
 
-    /// Runs `source` for `cycles` random cycles in the simulator, then
+    /// Runs `source` for `events` random edge times in the simulator, then
     /// requires the emitted Verilog to produce the same outputs in Verilator.
-    fn differential(source: &str, cycles: usize) {
+    fn differential(source: &str, events: usize) {
         let design = compile(SourceId::new(0), source).expect("source compiles");
         let top = design.top();
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let mut simulator = Simulator::new(&design).unwrap();
+        let mut simulator = Simulator::new(&design);
 
-        let cycles: Vec<Cycle> = (0..cycles)
+        let events: Vec<Event> = (0..events)
             .map(|_| {
                 let inputs: Vec<Bits> =
                     top.inputs.iter().map(|port| rng.bits(port.width)).collect();
-                // A reset in about one cycle of 16 leaves the registers time
-                // to move between resets.
+                for (port, value) in top.inputs.iter().zip(&inputs) {
+                    simulator.set(port.name.as_str(), value.clone()).unwrap();
+                }
+
+                // One reset in about 16 events gives registers time to move between resets.
                 let resets: Vec<bool> = design
                     .domains
                     .iter()
                     .map(|domain| domain.reset.is_some() && rng.next().is_multiple_of(16))
                     .collect();
-                for (index, &asserted) in resets.iter().enumerate() {
-                    simulator.set_reset(DomainId(index as u32), asserted);
+
+                for &id in &top.domains {
+                    if let Some(reset) = &design.domain(id).reset {
+                        let level = level(reset, resets[id.0 as usize]);
+                        simulator
+                            .set(reset.name.as_str(), Bits::from_bool(level))
+                            .unwrap();
+                    }
                 }
-                let outputs = simulator.step(&inputs);
-                Cycle {
+
+                let outputs = top
+                    .outputs
+                    .iter()
+                    .map(|output| simulator.peek(output.name.as_str()).unwrap())
+                    .collect();
+                let edges = match simulator.next_edge() {
+                    Some((_, edges)) => {
+                        simulator.step(edges[0]);
+                        edges
+                    }
+                    None => Vec::new(),
+                };
+                Event {
                     inputs,
                     resets,
                     outputs,
+                    edges,
                 }
             })
             .collect();
@@ -306,7 +353,7 @@ mod tests {
             .into_iter()
             .map(|(name, text)| (format!("{name}.v"), text))
             .collect();
-        let result = run(&directory, &files, &testbench(&design, &cycles));
+        let result = run(&directory, &files, &testbench(&design, &events));
 
         match result {
             Ok(output) if output.lines().any(|line| line == "PASS") => {
@@ -324,12 +371,15 @@ mod tests {
             "module M(a: in u<8>, b: in u<8>) -> (y: out u<9>) { y = a + b; }",
         )
         .unwrap();
-        let cycles = [Cycle {
+
+        let events = [Event {
             inputs: vec![Bits::from_u64(0xff, 8), Bits::from_u64(0xff, 8)],
             resets: vec![false],
             outputs: vec![Bits::from_u64(0x1fe, 9)],
+            edges: Vec::new(),
         }];
-        let out = testbench(&design, &cycles);
+
+        let out = testbench(&design, &events);
 
         assert!(out.contains("    reg [7:0] a;"), "{out}");
         assert!(out.contains("    M tb$dut (.a(a), .b(b), .y(y));"), "{out}");
@@ -497,29 +547,53 @@ mod tests {
             module M(a: in bool) -> (y: out bool) @N { reg r: bool = false; r.next = a; y = r; }",
         )
         .unwrap();
-        // `Sys` is domain 0, `N` domain 1.
-        let cycles = [Cycle {
+        let events = [Event {
             inputs: vec![Bits::from_bool(true)],
             resets: vec![false, true],
             outputs: vec![Bits::from_bool(false)],
+            edges: vec![DomainId(1)],
         }];
-        let out = testbench(&design, &cycles);
+        let out = testbench(&design, &events);
 
-        assert!(
-            out.contains("    reg ck = 1;\n    reg rs = 1;\n"),
-            "idle levels: {out}"
-        );
+        assert!(out.contains("    reg ck = 1;\n    reg rs = 1;\n"), "{out}");
         assert!(
             out.contains("    M tb$dut (.ck(ck), .rs(rs), .a(a), .y(y));"),
             "{out}"
         );
+        assert!(out.contains("        rs = 0;\n"), "{out}");
         assert!(
-            out.contains("        rs = 0;\n"),
-            "a low reset, asserted: {out}"
+            out.contains("        ck = 0;\n        #1;\n        ck = 1;\n"),
+            "{out}"
         );
+    }
+
+    #[test]
+    fn coinciding_edges_share_a_time_step() {
+        let design = compile(
+            SourceId::new(0),
+            "domain Fast { clock: fclk, reset: none, period_ps: 5_000 }
+            module M() -> (a: out bool, b: out bool @Fast) {
+                reg p: bool = false;
+                reg q: bool @Fast = false;
+                p.next = !p;
+                q.next = !q;
+                a = p;
+                b = q;
+            }",
+        )
+        .unwrap();
+
+        let events = [Event {
+            inputs: Vec::new(),
+            resets: vec![false, false],
+            outputs: vec![Bits::from_bool(false), Bits::from_bool(false)],
+            edges: vec![DomainId(0), DomainId(1)],
+        }];
+        let out = testbench(&design, &events);
+
         assert!(
-            out.contains("        ck = 0;\n        #1 ck = 1;\n"),
-            "a falling edge: {out}"
+            out.contains("        clk = 1;\n        fclk = 1;\n        #1;\n        clk = 0;\n        fclk = 0;\n"),
+            "{out}"
         );
     }
 
@@ -572,6 +646,60 @@ mod tests {
                 state = s;
             }",
             300,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn coinciding_domains_and_a_synchronizer_match_verilator() {
+        differential(
+            "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
+
+            #[crossing]
+            module Sync2(a: in bool) -> (y: out bool @Fast) {
+                reg s1: bool @Fast = false;
+                reg s2: bool @Fast = false;
+                s1.next = a;
+                s2.next = s1;
+                y = s2;
+            }
+
+            #[top]
+            module Top(en: in bool, d: in u<8> @Fast)
+                -> (slow: out u<4>, fast: out u<8> @Fast, seen: out bool @Fast) {
+                reg c: u<4> = 0;
+                reg acc: u<8> @Fast = 0;
+                c.next = if en { c +% 1 } else { c };
+                acc.next = acc +% d;
+                slow = c;
+                fast = acc;
+                seen = Sync2(c[0]);
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn interleaved_domains_match_verilator() {
+        differential(
+            "domain Odd { clock: oclk, reset: orst_n async low, edge: falling, period_ps: 7_000 }
+
+            #[crossing]
+            module Cross(a: in u<4> @Sys) -> (y: out u<4>) @Odd {
+                reg r: u<4> = 3;
+                r.next = a;
+                y = r;
+            }
+
+            #[top]
+            module Top(en: in bool) -> (count: out u<4>, copy: out u<4> @Odd) {
+                reg c: u<4> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c;
+                copy = Cross(c);
+            }",
+            500,
         );
     }
 }

@@ -172,7 +172,7 @@ impl Parser {
         let start = self.span();
         let path = self.parse_path()?;
         let arguments = if self.at(TokenKind::LeftParen) {
-            Some(self.parse_arguments()?)
+            Some(self.parse_attribute_arguments()?)
         } else {
             None
         };
@@ -182,6 +182,56 @@ impl Parser {
             arguments,
             span: self.span_from(start),
         })
+    }
+
+    fn parse_attribute_arguments(&mut self) -> ParseResult<Vec<AttributeArgument>> {
+        self.parse_delimited(
+            TokenKind::LeftParen,
+            TokenKind::RightParen,
+            Self::parse_attribute_argument,
+        )
+    }
+
+    /// `(name =)? value`, where a value is a nested `path(...)` list or an expression.
+    fn parse_attribute_argument(&mut self) -> ParseResult<AttributeArgument> {
+        let start = self.span();
+
+        let name = if self.at(TokenKind::Ident) && self.nth_kind(1) == Some(TokenKind::Equal) {
+            let name = self.expect_ident()?;
+            self.advance();
+            Some(name)
+        } else {
+            None
+        };
+
+        let value = if self.at_path_and_paren() {
+            let path = self.parse_path()?;
+            let arguments = self.parse_attribute_arguments()?;
+            AttributeValue::List { path, arguments }
+        } else {
+            AttributeValue::Expr(self.parse_expr()?)
+        };
+
+        Ok(AttributeArgument {
+            name,
+            value,
+            span: self.span_from(start),
+        })
+    }
+
+    /// Whether a path followed by `(` comes next.
+    fn at_path_and_paren(&self) -> bool {
+        let mut index = 0;
+
+        while self.nth_kind(index) == Some(TokenKind::Ident) {
+            match self.nth_kind(index + 1) {
+                Some(TokenKind::DoubleColon) => index += 2,
+                Some(TokenKind::LeftParen) => return true,
+                _ => return false,
+            }
+        }
+
+        false
     }
 
     fn parse_use(&mut self) -> ParseResult<UseTree> {
@@ -2014,6 +2064,39 @@ mod tests {
 
         assert_eq!(arms.len(), 3);
         assert!(matches!(arms[1].pattern.kind, PatternKind::Tuple(_)));
+    }
+
+    #[test]
+    fn attribute_arguments_are_named_with_equals() {
+        let file = parse("#[test(cycles = 300), read(sync)] module M() {}");
+        let attributes = &file.items[0].attributes;
+
+        let cycles = &attributes[0].arguments.as_ref().unwrap()[0];
+        assert_eq!(cycles.name.as_ref().unwrap().value.as_str(), "cycles");
+
+        let sync = &attributes[1].arguments.as_ref().unwrap()[0];
+        assert!(sync.name.is_none());
+    }
+
+    #[test]
+    fn attribute_values_can_be_nested_lists() {
+        let file = parse(
+            "#[verilog(name = \"PLLE2_BASE\", params(CLKFBOUT_MULT = 8, DIVCLK_DIVIDE = 1))]
+            module M() {}",
+        );
+        let arguments = file.items[0].attributes[0].arguments.as_ref().unwrap();
+
+        assert!(matches!(arguments[0].value, AttributeValue::Expr(_)));
+
+        let AttributeValue::List { path, arguments } = &arguments[1].value else {
+            panic!("`params(...)` is a nested list: {:?}", arguments[1].value);
+        };
+        assert_eq!(path.as_single().unwrap().value.as_str(), "params");
+        assert_eq!(arguments.len(), 2);
+        assert_eq!(
+            arguments[0].name.as_ref().unwrap().value.as_str(),
+            "CLKFBOUT_MULT"
+        );
     }
 
     #[test]

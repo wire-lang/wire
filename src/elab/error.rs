@@ -31,6 +31,8 @@ pub enum ElabErrorKind {
     Unsupported(&'static str),
     #[error("unknown name `{0}`")]
     UnknownName(Symbol),
+    #[error("`#[{0}]` takes no arguments")]
+    UnexpectedArguments(Symbol),
     #[error("`{0}` is assigned more than once")]
     MultipleDrivers(Symbol),
     #[error("`{0}` cannot be assigned")]

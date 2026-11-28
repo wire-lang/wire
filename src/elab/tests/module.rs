@@ -104,3 +104,32 @@ fn rejects_duplicate_names() {
     let error = lower_error("module M(a: in bool, a: in bool) -> (y: out bool) { y = a; }");
     assert!(matches!(error, ElabErrorKind::DuplicateName(_)));
 }
+
+#[test]
+fn rejects_unknown_attributes() {
+    let module = "module M() -> (y: out bool) { y = true; }";
+    assert_eq!(
+        lower_error(&format!("#[crosing] {module}")),
+        ElabErrorKind::UnknownName(Symbol::from("crosing"))
+    );
+    assert_eq!(
+        lower_error(&format!("#[top(yes)] {module}")),
+        ElabErrorKind::UnexpectedArguments(Symbol::from("top"))
+    );
+    assert!(matches!(
+        lower_error(&format!("#[test(cycles = 3)] {module}")),
+        ElabErrorKind::Unsupported(_)
+    ));
+    assert_eq!(
+        lower_error(&format!("#[top] domain D {{ clock: c }} {module}")),
+        ElabErrorKind::UnknownName(Symbol::from("top"))
+    );
+    assert_eq!(
+        lower_error("module M() -> (y: out bool) { #[keep] y = true; }"),
+        ElabErrorKind::UnknownName(Symbol::from("keep"))
+    );
+    assert_eq!(
+        lower_error("module M() -> (y: out bool) { comb { #[keep] y = true; } }"),
+        ElabErrorKind::UnknownName(Symbol::from("keep"))
+    );
+}

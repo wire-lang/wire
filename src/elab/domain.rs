@@ -339,7 +339,9 @@ impl Lowerer<'_, '_> {
     /// and instance outputs are in their declared domain, constants in none,
     /// and every other node in the domain its operands share. A register's
     /// `.next`, an output and an instance input must be in the domain they
-    /// are declared in. `assignments[i]` is where output `i` is assigned.
+    /// are declared in, except that in a `#[crossing]` module a register's
+    /// `.next` may come from any domain. `assignments[i]` is where output
+    /// `i` is assigned.
     pub(super) fn check_domains(
         &self,
         order: &[NodeId],
@@ -404,6 +406,7 @@ impl Lowerer<'_, '_> {
 
         for (index, node) in self.nodes.iter().enumerate() {
             if let NodeKind::Reg { domain, next, .. } = node.kind
+                && !self.crossing
                 && let Some(&at) = self.assigned_next.get(&NodeId(index as u32))
             {
                 let name = node.name.as_ref().expect("registers are named");

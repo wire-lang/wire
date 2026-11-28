@@ -217,3 +217,43 @@ fn clock_ports_of_two_domains_clash() {
         ElabErrorKind::DuplicateName(Symbol::from("clk"))
     );
 }
+
+const SYNC2: &str = "#[crossing]
+module Sync2(a: in bool) -> (y: out bool @Other) {
+    reg s1: bool @Other = false;
+    reg s2: bool @Other = false;
+    s1.next = a;
+    s2.next = s1;
+    y = s2;
+}";
+
+#[test]
+fn crossing_modules_read_other_domains_into_registers() {
+    let design = lower_source(&format!("{OTHER} {SYNC2}")).unwrap();
+    assert_eq!(design.top().domains, [DomainId(1)]);
+}
+
+#[test]
+fn only_crossing_modules_cross() {
+    let plain = SYNC2.replacen("#[crossing]\n", "", 1);
+    assert_eq!(
+        lower_error(&format!("{OTHER} {plain}")),
+        mismatch("Other", "Sys")
+    );
+}
+
+#[test]
+fn crossing_modules_only_cross_at_registers() {
+    let operation =
+        "#[crossing] module M(a: in bool, b: in bool @Other) -> (y: out bool) { y = a & b; }";
+    assert!(matches!(
+        lower_error(&format!("{OTHER} {operation}")),
+        ElabErrorKind::DomainMismatch(DomainClash::Operands(..))
+    ));
+
+    let output = "#[crossing] module M(b: in bool @Other) -> (y: out bool) { y = b; }";
+    assert_eq!(
+        lower_error(&format!("{OTHER} {output}")),
+        mismatch("Sys", "Other")
+    );
+}

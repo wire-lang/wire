@@ -29,8 +29,26 @@ impl Path {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribute {
     pub path: Path,
-    pub arguments: Option<Vec<Argument>>,
+    pub arguments: Option<Vec<AttributeArgument>>,
     pub span: Span,
+}
+
+/// `value` or `name = value`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeArgument {
+    pub name: Option<Ident>,
+    pub value: AttributeValue,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttributeValue {
+    /// `params(A = 8, B = 1)`
+    List {
+        path: Path,
+        arguments: Vec<AttributeArgument>,
+    },
+    Expr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

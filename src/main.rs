@@ -20,7 +20,7 @@ use num_bigint::BigInt;
 use crate::bits::Bits;
 use crate::compile::compile;
 use crate::diagnostics::Diagnostic;
-use crate::ir::{Design, DomainId, Port, ResetPolarity};
+use crate::ir::{Design, Port};
 use crate::source::SourceMap;
 
 fn main() -> ExitCode {
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let [command, path, rest @ ..] = args.as_slice() else {
-        return Err("usage: wire <verilog|sim> <file> [cycles] [port=value ...]".into());
+        return Err("usage: wire <verilog|sim> <file> [edges] [port=value ...]".into());
     };
 
     let text = fs::read_to_string(path)?;
@@ -81,54 +81,36 @@ fn emit(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
 
 fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
     let module = design.top();
-    let mut simulator = sim::Simulator::new(design)?;
+    let mut simulator = sim::Simulator::new(design);
 
-    let cycles: usize = args
+    let edges: usize = args
         .first()
-        .map(|cycles| cycles.parse())
+        .map(|edges| edges.parse())
         .transpose()?
         .unwrap_or(8);
-
-    let mut inputs: Vec<Bits> = module
-        .inputs
-        .iter()
-        .map(|port| Bits::zero(port.width))
-        .collect();
-
-    let mut resets = vec![false; design.domains.len()];
 
     for assignment in args.iter().skip(1) {
         let (name, value) = assignment
             .split_once('=')
             .ok_or("inputs are given as name=value")?;
 
-        // A reset port is held at its level for the whole run.
-        let reset = module.domains.iter().find_map(|&id| {
-            let reset = design.domain(id).reset.as_ref()?;
-            (reset.name.as_str() == name).then_some((id, reset))
-        });
-
-        if let Some((id, reset)) = reset {
+        if simulator.is_reset_port(name) {
             let level = match value {
                 "0" => false,
                 "1" => true,
                 _ => {
-                    return Err(
-                        format!("`{value}` is not a level (reset `{name}`); use 0 or 1").into(),
-                    );
+                    return Err(format!("`{value}` is not a level for `{name}`; use 0 or 1").into());
                 }
             };
-            resets[id.0 as usize] = level == (reset.polarity == ResetPolarity::High);
+            simulator.set(name, Bits::from_bool(level))?;
             continue;
         }
 
-        let index = module
+        let port = module
             .inputs
             .iter()
-            .position(|port| port.name.as_str() == name)
+            .find(|port| port.name.as_str() == name)
             .ok_or_else(|| format!("no input named `{name}`"))?;
-
-        let port = &module.inputs[index];
 
         let number = value
             .parse()
@@ -143,23 +125,32 @@ fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
                 shown(&bits, port.signed)
             );
         }
-        inputs[index] = bits;
+        simulator.set(name, bits)?;
     }
 
-    for (index, &asserted) in resets.iter().enumerate() {
-        simulator.set_reset(DomainId(index as u32), asserted);
-    }
+    for _ in 0..edges {
+        let mut values = Vec::new();
 
-    for cycle in 0..cycles {
-        let outputs = simulator.step(&inputs);
-        let values: Vec<String> = module
-            .outputs
+        for output in &module.outputs {
+            let value = simulator.peek(output.name.as_str())?;
+            values.push(format!("{}={}", output.name, shown(&value, output.signed)));
+        }
+
+        let values = values.join(" ");
+
+        let Some((time, domains)) = simulator.next_edge() else {
+            println!("{values}");
+            return Ok(());
+        };
+
+        let ticking: Vec<&str> = domains
             .iter()
-            .zip(&outputs)
-            .map(|(output, value)| format!("{}={}", output.name, shown(value, output.signed)))
+            .map(|&id| design.domain(id).name.as_str())
             .collect();
-        println!("{cycle:>4}: {}", values.join(" "));
+        println!("{time:>9} ps [{}]: {values}", ticking.join(", "));
+        simulator.step(domains[0]);
     }
+
     Ok(())
 }
 
@@ -187,6 +178,8 @@ struct Rendered(String);
 
 #[cfg(test)]
 mod tests {
+    use crate::ir::DomainId;
+
     use super::*;
 
     fn port(width: u32, signed: bool) -> Port {

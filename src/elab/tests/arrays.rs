@@ -105,7 +105,7 @@ fn array_registers_reset_and_update_elements() {
         }",
     )
     .unwrap();
-    let mut simulator = crate::sim::Simulator::new(&module).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&module);
 
     assert_eq!(step_u64(&mut simulator, &[4]), vec![0x321]);
     assert_eq!(step_u64(&mut simulator, &[5]), vec![0x214]);
@@ -121,12 +121,15 @@ fn arrays_can_be_wider_than_64_bits() {
     )
     .unwrap();
     let words = (BigInt::from(3) << 128) | (BigInt::from(2) << 64) | BigInt::from(1);
-    let mut simulator = crate::sim::Simulator::new(&module).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&module);
 
+    simulator
+        .set("words", Bits::from_bigint(&words, 192))
+        .unwrap();
     for at in 0..3 {
-        let outputs = simulator.step(&[Bits::from_bigint(&words, 192), Bits::from_u64(at, 2)]);
+        simulator.set("at", Bits::from_u64(at, 2)).unwrap();
         assert_eq!(
-            outputs[0].to_bigint(false),
+            simulator.peek("picked").unwrap().to_bigint(false),
             BigInt::from(at + 1),
             "at = {at}"
         );

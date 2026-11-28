@@ -8,7 +8,7 @@ use crate::source::Span;
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_range;
 use super::types::{Ty, lower_type};
-use super::{Binding, Lowerer, Value, is_next, single_name};
+use super::{Binding, Lowerer, Value, check_attributes, is_next, single_name};
 
 /// Something a `comb` block assigns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +280,16 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     fn lower_comb_statement(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
+        check_attributes(
+            &statement.attributes,
+            &[],
+            &[
+                ("name", "`#[name]`"),
+                ("read", "memories"),
+                ("read_during_write", "memories"),
+                ("init_file", "memories"),
+            ],
+        )?;
         match &statement.kind {
             StmtKind::Empty => Ok(()),
             StmtKind::Assign { target, value } => self.lower_comb_assign(target, value),

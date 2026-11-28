@@ -7,7 +7,7 @@ mod instance;
 mod literal;
 mod types;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
@@ -66,6 +66,8 @@ struct Signature {
 /// State shared by the elaboration of every module.
 struct Elaborator<'a> {
     items: HashMap<Symbol, &'a ast::ModuleItem>,
+    /// The modules marked `#[crossing]`.
+    crossing: HashSet<Symbol>,
     domains: Domains,
     modules: Vec<Module>,
     /// The port types of each module in `modules`.
@@ -79,6 +81,8 @@ struct Elaborator<'a> {
 struct Lowerer<'a, 'd> {
     elaborator: &'d mut Elaborator<'a>,
     domain: DomainId,
+    /// Whether the module is marked `#[crossing]`.
+    crossing: bool,
     nodes: Vec<Node>,
     scope: HashMap<Symbol, Binding>,
     outputs: Vec<OutputSlot>,
@@ -94,10 +98,11 @@ struct Lowerer<'a, 'd> {
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
-    fn new(elaborator: &'d mut Elaborator<'a>, domain: DomainId) -> Self {
+    fn new(elaborator: &'d mut Elaborator<'a>, domain: DomainId, crossing: bool) -> Self {
         Self {
             elaborator,
             domain,
+            crossing,
             nodes: Vec::new(),
             scope: HashMap::new(),
             outputs: Vec::new(),
@@ -126,17 +131,27 @@ pub fn lower_design(file: &ast::SourceFile) -> ElabResult<Design> {
 
 fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
     let mut items: HashMap<Symbol, &ast::ModuleItem> = HashMap::new();
+    let mut crossing = HashSet::new();
 
     for item in &file.items {
         let ast::ItemKind::Module(module) = &item.kind else {
             continue;
         };
+        check_attributes(
+            &item.attributes,
+            &["top", "crossing"],
+            &[("test", "`#[test]` modules")],
+        )?;
         let name = &module.signature.name;
         if let Some(previous) = items.insert(name.value.clone(), module) {
             return Err(
                 error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
                     .with_label(previous.signature.name.span, "first defined here"),
             );
+        }
+
+        if has_attribute(item, "crossing") {
+            crossing.insert(name.value.clone());
         }
     }
 
@@ -152,12 +167,14 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
             )
             .with_label(module.signature.name.span, "a module of the same name"));
         }
+        check_attributes(&item.attributes, &[], &[])?;
         domains.declare(domain)?;
     }
 
     let top = top_module(file)?;
     let mut elaborator = Elaborator {
         items,
+        crossing,
         domains,
         modules: Vec::new(),
         signatures: Vec::new(),
@@ -181,7 +198,7 @@ fn top_module(file: &ast::SourceFile) -> ElabResult<&ast::ModuleItem> {
         })
     };
     let marked: Vec<&ast::ModuleItem> = modules()
-        .filter(|(item, _)| is_marked_top(item))
+        .filter(|(item, _)| has_attribute(item, "top"))
         .map(|(_, module)| module)
         .collect();
     let candidates = if marked.is_empty() {
@@ -203,13 +220,45 @@ fn top_module(file: &ast::SourceFile) -> ElabResult<&ast::ModuleItem> {
     }
 }
 
-fn is_marked_top(item: &ast::Item) -> bool {
+fn has_attribute(item: &ast::Item, name: &str) -> bool {
     item.attributes.iter().any(|attribute| {
         attribute
             .path
             .as_single()
-            .is_some_and(|name| name.value.as_str() == "top")
+            .is_some_and(|path| path.value.as_str() == name)
     })
+}
+
+/// Rejects attributes that aren't defined where they are written.
+/// `implemented` take no arguments, and `pending` are defined but not
+/// implemented yet.
+fn check_attributes(
+    attributes: &[ast::Attribute],
+    implemented: &[&str],
+    pending: &[(&str, &'static str)],
+) -> ElabResult<()> {
+    for attribute in attributes {
+        let name = single_name(&attribute.path)?;
+        if implemented.contains(&name.value.as_str()) {
+            if attribute.arguments.is_some() {
+                return Err(error(
+                    ElabErrorKind::UnexpectedArguments(name.value.clone()),
+                    attribute.span,
+                ));
+            }
+        } else if let Some(&(_, feature)) = pending
+            .iter()
+            .find(|(pending, _)| *pending == name.value.as_str())
+        {
+            return Err(unsupported(feature, attribute.span));
+        } else {
+            return Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Elaborator<'a> {
@@ -266,7 +315,8 @@ fn lower<'a>(
         Some(name) => elaborator.domains.lookup(name)?,
         None => SYS,
     };
-    let mut lowerer = Lowerer::new(elaborator, domain);
+    let crossing = elaborator.crossing.contains(&signature.name.value);
+    let mut lowerer = Lowerer::new(elaborator, domain, crossing);
     let mut ports = Signature::default();
 
     let mut inputs = Vec::new();
@@ -344,6 +394,7 @@ fn lower<'a>(
         &lowerer.instances,
         &lowerer.elaborator.modules,
     );
+
     let order = ir::schedule(&dependencies).map_err(|cycle| {
         loop_error(
             cycle
@@ -352,7 +403,9 @@ fn lower<'a>(
                 .collect(),
         )
     })?;
+
     lowerer.check_domains(&order, &inputs, &outputs, &assignments)?;
+
     let summary = ir::summarize(&lowerer.nodes, &dependencies, &outputs);
 
     let module = Module {
@@ -414,6 +467,16 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     fn declare(&mut self, statement: &'a ast::Stmt) -> ElabResult<()> {
+        check_attributes(
+            &statement.attributes,
+            &[],
+            &[
+                ("name", "`#[name]`"),
+                ("read", "memories"),
+                ("read_during_write", "memories"),
+                ("init_file", "memories"),
+            ],
+        )?;
         match &statement.kind {
             StmtKind::Reg { name, ty, init } => self.declare_register(statement, name, ty, init),
             StmtKind::Let { pattern, ty, value } => {
@@ -729,7 +792,7 @@ mod tests {
 
     fn simulate(source: &str, inputs: &[u64]) -> Vec<u64> {
         let module = lower_source(source).unwrap();
-        step_u64(&mut crate::sim::Simulator::new(&module).unwrap(), inputs)
+        step_u64(&mut crate::sim::Simulator::new(&module), inputs)
     }
 
     /// `value` as a `width`-bit two's-complement pattern.

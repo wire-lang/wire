@@ -49,7 +49,7 @@ fn instances_have_separate_state() {
     assert_eq!(design.modules.len(), 2);
     assert_eq!(design.top().domains, [SYS]);
 
-    let mut simulator = crate::sim::Simulator::new(&design).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
     assert_eq!(step_u64(&mut simulator, &[1]), vec![0, 0]);
     assert_eq!(step_u64(&mut simulator, &[1]), vec![1, 0]);
     assert_eq!(step_u64(&mut simulator, &[0]), vec![2, 0]);
@@ -75,7 +75,7 @@ fn loops_through_instances() {
     let design = lower_source(source).unwrap();
     assert_eq!(design.modules[0].summary, vec![Vec::<usize>::new()]);
 
-    let mut simulator = crate::sim::Simulator::new(&design).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
     let outputs: Vec<u64> = (0..4).map(|_| step_u64(&mut simulator, &[])[0]).collect();
     assert_eq!(outputs, vec![0, 1, 0, 1]);
 }
