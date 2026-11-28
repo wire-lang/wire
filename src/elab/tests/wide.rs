@@ -13,7 +13,7 @@ fn values_can_be_wider_than_64_bits() {
         }",
     )
     .unwrap();
-    let mut simulator = crate::sim::Simulator::new(&module);
+    let mut simulator = crate::sim::Simulator::new(&module).unwrap();
 
     let max = Bits::from_u64(u64::MAX, 64);
     let outputs = simulator.step(&[max.clone(), max]);

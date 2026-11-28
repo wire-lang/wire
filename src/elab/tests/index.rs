@@ -18,7 +18,7 @@ fn index_arithmetic_wraps_at_its_bound() {
             }}"
         ))
         .unwrap();
-        let mut simulator = crate::sim::Simulator::new(&module);
+        let mut simulator = crate::sim::Simulator::new(&module).unwrap();
 
         for a in 0..bound {
             for b in 0..bound {
@@ -43,7 +43,7 @@ fn an_index_register_counts_modulo_its_bound() {
         }",
     )
     .unwrap();
-    let mut simulator = crate::sim::Simulator::new(&module);
+    let mut simulator = crate::sim::Simulator::new(&module).unwrap();
 
     for cycle in 0..25 {
         let count = cycle % 10;

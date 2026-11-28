@@ -58,7 +58,7 @@ fn an_unassigned_next_holds() {
         }",
     )
     .unwrap();
-    let mut simulator = crate::sim::Simulator::new(&module);
+    let mut simulator = crate::sim::Simulator::new(&module).unwrap();
 
     assert_eq!(step_u64(&mut simulator, &[1, 0]), vec![0, 1]);
     assert_eq!(step_u64(&mut simulator, &[0, 0]), vec![1, 1]);
@@ -155,7 +155,7 @@ fn next_follows_the_first_true_branch() {
         }",
     )
     .unwrap();
-    let mut simulator = crate::sim::Simulator::new(&module);
+    let mut simulator = crate::sim::Simulator::new(&module).unwrap();
 
     // load wins over up and down, up wins over down, and nothing set holds.
     assert_eq!(step_u64(&mut simulator, &[1, 1, 1, 9]), vec![0]);
@@ -178,7 +178,7 @@ fn next_reads_as_the_register_until_assigned() {
         }",
     )
     .unwrap();
-    let mut simulator = crate::sim::Simulator::new(&module);
+    let mut simulator = crate::sim::Simulator::new(&module).unwrap();
 
     assert_eq!(step_u64(&mut simulator, &[1]), vec![3, 4]);
     assert_eq!(step_u64(&mut simulator, &[0]), vec![4, 4]);

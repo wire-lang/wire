@@ -663,7 +663,7 @@ impl Parser {
         let start = self.span();
         let mut ty = self.parse_type_atom()?;
 
-        while self.eat(TokenKind::At).is_some() {
+        if self.eat(TokenKind::At).is_some() {
             let domain = self.expect_ident()?;
             ty = Type {
                 kind: TypeKind::Domain {

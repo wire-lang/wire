@@ -2,7 +2,10 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::ir::{BinaryOp, Design, Module, NodeId, NodeKind, ShiftKind};
+use crate::ir::{
+    BinaryOp, Design, Domain, Edge, Module, NodeId, NodeKind, Reset, ResetKind, ResetPolarity,
+    ShiftKind,
+};
 use crate::lexer::Symbol;
 
 /// One Verilog module per Wire module, with its name. A module comes after
@@ -25,8 +28,12 @@ fn emit_module(design: &Design, module: &Module) -> String {
         .chain(module.outputs.iter().map(|output| output.name.to_string()))
         .collect();
 
-    if module.clocked {
-        taken.extend(["clk".to_string(), "rst".to_string()]);
+    for &id in &module.domains {
+        let domain = design.domain(id);
+        taken.insert(domain.clock.to_string());
+        if let Some(reset) = &domain.reset {
+            taken.insert(reset.name.to_string());
+        }
     }
 
     let (names, instance_names) = node_names(module, &mut taken);
@@ -45,9 +52,12 @@ fn emit_module(design: &Design, module: &Module) -> String {
 
     let mut ports = Vec::new();
 
-    if module.clocked {
-        ports.push("input wire clk".to_string());
-        ports.push("input wire rst".to_string());
+    for &id in &module.domains {
+        let domain = design.domain(id);
+        ports.push(format!("input wire {}", ident(&domain.clock)));
+        if let Some(reset) = &domain.reset {
+            ports.push(format!("input wire {}", ident(&reset.name)));
+        }
     }
 
     for port in &module.inputs {
@@ -87,9 +97,17 @@ fn emit_module(design: &Design, module: &Module) -> String {
     }
 
     for (index, node) in module.nodes.iter().enumerate() {
-        if matches!(node.kind, NodeKind::Reg { .. }) {
+        if let NodeKind::Reg { init, .. } = node.kind {
             let reg = name(NodeId(index as u32));
             writeln!(out, "    reg {}{reg};", range(node.width)).unwrap();
+            writeln!(
+                out,
+                "    initial {} = {}'d{};",
+                reg.trim_end(),
+                node.width,
+                module.constant(init).to_biguint()
+            )
+            .unwrap();
         }
     }
 
@@ -191,29 +209,69 @@ fn emit_module(design: &Design, module: &Module) -> String {
         .unwrap();
     }
 
-    for (index, node) in module.nodes.iter().enumerate() {
-        if let NodeKind::Reg { init, next } = node.kind {
+    // One `always` block per domain that has registers here.
+    for &id in &module.domains {
+        // The assignments each register gets in reset and out of it.
+        let mut resets = Vec::new();
+        let mut updates = Vec::new();
+
+        for (index, node) in module.nodes.iter().enumerate() {
+            let NodeKind::Reg { domain, init, next } = node.kind else {
+                continue;
+            };
+            if domain != id {
+                continue;
+            }
+
             let reg = name(NodeId(index as u32)).trim_end();
-            writeln!(out, "    always @(posedge clk) begin").unwrap();
-            writeln!(
-                out,
-                "        if (rst) {reg} <= {}'d{};",
-                node.width,
-                module.constant(init).to_biguint()
-            )
-            .unwrap();
-            writeln!(out, "        else {reg} <= {};", name(next)).unwrap();
-            writeln!(out, "    end").unwrap();
+            let init = module.constant(init).to_biguint();
+            resets.push(format!("{reg} <= {}'d{init};", node.width));
+            updates.push(format!("{reg} <= {};", name(next)));
         }
+
+        if updates.is_empty() {
+            continue;
+        }
+
+        let domain = design.domain(id);
+        writeln!(out, "    always @({}) begin", events(domain)).unwrap();
+
+        match &domain.reset {
+            Some(reset) => {
+                writeln!(out, "        if ({}) begin", asserted(reset)).unwrap();
+                for line in &resets {
+                    writeln!(out, "            {line}").unwrap();
+                }
+
+                writeln!(out, "        end else begin").unwrap();
+                for line in &updates {
+                    writeln!(out, "            {line}").unwrap();
+                }
+
+                writeln!(out, "        end").unwrap();
+            }
+            None => {
+                for line in &updates {
+                    writeln!(out, "        {line}").unwrap();
+                }
+            }
+        }
+
+        writeln!(out, "    end").unwrap();
     }
 
     for (index, instance) in module.instances.iter().enumerate() {
         let submodule = design.module(instance.module);
         let mut connections = Vec::new();
 
-        if submodule.clocked {
-            connections.push(".clk(clk)".to_string());
-            connections.push(".rst(rst)".to_string());
+        for &id in &submodule.domains {
+            let domain = design.domain(id);
+            let clock = ident(&domain.clock);
+            connections.push(format!(".{clock}({clock})"));
+            if let Some(reset) = &domain.reset {
+                let reset = ident(&reset.name);
+                connections.push(format!(".{reset}({reset})"));
+            }
         }
 
         for (port, &input) in submodule.inputs.iter().zip(&instance.inputs) {
@@ -350,6 +408,34 @@ fn read_nodes(module: &Module) -> Vec<bool> {
         }
     }
     read
+}
+
+/// The sensitivity list of a domain's `always` block: its clock's active
+/// edge, and an async reset's asserting edge.
+fn events(domain: &Domain) -> String {
+    let edge = match domain.edge {
+        Edge::Rising => "posedge",
+        Edge::Falling => "negedge",
+    };
+    let mut events = format!("{edge} {}", ident(&domain.clock));
+    if let Some(reset) = &domain.reset
+        && reset.kind == ResetKind::Async
+    {
+        let edge = match reset.polarity {
+            ResetPolarity::High => "posedge",
+            ResetPolarity::Low => "negedge",
+        };
+        events = format!("{} or {edge} {}", events.trim_end(), ident(&reset.name));
+    }
+    events
+}
+
+/// A condition that holds while `reset` is asserted.
+fn asserted(reset: &Reset) -> String {
+    match reset.polarity {
+        ResetPolarity::High => ident(&reset.name).into_owned(),
+        ResetPolarity::Low => format!("!{}", ident(&reset.name)),
+    }
 }
 
 /// `base`, or `base_1`, `base_2`, ... if that name is taken. Marks the result taken.
@@ -607,10 +693,13 @@ mod tests {
                 y = count;
             }",
         );
-        assert!(out.contains("    reg [3:0] count;\n"), "{out}");
+        assert!(
+            out.contains("    reg [3:0] count;\n    initial count = 4'd0;\n"),
+            "{out}"
+        );
         assert!(out.contains("wire [3:0] sum = _t"), "{out}");
         assert!(out.contains("wire [3:0] \\wire = sum;"), "{out}");
-        assert!(out.contains("else count <= \\wire ;"), "{out}");
+        assert!(out.contains("            count <= \\wire ;"), "{out}");
         assert!(out.contains("assign y = _t1;"), "{out}");
 
         let out = verilog(
@@ -621,10 +710,19 @@ mod tests {
                 y = wire;
             }",
         );
-        assert!(out.contains("    reg \\logic ;\n"), "{out}");
+        assert!(
+            out.contains("    reg \\logic ;\n    initial \\logic = 1'd0;\n"),
+            "{out}"
+        );
         assert!(out.contains("wire \\wire = "), "{out}");
-        assert!(out.contains("if (rst) \\logic <= 1'd0;"), "{out}");
-        assert!(out.contains("else \\logic <= \\wire ;"), "{out}");
+        assert!(
+            out.contains("        if (rst) begin\n            \\logic <= 1'd0;\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("        end else begin\n            \\logic <= \\wire ;\n"),
+            "{out}"
+        );
         for line in out.lines() {
             assert!(
                 !line.trim_start().contains("  "),
@@ -648,8 +746,10 @@ mod tests {
         assert!(out.contains("    reg [3:0] clk_1;\n"), "{out}");
         assert!(out.contains("wire [3:0] rst_1 = "), "{out}");
         assert!(out.contains("wire [3:0] _t3 = rst_1;"), "{out}");
-        assert!(out.contains("always @(posedge clk) begin"), "{out}");
-        assert!(out.contains("if (rst) clk_1 <= 4'd0;"), "{out}");
+        assert!(
+            out.contains("    always @(posedge clk) begin\n        if (rst) begin\n            clk_1 <= 4'd0;\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -754,5 +854,77 @@ mod tests {
         assert!(out.contains(".a($signed("), "{out}");
         assert!(out.contains("    wire signed [4:0] _t"), "{out}");
         assert!(out.contains(" = $unsigned(_t"), "{out}");
+    }
+
+    #[test]
+    fn domain_settings_in_verilog() {
+        let out = verilog(
+            "domain Fast { clock: fclk, reset: fast_n async low, edge: falling }
+            module M(a: in u<4>) -> (y: out u<4>) @Fast {
+                reg r: u<4> = 3;
+                r.next = a;
+                y = r;
+            }",
+        );
+        assert!(
+            out.contains(
+                "module M (\n    input wire fclk,\n    input wire fast_n,\n    input wire [3:0] a,"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("    initial r = 4'd3;"), "{out}");
+        assert!(
+            out.contains(
+                "    always @(negedge fclk or negedge fast_n) begin\n        if (!fast_n) begin\n            r <= 4'd3;\n        end else begin\n            r <= a;\n        end\n    end"
+            ),
+            "{out}"
+        );
+
+        let out = verilog(
+            "domain Free { clock: tick, reset: none }
+            module M(a: in bool) -> (y: out bool) @Free { reg r: bool = false; r.next = a; y = r; }",
+        );
+        assert!(
+            out.contains("module M (\n    input wire tick,\n    input wire a,"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    always @(posedge tick) begin\n        r <= a;\n    end"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn one_always_block_per_domain() {
+        let out = verilog(
+            "domain Other { clock: clk2, reset: rst2 sync high }
+            module M(a: in bool, b: in bool @Other)
+                -> (x: out bool, y: out bool, z: out bool @Other) {
+                reg p: bool = false;
+                reg q: bool = true;
+                reg o: bool @Other = false;
+                p.next = a;
+                q.next = !a;
+                o.next = b;
+                x = p;
+                y = q;
+                z = o;
+            }",
+        );
+        assert!(
+            out.contains("module M (\n    input wire clk,\n    input wire rst,\n    input wire clk2,\n    input wire rst2,"),
+            "{out}"
+        );
+        assert_eq!(out.matches("always @(posedge clk)").count(), 1, "{out}");
+        assert!(
+            out.contains("            p <= 1'd0;\n            q <= 1'd1;\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "    always @(posedge clk2) begin\n        if (rst2) begin\n            o <= 1'd0;"
+            ),
+            "{out}"
+        );
     }
 }

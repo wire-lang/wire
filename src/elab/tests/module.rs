@@ -81,18 +81,18 @@ fn only_outputs_can_be_assigned() {
 }
 
 #[test]
-fn clk_and_rst_are_reserved_with_registers() {
+fn clock_and_reset_ports_clash_with_data_ports() {
     let error = lower_error(
         "module M(clk: in bool) -> (q: out bool) { reg r: bool = false; r.next = clk; q = r; }",
     );
-    assert_eq!(error, ElabErrorKind::ReservedPortName(Symbol::from("clk")));
+    assert_eq!(error, ElabErrorKind::DuplicateName(Symbol::from("clk")));
 
     let error = lower_error(
         "module M(a: in bool) -> (rst: out bool) { reg r: bool = false; r.next = a; rst = r; }",
     );
-    assert_eq!(error, ElabErrorKind::ReservedPortName(Symbol::from("rst")));
+    assert_eq!(error, ElabErrorKind::DuplicateName(Symbol::from("rst")));
 
-    // Without registers there are no implicit ports to clash with.
+    // Without registers no domain is in use, so there are no clock ports.
     lower_source("module M(clk: in bool) -> (rst: out bool) { rst = clk; }").unwrap();
 }
 

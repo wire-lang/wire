@@ -1,5 +1,6 @@
 mod array;
 mod comb;
+mod domain;
 mod error;
 mod expr;
 mod instance;
@@ -11,12 +12,14 @@ use std::collections::HashMap;
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
 use crate::ir::{
-    self, ConstId, Design, Instance, Module, ModuleId, Node, NodeId, NodeKind, Output, Port,
+    self, ConstId, Design, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, Output,
+    Port,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
 
 use comb::{Comb, Target};
+use domain::{Domains, SYS};
 pub use error::ElabError;
 use error::{ElabErrorKind, ElabResult, error, loop_error, unsupported};
 use literal::{constant, is_comptime};
@@ -25,6 +28,7 @@ use types::{Ty, Types, lower_type};
 struct OutputSlot {
     name: Symbol,
     ty: Ty,
+    domain: DomainId,
     node: NodeId,
     driven_at: Option<Span>,
     span: Span,
@@ -62,6 +66,7 @@ struct Signature {
 /// State shared by the elaboration of every module.
 struct Elaborator<'a> {
     items: HashMap<Symbol, &'a ast::ModuleItem>,
+    domains: Domains,
     modules: Vec<Module>,
     /// The port types of each module in `modules`.
     signatures: Vec<Signature>,
@@ -73,6 +78,7 @@ struct Elaborator<'a> {
 
 struct Lowerer<'a, 'd> {
     elaborator: &'d mut Elaborator<'a>,
+    domain: DomainId,
     nodes: Vec<Node>,
     scope: HashMap<Symbol, Binding>,
     outputs: Vec<OutputSlot>,
@@ -88,9 +94,10 @@ struct Lowerer<'a, 'd> {
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
-    fn new(elaborator: &'d mut Elaborator<'a>) -> Self {
+    fn new(elaborator: &'d mut Elaborator<'a>, domain: DomainId) -> Self {
         Self {
             elaborator,
+            domain,
             nodes: Vec::new(),
             scope: HashMap::new(),
             outputs: Vec::new(),
@@ -119,6 +126,7 @@ pub fn lower_design(file: &ast::SourceFile) -> ElabResult<Design> {
 
 fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
     let mut items: HashMap<Symbol, &ast::ModuleItem> = HashMap::new();
+
     for item in &file.items {
         let ast::ItemKind::Module(module) = &item.kind else {
             continue;
@@ -132,9 +140,25 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         }
     }
 
+    let mut domains = Domains::new();
+    for item in &file.items {
+        let ast::ItemKind::Domain(domain) = &item.kind else {
+            continue;
+        };
+        if let Some(module) = items.get(&domain.name.value) {
+            return Err(error(
+                ElabErrorKind::DuplicateName(domain.name.value.clone()),
+                domain.name.span,
+            )
+            .with_label(module.signature.name.span, "a module of the same name"));
+        }
+        domains.declare(domain)?;
+    }
+
     let top = top_module(file)?;
     let mut elaborator = Elaborator {
         items,
+        domains,
         modules: Vec::new(),
         signatures: Vec::new(),
         ids: HashMap::new(),
@@ -143,6 +167,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
     let top = elaborator.instantiate(&top.signature.name)?;
     Ok(Design {
         modules: elaborator.modules,
+        domains: elaborator.domains.list,
         top,
     })
 }
@@ -236,12 +261,17 @@ fn lower<'a>(
         return Err(unsupported("generic modules", signature.name.span));
     }
 
-    let mut lowerer = Lowerer::new(elaborator);
+    // The `@D` after the signature, else `Sys`.
+    let domain = match &signature.domain {
+        Some(name) => elaborator.domains.lookup(name)?,
+        None => SYS,
+    };
+    let mut lowerer = Lowerer::new(elaborator, domain);
     let mut ports = Signature::default();
 
     let mut inputs = Vec::new();
     for (index, port) in signature.inputs.iter().enumerate() {
-        let ty = lower_type(&port.ty)?;
+        let (ty, domain) = lowerer.domain_type(&port.ty)?;
         let node = lowerer.push(NodeKind::Input(index), ty.width(), port.span);
 
         lowerer.define(&port.name, Binding::Value(Value { node, ty }))?;
@@ -249,18 +279,20 @@ fn lower<'a>(
             name: port.name.value.clone(),
             width: ty.width(),
             signed: ty.is_signed(),
+            domain,
         });
         ports.inputs.push((port.name.value.clone(), ty));
     }
 
     for port in &signature.outputs {
-        let ty = lower_type(&port.ty)?;
+        let (ty, domain) = lowerer.domain_type(&port.ty)?;
         let wire = lowerer.push_placeholder_wire(ty, port.span);
 
         lowerer.define(&port.name, Binding::Value(wire))?;
         lowerer.outputs.push(OutputSlot {
             name: port.name.value.clone(),
             ty,
+            domain,
             node: wire.node,
             driven_at: None,
             span: port.span,
@@ -288,42 +320,21 @@ fn lower<'a>(
         lowerer.force_let(index)?;
     }
 
-    // Registers, and instances of clocked modules, add `clk` and `rst` ports.
-    let clock_source = lowerer
-        .nodes
-        .iter()
-        .find(|node| matches!(node.kind, NodeKind::Reg { .. }))
-        .map(|node| (node.span, "this register adds `clk` and `rst` ports"))
-        .or_else(|| {
-            lowerer
-                .instances
-                .iter()
-                .find(|instance| lowerer.elaborator.modules[instance.module.0 as usize].clocked)
-                .map(|instance| (instance.span, "this instance adds `clk` and `rst` ports"))
-        });
-    if let Some((span, label)) = clock_source {
-        let ports = signature.inputs.iter().chain(&signature.outputs);
-        if let Some(port) = ports
-            .into_iter()
-            .find(|port| matches!(port.name.value.as_str(), "clk" | "rst"))
-        {
-            return Err(error(
-                ElabErrorKind::ReservedPortName(port.name.value.clone()),
-                port.name.span,
-            )
-            .with_label(span, label));
-        }
-    }
+    let domains = lowerer.domains_in_use();
+    lowerer.check_clock_ports(&domains, signature)?;
 
     let mut outputs = vec![];
+    let mut assignments = vec![];
     for slot in std::mem::take(&mut lowerer.outputs) {
-        if slot.driven_at.is_none() {
+        let Some(driven_at) = slot.driven_at else {
             return Err(error(ElabErrorKind::UndrivenSignal(slot.name), slot.span));
-        }
+        };
+        assignments.push(driven_at);
         outputs.push(Output {
             name: slot.name,
             width: slot.ty.width(),
             signed: slot.ty.is_signed(),
+            domain: slot.domain,
             driver: slot.node,
         });
     }
@@ -341,6 +352,7 @@ fn lower<'a>(
                 .collect(),
         )
     })?;
+    lowerer.check_domains(&order, &inputs, &outputs, &assignments)?;
     let summary = ir::summarize(&lowerer.nodes, &dependencies, &outputs);
 
     let module = Module {
@@ -352,7 +364,7 @@ fn lower<'a>(
         constants: lowerer.constants,
         instances: lowerer.instances,
         summary,
-        clocked: clock_source.is_some(),
+        domains,
     };
     Ok((module, ports))
 }
@@ -447,7 +459,7 @@ impl<'a> Lowerer<'a, '_> {
         ty: &ast::Type,
         init: &Option<ast::Expr>,
     ) -> ElabResult<()> {
-        let ty = lower_type(ty)?;
+        let (ty, domain) = self.domain_type(ty)?;
         let Some(init) = init else {
             return Err(unsupported(
                 "registers without a reset value",
@@ -459,7 +471,11 @@ impl<'a> Lowerer<'a, '_> {
         // Reads itself as `next`, so it holds unless `.next` is assigned.
         let node = NodeId(self.nodes.len() as u32);
         self.push(
-            NodeKind::Reg { init, next: node },
+            NodeKind::Reg {
+                domain,
+                init,
+                next: node,
+            },
             ty.width(),
             statement.span,
         );
@@ -503,6 +519,14 @@ impl<'a> Lowerer<'a, '_> {
     fn push_placeholder_wire(&mut self, ty: Ty, span: Span) -> Value {
         let id = NodeId(self.nodes.len() as u32);
         self.push_value(NodeKind::Wire { driver: id }, ty, span)
+    }
+
+    /// Makes `next` the value `register` takes at its domain's edge.
+    fn set_next(&mut self, register: NodeId, next: NodeId) {
+        let NodeKind::Reg { next: slot, .. } = &mut self.nodes[register.0 as usize].kind else {
+            unreachable!("only registers have a next value");
+        };
+        *slot = next;
     }
 
     fn expect_type(&self, value: Value, expected: Ty, span: Span) -> ElabResult<()> {
@@ -642,20 +666,22 @@ impl<'a> Lowerer<'a, '_> {
 
                 let name = single_name(path)?;
                 let register = self.lookup(name)?;
-                let NodeKind::Reg { init, .. } = self.nodes[register.node.0 as usize].kind else {
+
+                if !matches!(
+                    self.nodes[register.node.0 as usize].kind,
+                    NodeKind::Reg { .. }
+                ) {
                     return Err(error(
                         ElabErrorKind::NotAssignable(name.value.clone()),
                         name.span,
                     ));
-                };
+                }
+
                 self.claim_driver(Target::Next(register.node), name, target.span)?;
 
                 let next = self.lower_expr(value, Some(register.ty))?;
                 self.expect_type(next, register.ty, value.span)?;
-                self.nodes[register.node.0 as usize].kind = NodeKind::Reg {
-                    init,
-                    next: next.node,
-                };
+                self.set_next(register.node, next.node);
                 Ok(())
             }
             ExprKind::Index { .. } | ExprKind::Slice { .. } => Err(unsupported(
@@ -673,6 +699,7 @@ mod tests {
     mod arrays;
     mod bits;
     mod comb;
+    mod domain;
     mod index;
     mod instance;
     mod lets;
@@ -702,7 +729,7 @@ mod tests {
 
     fn simulate(source: &str, inputs: &[u64]) -> Vec<u64> {
         let module = lower_source(source).unwrap();
-        step_u64(&mut crate::sim::Simulator::new(&module), inputs)
+        step_u64(&mut crate::sim::Simulator::new(&module).unwrap(), inputs)
     }
 
     /// `value` as a `width`-bit two's-complement pattern.

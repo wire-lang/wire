@@ -20,7 +20,7 @@ use num_bigint::BigInt;
 use crate::bits::Bits;
 use crate::compile::compile;
 use crate::diagnostics::Diagnostic;
-use crate::ir::{Design, Port};
+use crate::ir::{Design, DomainId, Port, ResetPolarity};
 use crate::source::SourceMap;
 
 fn main() -> ExitCode {
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
     let [command, path, rest @ ..] = args.as_slice() else {
-        return Err("usage: wire <verilog|sim> <file> [cycles] [input=value ...]".into());
+        return Err("usage: wire <verilog|sim> <file> [cycles] [port=value ...]".into());
     };
 
     let text = fs::read_to_string(path)?;
@@ -81,6 +81,7 @@ fn emit(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
 
 fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
     let module = design.top();
+    let mut simulator = sim::Simulator::new(design)?;
 
     let cycles: usize = args
         .first()
@@ -94,20 +95,47 @@ fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
         .map(|port| Bits::zero(port.width))
         .collect();
 
+    let mut resets = vec![false; design.domains.len()];
+
     for assignment in args.iter().skip(1) {
         let (name, value) = assignment
             .split_once('=')
             .ok_or("inputs are given as name=value")?;
+
+        // A reset port is held at its level for the whole run.
+        let reset = module.domains.iter().find_map(|&id| {
+            let reset = design.domain(id).reset.as_ref()?;
+            (reset.name.as_str() == name).then_some((id, reset))
+        });
+
+        if let Some((id, reset)) = reset {
+            let level = match value {
+                "0" => false,
+                "1" => true,
+                _ => {
+                    return Err(
+                        format!("`{value}` is not a level (reset `{name}`); use 0 or 1").into(),
+                    );
+                }
+            };
+            resets[id.0 as usize] = level == (reset.polarity == ResetPolarity::High);
+            continue;
+        }
+
         let index = module
             .inputs
             .iter()
             .position(|port| port.name.as_str() == name)
             .ok_or_else(|| format!("no input named `{name}`"))?;
+
         let port = &module.inputs[index];
+
         let number = value
             .parse()
             .map_err(|_| format!("`{value}` is not a number (input `{name}`)"))?;
+
         let (bits, fits) = input_bits(port, &number);
+
         if !fits {
             eprintln!(
                 "warning: `{assignment}` does not fit in {}, using {}",
@@ -118,7 +146,10 @@ fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
         inputs[index] = bits;
     }
 
-    let mut simulator = sim::Simulator::new(design);
+    for (index, &asserted) in resets.iter().enumerate() {
+        simulator.set_reset(DomainId(index as u32), asserted);
+    }
+
     for cycle in 0..cycles {
         let outputs = simulator.step(&inputs);
         let values: Vec<String> = module
@@ -163,6 +194,7 @@ mod tests {
             name: "a".into(),
             width,
             signed,
+            domain: DomainId(0),
         }
     }
 

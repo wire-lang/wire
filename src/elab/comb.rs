@@ -256,12 +256,7 @@ impl<'a> Lowerer<'a, '_> {
                     )
                     .with_label(span, "in this `comb` block"));
                 }
-                (Target::Next(register), Some(next)) => {
-                    let NodeKind::Reg { init, .. } = self.nodes[register.0 as usize].kind else {
-                        unreachable!("a `.next` target is a register");
-                    };
-                    self.nodes[register.0 as usize].kind = NodeKind::Reg { init, next };
-                }
+                (Target::Next(register), Some(next)) => self.set_next(register, next),
                 _ => {}
             }
         }

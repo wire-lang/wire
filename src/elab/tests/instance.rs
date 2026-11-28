@@ -47,9 +47,9 @@ fn instances_have_separate_state() {
     );
     let design = lower_source(&source).unwrap();
     assert_eq!(design.modules.len(), 2);
-    assert!(design.top().clocked);
+    assert_eq!(design.top().domains, [SYS]);
 
-    let mut simulator = crate::sim::Simulator::new(&design);
+    let mut simulator = crate::sim::Simulator::new(&design).unwrap();
     assert_eq!(step_u64(&mut simulator, &[1]), vec![0, 0]);
     assert_eq!(step_u64(&mut simulator, &[1]), vec![1, 0]);
     assert_eq!(step_u64(&mut simulator, &[0]), vec![2, 0]);
@@ -75,7 +75,7 @@ fn loops_through_instances() {
     let design = lower_source(source).unwrap();
     assert_eq!(design.modules[0].summary, vec![Vec::<usize>::new()]);
 
-    let mut simulator = crate::sim::Simulator::new(&design);
+    let mut simulator = crate::sim::Simulator::new(&design).unwrap();
     let outputs: Vec<u64> = (0..4).map(|_| step_u64(&mut simulator, &[])[0]).collect();
     assert_eq!(outputs, vec![0, 1, 0, 1]);
 }
@@ -192,7 +192,7 @@ fn rejects_clock_port_names_from_instances() {
     );
     assert_eq!(
         lower_error(&clock),
-        ElabErrorKind::ReservedPortName(Symbol::from("clk"))
+        ElabErrorKind::DuplicateName(Symbol::from("clk"))
     );
 }
 

@@ -142,6 +142,9 @@ pub(super) fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
             let element = lower_type(element)?;
             return array_type(element, array_length(length)?, ty.span);
         }
+        TypeKind::Domain { .. } => {
+            return Err(unsupported("`@` outside port and register types", ty.span));
+        }
         _ => return Err(unsupported("this kind of type", ty.span)),
     };
     let Some(name) = path.as_single() else {

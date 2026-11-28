@@ -129,7 +129,9 @@ impl<'a> Lowerer<'a, '_> {
             let ty = ports[port].1;
             let value = self.lower_expr(&argument.value, Some(ty))?;
             self.expect_type(value, ty, argument.value.span)?;
+
             let wire = self.instances[index].inputs[port];
+            self.nodes[wire.0 as usize].span = argument.span;
             self.nodes[wire.0 as usize].kind = NodeKind::Wire { driver: value.node };
         }
 

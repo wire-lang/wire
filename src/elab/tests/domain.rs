@@ -1,0 +1,219 @@
+use super::*;
+use crate::elab::error::DomainClash;
+use crate::ir::{Edge, Reset, ResetKind, ResetPolarity};
+
+const OTHER: &str = "domain Other { clock: clk2, reset: rst2 sync high }";
+
+const SLOW: &str =
+    "module Slow(a: in bool) -> (y: out bool) @Other { reg r: bool = false; r.next = a; y = r; }";
+
+fn mismatch(expected: &str, actual: &str) -> ElabErrorKind {
+    ElabErrorKind::DomainMismatch(DomainClash::Driver {
+        expected: Symbol::from(expected),
+        actual: Symbol::from(actual),
+    })
+}
+
+#[test]
+fn modules_default_to_sys() {
+    let design = lower_source(
+        "module M(a: in bool) -> (y: out bool) { reg r: bool = false; r.next = a; y = r; }",
+    )
+    .unwrap();
+    assert_eq!(design.domains[0].name, Symbol::from("Sys"));
+    assert_eq!(design.top().domains, [SYS]);
+    assert_eq!(design.top().inputs[0].domain, SYS);
+}
+
+#[test]
+fn domain_settings() {
+    let design = lower_source(
+        "domain Fast { clock: fclk, reset: frst_n async low, edge: falling, init: defined, period_ps: 2_500 }
+        module M(a: in bool) -> (y: out bool) @Fast { reg r: bool = false; r.next = a; y = r; }",
+    )
+    .unwrap();
+    let fast = &design.domains[1];
+    assert_eq!(fast.clock, Symbol::from("fclk"));
+    assert_eq!(
+        fast.reset,
+        Some(Reset {
+            name: Symbol::from("frst_n"),
+            kind: ResetKind::Async,
+            polarity: ResetPolarity::Low,
+        })
+    );
+    assert_eq!(fast.edge, Edge::Falling);
+    assert_eq!(fast.period_ps, 2_500);
+    assert_eq!(design.top().domains, [DomainId(1)]);
+}
+
+#[test]
+fn rejects_invalid_domains() {
+    let module = "module M() -> (y: out bool) { y = true; }";
+    let invalid = [
+        ("domain D { reset: none }", "clock"),
+        ("domain D { clock: c, reset: r sync }", "reset"),
+        ("domain D { clock: c, reset: r high }", "reset"),
+        ("domain D { clock: c, reset: none async high }", "reset"),
+        ("domain D { clock: c, edge: sideways }", "edge"),
+        ("domain D { clock: c, init: 3 }", "init"),
+        ("domain D { clock: c, period_ps: 0 }", "period_ps"),
+    ];
+    for (domain, setting) in invalid {
+        let error = lower_error(&format!("{domain} {module}"));
+        assert!(
+            matches!(&error, ElabErrorKind::InvalidDomainSetting { setting: s, .. } if s.as_str() == setting),
+            "{domain}: {error:?}"
+        );
+    }
+
+    let error = |domain: &str| lower_error(&format!("{domain} {module}"));
+    assert_eq!(
+        error("domain D { clock: c, phase: 90 }"),
+        ElabErrorKind::UnknownName(Symbol::from("phase"))
+    );
+    assert_eq!(
+        error("domain D { clock: c, phase: 90, phase: 180 }"),
+        ElabErrorKind::UnknownName(Symbol::from("phase"))
+    );
+    assert_eq!(
+        error("domain D { clock: c, clock: d }"),
+        ElabErrorKind::DuplicateName(Symbol::from("clock"))
+    );
+    assert_eq!(
+        error("domain D { clock: c, reset: c sync high }"),
+        ElabErrorKind::DuplicateName(Symbol::from("c"))
+    );
+    assert_eq!(
+        error("domain Sys { clock: c }"),
+        ElabErrorKind::DuplicateName(Symbol::from("Sys"))
+    );
+    assert_eq!(
+        error("domain M { clock: c }"),
+        ElabErrorKind::DuplicateName(Symbol::from("M"))
+    );
+    assert!(matches!(
+        error("domain D { clock: c, init: unknown }"),
+        ElabErrorKind::Unsupported(_)
+    ));
+}
+
+#[test]
+fn unknown_domains() {
+    assert_eq!(
+        lower_error("module M() -> (y: out bool) @Nope { y = true; }"),
+        ElabErrorKind::UnknownName(Symbol::from("Nope"))
+    );
+    assert_eq!(
+        lower_error("module M(a: in bool @Nope) -> (y: out bool) { y = true; }"),
+        ElabErrorKind::UnknownName(Symbol::from("Nope"))
+    );
+}
+
+#[test]
+fn domains_only_on_ports_and_registers() {
+    assert!(matches!(
+        lower_error("module M(a: in bool) -> (y: out bool) { let b: bool @Sys = a; y = b; }"),
+        ElabErrorKind::Unsupported(_)
+    ));
+}
+
+#[test]
+fn rejects_mixed_domains() {
+    let operation = "module M(a: in bool, b: in bool @Other) -> (y: out bool) { y = a & b; }";
+    assert_eq!(
+        lower_error(&format!("{OTHER} {operation}")),
+        ElabErrorKind::DomainMismatch(DomainClash::Operands(
+            Symbol::from("Sys"),
+            Symbol::from("Other")
+        ))
+    );
+
+    let output = "module M(b: in bool @Other) -> (y: out bool) { y = b; }";
+    assert_eq!(
+        lower_error(&format!("{OTHER} {output}")),
+        mismatch("Sys", "Other")
+    );
+
+    let next = "module M(b: in bool @Other) -> (y: out bool) {
+        reg r: bool = false; r.next = b; y = r;
+    }";
+    assert_eq!(
+        lower_error(&format!("{OTHER} {next}")),
+        mismatch("Sys", "Other")
+    );
+
+    // The `if` becomes a mux whose select is in `Other`.
+    let comb = "module M(a: in u<4>, b: in bool @Other) -> (y: out u<4>) {
+        reg r: u<4> = 0; comb { if b { r.next = a; } } y = r;
+    }";
+    assert!(matches!(
+        lower_error(&format!("{OTHER} {comb}")),
+        ElabErrorKind::DomainMismatch { .. }
+    ));
+}
+
+#[test]
+fn constants_combine_with_any_domain() {
+    lower_source(&format!(
+        "{OTHER} module M(b: in u<4> @Other) -> (y: out u<4> @Other) {{ y = b +% 3; }}"
+    ))
+    .unwrap();
+}
+
+#[test]
+fn domains_match_by_item_not_by_settings() {
+    assert_eq!(
+        lower_error(
+            "domain A { clock: clk } domain B { clock: clk }
+            module M(a: in bool @A) -> (y: out bool @B) { y = a; }"
+        ),
+        mismatch("B", "A")
+    );
+}
+
+#[test]
+fn instance_ports_keep_their_domains() {
+    let top = |ports: &str| format!("{OTHER} {SLOW} #[top] module Top{ports} {{ y = Slow(a); }}");
+
+    let design = lower_source(&top("(a: in bool @Other) -> (y: out bool @Other)")).unwrap();
+    assert_eq!(design.top().domains, [DomainId(1)]);
+
+    // A `Sys` value can't drive an `Other` input.
+    assert_eq!(
+        lower_error(&top("(a: in bool) -> (y: out bool @Other)")),
+        mismatch("Other", "Sys")
+    );
+    // An `Other` instance output can't drive a `Sys` output.
+    assert_eq!(
+        lower_error(&top("(a: in bool @Other) -> (y: out bool)")),
+        mismatch("Sys", "Other")
+    );
+}
+
+#[test]
+fn ports_alone_put_no_domain_in_use() {
+    let design = lower_source(&format!(
+        "{OTHER} module M(b: in bool @Other) -> (y: out bool @Other) {{ y = b; }}"
+    ))
+    .unwrap();
+    assert!(design.top().domains.is_empty());
+}
+
+#[test]
+fn clock_ports_of_two_domains_clash() {
+    assert_eq!(
+        lower_error(
+            "domain A { clock: clk }
+            module M(a: in bool) -> (x: out bool, y: out bool @A) {
+                reg p: bool = false;
+                reg q: bool @A = false;
+                p.next = a;
+                q.next = q;
+                x = p;
+                y = q;
+            }"
+        ),
+        ElabErrorKind::DuplicateName(Symbol::from("clk"))
+    );
+}

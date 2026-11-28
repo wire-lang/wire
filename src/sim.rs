@@ -1,25 +1,42 @@
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, Design, Module, NodeId, NodeKind, ShiftKind};
+use crate::ir::{
+    BinaryOp, Design, Domain, DomainId, Module, NodeId, NodeKind, Reset, ResetKind, ShiftKind,
+};
 
 pub struct Simulator {
     module: Module,
+    domains: Vec<Domain>,
+    /// Whether each domain's reset is asserted, by id.
+    resets: Vec<bool>,
     values: Vec<Bits>,
 }
 
 impl Simulator {
-    pub fn new(design: &Design) -> Self {
+    /// A simulator in the power-on state. `step` is one active edge of the
+    /// top's domain, so the top may use at most one.
+    pub fn new(design: &Design) -> Result<Self, &'static str> {
         let module = design.flatten();
+        if module.domains.len() > 1 {
+            return Err("simulating more than one domain is not supported yet");
+        }
+
         let values = module
             .nodes
             .iter()
             .map(|node| Bits::zero(node.width))
             .collect();
-        let mut simulator = Self { module, values };
-        simulator.reset();
-        simulator
+        let mut simulator = Self {
+            module,
+            domains: design.domains.clone(),
+            resets: vec![false; design.domains.len()],
+            values,
+        };
+        simulator.power_on();
+        Ok(simulator)
     }
 
-    pub fn reset(&mut self) {
+    /// With `init: defined`, every register starts at its reset value.
+    fn power_on(&mut self) {
         for (index, node) in self.module.nodes.iter().enumerate() {
             if let NodeKind::Reg { init, .. } = node.kind {
                 self.values[index] = self.module.constant(init).clone();
@@ -27,8 +44,26 @@ impl Simulator {
         }
     }
 
-    /// One clock cycle. Returns the outputs as seen before the clock edge.
+    /// Asserts or releases `domain`'s reset for the following steps. A
+    /// domain without a reset ignores it.
+    pub fn set_reset(&mut self, domain: DomainId, asserted: bool) {
+        self.resets[domain.0 as usize] = asserted;
+    }
+
+    /// One active edge. Returns the outputs as seen before the edge.
     pub fn step(&mut self, inputs: &[Bits]) -> Vec<Bits> {
+        // An asserted async reset acts at once, so this step's outputs
+        // already see the reset values.
+        for index in 0..self.values.len() {
+            if let NodeKind::Reg { domain, init, .. } = self.module.nodes[index].kind
+                && self
+                    .asserted_reset(domain)
+                    .is_some_and(|reset| reset.kind == ResetKind::Async)
+            {
+                self.values[index] = self.module.constant(init).clone();
+            }
+        }
+
         for &id in &self.module.order {
             let node = self.module.node(id);
             let value = match node.kind {
@@ -73,13 +108,21 @@ impl Simulator {
             .map(|output| self.get(output.driver).clone())
             .collect();
 
+        // At the edge, every asserted reset acts, sync or async.
         let next: Vec<(usize, Bits)> = self
             .module
             .nodes
             .iter()
             .enumerate()
             .filter_map(|(index, node)| match node.kind {
-                NodeKind::Reg { next, .. } => Some((index, self.get(next).clone())),
+                NodeKind::Reg { domain, init, next } => {
+                    let value = match self.asserted_reset(domain) {
+                        Some(_) => self.module.constant(init),
+                        None => self.get(next),
+                    };
+
+                    Some((index, value.clone()))
+                }
                 _ => None,
             })
             .collect();
@@ -88,6 +131,12 @@ impl Simulator {
         }
 
         outputs
+    }
+
+    /// `domain`'s reset, if it has one and it is asserted.
+    fn asserted_reset(&self, domain: DomainId) -> Option<&Reset> {
+        let reset = self.domains[domain.0 as usize].reset.as_ref()?;
+        self.resets[domain.0 as usize].then_some(reset)
     }
 
     fn get(&self, id: NodeId) -> &Bits {
@@ -164,7 +213,7 @@ pub(crate) mod tests {
             "module Free() -> (count: out u<8>) { reg c: u<8> = 0; c.next = c +% 1; count = c; }",
         )
         .unwrap();
-        let mut simulator = Simulator::new(&module);
+        let mut simulator = Simulator::new(&module).unwrap();
 
         let counts: Vec<u64> = (0..257).map(|_| step_u64(&mut simulator, &[])[0]).collect();
         assert_eq!(&counts[..3], &[0, 1, 2]);
@@ -197,7 +246,7 @@ pub(crate) mod tests {
             }",
         )
         .unwrap();
-        let mut simulator = Simulator::new(&module);
+        let mut simulator = Simulator::new(&module).unwrap();
 
         for a in -8_i64..8 {
             for b in -8_i64..8 {
@@ -226,5 +275,55 @@ pub(crate) mod tests {
                 assert_eq!(signed, expected, "a = {a}, b = {b}");
             }
         }
+    }
+
+    /// A counter from 5 in a domain `D` with `reset`.
+    fn counter(reset: &str) -> Design {
+        compile(
+            SourceId::new(0),
+            &format!(
+                "domain D {{ clock: clk, reset: {reset} }}
+                module C() -> (count: out u<4>) @D {{ reg c: u<4> = 5; c.next = c +% 1; count = c; }}"
+            ),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn sync_reset_loads_at_the_edge() {
+        let design = counter("rst sync high");
+        let domain = design.top().domains[0];
+        let mut simulator = Simulator::new(&design).unwrap();
+        assert_eq!(step_u64(&mut simulator, &[]), [5]);
+        assert_eq!(step_u64(&mut simulator, &[]), [6]);
+        simulator.set_reset(domain, true);
+        assert_eq!(
+            step_u64(&mut simulator, &[]),
+            [7],
+            "a sync reset waits for the edge"
+        );
+        assert_eq!(step_u64(&mut simulator, &[]), [5]);
+        simulator.set_reset(domain, false);
+        assert_eq!(step_u64(&mut simulator, &[]), [5]);
+        assert_eq!(step_u64(&mut simulator, &[]), [6]);
+    }
+
+    #[test]
+    fn async_reset_acts_before_the_outputs() {
+        let design = counter("rst_n async low");
+        let domain = design.top().domains[0];
+        let mut simulator = Simulator::new(&design).unwrap();
+        assert_eq!(step_u64(&mut simulator, &[]), [5]);
+        assert_eq!(step_u64(&mut simulator, &[]), [6]);
+        simulator.set_reset(domain, true);
+        assert_eq!(
+            step_u64(&mut simulator, &[]),
+            [5],
+            "an async reset acts at once"
+        );
+        assert_eq!(step_u64(&mut simulator, &[]), [5]);
+        simulator.set_reset(domain, false);
+        assert_eq!(step_u64(&mut simulator, &[]), [5]);
+        assert_eq!(step_u64(&mut simulator, &[]), [6]);
     }
 }

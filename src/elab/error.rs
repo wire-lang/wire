@@ -75,8 +75,6 @@ pub enum ElabErrorKind {
     ShiftOutOfRange { amount: u64, ty: Ty },
     #[error("Index<{0}> needs at least two values")]
     InvalidIndexBound(u32),
-    #[error("`{0}` is reserved for the clock and reset of a module with registers")]
-    ReservedPortName(Symbol),
     #[error("`{0}` is not assigned on every path through its `comb` block")]
     IncompleteAssignment(Symbol),
     #[error("`{0}` is read before it is assigned on every path")]
@@ -89,6 +87,13 @@ pub enum ElabErrorKind {
     EmptyArray,
     #[error("index {index} is out of range for {ty}")]
     IndexOutOfRange { index: i128, ty: Ty },
+    #[error("{0}")]
+    DomainMismatch(DomainClash),
+    #[error("`{setting}` must be {expected}")]
+    InvalidDomainSetting {
+        setting: Symbol,
+        expected: &'static str,
+    },
     #[error("`{0}` is never driven")]
     UndrivenSignal(Symbol),
     #[error("`{module}` has no input `{port}`")]
@@ -105,6 +110,18 @@ pub enum ElabErrorKind {
     AmbiguousTop,
     #[error("`{0}` instantiates itself")]
     ElaborationLimit(Symbol),
+}
+
+/// How values of two domains meet.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum DomainClash {
+    /// One operation reads values of both domains.
+    #[error("this combines values in domains `{0}` and `{1}`")]
+    Operands(Symbol, Symbol),
+
+    /// A value drives a register, output or instance input of another domain.
+    #[error("expected a value in domain `{expected}`, found one in `{actual}`")]
+    Driver { expected: Symbol, actual: Symbol },
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;

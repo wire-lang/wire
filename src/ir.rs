@@ -14,9 +14,13 @@ pub struct ModuleId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InstanceId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DomainId(pub u32);
+
 #[derive(Debug, Clone)]
 pub struct Design {
     pub modules: Vec<Module>,
+    pub domains: Vec<Domain>,
     pub top: ModuleId,
 }
 
@@ -27,6 +31,10 @@ impl Design {
 
     pub fn top(&self) -> &Module {
         self.module(self.top)
+    }
+
+    pub fn domain(&self, id: DomainId) -> &Domain {
+        &self.domains[id.0 as usize]
     }
 
     /// The design as one module without instances: every instance's
@@ -42,7 +50,7 @@ impl Design {
             constants: Vec::new(),
             instances: Vec::new(),
             summary: top.summary.clone(),
-            clocked: top.clocked,
+            domains: top.domains.clone(),
         };
         let base = self.inline(&mut flat, top, None);
         flat.outputs = top
@@ -76,7 +84,8 @@ impl Design {
                     None => node.kind,
                 },
                 NodeKind::Const(constant) => NodeKind::Const(ConstId(constants + constant.0)),
-                NodeKind::Reg { init, next } => NodeKind::Reg {
+                NodeKind::Reg { domain, init, next } => NodeKind::Reg {
+                    domain,
                     init: ConstId(constants + init.0),
                     next: at(next),
                 },
@@ -130,9 +139,9 @@ pub struct Module {
     pub instances: Vec<Instance>,
     /// For each output, the inputs it reads combinationally, ascending.
     pub summary: Vec<Vec<usize>>,
-    /// Whether the module has registers, directly or through an instance,
-    /// and so `clk` and `rst` ports.
-    pub clocked: bool,
+    /// The domains whose clock and reset ports the module has: those of
+    /// its registers and of its instances, ascending.
+    pub domains: Vec<DomainId>,
 }
 
 impl Module {
@@ -150,6 +159,8 @@ pub struct Port {
     pub name: Symbol,
     pub width: u32,
     pub signed: bool,
+    /// The domain of its values.
+    pub domain: DomainId,
 }
 
 #[derive(Debug, Clone)]
@@ -157,7 +168,43 @@ pub struct Output {
     pub name: Symbol,
     pub width: u32,
     pub signed: bool,
+    /// The domain of its values.
+    pub domain: DomainId,
     pub driver: NodeId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Domain {
+    pub name: Symbol,
+    pub clock: Symbol,
+    pub reset: Option<Reset>,
+    pub edge: Edge,
+    pub period_ps: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reset {
+    pub name: Symbol,
+    pub kind: ResetKind,
+    pub polarity: ResetPolarity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetKind {
+    Sync,
+    Async,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResetPolarity {
+    High,
+    Low,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Rising,
+    Falling,
 }
 
 #[derive(Debug, Clone)]
@@ -208,6 +255,7 @@ pub enum NodeKind {
         driver: NodeId,
     },
     Reg {
+        domain: DomainId,
         init: ConstId,
         next: NodeId,
     },
@@ -284,7 +332,8 @@ impl NodeKind {
                 otherwise: f(otherwise),
             },
             Self::Wire { driver } => Self::Wire { driver: f(driver) },
-            Self::Reg { init, next } => Self::Reg {
+            Self::Reg { domain, init, next } => Self::Reg {
+                domain,
                 init,
                 next: f(next),
             },
