@@ -101,6 +101,12 @@ impl<'a> Lowerer<'a, '_> {
             return Err(unsupported("this register expression", register.span));
         };
         let name = single_name(path)?;
+        if self.params.contains(&name.value) {
+            return Err(error(
+                ElabErrorKind::NotAssignable(name.value.clone()),
+                name.span,
+            ));
+        }
         let value = self.lookup(name)?;
         if !matches!(self.nodes[value.node.0 as usize].kind, NodeKind::Reg { .. }) {
             return Err(error(
@@ -345,7 +351,7 @@ impl<'a> Lowerer<'a, '_> {
                 low,
             } => {
                 let old = self.lower_expr(base, None)?;
-                let (lo, ty) = bit_range(old, high, low, target.span)?;
+                let (lo, ty) = bit_range(old, high, low, &self.params, target.span)?;
                 let part = produce(self, ty)?;
                 (base, self.splice(old, lo, part, target.span))
             }
@@ -380,11 +386,12 @@ impl<'a> Lowerer<'a, '_> {
                 {
                     return Ok(slot);
                 }
-                let kind = if self.scope.contains_key(&name.value) {
-                    ElabErrorKind::NotAssignable(name.value.clone())
-                } else {
-                    ElabErrorKind::UnknownName(name.value.clone())
-                };
+                let kind =
+                    if self.scope.contains_key(&name.value) || self.params.contains(&name.value) {
+                        ElabErrorKind::NotAssignable(name.value.clone())
+                    } else {
+                        ElabErrorKind::UnknownName(name.value.clone())
+                    };
                 Err(error(kind, name.span))
             }
             ExprKind::Field {
@@ -412,11 +419,11 @@ impl<'a> Lowerer<'a, '_> {
         if let Some(&previous) = self.definitions.get(&name.value) {
             return Err(
                 error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
-                    .with_label(previous, "defined in the module body here"),
+                    .with_label(previous, "first defined here"),
             );
         }
 
-        let ty = ty.map(lower_type).transpose()?;
+        let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
         let local = match (ty, value) {
             (_, Some(value)) => {
                 let lowered = self.lower_expr(value, ty)?;

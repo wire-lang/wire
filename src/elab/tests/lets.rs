@@ -21,7 +21,7 @@ fn a_let_takes_its_width_from_its_definition() {
             y = 0;
         }",
     );
-    assert_eq!(error, ElabErrorKind::UnsizedLiteral);
+    assert_eq!(error, ElabErrorKind::UnsizedValue);
 }
 
 #[test]

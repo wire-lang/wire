@@ -3,12 +3,12 @@ use std::collections::HashMap;
 
 use num_bigint::{BigInt, Sign};
 
-use crate::ast::{self, ExprKind, GenericArg, TypeKind};
+use crate::ast::{self, GenericArg, TypeKind};
 use crate::source::Span;
 
 use super::array::array_length;
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
-use super::literal::literal_width;
+use super::generics::{Names, argument_span, constant_argument, uint_value};
 
 pub const MAX_WIDTH: u32 = 1 << 16;
 
@@ -135,12 +135,12 @@ impl Types {
     }
 }
 
-pub(super) fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
+pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
     let (path, arguments) = match &ty.kind {
         TypeKind::Path { path, arguments } => (path, arguments),
         TypeKind::Array { element, length } => {
-            let element = lower_type(element)?;
-            return array_type(element, array_length(length)?, ty.span);
+            let element = lower_type(element, names)?;
+            return array_type(element, array_length(length, names)?, ty.span);
         }
         TypeKind::Domain { .. } => {
             return Err(unsupported("`@` outside port and register types", ty.span));
@@ -153,25 +153,13 @@ pub(super) fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
 
     match (name.value.as_str(), arguments.as_slice()) {
         ("bool", []) => Ok(Ty::Bool),
-        (
-            prefix @ ("u" | "s"),
-            [
-                GenericArg::Const(ast::Expr {
-                    kind: ExprKind::Int(literal),
-                    ..
-                }),
-            ],
-        ) => integer(prefix == "s", literal_width(literal, ty.span)?, ty.span),
-        (
-            "Index",
-            [
-                GenericArg::Const(ast::Expr {
-                    kind: ExprKind::Int(literal),
-                    ..
-                }),
-            ],
-        ) => {
-            let bound = literal_width(literal, ty.span)?;
+        (prefix @ ("u" | "s"), [argument]) => integer(
+            prefix == "s",
+            width_argument(argument, names, prefix)?,
+            ty.span,
+        ),
+        ("Index", [argument]) => {
+            let bound = width_argument(argument, names, "Index")?;
             if bound < 2 {
                 return Err(error(ElabErrorKind::InvalidIndexBound(bound), ty.span));
             }
@@ -181,6 +169,20 @@ pub(super) fn lower_type(ty: &ast::Type) -> ElabResult<Ty> {
             "types other than bool, u<N>, s<N>, Index<N> and arrays",
             ty.span,
         )),
+    }
+}
+
+/// The width or bound of built-in `parameter` (`u`, `Index`, ...): `8`, or a const parameter.
+pub(super) fn width_argument(
+    argument: &GenericArg,
+    names: Names,
+    parameter: &str,
+) -> ElabResult<u32> {
+    let span = argument_span(argument);
+    let constant = constant_argument(argument, names)?;
+    match uint_value(constant, parameter, span)? {
+        Some(value) => u32::try_from(&value).map_err(|_| unsupported("this width", span)),
+        None => Err(unsupported("widths other than integer constants", span)),
     }
 }
 

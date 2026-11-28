@@ -259,6 +259,16 @@ pub struct GenericParam {
     pub span: Span,
 }
 
+impl GenericParam {
+    pub fn name(&self) -> &Ident {
+        match &self.kind {
+            GenericParamKind::Type { name, .. }
+            | GenericParamKind::Const { name, .. }
+            | GenericParamKind::Domain { name } => name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GenericParamKind {
     /// `T`, `T = u<8>`

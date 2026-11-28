@@ -79,10 +79,7 @@ fn rejects_operations_that_could_leave_an_index_range() {
     };
     let index = Ty::Index(10);
     let cases = [
-        (
-            "y = i +% 10;",
-            ElabErrorKind::LiteralOutOfRange { ty: index },
-        ),
+        ("y = i +% 10;", ElabErrorKind::ValueOutOfRange { ty: index }),
         (
             "y = i +% j;",
             ElabErrorKind::TypeMismatch {

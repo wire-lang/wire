@@ -5,7 +5,8 @@ use crate::source::Span;
 
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_width;
-use super::literal::{comptime_integer, constant, literal_width};
+use super::generics::{Names, constant_expr, uint_value};
+use super::literal::{comptime_integer, constant};
 use super::types::{Array, Ty, array_type};
 use super::{Lowerer, Value};
 
@@ -19,7 +20,7 @@ pub(super) enum Position {
 }
 
 /// An array reset value: `[a, b, ...]` or `[v; N]` of constants.
-pub(super) fn array_constant(expr: &ast::Expr, array: Array) -> ElabResult<Bits> {
+pub(super) fn array_constant(expr: &ast::Expr, array: Array, names: Names) -> ElabResult<Bits> {
     let mismatch = |length: usize| {
         error(
             ElabErrorKind::TypeMismatch {
@@ -37,15 +38,15 @@ pub(super) fn array_constant(expr: &ast::Expr, array: Array) -> ElabResult<Bits>
             }
             elements
                 .iter()
-                .map(|element| constant(element, array.element))
+                .map(|element| constant(element, array.element, names))
                 .collect::<ElabResult<_>>()?
         }
         ExprKind::ArrayRepeat { value, length } => {
-            let count = array_length(length)?;
+            let count = array_length(length, names)?;
             if count != array.length {
                 return Err(mismatch(count as usize));
             }
-            vec![constant(value, array.element)?; count as usize]
+            vec![constant(value, array.element, names)?; count as usize]
         }
         _ => return Err(unsupported("non-literal reset values", expr.span)),
     };
@@ -56,11 +57,16 @@ pub(super) fn array_constant(expr: &ast::Expr, array: Array) -> ElabResult<Bits>
         .expect("an array has at least one element"))
 }
 
-pub(super) fn array_length(length: &ast::Expr) -> ElabResult<u32> {
-    let ExprKind::Int(literal) = &length.kind else {
-        return Err(unsupported("non-literal array lengths", length.span));
-    };
-    literal_width(literal, length.span)
+pub(super) fn array_length(length: &ast::Expr, names: Names) -> ElabResult<u32> {
+    match uint_value(constant_expr(length, names)?, "length", length.span)? {
+        Some(value) => {
+            u32::try_from(&value).map_err(|_| unsupported("this array length", length.span))
+        }
+        None => Err(unsupported(
+            "array lengths other than integer constants",
+            length.span,
+        )),
+    }
 }
 
 /// The element type an array literal should have.
@@ -101,7 +107,7 @@ impl<'a> Lowerer<'a, '_> {
         length: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<Value> {
-        let length = array_length(length)?;
+        let length = array_length(length, self.names())?;
         let element = self.lower_expr(value, expected_element(expected))?;
         let ty = array_type(element.ty, length, span)?;
 
@@ -140,7 +146,7 @@ impl<'a> Lowerer<'a, '_> {
             None => (bit_width(value, span)?, Ty::Bool),
         };
 
-        if let Some(position) = comptime_integer(index) {
+        if let Some(position) = comptime_integer(index, &self.params) {
             if !(0..i128::from(count)).contains(&position) {
                 let kind = match value.ty {
                     Ty::Array { .. } => ElabErrorKind::IndexOutOfRange {

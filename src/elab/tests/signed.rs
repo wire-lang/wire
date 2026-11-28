@@ -82,19 +82,19 @@ fn signed_literals_are_range_checked() {
     let cases = [
         (
             "module M() -> (y: out s<4>) { y = -9; }",
-            ElabErrorKind::LiteralOutOfRange { ty: Ty::S(4) },
+            ElabErrorKind::ValueOutOfRange { ty: Ty::S(4) },
         ),
         (
             "module M() -> (y: out s<4>) { y = 8; }",
-            ElabErrorKind::LiteralOutOfRange { ty: Ty::S(4) },
+            ElabErrorKind::ValueOutOfRange { ty: Ty::S(4) },
         ),
         (
             "module M(a: in u<4>) -> (y: out u<4>) { y = a +% -1; }",
-            ElabErrorKind::LiteralOutOfRange { ty: Ty::U(4) },
+            ElabErrorKind::ValueOutOfRange { ty: Ty::U(4) },
         ),
         (
             "module M() -> (y: out bool) { let x = -1; y = true; }",
-            ElabErrorKind::UnsizedLiteral,
+            ElabErrorKind::UnsizedValue,
         ),
         (
             "module M() -> (y: out bool) { y = 99999999999999999999999; }",

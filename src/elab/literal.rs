@@ -1,126 +1,114 @@
-use num_bigint::{BigInt, Sign};
+use num_bigint::BigInt;
 
-use crate::ast::{self, ExprKind, UnaryOperator};
+use crate::ast::{self, ExprKind};
 use crate::bits::Bits;
 use crate::lexer::IntLiteral;
 use crate::source::Span;
 
 use super::array::array_constant;
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
+use super::generics::{Comptime, Names, Params, comptime};
 use super::types::{Ty, integer};
 use super::{Lowerer, Value};
 
-pub(super) fn constant(expr: &ast::Expr, ty: Ty) -> ElabResult<Bits> {
+/// A register's reset value: the bits of comptime `expr` in `ty`.
+pub(super) fn constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Bits> {
     if let Some(array) = ty.as_array() {
-        return array_constant(expr, array);
+        return array_constant(expr, array, names);
     }
 
-    if let ExprKind::Bool(value) = &expr.kind {
-        return if ty == Ty::Bool {
-            Ok(Bits::from_bool(*value))
-        } else {
-            Err(error(
-                ElabErrorKind::TypeMismatch {
-                    expected: ty,
-                    actual: Ty::Bool,
-                },
-                expr.span,
-            ))
-        };
-    }
-
-    let Some((literal, negative)) = integer_literal(expr) else {
-        return Err(unsupported("non-literal reset values", expr.span));
-    };
-    literal_bits(literal, negative, ty, expr.span)
-}
-
-pub(super) fn literal_u64(literal: &IntLiteral) -> Option<u64> {
-    match literal.value.to_u64_digits().as_slice() {
-        [] => Some(0),
-        [value] => Some(*value),
-        _ => None,
+    match comptime(expr, names.params) {
+        Some(value) => comptime_bits(&value, ty, expr.span),
+        None => Err(unsupported("non-constant reset values", expr.span)),
     }
 }
 
-pub(super) fn literal_width(literal: &IntLiteral, span: Span) -> ElabResult<u32> {
-    literal_u64(literal)
-        .and_then(|width| u32::try_from(width).ok())
-        .ok_or_else(|| unsupported("this width", span))
-}
-
-/// `5` or `-5`.
-pub(super) fn integer_literal(expr: &ast::Expr) -> Option<(&IntLiteral, bool)> {
-    match &expr.kind {
-        ExprKind::Int(literal) => Some((literal, false)),
-        ExprKind::Unary {
-            operator: UnaryOperator::Negate,
-            operand,
-        } => match &operand.kind {
-            ExprKind::Int(literal) => Some((literal, true)),
-            _ => None,
-        },
-        _ => None,
+/// The bits of `value` in `ty`, if it is one of `ty`'s values.
+fn comptime_bits(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Bits> {
+    match (value, ty) {
+        (Comptime::Bool(value), Ty::Bool) => Ok(Bits::from_bool(*value)),
+        (Comptime::Bool(_), _) => Err(error(
+            ElabErrorKind::TypeMismatch {
+                expected: ty,
+                actual: Ty::Bool,
+            },
+            span,
+        )),
+        (Comptime::Int(_), Ty::Bool) => Err(error(ElabErrorKind::IntegerAsBool, span)),
+        (Comptime::Int(_), Ty::Array { .. }) => Err(error(ElabErrorKind::IntegerAsArray, span)),
+        (Comptime::Int(value), _) if ty.fits(value) => Ok(Bits::from_bigint(value, ty.width())),
+        (Comptime::Int(_), _) => Err(error(ElabErrorKind::ValueOutOfRange { ty }, span)),
     }
 }
 
-/// The bits of a literal in `ty`, if its value is in range.
-fn literal_bits(literal: &IntLiteral, negative: bool, ty: Ty, span: Span) -> ElabResult<Bits> {
-    match ty {
-        Ty::Bool => return Err(error(ElabErrorKind::IntegerAsBool, span)),
-        Ty::Array { .. } => return Err(error(ElabErrorKind::IntegerAsArray, span)),
-        _ => {}
-    }
-
-    let sign = if negative { Sign::Minus } else { Sign::Plus };
-    let value = BigInt::from_biguint(sign, literal.value.clone());
-    if !ty.fits(&value) {
-        return Err(error(ElabErrorKind::LiteralOutOfRange { ty }, span));
-    }
-    Ok(Bits::from_bigint(&value, ty.width()))
-}
-
-/// Whether `expr` is built only from literals. Until constants exist, every
-/// name is hardware, so anything else counts as a hardware condition.
-pub(super) fn is_comptime(expr: &ast::Expr) -> bool {
+/// Whether `expr` is built only from literals and const parameters.
+pub(super) fn is_comptime(expr: &ast::Expr, params: &Params) -> bool {
     match &expr.kind {
         ExprKind::Int(_) | ExprKind::Bool(_) => true,
+        ExprKind::Path(path) => path
+            .as_single()
+            .is_some_and(|name| params.value(&name.value).is_some()),
         ExprKind::Parenthesized(inner)
         | ExprKind::Unary { operand: inner, .. }
-        | ExprKind::Cast { value: inner, .. } => is_comptime(inner),
-        ExprKind::Binary { left, right, .. } => is_comptime(left) && is_comptime(right),
-        ExprKind::Index { value, index } => is_comptime(value) && is_comptime(index),
+        | ExprKind::Cast { value: inner, .. } => is_comptime(inner, params),
+        ExprKind::Binary { left, right, .. } => {
+            is_comptime(left, params) && is_comptime(right, params)
+        }
+        ExprKind::Index { value, index } => {
+            is_comptime(value, params) && is_comptime(index, params)
+        }
         ExprKind::Slice { value, high, low } => {
-            is_comptime(value) && is_comptime(high) && is_comptime(low)
+            is_comptime(value, params) && is_comptime(high, params) && is_comptime(low, params)
         }
         _ => false,
     }
 }
 
-/// A literal index or bound: `3` or `-3`.
-pub(super) fn comptime_integer(expr: &ast::Expr) -> Option<i128> {
-    let (literal, negative) = integer_literal(expr)?;
-    let magnitude = i128::from(literal_u64(literal)?);
-    Some(if negative { -magnitude } else { magnitude })
+/// A comptime index or bound: `3`, `-3` or a const parameter.
+pub(super) fn comptime_integer(expr: &ast::Expr, params: &Params) -> Option<i128> {
+    match comptime(expr, params)? {
+        Comptime::Int(value) => i128::try_from(&value).ok(),
+        Comptime::Bool(_) => None,
+    }
 }
 
-impl<'a> Lowerer<'a, '_> {
+impl Lowerer<'_, '_> {
+    /// A literal as a constant of `expected`, else of its written width:
+    /// `0b1010` is `u<4>`.
     pub(super) fn lower_literal(
         &mut self,
         literal: &IntLiteral,
-        negative: bool,
         expected: Option<Ty>,
         span: Span,
     ) -> ElabResult<Value> {
         let ty = match expected {
             Some(ty) => ty,
-            None if negative => return Err(error(ElabErrorKind::UnsizedLiteral, span)),
             None => match literal.written_width() {
                 Some(width) => integer(false, width, span)?,
-                None => return Err(error(ElabErrorKind::UnsizedLiteral, span)),
+                None => return Err(error(ElabErrorKind::UnsizedValue, span)),
             },
         };
-        let bits = literal_bits(literal, negative, ty, span)?;
+        let value = Comptime::Int(BigInt::from(literal.value.clone()));
+        self.push_comptime(&value, ty, span)
+    }
+
+    /// A comptime value as a constant of `expected`.
+    pub(super) fn lower_comptime(
+        &mut self,
+        value: &Comptime,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> ElabResult<Value> {
+        let ty = match (value, expected) {
+            (Comptime::Bool(_), _) => Ty::Bool,
+            (Comptime::Int(_), Some(ty)) => ty,
+            (Comptime::Int(_), None) => return Err(error(ElabErrorKind::UnsizedValue, span)),
+        };
+        self.push_comptime(value, ty, span)
+    }
+
+    fn push_comptime(&mut self, value: &Comptime, ty: Ty, span: Span) -> ElabResult<Value> {
+        let bits = comptime_bits(value, ty, span)?;
         Ok(Value {
             node: self.push_const(bits, span),
             ty,

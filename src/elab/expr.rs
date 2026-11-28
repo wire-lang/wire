@@ -1,11 +1,14 @@
+use num_bigint::Sign;
+
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, UnaryOperator};
 use crate::bits::Bits;
 use crate::ir::{BinaryOp, NodeId, NodeKind, ShiftKind};
 use crate::source::Span;
 
-use super::error::{ElabErrorKind, ElabResult, error, unsupported};
-use super::literal::{comptime_integer, integer_literal, literal_u64, literal_width};
-use super::types::{Ty, integer, lower_type};
+use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::generics::{Comptime, Params, comptime};
+use super::literal::comptime_integer;
+use super::types::{Ty, integer, lower_type, width_argument};
 use super::{Lowerer, Value, is_next, single_name};
 
 /// Bitwise operators work on bool, u and s only. On an `Index` they could
@@ -57,12 +60,17 @@ pub(super) fn bit_range(
     value: Value,
     high: &ast::Expr,
     low: &ast::Expr,
+    params: &Params,
     span: Span,
 ) -> ElabResult<(u32, Ty)> {
     let width = bit_width(value, span)?;
-    let (Some(high), Some(low)) = (comptime_integer(high), comptime_integer(low)) else {
+    let (Some(high), Some(low)) = (
+        comptime_integer(high, params),
+        comptime_integer(low, params),
+    ) else {
         return Err(unsupported("non-literal bit ranges", span));
     };
+
     if !(0 <= low && low <= high && high < i128::from(width)) {
         return Err(error(
             ElabErrorKind::InvalidBitRange {
@@ -73,6 +81,7 @@ pub(super) fn bit_range(
             span,
         ));
     }
+
     Ok((low as u32, integer(false, (high - low + 1) as u32, span)?))
 }
 
@@ -83,12 +92,20 @@ impl<'a> Lowerer<'a, '_> {
         expected: Option<Ty>,
     ) -> ElabResult<Value> {
         match &expr.kind {
-            ExprKind::Path(path) => self.lookup(single_name(path)?),
+            ExprKind::Path(path) => {
+                let name = single_name(path)?;
+                match self.params.value(&name.value).cloned() {
+                    Some(value) => self.lower_comptime(&value, expected, expr.span),
+                    None => self
+                        .lookup(name)
+                        .map_err(|failure| self.domain_hint(failure, name)),
+                }
+            }
             ExprKind::Bool(value) => Ok(Value {
                 node: self.push_const(Bits::from_bool(*value), expr.span),
                 ty: Ty::Bool,
             }),
-            ExprKind::Int(literal) => self.lower_literal(literal, false, expected, expr.span),
+            ExprKind::Int(literal) => self.lower_literal(literal, expected, expr.span),
             ExprKind::Parenthesized(inner) => self.lower_expr(inner, expected),
             ExprKind::Unary {
                 operator: UnaryOperator::Not,
@@ -101,10 +118,8 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Unary {
                 operator: UnaryOperator::Negate,
                 operand,
-            } => match integer_literal(expr) {
-                Some((literal, negative)) => {
-                    self.lower_literal(literal, negative, expected, expr.span)
-                }
+            } => match comptime(expr, &self.params) {
+                Some(value) => self.lower_comptime(&value, expected, expr.span),
                 None => self.lower_negation(operand, expr.span),
             },
             ExprKind::Binary {
@@ -273,6 +288,18 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
+    /// Labels a failed lookup of a domain name as not a value.
+    fn domain_hint(&self, failure: ElabError, name: &ast::Ident) -> ElabError {
+        if self.names().is_domain(&name.value) {
+            failure.with_label(
+                name.span,
+                format!("`{}` is a domain, not a value", name.value),
+            )
+        } else {
+            failure
+        }
+    }
+
     fn lower_negation(&mut self, operand: &ast::Expr, span: Span) -> ElabResult<Value> {
         let operand = self.lower_expr(operand, None)?;
         let (_, width) = integer_parts(operand, span)?;
@@ -282,14 +309,14 @@ impl<'a> Lowerer<'a, '_> {
         Ok(self.push_value(NodeKind::Binary(BinaryOp::Sub, zero, operand), ty, span))
     }
 
-    /// Lowers the non-literal side first, so a literal takes its type.
+    /// Lowers the hardware side first, so a comptime operand takes its type.
     fn lower_operands(
         &mut self,
         left: &ast::Expr,
         right: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<(Value, Value)> {
-        if integer_literal(left).is_some() {
+        if comptime(left, &self.params).is_some() {
             let right = self.lower_expr(right, expected)?;
             let left = self.lower_expr(left, Some(right.ty))?;
             Ok((left, right))
@@ -360,8 +387,8 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     fn lower_cast(&mut self, span: Span, value: &ast::Expr, ty: &ast::Type) -> ElabResult<Value> {
-        let to = lower_type(ty)?;
-        if integer_literal(value).is_some() {
+        let to = lower_type(ty, self.names())?;
+        if let Some(Comptime::Int(_)) = comptime(value, &self.params) {
             return self.lower_expr(value, Some(to));
         }
 
@@ -400,9 +427,6 @@ impl<'a> Lowerer<'a, '_> {
 
         if let ExprKind::Path(path) = &target.kind {
             let name = single_name(path)?;
-            if self.elaborator.items.contains_key(&name.value) {
-                return Err(unsupported("generic arguments to modules", callee.span));
-            }
             return Err(error(
                 ElabErrorKind::UnknownName(name.value.clone()),
                 name.span,
@@ -416,9 +440,11 @@ impl<'a> Lowerer<'a, '_> {
         else {
             return Err(unsupported("calls", span));
         };
+
         let ast::FieldName::Named(method) = &field.value else {
             return Err(unsupported("calls", span));
         };
+
         if !arguments.is_empty() {
             return Err(unsupported("method arguments", span));
         }
@@ -436,16 +462,10 @@ impl<'a> Lowerer<'a, '_> {
         receiver: &ast::Expr,
         generic_arguments: &[GenericArg],
     ) -> ElabResult<Value> {
-        let [
-            GenericArg::Const(ast::Expr {
-                kind: ExprKind::Int(literal),
-                ..
-            }),
-        ] = generic_arguments
-        else {
-            return Err(unsupported("a non-literal width", span));
+        let [argument] = generic_arguments else {
+            return Err(unsupported("`trunc` without exactly one width", span));
         };
-        let width = literal_width(literal, span)?;
+        let width = width_argument(argument, self.names(), "trunc")?;
 
         let receiver = self.lower_expr(receiver, None)?;
         let invalid = || {
@@ -457,6 +477,7 @@ impl<'a> Lowerer<'a, '_> {
                 span,
             )
         };
+
         let (signed, from) = integer_parts(receiver, span).map_err(|_| invalid())?;
         if !(1..=from).contains(&width) {
             return Err(invalid());
@@ -551,7 +572,7 @@ impl<'a> Lowerer<'a, '_> {
         low: &ast::Expr,
     ) -> ElabResult<Value> {
         let value = self.lower_expr(value, None)?;
-        let (lo, ty) = bit_range(value, high, low, span)?;
+        let (lo, ty) = bit_range(value, high, low, &self.params, span)?;
         Ok(self.slice(value, lo, ty, span))
     }
 
@@ -585,13 +606,13 @@ impl<'a> Lowerer<'a, '_> {
         let value = self.lower_expr(value, expected)?;
         let (signed, width) = integer_parts(value, span)?;
 
-        let amount = match integer_literal(amount_expr) {
-            Some((_, true)) => {
-                return Err(error(ElabErrorKind::NegativeShiftAmount, amount_expr.span));
-            }
-            Some((literal, false)) => {
-                let amount = literal_u64(literal)
-                    .ok_or_else(|| unsupported("this shift amount", amount_expr.span))?;
+        let amount = match comptime(amount_expr, &self.params) {
+            Some(Comptime::Int(amount)) => {
+                if amount.sign() == Sign::Minus {
+                    return Err(error(ElabErrorKind::NegativeShiftAmount, amount_expr.span));
+                }
+                let amount = u64::try_from(&amount)
+                    .map_err(|_| unsupported("this shift amount", amount_expr.span))?;
                 if amount >= u64::from(width) {
                     return Err(error(
                         ElabErrorKind::ShiftOutOfRange {
@@ -604,7 +625,7 @@ impl<'a> Lowerer<'a, '_> {
                 let bits = (64 - amount.leading_zeros()).max(1);
                 self.push_const(Bits::from_u64(amount, bits), amount_expr.span)
             }
-            None => {
+            _ => {
                 let amount = self.lower_expr(amount_expr, None)?;
                 match amount.ty {
                     Ty::U(_) => amount.node,

@@ -30,7 +30,7 @@ fn values_can_be_wider_than_64_bits() {
 #[test]
 fn wide_literals_are_range_checked() {
     let error = lower_error("module M() -> (y: out u<99>) { y = 0x8000000000000000000000001; }");
-    assert_eq!(error, ElabErrorKind::LiteralOutOfRange { ty: Ty::U(99) });
+    assert_eq!(error, ElabErrorKind::ValueOutOfRange { ty: Ty::U(99) });
 
     let error = lower_error("module M() -> (y: out u<65537>) { y = 0; }");
     assert_eq!(

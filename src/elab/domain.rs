@@ -1,15 +1,15 @@
 use std::collections::HashMap;
 
 use crate::ast::{self, DomainFieldKind, ExprKind};
+use crate::elab::generics::Params;
 use crate::ir::{
     Domain, DomainId, Edge, NodeId, NodeKind, Output, Port, Reset, ResetKind, ResetPolarity,
 };
-use crate::lexer::Symbol;
+use crate::lexer::{IntLiteral, Symbol};
 use crate::source::{Span, Spanned};
 
 use super::Lowerer;
 use super::error::{DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported};
-use super::literal::literal_u64;
 use super::types::{Ty, lower_type};
 
 /// The default domain `Sys`, built in until `std::Sys` exists. It is always
@@ -18,6 +18,14 @@ pub(super) const SYS: DomainId = DomainId(0);
 
 /// The clock period of a domain that doesn't set `period_ps`.
 const DEFAULT_PERIOD_PS: u64 = 10_000;
+
+fn literal_u64(literal: &IntLiteral) -> Option<u64> {
+    match literal.value.to_u64_digits().as_slice() {
+        [] => Some(0),
+        [value] => Some(*value),
+        _ => None,
+    }
+}
 
 /// The file's domains, `Sys` first.
 pub(super) struct Domains {
@@ -54,12 +62,29 @@ impl Domains {
         &self.list[id.0 as usize]
     }
 
+    pub(super) fn find(&self, name: &Symbol) -> Option<DomainId> {
+        self.ids.get(name).copied()
+    }
+
+    /// Where domain `id` is defined, or `None` for `Sys`.
+    pub(super) fn span(&self, id: DomainId) -> Option<Span> {
+        self.spans[id.0 as usize]
+    }
+
     /// The domain `name` refers to.
     pub(super) fn lookup(&self, name: &ast::Ident) -> ElabResult<DomainId> {
         self.ids
             .get(&name.value)
             .copied()
             .ok_or_else(|| error(ElabErrorKind::UnknownName(name.value.clone()), name.span))
+    }
+
+    /// The domain `name` refers to: a domain parameter, else a domain item.
+    pub(super) fn resolve(&self, name: &ast::Ident, params: &Params) -> ElabResult<DomainId> {
+        match params.domain(&name.value) {
+            Some(id) => Ok(id),
+            None => self.lookup(name),
+        }
     }
 
     pub(super) fn declare(&mut self, item: &ast::DomainItem) -> ElabResult<()> {
@@ -236,10 +261,11 @@ impl Lowerer<'_, '_> {
     /// `T @ D` as `T` and `D`, with the module's default domain if there is no `@`.
     pub(super) fn domain_type(&self, ty: &ast::Type) -> ElabResult<(Ty, DomainId)> {
         match &ty.kind {
-            ast::TypeKind::Domain { ty, domain } => {
-                Ok((lower_type(ty)?, self.elaborator.domains.lookup(domain)?))
-            }
-            _ => Ok((lower_type(ty)?, self.domain)),
+            ast::TypeKind::Domain { ty, domain } => Ok((
+                lower_type(ty, self.names())?,
+                self.elaborator.domains.resolve(domain, &self.params)?,
+            )),
+            _ => Ok((lower_type(ty, self.names())?, self.domain)),
         }
     }
 

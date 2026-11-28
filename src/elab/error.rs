@@ -51,10 +51,10 @@ pub enum ElabErrorKind {
     IntegerAsBool,
     #[error("cannot mix {left} and {right}{}", widen_hint(*.left, *.right))]
     SignednessMismatch { left: Ty, right: Ty },
-    #[error("literal does not fit in {ty}")]
-    LiteralOutOfRange { ty: Ty },
-    #[error("cannot infer the width of this literal")]
-    UnsizedLiteral,
+    #[error("value does not fit in {ty}")]
+    ValueOutOfRange { ty: Ty },
+    #[error("cannot infer the width of this value")]
+    UnsizedValue,
     #[error("`{0}` is defined more than once")]
     DuplicateName(Symbol),
     #[error("combinational loop through {} nodes", path.len())]
@@ -91,6 +91,8 @@ pub enum ElabErrorKind {
     IndexOutOfRange { index: i128, ty: Ty },
     #[error("{0}")]
     DomainMismatch(DomainClash),
+    #[error("{0}")]
+    InvalidGenericArgument(GenericProblem),
     #[error("`{setting}` must be {expected}")]
     InvalidDomainSetting {
         setting: Symbol,
@@ -102,7 +104,7 @@ pub enum ElabErrorKind {
     UnknownInput { module: Symbol, port: Symbol },
     #[error("`{module}` has no output `{port}`")]
     UnknownOutput { module: Symbol, port: Symbol },
-    #[error("too many arguments: `{module}` has {inputs} inputs")]
+    #[error("too many arguments: `{module}` has {}", counted(.inputs, "input"))]
     TooManyArguments { module: Symbol, inputs: usize },
     #[error("arguments must be all named or all positional")]
     MixedArguments,
@@ -124,6 +126,20 @@ pub enum DomainClash {
     /// A value drives a register, output or instance input of another domain.
     #[error("expected a value in domain `{expected}`, found one in `{actual}`")]
     Driver { expected: Symbol, actual: Symbol },
+}
+
+/// Why generic arguments don't fit a module's parameters.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum GenericProblem {
+    #[error("`{module}` takes {}", counted(.count, "generic argument"))]
+    TooMany { module: Symbol, count: usize },
+    #[error("`{0}` needs an argument")]
+    Missing(Symbol),
+    #[error("`{parameter}` expects {expected}")]
+    WrongKind {
+        parameter: Symbol,
+        expected: &'static str,
+    },
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;
@@ -150,6 +166,14 @@ pub(super) fn loop_error(path: Vec<Span>) -> ElabError {
 
 pub(super) fn unsupported(what: &'static str, span: Span) -> ElabError {
     error(ElabErrorKind::Unsupported(what), span)
+}
+
+/// `1 input`, `2 inputs`.
+fn counted(count: &usize, noun: &str) -> String {
+    match count {
+        1 => format!("1 {noun}"),
+        _ => format!("{count} {noun}s"),
+    }
 }
 
 fn not_a_value(name: &Symbol, outputs: &usize) -> String {

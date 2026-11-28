@@ -259,3 +259,22 @@ fn instances_without_outputs() {
         "`Sink` has no outputs; it can only be instantiated as a statement or with `let`"
     );
 }
+
+#[test]
+fn input_counts_read_correctly() {
+    let one = "module Inc(a: in u<8>) -> (y: out u<8>) { y = a; }
+        #[top]
+        module T(p: in u<8>, q: in u<8>) -> (y: out u<8>) { y = Inc(p, q); }";
+    assert_eq!(
+        lower_error(one).to_string(),
+        "too many arguments: `Inc` has 1 input"
+    );
+
+    let two = "module Add(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a +% b; }
+        #[top]
+        module T(p: in u<8>) -> (y: out u<8>) { y = Add(p, p, p); }";
+    assert_eq!(
+        lower_error(two).to_string(),
+        "too many arguments: `Add` has 2 inputs"
+    );
+}

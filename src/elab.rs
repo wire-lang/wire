@@ -3,6 +3,7 @@ mod comb;
 mod domain;
 mod error;
 mod expr;
+mod generics;
 mod instance;
 mod literal;
 mod types;
@@ -11,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
+use crate::elab::generics::{Names, Params};
 use crate::ir::{
     self, ConstId, Design, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, Output,
     Port,
@@ -72,10 +74,11 @@ struct Elaborator<'a> {
     modules: Vec<Module>,
     /// The port types of each module in `modules`.
     signatures: Vec<Signature>,
-    ids: HashMap<Symbol, ModuleId>,
-    /// The modules being elaborated, outermost first, each with the span
-    /// that instantiated it.
-    active: Vec<(Symbol, Span)>,
+    /// Where each module in `modules` is defined.
+    spans: Vec<Span>,
+    ids: HashMap<(Symbol, Params), ModuleId>,
+    /// The instances being elaborated, outermost first.
+    active: Vec<(Symbol, Params)>,
 }
 
 struct Lowerer<'a, 'd> {
@@ -83,6 +86,7 @@ struct Lowerer<'a, 'd> {
     domain: DomainId,
     /// Whether the module is marked `#[crossing]`.
     crossing: bool,
+    params: Params,
     nodes: Vec<Node>,
     scope: HashMap<Symbol, Binding>,
     outputs: Vec<OutputSlot>,
@@ -98,11 +102,17 @@ struct Lowerer<'a, 'd> {
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
-    fn new(elaborator: &'d mut Elaborator<'a>, domain: DomainId, crossing: bool) -> Self {
+    fn new(
+        elaborator: &'d mut Elaborator<'a>,
+        domain: DomainId,
+        crossing: bool,
+        params: Params,
+    ) -> Self {
         Self {
             elaborator,
             domain,
             crossing,
+            params,
             nodes: Vec::new(),
             scope: HashMap::new(),
             outputs: Vec::new(),
@@ -171,6 +181,27 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         domains.declare(domain)?;
     }
 
+    for item in &file.items {
+        let ast::ItemKind::Module(module) = &item.kind else {
+            continue;
+        };
+        for generic in &module.signature.generics {
+            let name = generic.name();
+
+            let defined_at = match (items.get(&name.value), domains.find(&name.value)) {
+                (Some(other), _) => Some(other.signature.name.span),
+                (None, Some(id)) => domains.span(id),
+                (None, None) => continue,
+            };
+
+            let clash = error(ElabErrorKind::DuplicateName(name.value.clone()), name.span);
+            return Err(match defined_at {
+                Some(span) => clash.with_label(span, "first defined here"),
+                None => clash,
+            });
+        }
+    }
+
     let top = top_module(file)?;
     let mut elaborator = Elaborator {
         items,
@@ -178,10 +209,12 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         domains,
         modules: Vec::new(),
         signatures: Vec::new(),
+        spans: Vec::new(),
         ids: HashMap::new(),
         active: Vec::new(),
     };
-    let top = elaborator.instantiate(&top.signature.name)?;
+    let top = elaborator.instantiate_top(top)?;
+
     Ok(Design {
         modules: elaborator.modules,
         domains: elaborator.domains.list,
@@ -262,61 +295,114 @@ fn check_attributes(
 }
 
 impl<'a> Elaborator<'a> {
-    /// The module named `name`, elaborated on first use.
-    fn instantiate(&mut self, name: &ast::Ident) -> ElabResult<ModuleId> {
-        if let Some(&id) = self.ids.get(&name.value) {
-            return Ok(id);
-        }
+    /// The instance of module `name` with generic `arguments`, which may
+    /// name the caller's `params`. `site` is the callee expression.
+    fn instantiate(
+        &mut self,
+        name: &ast::Ident,
+        arguments: &[ast::GenericArg],
+        caller: &Params,
+        site: Span,
+    ) -> ElabResult<ModuleId> {
         let Some(&item) = self.items.get(&name.value) else {
             return Err(error(
                 ElabErrorKind::UnknownName(name.value.clone()),
                 name.span,
             ));
         };
-        if let Some(start) = self
-            .active
-            .iter()
-            .position(|(active, _)| *active == name.value)
-        {
-            let mut recursion = error(
-                ElabErrorKind::ElaborationLimit(name.value.clone()),
-                name.span,
-            );
-            for (module, span) in &self.active[start + 1..] {
-                recursion = recursion.with_label(*span, format!("`{module}` is instantiated here"));
-            }
-            return Err(recursion);
+
+        let params = self.bind(item, arguments, caller, Some(site))?;
+        self.elaborate_instance(item, params, Some(site))
+    }
+
+    /// The top module, with every generic parameter at its default.
+    fn instantiate_top(&mut self, item: &'a ast::ModuleItem) -> ElabResult<ModuleId> {
+        let params = self.bind(item, &[], &Params::default(), None)?;
+        self.elaborate_instance(item, params, None)
+    }
+
+    /// The instance of `item` with `params`, elaborated on first use. `site`
+    /// is where it is instantiated, or `None` for the top module.
+    fn elaborate_instance(
+        &mut self,
+        item: &'a ast::ModuleItem,
+        params: Params,
+        site: Option<Span>,
+    ) -> ElabResult<ModuleId> {
+        let key = (item.signature.name.value.clone(), params);
+
+        if let Some(&id) = self.ids.get(&key) {
+            return Ok(id);
         }
 
-        self.active.push((name.value.clone(), name.span));
-        let lowered = lower(self, item);
+        let written = key.1.written(&key.0, &self.domains);
+
+        if self.active.contains(&key) {
+            return Err(error(
+                ElabErrorKind::ElaborationLimit(written),
+                site.unwrap_or(item.signature.name.span),
+            ));
+        }
+
+        self.active.push(key.clone());
+        let lowered = lower(self, item, key.1.clone());
         self.active.pop();
-        let (module, signature) = lowered?;
+
+        let trace = |failure: ElabError| match site {
+            Some(site) => failure.with_label(site, format!("in `{written}`, instantiated here")),
+            None => failure,
+        };
+        let span = item.signature.name.span;
+
+        let (module, signature) = lowered.map_err(trace)?;
+        self.check_verilog_name(&module, span).map_err(trace)?;
 
         let id = ModuleId(self.modules.len() as u32);
         self.modules.push(module);
         self.signatures.push(signature);
-        self.ids.insert(name.value.clone(), id);
+        self.spans.push(span);
+        self.ids.insert(key, id);
         Ok(id)
+    }
+
+    /// Rejects `module` if another module in the output has its Verilog name.
+    fn check_verilog_name(&self, module: &Module, span: Span) -> ElabResult<()> {
+        match self
+            .modules
+            .iter()
+            .position(|other| other.name == module.name)
+        {
+            Some(other) => Err(
+                error(ElabErrorKind::DuplicateName(module.name.clone()), span).with_label(
+                    self.spans[other],
+                    format!("also `{}` in Verilog", module.name),
+                ),
+            ),
+            None => Ok(()),
+        }
     }
 }
 
 fn lower<'a>(
     elaborator: &mut Elaborator<'a>,
     item: &'a ast::ModuleItem,
+    params: Params,
 ) -> ElabResult<(Module, Signature)> {
     let signature = &item.signature;
-    if !signature.generics.is_empty() {
-        return Err(unsupported("generic modules", signature.name.span));
-    }
+    let name = params.mangled(&signature.name.value, &elaborator.domains);
 
     // The `@D` after the signature, else `Sys`.
     let domain = match &signature.domain {
-        Some(name) => elaborator.domains.lookup(name)?,
+        Some(domain) => elaborator.domains.resolve(domain, &params)?,
         None => SYS,
     };
+
     let crossing = elaborator.crossing.contains(&signature.name.value);
-    let mut lowerer = Lowerer::new(elaborator, domain, crossing);
+    let mut lowerer = Lowerer::new(elaborator, domain, crossing, params);
+    for generic in &signature.generics {
+        lowerer.reserve(generic.name())?;
+    }
+
     let mut ports = Signature::default();
 
     let mut inputs = Vec::new();
@@ -409,7 +495,7 @@ fn lower<'a>(
     let summary = ir::summarize(&lowerer.nodes, &dependencies, &outputs);
 
     let module = Module {
-        name: signature.name.value.clone(),
+        name,
         inputs,
         outputs,
         nodes: lowerer.nodes,
@@ -454,7 +540,15 @@ impl<'a> Lowerer<'a, '_> {
         ConstId(self.constants.len() as u32 - 1)
     }
 
-    fn define(&mut self, name: &ast::Ident, binding: Binding) -> ElabResult<()> {
+    fn names(&self) -> Names<'_> {
+        Names {
+            params: &self.params,
+            domains: &self.elaborator.domains,
+        }
+    }
+
+    /// Claims `name` in the module's scope.
+    fn reserve(&mut self, name: &ast::Ident) -> ElabResult<()> {
         if let Some(&previous) = self.definitions.get(&name.value) {
             return Err(
                 error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
@@ -462,6 +556,11 @@ impl<'a> Lowerer<'a, '_> {
             );
         }
         self.definitions.insert(name.value.clone(), name.span);
+        Ok(())
+    }
+
+    fn define(&mut self, name: &ast::Ident, binding: Binding) -> ElabResult<()> {
+        self.reserve(name)?;
         self.scope.insert(name.value.clone(), binding);
         Ok(())
     }
@@ -529,7 +628,9 @@ impl<'a> Lowerer<'a, '_> {
                 statement.span,
             ));
         };
-        let init = self.add_constant(constant(init, ty)?);
+
+        let init = constant(init, ty, self.names())?;
+        let init = self.add_constant(init);
 
         // Reads itself as `next`, so it holds unless `.next` is assigned.
         let node = NodeId(self.nodes.len() as u32);
@@ -565,7 +666,7 @@ impl<'a> Lowerer<'a, '_> {
         }
         match &expr.kind {
             ExprKind::Comb(block) => self.lower_comb(block, expr.span),
-            ExprKind::If { condition, .. } if is_comptime(condition) => {
+            ExprKind::If { condition, .. } if is_comptime(condition, &self.params) => {
                 Err(unsupported("compile-time `if`", expr.span))
             }
             ExprKind::If { .. } => Err(error(ElabErrorKind::HardwareControlOutsideComb, expr.span)),
@@ -631,7 +732,10 @@ impl<'a> Lowerer<'a, '_> {
         }
 
         let wire = match pending.ty {
-            Some(ty) => Some(self.push_placeholder_wire(lower_type(ty)?, pending.name.span)),
+            Some(ty) => {
+                let ty = lower_type(ty, self.names())?;
+                Some(self.push_placeholder_wire(ty, pending.name.span))
+            }
             None => None,
         };
         self.lets[index].state = LetState::InProgress { wire };
@@ -697,7 +801,9 @@ impl<'a> Lowerer<'a, '_> {
                 let name = single_name(path)?;
                 let Some(index) = self.outputs.iter().position(|slot| slot.name == name.value)
                 else {
-                    let kind = if self.scope.contains_key(&name.value) {
+                    let kind = if self.scope.contains_key(&name.value)
+                        || self.params.contains(&name.value)
+                    {
                         ElabErrorKind::NotAssignable(name.value.clone())
                     } else {
                         ElabErrorKind::UnknownName(name.value.clone())
@@ -728,6 +834,12 @@ impl<'a> Lowerer<'a, '_> {
                 }
 
                 let name = single_name(path)?;
+                if self.params.contains(&name.value) {
+                    return Err(error(
+                        ElabErrorKind::NotAssignable(name.value.clone()),
+                        name.span,
+                    ));
+                }
                 let register = self.lookup(name)?;
 
                 if !matches!(
@@ -763,6 +875,7 @@ mod tests {
     mod bits;
     mod comb;
     mod domain;
+    mod generics;
     mod index;
     mod instance;
     mod lets;

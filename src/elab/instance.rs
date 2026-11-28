@@ -9,20 +9,37 @@ use crate::source::{Span, Spanned};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
 use super::{Binding, Lowerer, Value, single_name};
 
+/// A call's module and its generic arguments.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Callee<'e> {
+    pub(super) name: &'e ast::Ident,
+    pub(super) arguments: &'e [ast::GenericArg],
+    /// The whole callee expression: `Delay::<8>`.
+    pub(super) span: Span,
+}
+
 impl<'a> Lowerer<'a, '_> {
     /// The module a call instantiates, if its callee names one.
-    pub(super) fn module_callee<'e>(&self, expr: &'e ast::Expr) -> Option<&'e ast::Ident> {
+    pub(super) fn module_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>> {
         let ExprKind::Call { callee, .. } = &expr.kind else {
             return None;
         };
-        let ExprKind::Path(path) = &callee.kind else {
+        let (target, arguments): (&ast::Expr, &[ast::GenericArg]) = match &callee.kind {
+            ExprKind::Generic { target, arguments } => (target.as_ref(), arguments.as_slice()),
+            _ => (callee, &[]),
+        };
+        let ExprKind::Path(path) = &target.kind else {
             return None;
         };
         let name = path.as_single()?;
         self.elaborator
             .items
             .contains_key(&name.value)
-            .then_some(name)
+            .then_some(Callee {
+                name,
+                arguments,
+                span: callee.span,
+            })
     }
 
     /// Whether `expr` names an instance. On an instance, `.next` is the
@@ -39,11 +56,16 @@ impl<'a> Lowerer<'a, '_> {
     /// for `connect_instance` to drive, each output a node that reads it.
     pub(super) fn create_instance(
         &mut self,
-        module: &ast::Ident,
+        callee: Callee<'_>,
         name: Option<&ast::Ident>,
         span: Span,
     ) -> ElabResult<usize> {
-        let id = self.elaborator.instantiate(module)?;
+        let id = self.elaborator.instantiate(
+            callee.name,
+            callee.arguments,
+            &self.params,
+            callee.span,
+        )?;
         let ports = self.elaborator.signatures[id.0 as usize].clone();
         let index = self.instances.len();
 
@@ -159,11 +181,11 @@ impl<'a> Lowerer<'a, '_> {
     /// Creates and connects an unnamed instance for `Module(...)`.
     pub(super) fn instantiate_call(
         &mut self,
-        module: &ast::Ident,
+        callee: Callee<'_>,
         arguments: &[ast::Argument],
         span: Span,
     ) -> ElabResult<usize> {
-        let index = self.create_instance(module, None, span)?;
+        let index = self.create_instance(callee, None, span)?;
         self.connect_instance(index, arguments, span)?;
         Ok(index)
     }
@@ -171,12 +193,12 @@ impl<'a> Lowerer<'a, '_> {
     /// `Module(...)` used as a value.
     pub(super) fn lower_inline_instance(
         &mut self,
-        module: &ast::Ident,
+        callee: Callee<'_>,
         arguments: &[ast::Argument],
         span: Span,
     ) -> ElabResult<Value> {
-        let index = self.instantiate_call(module, arguments, span)?;
-        self.instance_value(index, module)
+        let index = self.instantiate_call(callee, arguments, span)?;
+        self.instance_value(index, callee.name)
     }
 
     /// The value of output `port` of an instance.
@@ -215,7 +237,7 @@ impl<'a> Lowerer<'a, '_> {
                 _ => return Err(unsupported("fields of this value", span)),
             },
             ExprKind::Call { arguments, .. } => match self.module_callee(base) {
-                Some(module) => self.instantiate_call(module, arguments, base.span)?,
+                Some(callee) => self.instantiate_call(callee, arguments, base.span)?,
                 None => return Err(unsupported("fields of this value", span)),
             },
             _ => return Err(unsupported("fields of this value", span)),
