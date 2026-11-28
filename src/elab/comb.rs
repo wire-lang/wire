@@ -70,7 +70,7 @@ impl Comb {
     }
 }
 
-impl<'a> Lowerer<'a> {
+impl<'a> Lowerer<'a, '_> {
     pub(super) fn lookup_comb(&self, name: &ast::Ident) -> ElabResult<Option<Value>> {
         let Some(comb) = &self.comb else {
             return Ok(None);
@@ -385,10 +385,10 @@ impl<'a> Lowerer<'a> {
             ExprKind::Field {
                 value: register,
                 field,
-            } if is_next(&field.value) => Ok(self
+            } if is_next(&field.value) && !self.is_instance(register) => Ok(self
                 .next_slot(register)?
                 .expect("every `.next` assigned in a block is claimed by it")),
-            ExprKind::Field { .. } => Err(unsupported("assigning to fields", target.span)),
+            ExprKind::Field { .. } => Err(self.field_assignment_error(target)),
             _ => Err(unsupported("this assignment target", target.span)),
         }
     }

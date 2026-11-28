@@ -104,7 +104,7 @@ pub(super) fn comptime_integer(expr: &ast::Expr) -> Option<i128> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-impl<'a> Lowerer<'a> {
+impl<'a> Lowerer<'a, '_> {
     pub(super) fn lower_literal(
         &mut self,
         literal: &IntLiteral,

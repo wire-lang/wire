@@ -68,7 +68,7 @@ fn expected_element(expected: Option<Ty>) -> Option<Ty> {
     Some(expected?.as_array()?.element)
 }
 
-impl<'a> Lowerer<'a> {
+impl<'a> Lowerer<'a, '_> {
     /// `[a, b, c]`
     pub(super) fn lower_array(
         &mut self,

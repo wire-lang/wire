@@ -2,13 +2,14 @@ use super::*;
 
 #[test]
 fn lowers_combinational_logic() {
-    let module = lower_source(
+    let design = lower_source(
         "module Mix(a: in u<4>, b: in u<4>) -> (y: out u<4>, same: out bool) {
             y = (a ^ b) +% 1;
             same = a == b;
         }",
     )
     .unwrap();
+    let module = design.top();
 
     assert_eq!(module.outputs.len(), 2);
     assert_eq!(module.node(module.outputs[1].driver).width, 1);
@@ -20,18 +21,19 @@ fn rejects_double_and_missing_drivers() {
     assert!(matches!(twice, ElabErrorKind::MultipleDrivers(_)));
 
     let missing = lower_error("module M(a: in bool) -> (y: out bool) {}");
-    assert!(matches!(missing, ElabErrorKind::UndrivenOutput(_)));
+    assert!(matches!(missing, ElabErrorKind::UndrivenSignal(_)));
 }
 
 #[test]
 fn statement_order_does_not_matter() {
-    let module = lower_source(
+    let design = lower_source(
         "module M(a: in bool) -> (y: out bool, z: out bool) {
             y = !z;
             z = a;
         }",
     )
     .unwrap();
+    let module = design.top();
 
     let position = |id: NodeId| module.order.iter().position(|&other| other == id).unwrap();
     assert!(position(module.outputs[1].driver) < position(module.outputs[0].driver));

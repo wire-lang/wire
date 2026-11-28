@@ -8,6 +8,117 @@ pub struct NodeId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConstId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModuleId(pub u32);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InstanceId(pub u32);
+
+#[derive(Debug, Clone)]
+pub struct Design {
+    pub modules: Vec<Module>,
+    pub top: ModuleId,
+}
+
+impl Design {
+    pub fn module(&self, id: ModuleId) -> &Module {
+        &self.modules[id.0 as usize]
+    }
+
+    pub fn top(&self) -> &Module {
+        self.module(self.top)
+    }
+
+    /// The design as one module without instances: every instance's
+    /// nodes copied in, its ports replaced by wires.
+    pub fn flatten(&self) -> Module {
+        let top = self.top();
+        let mut flat = Module {
+            name: top.name.clone(),
+            inputs: top.inputs.clone(),
+            outputs: Vec::new(),
+            nodes: Vec::new(),
+            order: Vec::new(),
+            constants: Vec::new(),
+            instances: Vec::new(),
+            summary: top.summary.clone(),
+            clocked: top.clocked,
+        };
+        let base = self.inline(&mut flat, top, None);
+        flat.outputs = top
+            .outputs
+            .iter()
+            .map(|output| Output {
+                driver: NodeId(base + output.driver.0),
+                ..output.clone()
+            })
+            .collect();
+        let dependencies = dependencies(&flat.nodes, &[], &[]);
+        flat.order = schedule(&dependencies).expect("each module was checked for loops");
+        flat
+    }
+
+    /// Appends `module`'s nodes to `flat`, then its instances' recursively,
+    /// and returns the index of its first node. `inputs` replace its `Input`
+    /// nodes. The top has none and keeps its `Input` nodes.
+    fn inline(&self, flat: &mut Module, module: &Module, inputs: Option<&[NodeId]>) -> u32 {
+        let base = flat.nodes.len() as u32;
+        let constants = flat.constants.len() as u32;
+        flat.constants.extend(module.constants.iter().cloned());
+        let at = |id: NodeId| NodeId(base + id.0);
+
+        for node in &module.nodes {
+            let kind = match node.kind {
+                NodeKind::Input(port) => match inputs {
+                    Some(inputs) => NodeKind::Wire {
+                        driver: inputs[port],
+                    },
+                    None => node.kind,
+                },
+                NodeKind::Const(constant) => NodeKind::Const(ConstId(constants + constant.0)),
+                NodeKind::Reg { init, next } => NodeKind::Reg {
+                    init: ConstId(constants + init.0),
+                    next: at(next),
+                },
+                kind => kind.map_operands(at),
+            };
+            flat.nodes.push(Node {
+                kind,
+                ..node.clone()
+            });
+        }
+
+        let bases: Vec<u32> = module
+            .instances
+            .iter()
+            .map(|instance| {
+                let inputs: Vec<NodeId> = instance.inputs.iter().map(|&input| at(input)).collect();
+                self.inline(flat, self.module(instance.module), Some(&inputs))
+            })
+            .collect();
+
+        for (index, node) in module.nodes.iter().enumerate() {
+            if let NodeKind::InstanceOutput { instance, port } = node.kind {
+                let submodule = self.module(module.instances[instance.0 as usize].module);
+                let driver = NodeId(bases[instance.0 as usize] + submodule.outputs[port].driver.0);
+                flat.nodes[base as usize + index].kind = NodeKind::Wire { driver };
+            }
+        }
+
+        base
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Instance {
+    pub module: ModuleId,
+    pub inputs: Vec<NodeId>,
+    /// The `InstanceOutput` node of each output, in port order.
+    pub outputs: Vec<NodeId>,
+    pub name: Option<Symbol>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct Module {
     pub name: Symbol,
@@ -16,6 +127,12 @@ pub struct Module {
     pub nodes: Vec<Node>,
     pub order: Vec<NodeId>,
     pub constants: Vec<Bits>,
+    pub instances: Vec<Instance>,
+    /// For each output, the inputs it reads combinationally, ascending.
+    pub summary: Vec<Vec<usize>>,
+    /// Whether the module has registers, directly or through an instance,
+    /// and so `clk` and `rst` ports.
+    pub clocked: bool,
 }
 
 impl Module {
@@ -25,13 +142,6 @@ impl Module {
 
     pub fn constant(&self, id: ConstId) -> &Bits {
         &self.constants[id.0 as usize]
-    }
-
-    /// Whether the module has registers, and so `clk` and `rst` ports.
-    pub fn has_registers(&self) -> bool {
-        self.nodes
-            .iter()
-            .any(|node| matches!(node.kind, NodeKind::Reg { .. }))
     }
 }
 
@@ -101,12 +211,19 @@ pub enum NodeKind {
         init: ConstId,
         next: NodeId,
     },
+    InstanceOutput {
+        instance: InstanceId,
+        port: usize,
+    },
 }
 
 impl NodeKind {
     pub fn operands(self) -> impl Iterator<Item = NodeId> {
         let operands = match self {
-            NodeKind::Input(_) | NodeKind::Const(_) | NodeKind::Reg { .. } => [None, None, None],
+            NodeKind::Input(_)
+            | NodeKind::Const(_)
+            | NodeKind::Reg { .. }
+            | NodeKind::InstanceOutput { .. } => [None, None, None],
             NodeKind::Not(operand)
             | NodeKind::Wire { driver: operand }
             | NodeKind::Extend { value: operand, .. }
@@ -129,6 +246,50 @@ impl NodeKind {
         };
         operands.into_iter().flatten()
     }
+
+    /// The same node reading `f(id)` wherever it reads `id`.
+    pub fn map_operands(self, f: impl Fn(NodeId) -> NodeId) -> Self {
+        match self {
+            Self::Input(_) | Self::Const(_) | Self::InstanceOutput { .. } => self,
+            Self::Not(operand) => Self::Not(f(operand)),
+            Self::Binary(op, left, right) => Self::Binary(op, f(left), f(right)),
+            Self::Extend { value, signed } => Self::Extend {
+                value: f(value),
+                signed,
+            },
+            Self::Slice { value, lo } => Self::Slice {
+                value: f(value),
+                lo,
+            },
+            Self::Shift {
+                kind,
+                value,
+                amount,
+            } => Self::Shift {
+                kind,
+                value: f(value),
+                amount: f(amount),
+            },
+            Self::Concat { high, low } => Self::Concat {
+                high: f(high),
+                low: f(low),
+            },
+            Self::Mux {
+                select,
+                then,
+                otherwise,
+            } => Self::Mux {
+                select: f(select),
+                then: f(then),
+                otherwise: f(otherwise),
+            },
+            Self::Wire { driver } => Self::Wire { driver: f(driver) },
+            Self::Reg { init, next } => Self::Reg {
+                init,
+                next: f(next),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,12 +308,63 @@ pub enum BinaryOp {
     LeS,
 }
 
-/// Orders nodes so each one comes after its `operands()`. If there is a
+/// Each node's combinational operands. An instance output's operands are
+/// the instance inputs its submodule's summary lists, so loops through
+/// submodules are found without flattening.
+pub fn dependencies(
+    nodes: &[Node],
+    instances: &[Instance],
+    modules: &[Module],
+) -> Vec<Vec<NodeId>> {
+    nodes
+        .iter()
+        .map(|node| match node.kind {
+            NodeKind::InstanceOutput { instance, port } => {
+                let instance = &instances[instance.0 as usize];
+                modules[instance.module.0 as usize].summary[port]
+                    .iter()
+                    .map(|&input| instance.inputs[input])
+                    .collect()
+            }
+            kind => kind.operands().collect(),
+        })
+        .collect()
+}
+
+/// For each output, the inputs it reads combinationally, ascending.
+pub fn summarize(
+    nodes: &[Node],
+    dependencies: &[Vec<NodeId>],
+    outputs: &[Output],
+) -> Vec<Vec<usize>> {
+    outputs
+        .iter()
+        .map(|output| {
+            let mut seen = vec![false; nodes.len()];
+            let mut stack = vec![output.driver];
+            let mut inputs = Vec::new();
+            while let Some(id) = stack.pop() {
+                let index = id.0 as usize;
+                if std::mem::replace(&mut seen[index], true) {
+                    continue;
+                }
+                if let NodeKind::Input(port) = nodes[index].kind {
+                    inputs.push(port);
+                }
+                stack.extend(&dependencies[index]);
+            }
+            inputs.sort_unstable();
+            inputs
+        })
+        .collect()
+}
+
+/// Orders nodes so each one comes after its `dependencies`. If there is a
 /// combinational loop, returns one loop instead, in data-flow order.
-pub fn schedule(nodes: &[Node]) -> Result<Vec<NodeId>, Vec<NodeId>> {
+pub fn schedule(dependencies: &[Vec<NodeId>]) -> Result<Vec<NodeId>, Vec<NodeId>> {
     const UNVISITED: u32 = u32::MAX;
 
-    let count = nodes.len();
+    let count = dependencies.len();
     let mut index = vec![UNVISITED; count];
     let mut lowlink = vec![0; count];
     let mut on_stack = vec![false; count];
@@ -173,7 +385,7 @@ pub fn schedule(nodes: &[Node]) -> Result<Vec<NodeId>, Vec<NodeId>> {
         on_stack[root] = true;
 
         while let Some(&(node, position)) = frames.last() {
-            match nodes[node].kind.operands().nth(position) {
+            match dependencies[node].get(position).copied() {
                 Some(operand) => {
                     frames.last_mut().unwrap().1 += 1;
                     let operand = operand.0 as usize;
@@ -209,12 +421,11 @@ pub fn schedule(nodes: &[Node]) -> Result<Vec<NodeId>, Vec<NodeId>> {
                         }
                     }
 
-                    let reads_itself = nodes[node]
-                        .kind
-                        .operands()
+                    let reads_itself = dependencies[node]
+                        .iter()
                         .any(|operand| operand.0 as usize == node);
                     if component.len() > 1 || reads_itself {
-                        return Err(find_cycle(nodes, &component));
+                        return Err(find_cycle(dependencies, &component));
                     }
 
                     order.push(NodeId(node as u32));
@@ -226,14 +437,14 @@ pub fn schedule(nodes: &[Node]) -> Result<Vec<NodeId>, Vec<NodeId>> {
     Ok(order)
 }
 
-fn find_cycle(nodes: &[Node], component: &[NodeId]) -> Vec<NodeId> {
+fn find_cycle(dependencies: &[Vec<NodeId>], component: &[NodeId]) -> Vec<NodeId> {
     let mut path = vec![component[0]];
 
     loop {
         let current = *path.last().unwrap();
-        let next = nodes[current.0 as usize]
-            .kind
-            .operands()
+        let next = dependencies[current.0 as usize]
+            .iter()
+            .copied()
             .find(|operand| component.contains(operand))
             .expect("every node in a loop reads another node in it");
 

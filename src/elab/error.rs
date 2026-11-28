@@ -33,8 +33,6 @@ pub enum ElabErrorKind {
     UnknownName(Symbol),
     #[error("`{0}` is assigned more than once")]
     MultipleDrivers(Symbol),
-    #[error("output `{0}` is never assigned")]
-    UndrivenOutput(Symbol),
     #[error("`{0}` cannot be assigned")]
     NotAssignable(Symbol),
     #[error("expected {expected}, found {actual}")]
@@ -91,6 +89,22 @@ pub enum ElabErrorKind {
     EmptyArray,
     #[error("index {index} is out of range for {ty}")]
     IndexOutOfRange { index: i128, ty: Ty },
+    #[error("`{0}` is never driven")]
+    UndrivenSignal(Symbol),
+    #[error("`{module}` has no input `{port}`")]
+    UnknownInput { module: Symbol, port: Symbol },
+    #[error("`{module}` has no output `{port}`")]
+    UnknownOutput { module: Symbol, port: Symbol },
+    #[error("too many arguments: `{module}` has {inputs} inputs")]
+    TooManyArguments { module: Symbol, inputs: usize },
+    #[error("arguments must be all named or all positional")]
+    MixedArguments,
+    #[error("{}", not_a_value(.name, .outputs))]
+    NotAValue { name: Symbol, outputs: usize },
+    #[error("more than one module could be the top; mark one `#[top]`")]
+    AmbiguousTop,
+    #[error("`{0}` instantiates itself")]
+    ElaborationLimit(Symbol),
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;
@@ -117,6 +131,15 @@ pub(super) fn loop_error(path: Vec<Span>) -> ElabError {
 
 pub(super) fn unsupported(what: &'static str, span: Span) -> ElabError {
     error(ElabErrorKind::Unsupported(what), span)
+}
+
+fn not_a_value(name: &Symbol, outputs: &usize) -> String {
+    match outputs {
+        0 => format!(
+            "`{name}` has no outputs; it can only be instantiated as a statement or with `let`"
+        ),
+        _ => format!("`{name}` has {outputs} outputs; read one as `{name}.<output>`"),
+    }
 }
 
 /// Signed can't be cast to unsigned, so suggest widening the unsigned side.

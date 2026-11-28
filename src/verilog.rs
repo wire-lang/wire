@@ -1,14 +1,22 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use crate::ir::{BinaryOp, Module, NodeId, NodeKind, ShiftKind};
+use crate::ir::{BinaryOp, Design, Module, NodeId, NodeKind, ShiftKind};
 use crate::lexer::Symbol;
 
-pub fn emit_verilog(module: &Module) -> String {
-    let mut out = String::new();
+/// One Verilog module per Wire module, with its name. A module comes after
+/// every module it instantiates.
+pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
+    design
+        .modules
+        .iter()
+        .map(|module| (module.name.clone(), emit_module(design, module)))
+        .collect()
+}
 
-    let has_registers = module.has_registers();
+fn emit_module(design: &Design, module: &Module) -> String {
+    let mut out = String::new();
 
     let mut taken: HashSet<String> = module
         .inputs
@@ -16,15 +24,28 @@ pub fn emit_verilog(module: &Module) -> String {
         .map(|port| port.name.to_string())
         .chain(module.outputs.iter().map(|output| output.name.to_string()))
         .collect();
-    if has_registers {
+
+    if module.clocked {
         taken.extend(["clk".to_string(), "rst".to_string()]);
     }
-    let names = node_names(module, &mut taken);
+
+    let (names, instance_names) = node_names(module, &mut taken);
     let name = |id: NodeId| names[id.0 as usize].as_str();
+    let read = read_nodes(module);
+
+    let mut signed_outputs: HashMap<NodeId, String> = HashMap::new();
+    for instance in &module.instances {
+        let submodule = design.module(instance.module);
+        for (port, &id) in submodule.outputs.iter().zip(&instance.outputs) {
+            if port.signed && read[id.0 as usize] {
+                signed_outputs.insert(id, fresh(&mut taken, format!("_t{}_signed", id.0)));
+            }
+        }
+    }
 
     let mut ports = Vec::new();
 
-    if has_registers {
+    if module.clocked {
         ports.push("input wire clk".to_string());
         ports.push("input wire rst".to_string());
     }
@@ -143,6 +164,23 @@ pub fn emit_verilog(module: &Module) -> String {
                 name(then).trim_end(),
                 name(otherwise)
             ),
+            NodeKind::InstanceOutput { .. } if !read[id.0 as usize] => continue,
+            NodeKind::InstanceOutput { .. } => match signed_outputs.get(&id) {
+                Some(signed) => {
+                    writeln!(out, "    wire signed {}{signed};", range(node.width)).unwrap();
+                    format!("$unsigned({signed})")
+                }
+                None => {
+                    writeln!(
+                        out,
+                        "    wire {}{};",
+                        range(node.width),
+                        name(id).trim_end()
+                    )
+                    .unwrap();
+                    continue;
+                }
+            },
         };
         writeln!(
             out,
@@ -169,6 +207,50 @@ pub fn emit_verilog(module: &Module) -> String {
         }
     }
 
+    for (index, instance) in module.instances.iter().enumerate() {
+        let submodule = design.module(instance.module);
+        let mut connections = Vec::new();
+
+        if submodule.clocked {
+            connections.push(".clk(clk)".to_string());
+            connections.push(".rst(rst)".to_string());
+        }
+
+        for (port, &input) in submodule.inputs.iter().zip(&instance.inputs) {
+            let value = if port.signed {
+                format!("$signed({})", name(input))
+            } else {
+                name(input).to_string()
+            };
+            connections.push(format!(".{}({value})", ident(&port.name)));
+        }
+
+        let mut unconnected = false;
+        for (port, &node) in submodule.outputs.iter().zip(&instance.outputs) {
+            let net = if read[node.0 as usize] {
+                signed_outputs.get(&node).map_or(name(node), String::as_str)
+            } else {
+                unconnected = true;
+                ""
+            };
+            connections.push(format!(".{}({net})", ident(&port.name)));
+        }
+
+        let line = format!(
+            "    {} {} ({});",
+            ident(&submodule.name).trim_end(),
+            instance_names[index].trim_end(),
+            connections.join(", ")
+        );
+        if unconnected {
+            writeln!(out, "    /* verilator lint_off PINCONNECTEMPTY */").unwrap();
+            writeln!(out, "{line}").unwrap();
+            writeln!(out, "    /* verilator lint_on PINCONNECTEMPTY */").unwrap();
+        } else {
+            writeln!(out, "{line}").unwrap();
+        }
+    }
+
     for output in &module.outputs {
         let driver = name(output.driver);
         let value = if output.signed {
@@ -188,13 +270,16 @@ pub fn emit_verilog(module: &Module) -> String {
     out
 }
 
-/// The Verilog name of every node. Unsigned inputs are read by their port
-/// name, registers and `let`s by their source name, and everything else is a
-/// temporary `_t<id>`. Source names are reserved before any name is suffixed,
-/// so a suffixed name never displaces one written in the source.
-fn node_names(module: &Module, taken: &mut HashSet<String>) -> Vec<String> {
+/// The Verilog name of every node and every instance. Unsigned inputs are
+/// read by their port name. Registers, `let`s and named instances take their
+/// source name. Other nodes are temporaries `_t<id>` and other instances
+/// `_i<index>`. Source names are reserved before any name is suffixed, so a
+/// suffixed name never displaces one written in the source.
+fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec<String>) {
     let mut names: Vec<Option<String>> = vec![None; module.nodes.len()];
+    let mut instances: Vec<Option<String>> = vec![None; module.instances.len()];
     let mut duplicates = Vec::new();
+    let mut duplicate_instances = Vec::new();
 
     for (index, node) in module.nodes.iter().enumerate() {
         match (&node.kind, &node.name) {
@@ -212,16 +297,59 @@ fn node_names(module: &Module, taken: &mut HashSet<String>) -> Vec<String> {
         }
     }
 
+    for (index, instance) in module.instances.iter().enumerate() {
+        if let Some(source) = &instance.name {
+            if taken.insert(source.to_string()) {
+                instances[index] = Some(ident(source).into_owned());
+            } else {
+                duplicate_instances.push((index, source));
+            }
+        }
+    }
+
     for (index, source) in duplicates {
         let unique = Symbol::from(fresh(taken, source.to_string()).as_str());
         names[index] = Some(ident(&unique).into_owned());
     }
 
-    names
+    for (index, source) in duplicate_instances {
+        let unique = Symbol::from(fresh(taken, source.to_string()).as_str());
+        instances[index] = Some(ident(&unique).into_owned());
+    }
+
+    let names = names
         .into_iter()
         .enumerate()
         .map(|(index, name)| name.unwrap_or_else(|| fresh(taken, format!("_t{index}"))))
-        .collect()
+        .collect();
+    let instances = instances
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| name.unwrap_or_else(|| fresh(taken, format!("_i{index}"))))
+        .collect();
+    (names, instances)
+}
+
+/// Which nodes are read: by a node, a register, an output or an instance.
+fn read_nodes(module: &Module) -> Vec<bool> {
+    let mut read = vec![false; module.nodes.len()];
+    for node in &module.nodes {
+        for operand in node.kind.operands() {
+            read[operand.0 as usize] = true;
+        }
+        if let NodeKind::Reg { next, .. } = node.kind {
+            read[next.0 as usize] = true;
+        }
+    }
+    for output in &module.outputs {
+        read[output.driver.0 as usize] = true;
+    }
+    for instance in &module.instances {
+        for &input in &instance.inputs {
+            read[input.0 as usize] = true;
+        }
+    }
+    read
 }
 
 /// `base`, or `base_1`, `base_2`, ... if that name is taken. Marks the result taken.
@@ -317,6 +445,9 @@ mod tests {
 
     fn verilog(source: &str) -> String {
         emit_verilog(&compile(SourceId::new(0), source).unwrap())
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect()
     }
 
     #[test]
@@ -558,5 +689,70 @@ mod tests {
         assert!(out.contains("wire [4:0] _t5 = _t3 * _t4;"), "{out}");
         assert!(out.contains("wire [14:0] _t6 = words >> _t5;"), "{out}");
         assert!(out.contains("wire [2:0] _t7 = _t6[2:0];"), "{out}");
+    }
+
+    #[test]
+    fn instances_become_verilog_instances() {
+        let out = verilog(
+            "module Counter(en: in bool) -> (count: out u<4>, wrap: out bool) {
+                reg c: u<4> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c;
+                wrap = c == 15;
+            }
+            #[top]
+            module Top(go: in bool) -> (leds: out u<4>) {
+                let ctr = Counter(en: go);
+                leds = ctr.count;
+            }",
+        );
+        assert!(out.find("module Counter").unwrap() < out.find("module Top").unwrap());
+        assert!(
+            out.contains("module Top (\n    input wire clk,\n    input wire rst,"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    Counter ctr (.clk(clk), .rst(rst), .en(_t"),
+            "{out}"
+        );
+        assert!(out.contains(", .count(_t"), "{out}");
+        assert!(
+            out.contains(", .wrap());"),
+            "`ctr.wrap` is never read: {out}"
+        );
+        assert!(out.contains("lint_off PINCONNECTEMPTY"), "{out}");
+        assert!(!out.contains("UNUSEDSIGNAL"), "{out}");
+    }
+
+    #[test]
+    fn instance_names_avoid_clock_and_reset_ports() {
+        let out = verilog(
+            "module Counter(en: in bool) -> (count: out u<4>) {
+                reg c: u<4> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c;
+            }
+            #[top]
+            module Top(en: in bool) -> (y: out u<4>) {
+                let clk = Counter(en);
+                y = clk;
+            }",
+        );
+        assert!(
+            out.contains("    Counter clk_1 (.clk(clk), .rst(rst), "),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn signed_instance_ports_convert_at_the_boundary() {
+        let out = verilog(
+            "module Neg(a: in s<4>) -> (y: out s<5>) { y = -a; }
+            #[top]
+            module Top(a: in s<4>) -> (y: out s<5>) { y = Neg(a); }",
+        );
+        assert!(out.contains(".a($signed("), "{out}");
+        assert!(out.contains("    wire signed [4:0] _t"), "{out}");
+        assert!(out.contains(" = $unsigned(_t"), "{out}");
     }
 }

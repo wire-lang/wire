@@ -1,13 +1,14 @@
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, Module, NodeId, NodeKind, ShiftKind};
+use crate::ir::{BinaryOp, Design, Module, NodeId, NodeKind, ShiftKind};
 
-pub struct Simulator<'a> {
-    module: &'a Module,
+pub struct Simulator {
+    module: Module,
     values: Vec<Bits>,
 }
 
-impl<'a> Simulator<'a> {
-    pub fn new(module: &'a Module) -> Self {
+impl Simulator {
+    pub fn new(design: &Design) -> Self {
+        let module = design.flatten();
         let values = module
             .nodes
             .iter()
@@ -57,6 +58,9 @@ impl<'a> Simulator<'a> {
                     self.get(chosen).clone()
                 }
                 NodeKind::Reg { .. } => continue,
+                NodeKind::InstanceOutput { .. } => {
+                    unreachable!("a flattened design has no instances")
+                }
             };
             debug_assert_eq!(value.width(), node.width, "node {id:?}");
             self.values[id.0 as usize] = value;
@@ -200,7 +204,7 @@ pub(crate) mod tests {
                 let outputs = step_u64(&mut simulator, &[a as u64 & mask(4), b as u64 & mask(4)]);
                 let signed: Vec<i64> = outputs
                     .iter()
-                    .zip(&module.outputs)
+                    .zip(&module.top().outputs)
                     .map(|(&value, output)| {
                         if output.signed {
                             to_signed(value, output.width)

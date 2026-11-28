@@ -1,6 +1,6 @@
 use crate::ast::ItemKind;
-use crate::elab::{ElabError, lower_module};
-use crate::ir::Module;
+use crate::elab::{ElabError, lower_design};
+use crate::ir::Design;
 use crate::lexer::{LexError, lex};
 use crate::parser::{ParseError, parse_source_file};
 use crate::source::SourceId;
@@ -17,18 +17,16 @@ pub enum CompileError {
     NoModule(SourceId),
 }
 
-/// Lexes, parses and lowers the first module in `source`.
-pub fn compile(source_id: SourceId, source: &str) -> Result<Module, CompileError> {
+/// Lexes, parses and elaborates `source`'s top module and its instances.
+pub fn compile(source_id: SourceId, source: &str) -> Result<Design, CompileError> {
     let tokens = lex(source_id, source)?;
     let file = parse_source_file(source_id, tokens)?;
-    let item = file
+    if !file
         .items
         .iter()
-        .find_map(|item| match &item.kind {
-            ItemKind::Module(module) => Some(module),
-            _ => None,
-        })
-        .ok_or(CompileError::NoModule(source_id))?;
-
-    Ok(lower_module(item)?)
+        .any(|item| matches!(item.kind, ItemKind::Module(_)))
+    {
+        return Err(CompileError::NoModule(source_id));
+    }
+    Ok(lower_design(&file)?)
 }

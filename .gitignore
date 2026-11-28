@@ -1,3 +1,4 @@
 /target
 /*.wire
 /*.v
+/out

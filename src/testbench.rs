@@ -21,13 +21,13 @@ fn literal(bits: &Bits) -> String {
 /// A testbench module `wire_testbench` that applies `cycles` to `module` and
 /// prints `PASS` if every output matched, or each mismatch and `FAIL`.
 pub fn testbench(module: &Module, cycles: &[Cycle]) -> String {
-    let registers = module.has_registers();
+    let clocked = module.clocked;
     let mut out = String::new();
 
     // Names in wire source can't contain `$`, so these can't collide with a
     // port.
     writeln!(out, "module wire_testbench;").unwrap();
-    if registers {
+    if clocked {
         writeln!(out, "    reg tb$clk = 0;").unwrap();
         writeln!(out, "    reg tb$rst = 1;").unwrap();
     }
@@ -46,7 +46,7 @@ pub fn testbench(module: &Module, cycles: &[Cycle]) -> String {
     }
 
     let mut connections = Vec::new();
-    if registers {
+    if clocked {
         connections.push(".clk(tb$clk)".to_string());
         connections.push(".rst(tb$rst)".to_string());
     }
@@ -68,7 +68,7 @@ pub fn testbench(module: &Module, cycles: &[Cycle]) -> String {
     .unwrap();
 
     writeln!(out, "    initial begin").unwrap();
-    if registers {
+    if clocked {
         // One edge with reset held: every register takes its reset value,
         // which is where the simulator starts.
         writeln!(out, "        #1 tb$clk = 1;").unwrap();
@@ -95,7 +95,7 @@ pub fn testbench(module: &Module, cycles: &[Cycle]) -> String {
             writeln!(out, "            tb$errors = tb$errors + 1;").unwrap();
             writeln!(out, "        end").unwrap();
         }
-        if registers {
+        if clocked {
             writeln!(out, "        tb$clk = 1;").unwrap();
             writeln!(out, "        #1 tb$clk = 0;").unwrap();
         }
@@ -185,31 +185,39 @@ mod tests {
         }
     }
 
-    /// Lints `dut` with `-Wall`, builds it with `testbench`, and returns what
-    /// the simulation prints. Verilator wants `dut_file` named after the module.
-    fn run(directory: &Path, dut_file: &str, dut: &str, testbench: &str) -> Result<String, String> {
-        fs::write(directory.join(dut_file), dut).map_err(|error| error.to_string())?;
+    /// Lints `files` with `-Wall`, builds them with `testbench`, and returns
+    /// what the simulation prints. Each file is named after its module.
+    fn run(
+        directory: &Path,
+        files: &[(String, String)],
+        testbench: &str,
+    ) -> Result<String, String> {
+        for (file, text) in files {
+            fs::write(directory.join(file), text).map_err(|error| error.to_string())?;
+        }
         fs::write(directory.join("testbench.v"), testbench).map_err(|error| error.to_string())?;
+        let names: Vec<&str> = files.iter().map(|(file, _)| file.as_str()).collect();
 
-        verilator(directory, &["--lint-only", "-Wall", dut_file])?;
-        verilator(
-            directory,
-            &[
-                "--binary",
-                "--timing",
-                "--timescale",
-                "1ns/1ns",
-                "-Wno-fatal",
-                "-j",
-                "0",
-                "--top-module",
-                "wire_testbench",
-                "-o",
-                "testbench",
-                "testbench.v",
-                dut_file,
-            ],
-        )?;
+        let mut lint = vec!["--lint-only", "-Wall"];
+        lint.extend(&names);
+        verilator(directory, &lint)?;
+
+        let mut build = vec![
+            "--binary",
+            "--timing",
+            "--timescale",
+            "1ns/1ns",
+            "-Wno-fatal",
+            "-j",
+            "0",
+            "--top-module",
+            "wire_testbench",
+            "-o",
+            "testbench",
+            "testbench.v",
+        ];
+        build.extend(&names);
+        verilator(directory, &build)?;
 
         let output = Command::new(directory.join("obj_dir/testbench"))
             .output()
@@ -228,29 +236,25 @@ mod tests {
     /// Runs `source` for `cycles` random cycles in the simulator, then
     /// requires the emitted Verilog to produce the same outputs in Verilator.
     fn differential(source: &str, cycles: usize) {
-        let module = compile(SourceId::new(0), source).expect("source compiles");
+        let design = compile(SourceId::new(0), source).expect("source compiles");
+        let top = design.top();
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-        let mut simulator = Simulator::new(&module);
+        let mut simulator = Simulator::new(&design);
         let cycles: Vec<Cycle> = (0..cycles)
             .map(|_| {
-                let inputs: Vec<Bits> = module
-                    .inputs
-                    .iter()
-                    .map(|port| rng.bits(port.width))
-                    .collect();
+                let inputs: Vec<Bits> =
+                    top.inputs.iter().map(|port| rng.bits(port.width)).collect();
                 let outputs = simulator.step(&inputs);
                 Cycle { inputs, outputs }
             })
             .collect();
 
         let directory = scratch_directory();
-        let dut_file = format!("{}.v", module.name);
-        let result = run(
-            &directory,
-            &dut_file,
-            &emit_verilog(&module),
-            &testbench(&module, &cycles),
-        );
+        let files: Vec<(String, String)> = emit_verilog(&design)
+            .into_iter()
+            .map(|(name, text)| (format!("{name}.v"), text))
+            .collect();
+        let result = run(&directory, &files, &testbench(top, &cycles));
 
         match result {
             Ok(output) if output.lines().any(|line| line == "PASS") => {
@@ -263,7 +267,7 @@ mod tests {
 
     #[test]
     fn testbench_drives_inputs_and_checks_outputs() {
-        let module = compile(
+        let design = compile(
             SourceId::new(0),
             "module M(a: in u<8>, b: in u<8>) -> (y: out u<9>) { y = a + b; }",
         )
@@ -272,7 +276,7 @@ mod tests {
             inputs: vec![Bits::from_u64(0xff, 8), Bits::from_u64(0xff, 8)],
             outputs: vec![Bits::from_u64(0x1fe, 9)],
         }];
-        let out = testbench(&module, &cycles);
+        let out = testbench(design.top(), &cycles);
 
         assert!(out.contains("    reg [7:0] a;"), "{out}");
         assert!(out.contains("    M tb$dut (.a(a), .b(b), .y(y));"), "{out}");
@@ -381,6 +385,52 @@ mod tests {
                 comb {
                     if we { file.next[waddr] = wdata; }
                 }
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn instance_named_clk_matches_verilator() {
+        differential(
+            "module Counter(en: in bool) -> (count: out u<4>) {
+                reg c: u<4> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c;
+            }
+            #[top]
+            module Top(en: in bool) -> (y: out u<4>) {
+                let clk = Counter(en);
+                y = clk;
+            }",
+            100,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn hierarchy_matches_verilator() {
+        differential(
+            "module Acc(d: in s<8>, en: in bool) -> (total: out s<12>, big: out bool) {
+                reg t: s<12> = 0;
+                comb {
+                    t.next = t;
+                    if en { t.next = t +% (d as s<12>); }
+                }
+                total = t;
+                big = t > 100;
+            }
+            module Pick(a: in u<8>, b: in u<8>, s: in bool) -> (y: out u<8>) {
+                y = if s { a } else { b };
+            }
+            #[top]
+            module Top(a: in u<8>, b: in u<8>, d: in s<8>, en: in bool, s: in bool)
+                -> (picked: out u<8>, total: out s<12>, nested: out u<8>) {
+                let acc = Acc(d: d, en: en);
+                total = acc.total;
+                picked = Pick(a, b, s);
+                nested = Pick(a: Pick(a, b, s), b: a, s: !s);
             }",
             500,
         );

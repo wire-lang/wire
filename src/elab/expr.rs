@@ -76,7 +76,7 @@ pub(super) fn bit_range(
     Ok((low as u32, integer(false, (high - low + 1) as u32, span)?))
 }
 
-impl<'a> Lowerer<'a> {
+impl<'a> Lowerer<'a, '_> {
     pub(super) fn lower_expr(
         &mut self,
         expr: &ast::Expr,
@@ -117,7 +117,10 @@ impl<'a> Lowerer<'a> {
                 self.lower_bit_range(expr.span, value, high, low)
             }
             ExprKind::Cast { value, ty } => self.lower_cast(expr.span, value, ty),
-            ExprKind::Call { callee, arguments } => self.lower_call(expr.span, callee, arguments),
+            ExprKind::Call { callee, arguments } => match self.module_callee(expr) {
+                Some(module) => self.lower_inline_instance(module, arguments, expr.span),
+                None => self.lower_call(expr.span, callee, arguments),
+            },
             ExprKind::Block(block) => self.lower_value_block(block, expected),
             ExprKind::If {
                 condition,
@@ -144,9 +147,12 @@ impl<'a> Lowerer<'a> {
                     expr.span,
                 ))
             }
-            ExprKind::Field { value, field } if is_next(&field.value) => {
+            ExprKind::Field { value, field }
+                if is_next(&field.value) && !self.is_instance(value) =>
+            {
                 self.lower_next_read(value, expr.span)
             }
+            ExprKind::Field { value, field } => self.lower_instance_field(value, field, expr.span),
             ExprKind::Array(elements) => self.lower_array(expr.span, elements, expected),
             ExprKind::ArrayRepeat { value, length } => {
                 self.lower_array_repeat(expr.span, value, length, expected)
@@ -391,6 +397,18 @@ impl<'a> Lowerer<'a> {
             ExprKind::Generic { target, arguments } => (target.as_ref(), arguments.as_slice()),
             _ => (callee, &[]),
         };
+
+        if let ExprKind::Path(path) = &target.kind {
+            let name = single_name(path)?;
+            if self.elaborator.items.contains_key(&name.value) {
+                return Err(unsupported("generic arguments to modules", callee.span));
+            }
+            return Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            ));
+        }
+
         let ExprKind::Field {
             value: receiver,
             field,

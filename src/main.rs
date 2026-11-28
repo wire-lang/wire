@@ -20,7 +20,7 @@ use num_bigint::BigInt;
 use crate::bits::Bits;
 use crate::compile::compile;
 use crate::diagnostics::Diagnostic;
-use crate::ir::{Module, Port};
+use crate::ir::{Design, Port};
 use crate::source::SourceMap;
 
 fn main() -> ExitCode {
@@ -45,19 +45,43 @@ fn run() -> Result<(), Box<dyn Error>> {
     let text = fs::read_to_string(path)?;
     let mut sources = SourceMap::default();
     let source_id = sources.add(path.as_str(), text);
-    let module = compile(source_id, &sources.file(source_id).text)
+    let design = compile(source_id, &sources.file(source_id).text)
         .map_err(|error| Rendered(Diagnostic::from(error).render(&sources)))?;
 
     match command.as_str() {
-        "verilog" => print!("{}", verilog::emit_verilog(&module)),
-        "sim" => simulate(&module, rest)?,
+        "verilog" => emit(&design, rest)?,
+        "sim" => simulate(&design, rest)?,
         _ => return Err(format!("unknown command `{command}`").into()),
     }
 
     Ok(())
 }
 
-fn simulate(module: &Module, args: &[String]) -> Result<(), Box<dyn Error>> {
+/// Prints every module, or with `--out DIR` writes each to `DIR/Name.v`,
+/// the layout Verilator's `DECLFILENAME` expects.
+fn emit(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
+    let modules = verilog::emit_verilog(design);
+    match args {
+        [] => {
+            for (_, text) in &modules {
+                print!("{text}");
+            }
+        }
+        [flag, directory] if flag == "--out" => {
+            let directory = std::path::Path::new(directory);
+            fs::create_dir_all(directory)?;
+            for (name, text) in &modules {
+                fs::write(directory.join(format!("{name}.v")), text)?;
+            }
+        }
+        _ => return Err("usage: wire verilog <file> [--out DIR]".into()),
+    }
+    Ok(())
+}
+
+fn simulate(design: &Design, args: &[String]) -> Result<(), Box<dyn Error>> {
+    let module = design.top();
+
     let cycles: usize = args
         .first()
         .map(|cycles| cycles.parse())
@@ -94,7 +118,7 @@ fn simulate(module: &Module, args: &[String]) -> Result<(), Box<dyn Error>> {
         inputs[index] = bits;
     }
 
-    let mut simulator = sim::Simulator::new(module);
+    let mut simulator = sim::Simulator::new(design);
     for cycle in 0..cycles {
         let outputs = simulator.step(&inputs);
         let values: Vec<String> = module

@@ -2,6 +2,7 @@ mod array;
 mod comb;
 mod error;
 mod expr;
+mod instance;
 mod literal;
 mod types;
 
@@ -9,7 +10,9 @@ use std::collections::HashMap;
 
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
-use crate::ir::{self, ConstId, Module, Node, NodeId, NodeKind, Output, Port};
+use crate::ir::{
+    self, ConstId, Design, Instance, Module, ModuleId, Node, NodeId, NodeKind, Output, Port,
+};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -31,6 +34,7 @@ struct OutputSlot {
 enum Binding {
     Value(Value),
     Let(usize),
+    Instance(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -48,8 +52,27 @@ struct PendingLet<'a> {
     state: LetState,
 }
 
-#[derive(Default)]
-struct Lowerer<'a> {
+/// The ports of an elaborated module, with their types.
+#[derive(Debug, Clone, Default)]
+struct Signature {
+    inputs: Vec<(Symbol, Ty)>,
+    outputs: Vec<(Symbol, Ty)>,
+}
+
+/// State shared by the elaboration of every module.
+struct Elaborator<'a> {
+    items: HashMap<Symbol, &'a ast::ModuleItem>,
+    modules: Vec<Module>,
+    /// The port types of each module in `modules`.
+    signatures: Vec<Signature>,
+    ids: HashMap<Symbol, ModuleId>,
+    /// The modules being elaborated, outermost first, each with the span
+    /// that instantiated it.
+    active: Vec<(Symbol, Span)>,
+}
+
+struct Lowerer<'a, 'd> {
+    elaborator: &'d mut Elaborator<'a>,
     nodes: Vec<Node>,
     scope: HashMap<Symbol, Binding>,
     outputs: Vec<OutputSlot>,
@@ -59,6 +82,28 @@ struct Lowerer<'a> {
     let_stack: Vec<usize>,
     comb: Option<Comb>,
     constants: Vec<Bits>,
+    instances: Vec<Instance>,
+    /// `let name = Module(...)` connections, lowered when the connect pass starts.
+    connections: Vec<(usize, &'a [ast::Argument], Span)>,
+}
+
+impl<'a, 'd> Lowerer<'a, 'd> {
+    fn new(elaborator: &'d mut Elaborator<'a>) -> Self {
+        Self {
+            elaborator,
+            nodes: Vec::new(),
+            scope: HashMap::new(),
+            outputs: Vec::new(),
+            definitions: HashMap::new(),
+            assigned_next: HashMap::new(),
+            lets: Vec::new(),
+            let_stack: Vec::new(),
+            comb: None,
+            constants: Vec::new(),
+            instances: Vec::new(),
+            connections: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,17 +112,132 @@ struct Value {
     ty: Ty,
 }
 
-pub fn lower_module(item: &ast::ModuleItem) -> ElabResult<Module> {
-    Types::scope(|| lower(item).map_err(ElabError::rendered))
+/// Elaborates the file's top module and every module it instantiates.
+pub fn lower_design(file: &ast::SourceFile) -> ElabResult<Design> {
+    Types::scope(|| elaborate(file).map_err(ElabError::rendered))
 }
 
-fn lower(item: &ast::ModuleItem) -> ElabResult<Module> {
+fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
+    let mut items: HashMap<Symbol, &ast::ModuleItem> = HashMap::new();
+    for item in &file.items {
+        let ast::ItemKind::Module(module) = &item.kind else {
+            continue;
+        };
+        let name = &module.signature.name;
+        if let Some(previous) = items.insert(name.value.clone(), module) {
+            return Err(
+                error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
+                    .with_label(previous.signature.name.span, "first defined here"),
+            );
+        }
+    }
+
+    let top = top_module(file)?;
+    let mut elaborator = Elaborator {
+        items,
+        modules: Vec::new(),
+        signatures: Vec::new(),
+        ids: HashMap::new(),
+        active: Vec::new(),
+    };
+    let top = elaborator.instantiate(&top.signature.name)?;
+    Ok(Design {
+        modules: elaborator.modules,
+        top,
+    })
+}
+
+/// The single module marked `#[top]`, else the file's only module.
+fn top_module(file: &ast::SourceFile) -> ElabResult<&ast::ModuleItem> {
+    let modules = || {
+        file.items.iter().filter_map(|item| match &item.kind {
+            ast::ItemKind::Module(module) => Some((item, module)),
+            _ => None,
+        })
+    };
+    let marked: Vec<&ast::ModuleItem> = modules()
+        .filter(|(item, _)| is_marked_top(item))
+        .map(|(_, module)| module)
+        .collect();
+    let candidates = if marked.is_empty() {
+        modules().map(|(_, module)| module).collect()
+    } else {
+        marked
+    };
+
+    match candidates.as_slice() {
+        [top] => Ok(top),
+        [] => unreachable!("compile rejects files without modules"),
+        [first, rest @ ..] => {
+            let mut ambiguous = error(ElabErrorKind::AmbiguousTop, first.signature.name.span);
+            for other in rest {
+                ambiguous = ambiguous.with_label(other.signature.name.span, "also a candidate");
+            }
+            Err(ambiguous)
+        }
+    }
+}
+
+fn is_marked_top(item: &ast::Item) -> bool {
+    item.attributes.iter().any(|attribute| {
+        attribute
+            .path
+            .as_single()
+            .is_some_and(|name| name.value.as_str() == "top")
+    })
+}
+
+impl<'a> Elaborator<'a> {
+    /// The module named `name`, elaborated on first use.
+    fn instantiate(&mut self, name: &ast::Ident) -> ElabResult<ModuleId> {
+        if let Some(&id) = self.ids.get(&name.value) {
+            return Ok(id);
+        }
+        let Some(&item) = self.items.get(&name.value) else {
+            return Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            ));
+        };
+        if let Some(start) = self
+            .active
+            .iter()
+            .position(|(active, _)| *active == name.value)
+        {
+            let mut recursion = error(
+                ElabErrorKind::ElaborationLimit(name.value.clone()),
+                name.span,
+            );
+            for (module, span) in &self.active[start + 1..] {
+                recursion = recursion.with_label(*span, format!("`{module}` is instantiated here"));
+            }
+            return Err(recursion);
+        }
+
+        self.active.push((name.value.clone(), name.span));
+        let lowered = lower(self, item);
+        self.active.pop();
+        let (module, signature) = lowered?;
+
+        let id = ModuleId(self.modules.len() as u32);
+        self.modules.push(module);
+        self.signatures.push(signature);
+        self.ids.insert(name.value.clone(), id);
+        Ok(id)
+    }
+}
+
+fn lower<'a>(
+    elaborator: &mut Elaborator<'a>,
+    item: &'a ast::ModuleItem,
+) -> ElabResult<(Module, Signature)> {
     let signature = &item.signature;
     if !signature.generics.is_empty() {
         return Err(unsupported("generic modules", signature.name.span));
     }
 
-    let mut lowerer = Lowerer::default();
+    let mut lowerer = Lowerer::new(elaborator);
+    let mut ports = Signature::default();
 
     let mut inputs = Vec::new();
     for (index, port) in signature.inputs.iter().enumerate() {
@@ -90,6 +250,7 @@ fn lower(item: &ast::ModuleItem) -> ElabResult<Module> {
             width: ty.width(),
             signed: ty.is_signed(),
         });
+        ports.inputs.push((port.name.value.clone(), ty));
     }
 
     for port in &signature.outputs {
@@ -104,29 +265,15 @@ fn lower(item: &ast::ModuleItem) -> ElabResult<Module> {
             driven_at: None,
             span: port.span,
         });
+        ports.outputs.push((port.name.value.clone(), ty));
     }
 
     for statement in &item.body.statements {
         lowerer.declare(statement)?;
     }
 
-    // Registers get implicit `clk` and `rst` ports in Verilog.
-    if let Some(register) = lowerer
-        .nodes
-        .iter()
-        .find(|node| matches!(node.kind, NodeKind::Reg { .. }))
-    {
-        let ports = signature.inputs.iter().chain(&signature.outputs);
-        if let Some(port) = ports
-            .into_iter()
-            .find(|port| matches!(port.name.value.as_str(), "clk" | "rst"))
-        {
-            return Err(error(
-                ElabErrorKind::ReservedPortName(port.name.value.clone()),
-                port.name.span,
-            )
-            .with_label(register.span, "this register adds `clk` and `rst` ports"));
-        }
+    for (instance, arguments, span) in std::mem::take(&mut lowerer.connections) {
+        lowerer.connect_instance(instance, arguments, span)?;
     }
 
     for statement in &item.body.statements {
@@ -141,13 +288,38 @@ fn lower(item: &ast::ModuleItem) -> ElabResult<Module> {
         lowerer.force_let(index)?;
     }
 
-    let mut outputs = vec![];
-
-    for slot in lowerer.outputs {
-        if slot.driven_at.is_none() {
-            return Err(error(ElabErrorKind::UndrivenOutput(slot.name), slot.span));
+    // Registers, and instances of clocked modules, add `clk` and `rst` ports.
+    let clock_source = lowerer
+        .nodes
+        .iter()
+        .find(|node| matches!(node.kind, NodeKind::Reg { .. }))
+        .map(|node| (node.span, "this register adds `clk` and `rst` ports"))
+        .or_else(|| {
+            lowerer
+                .instances
+                .iter()
+                .find(|instance| lowerer.elaborator.modules[instance.module.0 as usize].clocked)
+                .map(|instance| (instance.span, "this instance adds `clk` and `rst` ports"))
+        });
+    if let Some((span, label)) = clock_source {
+        let ports = signature.inputs.iter().chain(&signature.outputs);
+        if let Some(port) = ports
+            .into_iter()
+            .find(|port| matches!(port.name.value.as_str(), "clk" | "rst"))
+        {
+            return Err(error(
+                ElabErrorKind::ReservedPortName(port.name.value.clone()),
+                port.name.span,
+            )
+            .with_label(span, label));
         }
+    }
 
+    let mut outputs = vec![];
+    for slot in std::mem::take(&mut lowerer.outputs) {
+        if slot.driven_at.is_none() {
+            return Err(error(ElabErrorKind::UndrivenSignal(slot.name), slot.span));
+        }
         outputs.push(Output {
             name: slot.name,
             width: slot.ty.width(),
@@ -156,7 +328,12 @@ fn lower(item: &ast::ModuleItem) -> ElabResult<Module> {
         });
     }
 
-    let order = ir::schedule(&lowerer.nodes).map_err(|cycle| {
+    let dependencies = ir::dependencies(
+        &lowerer.nodes,
+        &lowerer.instances,
+        &lowerer.elaborator.modules,
+    );
+    let order = ir::schedule(&dependencies).map_err(|cycle| {
         loop_error(
             cycle
                 .iter()
@@ -164,15 +341,20 @@ fn lower(item: &ast::ModuleItem) -> ElabResult<Module> {
                 .collect(),
         )
     })?;
+    let summary = ir::summarize(&lowerer.nodes, &dependencies, &outputs);
 
-    Ok(Module {
+    let module = Module {
         name: signature.name.value.clone(),
         inputs,
         outputs,
         nodes: lowerer.nodes,
         order,
         constants: lowerer.constants,
-    })
+        instances: lowerer.instances,
+        summary,
+        clocked: clock_source.is_some(),
+    };
+    Ok((module, ports))
 }
 
 fn single_name(path: &ast::Path) -> ElabResult<&ast::Ident> {
@@ -184,7 +366,7 @@ fn is_next(field: &ast::FieldName) -> bool {
     matches!(field, ast::FieldName::Named(name) if name.as_str() == "next")
 }
 
-impl<'a> Lowerer<'a> {
+impl<'a> Lowerer<'a, '_> {
     fn push(&mut self, kind: NodeKind, width: u32, span: Span) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
         self.nodes.push(Node {
@@ -232,6 +414,17 @@ impl<'a> Lowerer<'a> {
                 let Some(value) = value else {
                     return Err(unsupported("let without a value", statement.span));
                 };
+
+                if let ExprKind::Call { arguments, .. } = &value.kind
+                    && let Some(module) = self.module_callee(value)
+                {
+                    if let Some(ty) = ty {
+                        return Err(unsupported("a type annotation on an instance", ty.span));
+                    }
+                    let instance = self.create_instance(module, Some(name), value.span)?;
+                    self.connections.push((instance, arguments, value.span));
+                    return self.define(name, Binding::Instance(instance));
+                }
 
                 let index = self.lets.len();
                 self.lets.push(PendingLet {
@@ -283,8 +476,14 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    /// A block-like statement in a module body.
+    /// A block-like statement in a module body, or a module call.
     fn connect_expr(&mut self, expr: &ast::Expr) -> ElabResult<()> {
+        if let ExprKind::Call { arguments, .. } = &expr.kind
+            && let Some(module) = self.module_callee(expr)
+        {
+            self.instantiate_call(module, arguments, expr.span)?;
+            return Ok(());
+        }
         match &expr.kind {
             ExprKind::Comb(block) => self.lower_comb(block, expr.span),
             ExprKind::If { condition, .. } if is_comptime(condition) => {
@@ -331,6 +530,7 @@ impl<'a> Lowerer<'a> {
                 ElabErrorKind::UnknownName(name.value.clone()),
                 name.span,
             )),
+            Some(Binding::Instance(index)) => self.instance_value(index, name),
         }
     }
 
@@ -436,8 +636,8 @@ impl<'a> Lowerer<'a> {
                 let ExprKind::Path(path) = &register.kind else {
                     return Err(unsupported("this assignment target", target.span));
                 };
-                if !is_next(&field.value) {
-                    return Err(unsupported("assigning to fields", target.span));
+                if !is_next(&field.value) || self.is_instance(register) {
+                    return Err(self.field_assignment_error(target));
                 }
 
                 let name = single_name(path)?;
@@ -474,6 +674,7 @@ mod tests {
     mod bits;
     mod comb;
     mod index;
+    mod instance;
     mod lets;
     mod module;
     mod signed;
@@ -485,9 +686,9 @@ mod tests {
     use crate::source::SourceId;
 
     /// Lowers `source`, which must lex and parse.
-    fn lower_source(source: &str) -> ElabResult<Module> {
+    fn lower_source(source: &str) -> ElabResult<Design> {
         match compile(SourceId::new(0), source) {
-            Ok(module) => Ok(module),
+            Ok(design) => Ok(design),
             Err(CompileError::Elab(error)) => Err(error),
             Err(error) => panic!("source should lex and parse: {error}"),
         }
