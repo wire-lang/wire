@@ -468,6 +468,37 @@ mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn division_and_methods_match_verilator() {
+        differential(
+            "module Methods(a: in u<8>, b: in u<4>, c: in s<8>, d: in s<4>, i: in u<4>) -> (
+                quotient: out u<8>, remainder: out u<4>, signed_quotient: out s<9>, signed_remainder: out s<4>,
+                some: out bool, every: out bool, odd: out bool, reversed: out u<8>,
+                sum: out u<8>, difference: out u<8>, product: out u<8>,
+                signed_sum: out s<8>, signed_difference: out s<8>, signed_product: out s<8>,
+                index: out Index<10>
+            ) {
+                quotient = a / b;
+                remainder = a % b;
+                signed_quotient = c / d;
+                signed_remainder = c % d;
+                some = a.any();
+                every = a.all();
+                odd = a.parity();
+                reversed = a.reverse();
+                sum = a.sat_add(c.bits());
+                difference = a.sat_sub(c.bits());
+                product = a.sat_mul(c.bits());
+                signed_sum = c.sat_add(d as s<8>);
+                signed_difference = c.sat_sub(d as s<8>);
+                signed_product = c.sat_mul(d as s<8>);
+                index = i.to_index::<10>();
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn wide_values_match_verilator() {
         differential(
             "module Wide(a: in u<64>, b: in u<64>, c: in s<70>, n: in u<7>) -> (

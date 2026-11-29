@@ -1,12 +1,12 @@
-use num_bigint::Sign;
+use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, UnaryOperator};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, NodeId, NodeKind, ShiftKind};
+use crate::ir::{BinaryOp, NodeId, NodeKind, ReduceOp, ShiftKind};
 use crate::source::Span;
 
 use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, require};
-use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
 use super::types::{Ty, integer, lower_type, width_argument};
 use super::{Lowerer, Value, is_next, single_name};
 
@@ -227,6 +227,14 @@ impl<'a> Lowerer<'a, '_> {
             _ => (),
         }
 
+        // A compile-time zero divisor would make every result poison, so it is an error.
+        if matches!(operator, Op::Divide | Op::Remainder)
+            && let Eval::Value(Comptime::Int(divisor)) = evaluate(right, self.names())?
+            && divisor.sign() == Sign::NoSign
+        {
+            return Err(error(ElabErrorKind::DivisionByZero, right.span));
+        }
+
         // Only operators whose operands have the result's type pass it down.
         let shares_type = matches!(
             operator,
@@ -304,8 +312,41 @@ impl<'a> Lowerer<'a, '_> {
             | Op::LessEqual
             | Op::Greater
             | Op::GreaterEqual => self.lower_comparison(operator, left, right, span),
+            Op::Divide | Op::Remainder => {
+                self.lower_division(operator == Op::Divide, left, right, span)
+            }
             _ => Err(unsupported("this operator", span)),
         }
+    }
+
+    /// `a / b` or `a % b`, computed at a common width and sliced to the result's type.
+    fn lower_division(
+        &mut self,
+        divide: bool,
+        left: Value,
+        right: Value,
+        span: Span,
+    ) -> ElabResult<Value> {
+        let (signed, left_width, right_width) = matching_integers(left, right, span)?;
+        let ty = match (divide, signed) {
+            (true, false) => left.ty,
+            // `MIN / -1` needs one more bit.
+            (true, true) => integer(true, left_width + 1, span)?,
+            (false, _) => right.ty,
+        };
+        // A signed operand one bit wider than both inputs is never MIN, so `MIN / -1` and `MIN % -1` can't occur.
+        let width = left_width.max(right_width) + u32::from(signed);
+        let op = match (divide, signed) {
+            (true, false) => BinaryOp::DivU,
+            (true, true) => BinaryOp::DivS,
+            (false, false) => BinaryOp::RemU,
+            (false, true) => BinaryOp::RemS,
+        };
+        let a = self.extend(left, width, span);
+        let b = self.extend(right, width, span);
+        let exact_ty = if signed { Ty::S(width) } else { Ty::U(width) };
+        let exact = self.push_value(NodeKind::Binary(op, a, b), exact_ty, span);
+        Ok(self.slice(exact, 0, ty, span))
     }
 
     /// Labels a failed lookup of a domain name as not a value.
@@ -465,14 +506,49 @@ impl<'a> Lowerer<'a, '_> {
             return Err(unsupported("calls", span));
         };
 
-        if !arguments.is_empty() {
-            return Err(unsupported("method arguments", span));
+        let expected = match method.as_str() {
+            "trunc" | "to_index" | "bits" | "any" | "all" | "parity" | "reverse" => 0,
+            "sat_add" | "sat_sub" | "sat_mul" => 1,
+            "read" | "write" => return Err(unsupported("memories", span)),
+            _ => {
+                return Err(error(
+                    ElabErrorKind::UnknownName(method.clone()),
+                    field.span,
+                ));
+            }
+        };
+        // Built-in methods have no named parameters.
+        if let Some(name) = arguments.iter().find_map(|argument| argument.name.as_ref()) {
+            return Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            ));
+        }
+        if arguments.len() != expected {
+            return Err(error(
+                ElabErrorKind::ArgumentCount {
+                    callee: method.clone(),
+                    expected,
+                    found: arguments.len(),
+                },
+                span,
+            ));
         }
 
         match method.as_str() {
             "trunc" => self.lower_trunc(span, receiver, generic_arguments),
-            "bits" if generic_arguments.is_empty() => self.lower_bits(receiver),
-            _ => Err(unsupported("this method", span)),
+            "to_index" => self.lower_to_index(span, receiver, generic_arguments),
+            _ if !generic_arguments.is_empty() => Err(error(
+                ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
+                    module: method.clone(),
+                    count: 0,
+                }),
+                span,
+            )),
+            "bits" => self.lower_bits(receiver),
+            "any" | "all" | "parity" => self.lower_reduction(method.as_str(), receiver, span),
+            "reverse" => self.lower_reverse(receiver, span),
+            _ => self.lower_saturating(method.as_str(), receiver, &arguments[0].value, span),
         }
     }
 
@@ -513,6 +589,174 @@ impl<'a> Lowerer<'a, '_> {
             node: receiver.node,
             ty: Ty::U(receiver.ty.width()),
         })
+    }
+
+    /// `x.any()`, `x.all()` or `x.parity()`: the OR, AND or XOR of every bit.
+    fn lower_reduction(
+        &mut self,
+        method: &str,
+        receiver: &ast::Expr,
+        span: Span,
+    ) -> ElabResult<Value> {
+        let receiver = self.lower_expr(receiver, None)?;
+        integer_parts(receiver, span)?;
+        let op = match method {
+            "any" => ReduceOp::Or,
+            "all" => ReduceOp::And,
+            _ => ReduceOp::Xor,
+        };
+        Ok(self.push_value(NodeKind::Reduce(op, receiver.node), Ty::Bool, span))
+    }
+
+    /// `x.reverse()`: `x` with its bits in the opposite order.
+    fn lower_reverse(&mut self, receiver: &ast::Expr, span: Span) -> ElabResult<Value> {
+        let receiver = self.lower_expr(receiver, None)?;
+        let (_, width) = integer_parts(receiver, span)?;
+        // A single bit is its own reverse, and `a[0]` on a scalar wire isn't valid Verilog.
+        if width == 1 {
+            return Ok(receiver);
+        }
+        Ok(self.push_value(NodeKind::Reverse(receiver.node), receiver.ty, span))
+    }
+
+    /// `x.sat_add(y)`, `x.sat_sub(y)` or `x.sat_mul(y)`: the exact result, clamped to the bounds of the type.
+    fn lower_saturating(
+        &mut self,
+        method: &str,
+        receiver: &ast::Expr,
+        argument: &ast::Expr,
+        span: Span,
+    ) -> ElabResult<Value> {
+        let (left, right) = self.lower_operands(receiver, argument, None)?;
+        let (signed, width) = integer_parts(left, span)?;
+        self.expect_type(right, left.ty, span)?;
+
+        let op = match method {
+            "sat_add" => BinaryOp::Add,
+            "sat_sub" => BinaryOp::Sub,
+            _ => BinaryOp::Mul,
+        };
+        // Wide enough for the exact result, since an unsigned difference can go negative.
+        let exact_width = if op == BinaryOp::Mul {
+            2 * width
+        } else {
+            width + 1
+        };
+        let exact_signed = signed || op == BinaryOp::Sub;
+        let exact_ty = if exact_signed {
+            Ty::S(exact_width)
+        } else {
+            Ty::U(exact_width)
+        };
+        let a = self.extend(left, exact_width, span);
+        let b = self.extend(right, exact_width, span);
+        let exact = self.push_value(NodeKind::Binary(op, a, b), exact_ty, span);
+
+        let (min, max) = if signed {
+            let half = BigInt::from(1) << (width - 1);
+            (-half.clone(), half - 1)
+        } else {
+            (BigInt::ZERO, (BigInt::from(1) << width) - 1)
+        };
+        let less = if exact_signed {
+            BinaryOp::LtS
+        } else {
+            BinaryOp::LtU
+        };
+
+        let mut result = self.slice(exact, 0, left.ty, span).node;
+        // An unsigned difference never exceeds the maximum.
+        if signed || op != BinaryOp::Sub {
+            let wide = self.push_const(Bits::from_bigint(&max, exact_width), span);
+            let above = self.push(NodeKind::Binary(less, wide, exact.node), 1, span);
+            let narrow = self.push_const(Bits::from_bigint(&max, width), span);
+            result = self.push(
+                NodeKind::Mux {
+                    select: above,
+                    then: narrow,
+                    otherwise: result,
+                },
+                width,
+                span,
+            );
+        }
+        // Only a signed result can fall below the minimum.
+        if exact_signed {
+            let wide = self.push_const(Bits::from_bigint(&min, exact_width), span);
+            let below = self.push(NodeKind::Binary(less, exact.node, wide), 1, span);
+            let narrow = self.push_const(Bits::from_bigint(&min, width), span);
+            result = self.push(
+                NodeKind::Mux {
+                    select: below,
+                    then: narrow,
+                    otherwise: result,
+                },
+                width,
+                span,
+            );
+        }
+        Ok(Value {
+            node: result,
+            ty: left.ty,
+        })
+    }
+
+    /// `x.to_index::<N>()`: `x` as an `Index<N>`, poison where `x` is `N` or more.
+    fn lower_to_index(
+        &mut self,
+        span: Span,
+        receiver: &ast::Expr,
+        generic_arguments: &[GenericArg],
+    ) -> ElabResult<Value> {
+        let [argument] = generic_arguments else {
+            return Err(unsupported("`to_index` without exactly one bound", span));
+        };
+        let bound = width_argument(argument, self.names(), "to_index")?;
+        if bound < 2 {
+            return Err(error(ElabErrorKind::InvalidIndexBound(bound), span));
+        }
+        let ty = Ty::Index(bound);
+        let index_width = ty.width();
+
+        let receiver = self.lower_expr(receiver, None)?;
+        let width = match receiver.ty {
+            Ty::U(width) => width,
+            Ty::S(width) => {
+                return Err(error(
+                    ElabErrorKind::TypeMismatch {
+                        expected: Ty::U(width),
+                        actual: receiver.ty,
+                    },
+                    span,
+                ));
+            }
+            other => return Err(error(ElabErrorKind::NotInteger(other), span)),
+        };
+
+        // Every value is below the bound: only the width changes.
+        if width < 32 && (1u64 << width) <= u64::from(bound) {
+            return Ok(Value {
+                node: self.extend(receiver, index_width, span),
+                ty,
+            });
+        }
+
+        // The bound itself may need one bit more than the index.
+        let compare_width = width.max(index_width + 1);
+        let x = self.extend(receiver, compare_width, span);
+        let limit = self.push_const(Bits::from_u64(u64::from(bound), compare_width), span);
+        let in_range = self.push(NodeKind::Binary(BinaryOp::LtU, x, limit), 1, span);
+        let value = self.slice(receiver, 0, ty, span).node;
+        let poison = self.push(NodeKind::Poison, index_width, span);
+        Ok(self.push_value(
+            NodeKind::Mux {
+                select: in_range,
+                then: value,
+                otherwise: poison,
+            },
+            ty,
+            span,
+        ))
     }
 
     fn lower_index(

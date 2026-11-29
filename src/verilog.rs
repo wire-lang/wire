@@ -5,8 +5,8 @@ use std::fmt::Write;
 use num_bigint::{BigInt, Sign};
 
 use crate::ir::{
-    BinaryOp, Design, Domain, DomainId, Edge, Init, Module, NodeId, NodeKind, Reset, ResetKind,
-    ResetPolarity, ShiftKind,
+    BinaryOp, Design, Domain, DomainId, Edge, Init, Module, NodeId, NodeKind, ReduceOp, Reset,
+    ResetKind, ResetPolarity, ShiftKind,
 };
 use crate::lexer::Symbol;
 
@@ -191,6 +191,12 @@ fn emit_module(design: &Design, module: &Module) -> String {
             NodeKind::Concat { high, low } => {
                 format!("{{{}, {}}}", name(high), name(low))
             }
+            NodeKind::Reverse(value) => {
+                let bits: Vec<String> = (0..node.width)
+                    .map(|index| format!("{}[{index}]", name(value)))
+                    .collect();
+                format!("{{{}}}", bits.join(", "))
+            }
             NodeKind::Wire { driver } => name(driver).to_string(),
             NodeKind::Binary(op @ (BinaryOp::LtS | BinaryOp::LeS), left, right) => format!(
                 "$signed({}) {} $signed({})",
@@ -198,6 +204,20 @@ fn emit_module(design: &Design, module: &Module) -> String {
                 operator(op),
                 name(right)
             ),
+            NodeKind::Binary(op @ (BinaryOp::DivS | BinaryOp::RemS), left, right) => format!(
+                "$unsigned($signed({}) {} $signed({}))",
+                name(left),
+                operator(op),
+                name(right)
+            ),
+            NodeKind::Reduce(op, value) => {
+                let op = match op {
+                    ReduceOp::And => "&",
+                    ReduceOp::Or => "|",
+                    ReduceOp::Xor => "^",
+                };
+                format!("{op}{}", name(value))
+            }
             NodeKind::Binary(op, left, right) => {
                 format!("{} {} {}", name(left).trim_end(), operator(op), name(right))
             }
@@ -640,6 +660,8 @@ fn operator(op: BinaryOp) -> &'static str {
         BinaryOp::Add => "+",
         BinaryOp::Sub => "-",
         BinaryOp::Mul => "*",
+        BinaryOp::DivU | BinaryOp::DivS => "/",
+        BinaryOp::RemU | BinaryOp::RemS => "%",
         BinaryOp::Eq => "==",
         BinaryOp::Ne => "!=",
         BinaryOp::LtU | BinaryOp::LtS => "<",
@@ -737,6 +759,35 @@ mod tests {
         assert!(out.contains("= $signed(_t0) < $signed(_t1);"), "{out}");
         assert!(out.contains("= c < d;"), "{out}");
         assert!(out.contains("= $signed(_t1) < $signed(_t0);"), "{out}");
+    }
+
+    #[test]
+    fn division_and_reductions() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in u<8>, c: in s<8>, d: in s<8>)
+                -> (q: out u<8>, sq: out s<9>, x: out bool, y: out bool, z: out bool) {
+                q = a / b;
+                sq = c / d;
+                x = a.any();
+                y = a.all();
+                z = a.parity();
+            }",
+        );
+        assert!(out.contains(" = a / b;"), "{out}");
+        assert!(out.contains("$unsigned($signed(_t"), "{out}");
+        assert!(out.contains(") / $signed(_t"), "{out}");
+        assert!(out.contains(" = |a;"), "{out}");
+        assert!(out.contains(" = &a;"), "{out}");
+        assert!(out.contains(" = ^a;"), "{out}");
+    }
+
+    #[test]
+    fn reverse_concatenates_bit_0_first() {
+        let out = verilog("module M(a: in u<4>) -> (y: out u<4>) { y = a.reverse(); }");
+        assert!(out.contains(" = {a[0], a[1], a[2], a[3]};"), "{out}");
+
+        let out = verilog("module M(a: in u<1>) -> (y: out u<1>) { y = a.reverse(); }");
+        assert!(!out.contains("{a[0]}"), "{out}");
     }
 
     #[test]

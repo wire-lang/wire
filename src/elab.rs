@@ -1307,6 +1307,7 @@ mod tests {
     mod inference;
     mod instance;
     mod lets;
+    mod methods;
     mod module;
     mod poison;
     mod signed;

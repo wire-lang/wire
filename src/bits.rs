@@ -176,6 +176,26 @@ impl Bits {
         .masked()
     }
 
+    /// `self / other`, rounded toward zero. `other` must be nonzero.
+    pub fn div(&self, other: &Self, signed: bool) -> Self {
+        Self::from_bigint(
+            &(self.to_bigint(signed) / other.to_bigint(signed)),
+            self.width,
+        )
+    }
+
+    /// The remainder of `self / other`, with the sign of `self`. `other` must be nonzero.
+    pub fn rem(&self, other: &Self, signed: bool) -> Self {
+        Self::from_bigint(
+            &(self.to_bigint(signed) % other.to_bigint(signed)),
+            self.width,
+        )
+    }
+
+    pub fn count_ones(&self) -> u32 {
+        self.words.iter().map(|word| word.count_ones()).sum()
+    }
+
     pub fn lt_unsigned(&self, other: &Self) -> bool {
         self.words.iter().rev().cmp(other.words.iter().rev()) == Ordering::Less
     }
@@ -256,6 +276,22 @@ impl Bits {
             .extend(self.width, true)
     }
 
+    /// The bits in the opposite order.
+    pub fn reverse(&self) -> Self {
+        let padded = self.words.len() as u32 * 64;
+        let words = self
+            .words
+            .iter()
+            .rev()
+            .map(|word| word.reverse_bits())
+            .collect();
+        Self {
+            width: padded,
+            words,
+        }
+        .slice(padded - self.width, self.width)
+    }
+
     /// `high` above `low`.
     pub fn concat(high: &Self, low: &Self) -> Self {
         let width = high.width + low.width;
@@ -333,6 +369,25 @@ mod tests {
     }
 
     #[test]
+    fn division_matches_integers_modulo_the_width() {
+        let width = 8;
+        let wrap = |value: BigInt| Bits::from_bigint(&value, width);
+        for a in &samples(width) {
+            for b in samples(width).iter().filter(|b| b.sign() != Sign::NoSign) {
+                let (x, y) = (wrap(a.clone()), wrap(b.clone()));
+                let context = format!("{a} and {b}");
+
+                assert_eq!(x.div(&y, false), wrap(a / b), "{context}");
+                assert_eq!(x.rem(&y, false), wrap(a % b), "{context}");
+
+                let (a, b) = (x.to_bigint(true), y.to_bigint(true));
+                assert_eq!(x.div(&y, true), wrap(&a / &b), "signed {context}");
+                assert_eq!(x.rem(&y, true), wrap(&a % &b), "signed {context}");
+            }
+        }
+    }
+
+    #[test]
     fn shifts_slices_and_extensions_cross_word_boundaries() {
         let width = 130;
         let value = power(129) | power(64) | BigInt::from(5);
@@ -356,6 +411,21 @@ mod tests {
         assert_eq!(
             Bits::concat(&x, &Bits::from_u64(3, 2)).to_bigint(false),
             (&value << 2) | BigInt::from(3)
+        );
+    }
+
+    #[test]
+    fn reverse_mirrors_every_bit() {
+        for width in [1, 5, 63, 64, 65, 130] {
+            assert_eq!(
+                Bits::from_u64(1, width).reverse(),
+                Bits::from_bigint(&power(width - 1), width),
+                "width {width}"
+            );
+        }
+        assert_eq!(
+            Bits::from_u64(0b10110, 5).reverse(),
+            Bits::from_u64(0b01101, 5)
         );
     }
 

@@ -237,6 +237,13 @@ pub enum ShiftKind {
     RightArithmetic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReduceOp {
+    And,
+    Or,
+    Xor,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum NodeKind {
     Input(usize),
@@ -244,6 +251,8 @@ pub enum NodeKind {
     /// An undefined value: poison in simulation, `x` in Verilog.
     Poison,
     Not(NodeId),
+    /// The AND, OR or XOR of every bit of the operand.
+    Reduce(ReduceOp, NodeId),
     Binary(BinaryOp, NodeId, NodeId),
     Extend {
         value: NodeId,
@@ -262,6 +271,8 @@ pub enum NodeKind {
         high: NodeId,
         low: NodeId,
     },
+    /// The bits of the operand in the opposite order.
+    Reverse(NodeId),
     Mux {
         select: NodeId,
         then: NodeId,
@@ -291,6 +302,8 @@ impl NodeKind {
             | NodeKind::Reg { .. }
             | NodeKind::InstanceOutput { .. } => [None, None, None],
             NodeKind::Not(operand)
+            | NodeKind::Reduce(_, operand)
+            | NodeKind::Reverse(operand)
             | NodeKind::Wire { driver: operand }
             | NodeKind::Extend { value: operand, .. }
             | NodeKind::Slice { value: operand, .. } => [Some(operand), None, None],
@@ -318,6 +331,8 @@ impl NodeKind {
         match self {
             Self::Input(_) | Self::Const(_) | Self::Poison | Self::InstanceOutput { .. } => self,
             Self::Not(operand) => Self::Not(f(operand)),
+            Self::Reduce(op, operand) => Self::Reduce(op, f(operand)),
+            Self::Reverse(operand) => Self::Reverse(f(operand)),
             Self::Binary(op, left, right) => Self::Binary(op, f(left), f(right)),
             Self::Extend { value, signed } => Self::Extend {
                 value: f(value),
@@ -367,6 +382,11 @@ pub enum BinaryOp {
     Add,
     Sub,
     Mul,
+    // A zero divisor gives poison.
+    DivU,
+    DivS,
+    RemU,
+    RemS,
     Eq,
     Ne,
     LtU,

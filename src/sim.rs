@@ -1,6 +1,6 @@
 use crate::bits::Bits;
 use crate::ir::{
-    BinaryOp, Design, Domain, DomainId, Init, Module, NodeId, NodeKind, Reset, ResetKind,
+    BinaryOp, Design, Domain, DomainId, Init, Module, NodeId, NodeKind, ReduceOp, Reset, ResetKind,
     ResetPolarity, ShiftKind,
 };
 
@@ -72,6 +72,13 @@ impl Value {
         Self {
             bits: Bits::concat(&high.bits, &low.bits),
             poison: Bits::concat(&high.poison, &low.poison),
+        }
+    }
+
+    fn reverse(&self) -> Self {
+        Self {
+            bits: self.bits.reverse(),
+            poison: self.poison.reverse(),
         }
     }
 }
@@ -315,6 +322,14 @@ impl Simulator {
                 NodeKind::Not(operand) => {
                     self.strict(&[operand], node.width, || self.get(operand).bits.not())
                 }
+                NodeKind::Reduce(op, value) => self.strict(&[value], 1, || {
+                    let bits = &self.get(value).bits;
+                    Bits::from_bool(match op {
+                        ReduceOp::And => bits.not().is_zero(),
+                        ReduceOp::Or => !bits.is_zero(),
+                        ReduceOp::Xor => bits.count_ones() % 2 == 1,
+                    })
+                }),
                 NodeKind::Extend { value, signed } => self.get(value).extend(node.width, signed),
                 NodeKind::Slice { value, lo } => self.get(value).slice(lo, node.width),
                 NodeKind::Shift {
@@ -325,7 +340,15 @@ impl Simulator {
                     shift(kind, &self.get(value).bits, &self.get(amount).bits)
                 }),
                 NodeKind::Concat { high, low } => Value::concat(self.get(high), self.get(low)),
+                NodeKind::Reverse(value) => self.get(value).reverse(),
                 NodeKind::Wire { driver } => self.get(driver).clone(),
+                NodeKind::Binary(
+                    BinaryOp::DivU | BinaryOp::DivS | BinaryOp::RemU | BinaryOp::RemS,
+                    _,
+                    right,
+                ) if self.get(right).is_defined() && self.get(right).bits.is_zero() => {
+                    Value::poison(node.width)
+                }
                 NodeKind::Binary(op, left, right) => {
                     self.strict(&[left, right], node.width, || {
                         eval(op, &self.get(left).bits, &self.get(right).bits)
@@ -419,6 +442,10 @@ fn eval(op: BinaryOp, left: &Bits, right: &Bits) -> Bits {
         BinaryOp::Add => left.add(right),
         BinaryOp::Sub => left.sub(right),
         BinaryOp::Mul => left.mul(right),
+        BinaryOp::DivU => left.div(right, false),
+        BinaryOp::DivS => left.div(right, true),
+        BinaryOp::RemU => left.rem(right, false),
+        BinaryOp::RemS => left.rem(right, true),
         BinaryOp::Eq => Bits::from_bool(left == right),
         BinaryOp::Ne => Bits::from_bool(left != right),
         BinaryOp::LtU => Bits::from_bool(left.lt_unsigned(right)),

@@ -33,6 +33,12 @@ pub enum ElabErrorKind {
     UnknownName(Symbol),
     #[error("`#[{0}]` takes no arguments")]
     UnexpectedArguments(Symbol),
+    #[error("`{callee}` takes {}, found {found}", counted(.expected, "argument"))]
+    ArgumentCount {
+        callee: Symbol,
+        expected: usize,
+        found: usize,
+    },
     #[error("`{0}` is assigned more than once")]
     MultipleDrivers(Symbol),
     #[error("`{0}` cannot be assigned")]

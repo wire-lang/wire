@@ -93,3 +93,49 @@ fn rejects_lossy_or_untyped_conversions() {
         assert_eq!(lower_error(source), expected, "{source}");
     }
 }
+
+#[test]
+fn division_truncates_toward_zero_and_keeps_its_types() {
+    let source = "module M(a: in u<8>, b: in u<4>, c: in s<8>, d: in s<4>) -> (
+            quotient: out u<8>,
+            remainder: out u<4>,
+            signed_quotient: out s<9>,
+            signed_remainder: out s<4>,
+            narrow: out u<4>,
+            narrow_remainder: out u<8>,
+        ) {
+            quotient = a / b;
+            remainder = a % b;
+            signed_quotient = c / d;
+            signed_remainder = c % d;
+            narrow = b / a;
+            narrow_remainder = b % a;
+        }";
+
+    assert_eq!(
+        simulate(source, &[200, 7, bits(-100, 8), 7]),
+        vec![28, 4, bits(-14, 9), bits(-2, 4), 0, 7]
+    );
+
+    // `MIN / -1` fits in `s<9>`.
+    assert_eq!(
+        simulate(source, &[200, 7, bits(-128, 8), bits(-1, 4)]),
+        vec![28, 4, 128, 0, 0, 7]
+    );
+}
+
+#[test]
+fn a_compile_time_zero_divisor_is_an_error() {
+    let source = "module M(a: in u<8>) -> (q: out u<8>) { q = a / 0; }";
+    let error = lower_source(source).unwrap_err();
+    assert_eq!(error.kind, ElabErrorKind::DivisionByZero);
+    assert_eq!(
+        (error.span.start as usize, error.span.end as usize),
+        (source.find('0').unwrap(), source.find('0').unwrap() + 1)
+    );
+
+    assert_eq!(
+        lower_error("module M<const D: uint = 0>(a: in u<8>) -> (q: out u<8>) { q = a % D; }"),
+        ElabErrorKind::DivisionByZero
+    );
+}
