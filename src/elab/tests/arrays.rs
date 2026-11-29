@@ -184,6 +184,10 @@ fn rejects_invalid_arrays_and_element_access() {
         ),
         (
             "y[0] = n;",
+            ElabErrorKind::UndrivenSignal(Symbol::from("y[1]")),
+        ),
+        (
+            "e[0] = true;",
             ElabErrorKind::Unsupported("assigning part of a signal outside a `comb` block"),
         ),
     ];

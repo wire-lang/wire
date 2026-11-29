@@ -5,7 +5,7 @@ use crate::bits::Bits;
 use crate::ir::{BinaryOp, NodeId, NodeKind, ShiftKind};
 use crate::source::Span;
 
-use super::comptime::{Comptime, Eval, Names, evaluate, require};
+use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
 use super::types::{Ty, integer, lower_type, width_argument};
 use super::{Lowerer, Value, is_next, single_name};
@@ -153,7 +153,7 @@ impl<'a> Lowerer<'a, '_> {
                 };
 
                 // A compile-time condition elaborates only the taken branch.
-                if let Eval::Value(Comptime::Bool(taken)) = evaluate(condition, self.names())? {
+                if let Some(taken) = comptime_condition(condition, self.names())? {
                     return if taken {
                         self.lower_value_block(then_branch, expected)
                     } else {
@@ -517,6 +517,9 @@ impl<'a> Lowerer<'a, '_> {
         value: &ast::Expr,
         index: &ast::Expr,
     ) -> ElabResult<Value> {
+        if let Some(element) = self.lower_element_read(value, index, span)? {
+            return Ok(element);
+        }
         let value = self.lower_expr(value, None)?;
         let (element, position) = self.lower_position(value, index, span)?;
         Ok(self.element_at(value, element, position, span))

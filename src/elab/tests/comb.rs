@@ -202,14 +202,6 @@ fn control_flow_errors_point_somewhere_useful() {
         |body: &str| format!("module M(a: in bool, b: in bool) -> (y: out bool) {{ {body} }}");
     let cases = [
         (
-            "if true { y = a; } else { y = b; }",
-            ElabErrorKind::Unsupported("compile-time `if`"),
-        ),
-        (
-            "if !(1 == 2) { y = a; } else { y = b; }",
-            ElabErrorKind::Unsupported("compile-time `if`"),
-        ),
-        (
             "if (a) { y = a; } else { y = b; }",
             ElabErrorKind::HardwareControlOutsideComb,
         ),

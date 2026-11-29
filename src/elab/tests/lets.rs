@@ -63,3 +63,61 @@ fn lets_cannot_shadow() {
     );
     assert!(matches!(error, ElabErrorKind::DuplicateName(_)));
 }
+
+#[test]
+fn a_value_less_let_is_read_before_its_driver() {
+    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+            y = t +% 1;
+            let t: u<4>;
+            t = a;
+        }";
+    assert_eq!(simulate(source, &[3]), [4]);
+}
+
+#[test]
+fn a_comb_block_can_drive_a_value_less_let() {
+    let source = "module M(a: in bool, b: in u<4>) -> (y: out u<4>) {
+            let t: u<4>;
+            y = t;
+            comb { if a { t = b; } else { t = 0; } t = t +% 1; }
+        }";
+    assert_eq!(simulate(source, &[1, 6]), [7]);
+    assert_eq!(simulate(source, &[0, 6]), [1]);
+
+    let incomplete = "module M(a: in bool, b: in u<4>) -> (y: out u<4>) {
+            let t: u<4>;
+            y = t;
+            comb { if a { t = b; } }
+        }";
+    assert_eq!(
+        lower_error(incomplete),
+        ElabErrorKind::IncompleteAssignment(Symbol::from("t"))
+    );
+}
+
+#[test]
+fn a_value_less_let_needs_exactly_one_driver() {
+    let module = |body: &str| {
+        format!("module M(a: in u<4>) -> (y: out u<4>) {{ let t: u<4>; y = t; {body} }}")
+    };
+    assert_eq!(
+        lower_error(&module("")),
+        ElabErrorKind::UndrivenSignal(Symbol::from("t"))
+    );
+
+    for twice in [
+        "t = a; t = a;",
+        "t = a; comb { t = a; }",
+        "comb { t = a; } t = a;",
+    ] {
+        let source = module(twice);
+        assert_eq!(
+            lower_error(&source),
+            ElabErrorKind::MultipleDrivers(Symbol::from("t")),
+            "{source}"
+        );
+        let error = lower_source(&source).unwrap_err();
+        assert_eq!(error.labels.len(), 1, "{source}");
+        assert_eq!(error.labels[0].1, "first driven here", "{source}");
+    }
+}

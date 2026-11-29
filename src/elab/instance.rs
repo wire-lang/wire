@@ -51,7 +51,7 @@ impl<'a> Lowerer<'a, '_> {
             return false;
         };
         path.as_single()
-            .is_some_and(|name| matches!(self.scope.get(&name.value), Some(Binding::Instance(_))))
+            .is_some_and(|name| matches!(self.binding(&name.value), Some(Binding::Instance(_))))
     }
 
     /// Creates an instance of `module`. Each input gets a placeholder wire
@@ -140,6 +140,7 @@ impl<'a> Lowerer<'a, '_> {
             outputs,
             name: name.map(|name| name.value.clone()),
             span,
+            iteration: self.module.iteration(self.current),
         });
         Ok(index)
     }
@@ -305,8 +306,8 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> ElabResult<Value> {
         let index = match &base.kind {
-            ExprKind::Path(path) => match self.scope.get(&single_name(path)?.value) {
-                Some(&Binding::Instance(index)) => index,
+            ExprKind::Path(path) => match self.binding(&single_name(path)?.value) {
+                Some(Binding::Instance(index)) => index,
                 _ => return Err(unsupported("fields of this value", span)),
             },
             ExprKind::Call { arguments, .. } => match self.module_callee(base) {
@@ -343,7 +344,7 @@ impl<'a> Lowerer<'a, '_> {
         if let ExprKind::Field { value, field } = &target.kind
             && let ExprKind::Path(path) = &value.kind
             && let Some(name) = path.as_single()
-            && let Some(Binding::Instance(_)) = self.scope.get(&name.value)
+            && let Some(Binding::Instance(_)) = self.binding(&name.value)
             && let ast::FieldName::Named(port) = &field.value
         {
             let signal = Symbol::from(format!("{}.{port}", name.value).as_str());

@@ -815,4 +815,58 @@ mod tests {
             500,
         );
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn generate_matches_verilator() {
+        differential(
+            "module Shift<const N: uint>(d: in u<8>) -> (q: out u<8>) {
+                let taps: [u<8>; N + 1];
+                taps[0] = d;
+                for i in 0..N {
+                    reg r: u<8> = 0;
+                    r.next = taps[i];
+                    taps[i + 1] = r;
+                }
+                q = taps[N];
+            }
+
+            module Chain<const N: uint>(d: in u<8>) -> (q: out u<8>) {
+                if N == 0 { q = d; } else { reg r: u<8> = 0; r.next = d; q = Chain::<N - 1>(r); }
+            }
+
+            module Pop<const N: uint>(a: in u<N>) -> (count: out u<8>) {
+                comb { count = 0; for i in 0..N { count = count +% (a[i] as u<8>); } }
+            }
+
+            module Spread<const N: uint>(a: in u<8>) -> (y: out [u<8>; N]) {
+                for i in 0..N { y[i] = a +% i; }
+            }
+
+            #[top]
+            module Top(d: in u<8>, a: in u<8>)
+                -> (shifted: out u<8>, chained: out u<8>, count: out u<8>, spread: out [u<8>; 3]) {
+                shifted = Shift::<3>(d);
+                chained = Chain::<2>(d);
+                count = Pop::<8>(a);
+                spread = Spread::<3>(a);
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn unread_signals_match_verilator() {
+        differential(
+            "module Unread(a: in u<8>, b: in u<8>, x: in u<8>) -> (y: out u<8>, low: out u<4>) {
+                reg r: u<8> = 0;
+                r.next = a;
+                let spare = a +% 1;
+                y = a;
+                low = x[3:0];
+            }",
+            100,
+        );
+    }
 }

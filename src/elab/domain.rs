@@ -497,16 +497,36 @@ impl Lowerer<'_, '_> {
     /// `.next`, an output and an instance input must then be in the domain
     /// they are declared in, except that in a `#[crossing]` module a
     /// register's `.next` may come from any domain. `assignments[i]` is
-    /// where output `i` is assigned. Returns each variable's domain.
+    /// where output `i` is assigned, and `elements[i]` its element wires
+    /// with their assignments if it is driven element by element. Returns
+    /// each variable's domain.
     pub(super) fn unify_domains(
         &self,
         inputs: &[Port],
         outputs: &[Output],
         assignments: &[Span],
+        elements: &[Vec<(NodeId, Span)>],
     ) -> ElabResult<Vec<DomainId>> {
         let mut unifier = Unifier::new(self.variables.len());
-        let terms = self.node_terms(inputs, &mut unifier)?;
-        let term = |id: NodeId| terms[id.0 as usize];
+        let mut terms = vec![None; self.nodes.len()];
+        let mut visiting = vec![false; self.nodes.len()];
+
+        // Elements meet their output's domain first, so a mismatch is reported at the element's assignment.
+        for (output, elements) in outputs.iter().zip(elements) {
+            let port = self.nodes[output.driver.0 as usize].span;
+            for &(wire, at) in elements {
+                let value = self.visit(wire, inputs, &mut terms, &mut visiting, &mut unifier)?;
+                let declared = Term::Domain(output.domain);
+                let subject = (port, |_: &mut Unifier| output.name.to_string());
+                self.drive(&mut unifier, value, declared, at, subject)?;
+            }
+        }
+
+        for root in 0..self.nodes.len() {
+            let root = NodeId(root as u32);
+            self.visit(root, inputs, &mut terms, &mut visiting, &mut unifier)?;
+        }
+        let term = |id: NodeId| terms[id.0 as usize].expect("every node is visited");
 
         for (index, node) in self.nodes.iter().enumerate() {
             if let NodeKind::Reg { domain, next, .. } = node.kind
@@ -548,40 +568,37 @@ impl Lowerer<'_, '_> {
             .collect()
     }
 
-    /// Each node's term, computed after its operands'. An operand reached
-    /// again through a loop counts as no domain, and scheduling reports the loop.
-    fn node_terms(&self, inputs: &[Port], unifier: &mut Unifier) -> ElabResult<Vec<Term>> {
-        let mut terms: Vec<Option<Term>> = vec![None; self.nodes.len()];
-        let mut visiting = vec![false; self.nodes.len()];
-        let mut stack = Vec::new();
-
-        for root in 0..self.nodes.len() {
-            stack.push(root);
-            while let Some(&index) = stack.last() {
-                if terms[index].is_some() {
-                    stack.pop();
-                    continue;
-                }
-
-                if !visiting[index] {
-                    visiting[index] = true;
-                    let operands = self.nodes[index].kind.operands();
-                    stack.extend(
-                        operands
-                            .map(|operand| operand.0 as usize)
-                            .filter(|&operand| terms[operand].is_none() && !visiting[operand]),
-                    );
-                    continue;
-                }
-
+    /// The term of `root`, computed after its operands'. A loop counts as no domain, and scheduling reports it.
+    fn visit(
+        &self,
+        root: NodeId,
+        inputs: &[Port],
+        terms: &mut [Option<Term>],
+        visiting: &mut [bool],
+        unifier: &mut Unifier,
+    ) -> ElabResult<Term> {
+        let mut stack = vec![root.0 as usize];
+        while let Some(&index) = stack.last() {
+            if terms[index].is_some() {
                 stack.pop();
-                terms[index] = Some(self.node_term(index, inputs, &terms, unifier)?);
+                continue;
             }
+
+            if !visiting[index] {
+                visiting[index] = true;
+                let operands = self.nodes[index].kind.operands();
+                stack.extend(
+                    operands
+                        .map(|operand| operand.0 as usize)
+                        .filter(|&operand| terms[operand].is_none() && !visiting[operand]),
+                );
+                continue;
+            }
+
+            stack.pop();
+            terms[index] = Some(self.node_term(index, inputs, terms, unifier)?);
         }
-        Ok(terms
-            .into_iter()
-            .map(|term| term.expect("every node is visited"))
-            .collect())
+        Ok(terms[root.0 as usize].expect("a visited node has a term"))
     }
 
     /// The term of node `index`, whose operands' terms are known.

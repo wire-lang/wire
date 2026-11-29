@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use num_bigint::{BigInt, Sign};
+
 use crate::ir::{
     BinaryOp, Design, Domain, Edge, Module, NodeId, NodeKind, Reset, ResetKind, ResetPolarity,
     ShiftKind,
@@ -39,6 +41,7 @@ fn emit_module(design: &Design, module: &Module) -> String {
     let (names, instance_names) = node_names(module, &mut taken);
     let name = |id: NodeId| names[id.0 as usize].as_str();
     let read = read_nodes(module);
+    let unused = unused_bits(module);
 
     let mut signed_outputs: HashMap<NodeId, String> = HashMap::new();
     for instance in &module.instances {
@@ -50,56 +53,64 @@ fn emit_module(design: &Design, module: &Module) -> String {
         }
     }
 
+    // A signed input is read whole by its conversion wire.
+    let mut unread_inputs = vec![false; module.inputs.len()];
+    for (index, node) in module.nodes.iter().enumerate() {
+        if let NodeKind::Input(port) = node.kind {
+            unread_inputs[port] = !module.inputs[port].signed && unused[index];
+        }
+    }
+
     let mut ports = Vec::new();
 
     for &id in &module.domains {
         let domain = design.domain(id);
-        ports.push(format!("input wire {}", ident(&domain.clock)));
+        ports.push((format!("input wire {}", ident(&domain.clock)), false));
         if let Some(reset) = &domain.reset {
-            ports.push(format!("input wire {}", ident(&reset.name)));
+            ports.push((format!("input wire {}", ident(&reset.name)), false));
         }
     }
 
-    for port in &module.inputs {
-        ports.push(format!(
+    for (port, &unread) in module.inputs.iter().zip(&unread_inputs) {
+        let declaration = format!(
             "input wire {}{}{}",
             signedness(port.signed),
             range(port.width),
             ident(&port.name)
-        ));
+        );
+        ports.push((declaration, unread));
     }
 
     for output in &module.outputs {
-        ports.push(format!(
+        let declaration = format!(
             "output wire {}{}{}",
             signedness(output.signed),
             range(output.width),
             ident(&output.name)
-        ));
-    }
-
-    // An escaped name's terminating space is redundant before a space or a
-    // line break, so those positions use `trim_end`.
-    if let Some(last) = ports.last_mut() {
-        last.truncate(last.trim_end().len());
+        );
+        ports.push((declaration, false));
     }
 
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
-    writeln!(out, "    {}", ports.join(",\n    ")).unwrap();
-    writeln!(out, ");").unwrap();
-
-    if module
-        .nodes
-        .iter()
-        .any(|node| matches!(node.kind, NodeKind::Slice { .. }))
-    {
-        writeln!(out, "    /* verilator lint_off UNUSEDSIGNAL */").unwrap();
+    for (index, (port, unread)) in ports.iter().enumerate() {
+        // An escaped name's terminating space is redundant before a line break.
+        let line = if index + 1 == ports.len() {
+            port.trim_end().to_string()
+        } else {
+            format!("{port},")
+        };
+        declare(&mut out, *unread, &line);
     }
+    writeln!(out, ");").unwrap();
 
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Reg { init, .. } = node.kind {
             let reg = name(NodeId(index as u32));
-            writeln!(out, "    reg {}{reg};", range(node.width)).unwrap();
+            declare(
+                &mut out,
+                unused[index],
+                &format!("reg {}{reg};", range(node.width)),
+            );
             writeln!(
                 out,
                 "    initial {} = {}'d{};",
@@ -189,24 +200,18 @@ fn emit_module(design: &Design, module: &Module) -> String {
                     format!("$unsigned({signed})")
                 }
                 None => {
-                    writeln!(
-                        out,
-                        "    wire {}{};",
-                        range(node.width),
-                        name(id).trim_end()
-                    )
-                    .unwrap();
+                    let declaration = format!("wire {}{};", range(node.width), name(id).trim_end());
+                    declare(&mut out, unused[id.0 as usize], &declaration);
                     continue;
                 }
             },
         };
-        writeln!(
-            out,
-            "    wire {}{} = {value};",
+        let declaration = format!(
+            "wire {}{} = {value};",
             range(node.width),
             name(id).trim_end()
-        )
-        .unwrap();
+        );
+        declare(&mut out, unused[id.0 as usize], &declaration);
     }
 
     // One `always` block per domain that has registers here.
@@ -328,11 +333,7 @@ fn emit_module(design: &Design, module: &Module) -> String {
     out
 }
 
-/// The Verilog name of every node and every instance. Unsigned inputs are
-/// read by their port name. Registers, `let`s and named instances take their
-/// source name. Other nodes are temporaries `_t<id>` and other instances
-/// `_i<index>`. Source names are reserved before any name is suffixed, so a
-/// suffixed name never displaces one written in the source.
+/// Verilog names of nodes and instances: written names first, then loop-suffixed ones, then numbered duplicates.
 fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec<String>) {
     let mut names: Vec<Option<String>> = vec![None; module.nodes.len()];
     let mut instances: Vec<Option<String>> = vec![None; module.instances.len()];
@@ -340,38 +341,39 @@ fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec
     let mut duplicate_instances = Vec::new();
 
     for (index, node) in module.nodes.iter().enumerate() {
-        match (&node.kind, &node.name) {
-            (&NodeKind::Input(port), _) if !module.inputs[port].signed => {
-                names[index] = Some(ident(&module.inputs[port].name).into_owned());
-            }
-            (_, Some(source)) => {
-                if taken.insert(source.to_string()) {
-                    names[index] = Some(ident(source).into_owned());
-                } else {
-                    duplicates.push((index, source));
-                }
-            }
-            _ => {}
+        if let NodeKind::Input(port) = node.kind
+            && !module.inputs[port].signed
+        {
+            names[index] = Some(ident(&module.inputs[port].name).into_owned());
         }
     }
 
-    for (index, instance) in module.instances.iter().enumerate() {
-        if let Some(source) = &instance.name {
-            if taken.insert(source.to_string()) {
-                instances[index] = Some(ident(source).into_owned());
-            } else {
-                duplicate_instances.push((index, source));
-            }
-        }
+    let nodes = module
+        .nodes
+        .iter()
+        .map(|node| (&node.name, node.iteration.as_slice()));
+    let named = module
+        .instances
+        .iter()
+        .map(|instance| (&instance.name, instance.iteration.as_slice()));
+    for suffixed in [false, true] {
+        claim_names(nodes.clone(), suffixed, &mut names, &mut duplicates, taken);
+        claim_names(
+            named.clone(),
+            suffixed,
+            &mut instances,
+            &mut duplicate_instances,
+            taken,
+        );
     }
 
     for (index, source) in duplicates {
-        let unique = Symbol::from(fresh(taken, source.to_string()).as_str());
+        let unique = Symbol::from(fresh(taken, source).as_str());
         names[index] = Some(ident(&unique).into_owned());
     }
 
     for (index, source) in duplicate_instances {
-        let unique = Symbol::from(fresh(taken, source.to_string()).as_str());
+        let unique = Symbol::from(fresh(taken, source).as_str());
         instances[index] = Some(ident(&unique).into_owned());
     }
 
@@ -386,6 +388,41 @@ fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec
         .map(|(index, name)| name.unwrap_or_else(|| fresh(taken, format!("_i{index}"))))
         .collect();
     (names, instances)
+}
+
+/// Claims the names of the entries inside loops if `suffixed`, else outside them. A taken name goes to `duplicates`.
+fn claim_names<'m>(
+    entries: impl Iterator<Item = (&'m Option<Symbol>, &'m [BigInt])>,
+    suffixed: bool,
+    names: &mut [Option<String>],
+    duplicates: &mut Vec<(usize, String)>,
+    taken: &mut HashSet<String>,
+) {
+    for (index, (name, iteration)) in entries.enumerate() {
+        let Some(source) = name else {
+            continue;
+        };
+        if iteration.is_empty() == suffixed {
+            continue;
+        }
+        let name = format!("{source}{}", loop_suffix(iteration));
+        if taken.insert(name.clone()) {
+            names[index] = Some(ident(&Symbol::from(name.as_str())).into_owned());
+        } else {
+            duplicates.push((index, name));
+        }
+    }
+}
+
+/// `_0`, `_1_2`, `_n1`: each loop's value, outermost first.
+fn loop_suffix(iteration: &[BigInt]) -> String {
+    iteration
+        .iter()
+        .map(|value| match value.sign() {
+            Sign::Minus => format!("_n{}", value.magnitude()),
+            _ => format!("_{value}"),
+        })
+        .collect()
 }
 
 /// Which nodes are read: by a node, a register, an output or an instance.
@@ -408,6 +445,65 @@ fn read_nodes(module: &Module) -> Vec<bool> {
         }
     }
     read
+}
+
+/// Whether some bit of each node is never read. A slice reads its range of
+/// its operand. Every other reader reads all of it.
+fn unused_bits(module: &Module) -> Vec<bool> {
+    let mut whole = vec![false; module.nodes.len()];
+    let mut ranges = vec![Vec::new(); module.nodes.len()];
+    for node in &module.nodes {
+        match node.kind {
+            NodeKind::Slice { value, lo } => {
+                ranges[value.0 as usize].push((lo, lo + node.width));
+            }
+            NodeKind::Reg { next, .. } => whole[next.0 as usize] = true,
+            kind => {
+                for operand in kind.operands() {
+                    whole[operand.0 as usize] = true;
+                }
+            }
+        }
+    }
+    for output in &module.outputs {
+        whole[output.driver.0 as usize] = true;
+    }
+    for instance in &module.instances {
+        for &input in &instance.inputs {
+            whole[input.0 as usize] = true;
+        }
+    }
+    module
+        .nodes
+        .iter()
+        .zip(whole)
+        .zip(ranges)
+        .map(|((node, whole), mut ranges)| {
+            if whole {
+                return false;
+            }
+            ranges.sort_unstable();
+            let mut covered = 0;
+            for (lo, hi) in ranges {
+                if lo > covered {
+                    return true;
+                }
+                covered = covered.max(hi);
+            }
+            covered < node.width
+        })
+        .collect()
+}
+
+/// Writes `declaration`, between UNUSEDSIGNAL waivers if `unread`.
+fn declare(out: &mut String, unread: bool, declaration: &str) {
+    if unread {
+        writeln!(out, "    /* verilator lint_off UNUSEDSIGNAL */").unwrap();
+    }
+    writeln!(out, "    {declaration}").unwrap();
+    if unread {
+        writeln!(out, "    /* verilator lint_on UNUSEDSIGNAL */").unwrap();
+    }
 }
 
 /// The sensitivity list of a domain's `always` block: its clock's active
@@ -534,6 +630,48 @@ mod tests {
             .into_iter()
             .map(|(_, text)| text)
             .collect()
+    }
+
+    /// Whether a line starting with `declaration` sits between UNUSEDSIGNAL
+    /// waivers.
+    fn waived(out: &str, declaration: &str) -> bool {
+        let lines: Vec<&str> = out.lines().map(str::trim).collect();
+        lines.windows(3).any(|window| {
+            window[0] == "/* verilator lint_off UNUSEDSIGNAL */"
+                && window[1].starts_with(declaration)
+                && window[2] == "/* verilator lint_on UNUSEDSIGNAL */"
+        })
+    }
+
+    #[test]
+    fn unread_signals_are_waived_where_they_are_declared() {
+        let out = verilog(
+            "module Spare(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+                reg r: u<8> = 0;
+                r.next = a;
+                let spare = a +% 1;
+                y = a;
+            }",
+        );
+        assert!(waived(&out, "input wire [7:0] b,"), "{out}");
+        assert!(waived(&out, "reg [7:0] r;"), "{out}");
+        assert!(waived(&out, "wire [7:0] spare = "), "{out}");
+        assert!(!waived(&out, "input wire [7:0] a,"), "{out}");
+        assert_eq!(out.matches("lint_off UNUSEDSIGNAL").count(), 3, "{out}");
+    }
+
+    #[test]
+    fn a_signal_read_through_slices_is_waived_unless_they_cover_it() {
+        let out = verilog("module Low(x: in u<8>) -> (low: out u<4>) { low = x[3:0]; }");
+        assert!(waived(&out, "input wire [7:0] x,"), "{out}");
+
+        let out = verilog(
+            "module Halves(x: in u<8>) -> (low: out u<4>, high: out u<4>) {
+                low = x[3:0];
+                high = x[7:4];
+            }",
+        );
+        assert!(!out.contains("UNUSEDSIGNAL"), "{out}");
     }
 
     #[test]

@@ -465,6 +465,44 @@ fn compile_time_conditions_take_one_branch() {
 }
 
 #[test]
+fn typed_constants_in_conditions_are_hardware() {
+    let module = |ty: &str, body: &str| {
+        format!(
+            "module T(a: in u<4>) -> (y: out bool) {{
+                const M: {ty} = 3;
+                {body}
+            }}"
+        )
+    };
+
+    // A `uint` `M` takes one branch, so the out-of-range `a[9]` is never elaborated.
+    for body in [
+        "if M == 3 { y = a[0]; } else { y = a[9]; }",
+        "comb { if M == 3 { y = a[0]; } else { y = a[9]; } }",
+        "y = if M == 3 { a[0] } else { a[9] };",
+    ] {
+        let source = module("uint", body);
+        assert_eq!(simulate(&source, &[1]), [1], "{source}");
+        assert_eq!(simulate(&source, &[2]), [0], "{source}");
+    }
+
+    // A `u<8>` `M` is hardware, so both branches are elaborated.
+    let comb = module(
+        "u<8>",
+        "comb { if M == 3 { y = a[0]; } else { y = a[3]; } }",
+    );
+    assert_eq!(simulate(&comb, &[1]), [1], "{comb}");
+    let mux = module("u<8>", "y = if M == 3 { a[0] } else { a[9] };");
+    assert!(
+        matches!(
+            lower_error(&mux),
+            ElabErrorKind::BitOutOfRange { index: 9, .. }
+        ),
+        "{mux}"
+    );
+}
+
+#[test]
 fn comb_locals_hide_constants_in_conditions() {
     let flag = "const FLAG: bool = true;
         module M(a: in bool) -> (y: out u<8>) {

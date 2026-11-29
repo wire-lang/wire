@@ -9,8 +9,9 @@ use crate::ast::{
     self, BinaryOperator, ExprKind, GenericArg, PatternKind, StmtKind, UnaryOperator,
 };
 use crate::lexer::Symbol;
+use crate::source::Span;
 
-use super::comb::Comb;
+use super::comb::{Comb, Local};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
 use super::generics::{ConstType, NO_PARAMS, Params, argument_name};
@@ -161,21 +162,50 @@ fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResult<Constant
     })
 }
 
-/// A module's `const` items, and the names of its signals.
-pub(super) struct ModuleNames<'a> {
-    pub(super) constants: Constants<'a>,
+/// A scope of a module body: the body itself, a taken branch or an iteration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct ScopeId(pub(super) usize);
+
+/// The module body's scope, which encloses every other.
+pub(super) const BODY: ScopeId = ScopeId(0);
+
+/// The compile-time names of one scope.
+struct Scope<'a> {
+    parent: Option<ScopeId>,
+    /// An iteration's loop variable, `None` for `_`, and its value.
+    iteration: Option<(Option<Symbol>, BigInt)>,
+    constants: Constants<'a>,
     signals: HashSet<Symbol>,
+}
+
+/// A module's `const` items, loop variables and signal names, per scope.
+pub(super) struct ModuleNames<'a> {
+    scopes: Vec<Scope<'a>>,
 }
 
 impl<'a> ModuleNames<'a> {
     pub(super) fn new(item: &'a ast::ModuleItem) -> Self {
+        let mut names = Self { scopes: Vec::new() };
+        names.open(None, None, &item.body);
+
+        let ports = item.signature.inputs.iter().chain(&item.signature.outputs);
+        names.scopes[BODY.0]
+            .signals
+            .extend(ports.map(|port| port.name.value.clone()));
+        names
+    }
+
+    /// Adds a scope for `block`, inside `parent`, with the block's own constants and signals.
+    pub(super) fn open(
+        &mut self,
+        parent: Option<ScopeId>,
+        iteration: Option<(Option<Symbol>, BigInt)>,
+        block: &'a ast::Block,
+    ) -> ScopeId {
         let mut constants = Constants::default();
         let mut signals = HashSet::new();
 
-        let ports = item.signature.inputs.iter().chain(&item.signature.outputs);
-        signals.extend(ports.map(|port| port.name.value.clone()));
-
-        for statement in &item.body.statements {
+        for statement in &block.statements {
             match &statement.kind {
                 StmtKind::Const(constant) => {
                     constants.insert(constant);
@@ -194,7 +224,54 @@ impl<'a> ModuleNames<'a> {
             }
         }
 
-        Self { constants, signals }
+        self.scopes.push(Scope {
+            parent,
+            iteration,
+            constants,
+            signals,
+        });
+        ScopeId(self.scopes.len() - 1)
+    }
+
+    /// `scope` and the scopes enclosing it, innermost first.
+    pub(super) fn chain(&self, scope: ScopeId) -> impl Iterator<Item = ScopeId> + '_ {
+        std::iter::successors(Some(scope), |&scope| self.scopes[scope.0].parent)
+    }
+
+    pub(super) fn constants(&self, scope: ScopeId) -> &Constants<'a> {
+        &self.scopes[scope.0].constants
+    }
+
+    /// The values of the loops enclosing `scope`, outermost first.
+    pub(super) fn iteration(&self, scope: ScopeId) -> Vec<BigInt> {
+        let mut values: Vec<BigInt> = self
+            .chain(scope)
+            .filter_map(|scope| Some(self.scopes[scope.0].iteration.as_ref()?.1.clone()))
+            .collect();
+        values.reverse();
+        values
+    }
+
+    /// The value of the loop variable `name` visible in `scope`, if there is one.
+    fn variable(&self, scope: ScopeId, name: &Symbol) -> Option<&BigInt> {
+        self.chain(scope)
+            .find_map(|scope| match &self.scopes[scope.0].iteration {
+                Some((Some(variable), value)) if variable == name => Some(value),
+                _ => None,
+            })
+    }
+
+    /// Whether a `const` or loop variable named `name` is visible in `scope`.
+    pub(super) fn is_comptime(&self, scope: ScopeId, name: &Symbol) -> bool {
+        self.variable(scope, name).is_some()
+            || self
+                .chain(scope)
+                .any(|scope| self.scopes[scope.0].constants.contains(name))
+    }
+
+    fn is_signal(&self, scope: ScopeId, name: &Symbol) -> bool {
+        self.chain(scope)
+            .any(|scope| self.scopes[scope.0].signals.contains(name))
     }
 }
 
@@ -206,6 +283,8 @@ pub(super) struct Names<'n> {
     pub(super) file: &'n Constants<'n>,
     /// `None` for file constants and generic parameter defaults.
     pub(super) module: Option<&'n ModuleNames<'n>>,
+    /// The scope of `module` that names are looked up from.
+    pub(super) scope: ScopeId,
     /// The `comb` block being lowered, whose locals hide file constants.
     pub(super) comb: Option<&'n Comb>,
 }
@@ -213,10 +292,24 @@ pub(super) struct Names<'n> {
 impl<'n> Names<'n> {
     /// Whether `name` is a signal here, which hides file constants and domains.
     pub(super) fn is_signal(&self, name: &Symbol) -> bool {
-        self.comb.is_some_and(|comb| comb.local(name).is_some())
-            || self
-                .module
-                .is_some_and(|module| module.signals.contains(name))
+        if let Some(local) = self.comb.and_then(|comb| comb.local(name)) {
+            return !matches!(local, Local::Variable(_));
+        }
+        self.module
+            .is_some_and(|module| module.is_signal(self.scope, name))
+    }
+
+    /// Whether `name` is a generic parameter, a constant or a loop variable here.
+    pub(super) fn is_comptime(&self, name: &Symbol) -> bool {
+        if let Some(local) = self.comb.and_then(|comb| comb.local(name)) {
+            return matches!(local, Local::Variable(_));
+        }
+        !self.is_signal(name)
+            && (self.params.contains(name)
+                || self
+                    .module
+                    .is_some_and(|module| module.is_comptime(self.scope, name))
+                || self.file.contains(name))
     }
 
     pub(super) fn is_domain(&self, name: &Symbol) -> bool {
@@ -229,15 +322,32 @@ impl<'n> Names<'n> {
             return Ok(None);
         }
 
+        let variable = |value: &BigInt| Constant {
+            value: Comptime::Int(value.clone()),
+            ty: None,
+        };
+        if let Some(Local::Variable(value)) = self.comb.and_then(|comb| comb.local(&name.value)) {
+            return Ok(Some(variable(&value)));
+        }
+
         if let Some(value) = self.params.value(&name.value) {
             let value = value.clone();
             return Ok(Some(Constant { value, ty: None }));
         }
 
         if let Some(module) = self.module {
-            let scope = Names { comb: None, ..self };
-            if let Some(constant) = module.constants.force(name, scope)? {
-                return Ok(Some(constant));
+            if let Some(value) = module.variable(self.scope, &name.value) {
+                return Ok(Some(variable(value)));
+            }
+            for scope in module.chain(self.scope) {
+                let names = Names {
+                    comb: None,
+                    scope,
+                    ..self
+                };
+                if let Some(constant) = module.constants(scope).force(name, names)? {
+                    return Ok(Some(constant));
+                }
             }
         }
 
@@ -417,6 +527,34 @@ fn boolean(value: Comptime, operand: &ast::Expr) -> ElabResult<bool> {
         Comptime::Bool(value) => Ok(value),
         Comptime::Int(_) => Err(error(ElabErrorKind::IntegerAsBool, operand.span)),
     }
+}
+
+/// An `if` condition's value if it reads no hardware value. A typed constant is one.
+pub(super) fn comptime_condition(expr: &ast::Expr, names: Names) -> ElabResult<Option<bool>> {
+    match eval(expr, names, Mode::Hardware)? {
+        Eval::Value(Comptime::Bool(taken)) => Ok(Some(taken)),
+        Eval::Value(Comptime::Int(_)) => Err(error(ElabErrorKind::IntegerAsBool, expr.span)),
+        Eval::Runtime { .. } => Ok(None),
+    }
+}
+
+/// A label for the typed constant that makes `expr` a hardware value, if one does.
+pub(super) fn typed_constant_label(expr: &ast::Expr, names: Names) -> Option<(Span, String)> {
+    let Ok(Eval::Runtime { at }) = eval(expr, names, Mode::Hardware) else {
+        return None;
+    };
+    let ExprKind::Path(path) = &at.kind else {
+        return None;
+    };
+    let name = path.as_single()?;
+    let ty = names.constant(name).ok()??.ty?;
+    Some((
+        at.span,
+        format!(
+            "`{}` has type `{ty}`, so it is a hardware value",
+            name.value
+        ),
+    ))
 }
 
 /// The value of `expr`, which must be compile-time.

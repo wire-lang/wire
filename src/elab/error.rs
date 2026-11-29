@@ -144,6 +144,10 @@ pub enum Limit {
     Constant(Symbol),
     #[error("constants are nested more than {} deep", super::comptime::MAX_DEPTH)]
     Depth,
+    #[error("elaborating `{0}` takes more than {max} steps", max = super::generate::MAX_STEPS)]
+    Steps(Symbol),
+    #[error("instances are nested more than {} deep", super::comptime::MAX_DEPTH)]
+    Nesting,
 }
 
 /// Why generic arguments don't fit a module's parameters.

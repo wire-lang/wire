@@ -1,3 +1,5 @@
+use num_bigint::BigInt;
+
 use crate::bits::Bits;
 use crate::lexer::Symbol;
 use crate::source::Span;
@@ -126,6 +128,8 @@ pub struct Instance {
     pub outputs: Vec<NodeId>,
     pub name: Option<Symbol>,
     pub span: Span,
+    /// The values of the enclosing `for` loops, outermost first.
+    pub iteration: Vec<BigInt>,
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +218,8 @@ pub struct Node {
     pub span: Span,
     /// The source name of a register or `let`, or `None` for temporaries.
     pub name: Option<Symbol>,
+    /// The values of the enclosing `for` loops, outermost first.
+    pub iteration: Vec<BigInt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
