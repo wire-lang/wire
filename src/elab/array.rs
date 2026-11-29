@@ -1,12 +1,16 @@
+use num_bigint::Sign;
+
 use crate::ast::{self, ExprKind};
 use crate::bits::Bits;
 use crate::ir::{BinaryOp, NodeId, NodeKind, ShiftKind};
+use crate::lexer::Symbol;
 use crate::source::Span;
 
+use super::comptime::{Comptime, Eval, Names, evaluate, require_value};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_width;
-use super::generics::{Names, constant_expr, uint_value};
-use super::literal::{comptime_integer, constant};
+use super::generics::wrong_kind;
+use super::literal::constant;
 use super::types::{Array, Ty, array_type};
 use super::{Lowerer, Value};
 
@@ -58,14 +62,11 @@ pub(super) fn array_constant(expr: &ast::Expr, array: Array, names: Names) -> El
 }
 
 pub(super) fn array_length(length: &ast::Expr, names: Names) -> ElabResult<u32> {
-    match uint_value(constant_expr(length, names)?, "length", length.span)? {
-        Some(value) => {
+    match require_value(length, names)? {
+        Some(Comptime::Int(value)) if value.sign() != Sign::Minus => {
             u32::try_from(&value).map_err(|_| unsupported("this array length", length.span))
         }
-        None => Err(unsupported(
-            "array lengths other than integer constants",
-            length.span,
-        )),
+        _ => Err(wrong_kind(&Symbol::from("length"), "a `uint`", length.span)),
     }
 }
 
@@ -146,7 +147,9 @@ impl<'a> Lowerer<'a, '_> {
             None => (bit_width(value, span)?, Ty::Bool),
         };
 
-        if let Some(position) = comptime_integer(index, &self.params) {
+        if let Eval::Value(Comptime::Int(position)) = evaluate(index, self.names())?
+            && let Ok(position) = i128::try_from(&position)
+        {
             if !(0..i128::from(count)).contains(&position) {
                 let kind = match value.ty {
                     Ty::Array { .. } => ElabErrorKind::IndexOutOfRange {

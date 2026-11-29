@@ -3,22 +3,17 @@
 
 use std::fmt::Write;
 
-use num_bigint::{BigInt, Sign};
+use num_bigint::Sign;
 
-use crate::ast::{self, ExprKind, GenericArg, GenericParamKind, TypeKind, UnaryOperator};
+use crate::ast::{self, GenericArg, GenericParamKind, TypeKind};
 use crate::ir::DomainId;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::Elaborator;
+use super::comptime::{Comptime, Names, require_argument, require_value};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Comptime {
-    Int(BigInt),
-    Bool(bool),
-}
 
 /// What a generic parameter is bound to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -44,6 +39,9 @@ impl Bound {
 /// The generic parameters of one module instance, in declaration order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(super) struct Params(Vec<(Symbol, Bound)>);
+
+/// The parameters of a scope outside any module.
+pub(super) static NO_PARAMS: Params = Params(Vec::new());
 
 impl Params {
     fn get(&self, name: &Symbol) -> Option<&Bound> {
@@ -94,25 +92,6 @@ impl Params {
     }
 }
 
-/// The comptime value of `expr`: an integer or bool literal, a const
-/// parameter, or the negation of an integer. `None` for anything else.
-pub(super) fn comptime(expr: &ast::Expr, params: &Params) -> Option<Comptime> {
-    match &expr.kind {
-        ExprKind::Int(literal) => Some(Comptime::Int(BigInt::from(literal.value.clone()))),
-        ExprKind::Bool(value) => Some(Comptime::Bool(*value)),
-        ExprKind::Parenthesized(inner) => comptime(inner, params),
-        ExprKind::Unary {
-            operator: UnaryOperator::Negate,
-            operand,
-        } => match comptime(operand, params)? {
-            Comptime::Int(value) => Some(Comptime::Int(-value)),
-            Comptime::Bool(_) => None,
-        },
-        ExprKind::Path(path) => params.value(&path.as_single()?.value).cloned(),
-        _ => None,
-    }
-}
-
 /// The name a type-shaped argument consists of: `W` in `u<W>`.
 pub(super) fn argument_name(argument: &GenericArg) -> Option<&ast::Ident> {
     let GenericArg::Type(ast::Type {
@@ -128,85 +107,6 @@ pub(super) fn argument_name(argument: &GenericArg) -> Option<&ast::Ident> {
     path.as_single()
 }
 
-/// The names a position that can't be hardware sees.
-#[derive(Clone, Copy)]
-pub(super) struct Names<'n> {
-    pub(super) params: &'n Params,
-    pub(super) domains: &'n Domains,
-}
-
-impl Names<'_> {
-    pub(super) fn is_domain(&self, name: &Symbol) -> bool {
-        self.params.domain(name).is_some() || self.domains.find(name).is_some()
-    }
-}
-
-/// What a position that can't be hardware holds.
-pub(super) enum Constant {
-    Value(Comptime),
-    Domain,
-    /// Anything else, such as comptime arithmetic.
-    Other,
-}
-
-/// `expr` where it can't be hardware, so a bare name is a const parameter or a domain.
-pub(super) fn constant_expr(expr: &ast::Expr, names: Names) -> ElabResult<Constant> {
-    match &expr.kind {
-        ExprKind::Path(path) => match path.as_single() {
-            Some(name) => constant_name(name, names),
-            None => Ok(Constant::Other),
-        },
-        ExprKind::Parenthesized(inner) => constant_expr(inner, names),
-        ExprKind::Unary {
-            operator: UnaryOperator::Negate,
-            operand,
-        } => match constant_expr(operand, names)? {
-            Constant::Value(Comptime::Int(value)) => Ok(Constant::Value(Comptime::Int(-value))),
-            _ => Ok(Constant::Other),
-        },
-        _ => Ok(comptime(expr, names.params).map_or(Constant::Other, Constant::Value)),
-    }
-}
-
-/// A generic argument, which can't be hardware.
-pub(super) fn constant_argument(argument: &GenericArg, names: Names) -> ElabResult<Constant> {
-    match argument {
-        GenericArg::Const(expr) => constant_expr(expr, names),
-        GenericArg::Type(_) => match argument_name(argument) {
-            Some(name) => constant_name(name, names),
-            None => Ok(Constant::Other),
-        },
-    }
-}
-
-fn constant_name(name: &ast::Ident, names: Names) -> ElabResult<Constant> {
-    if let Some(value) = names.params.value(&name.value) {
-        return Ok(Constant::Value(value.clone()));
-    }
-
-    if names.is_domain(&name.value) {
-        return Ok(Constant::Domain);
-    }
-
-    Err(error(
-        ElabErrorKind::UnknownName(name.value.clone()),
-        name.span,
-    ))
-}
-
-/// The `uint` built-in position `parameter` needs, or `None` for comptime arithmetic.
-pub(super) fn uint_value(
-    constant: Constant,
-    parameter: &str,
-    span: Span,
-) -> ElabResult<Option<BigInt>> {
-    match constant {
-        Constant::Value(Comptime::Int(value)) if value.sign() != Sign::Minus => Ok(Some(value)),
-        Constant::Other => Ok(None),
-        _ => Err(wrong_kind(&Symbol::from(parameter), "a `uint`", span)),
-    }
-}
-
 pub(super) fn argument_span(argument: &GenericArg) -> Span {
     match argument {
         GenericArg::Const(expr) => expr.span,
@@ -216,13 +116,13 @@ pub(super) fn argument_span(argument: &GenericArg) -> Span {
 
 impl Elaborator<'_> {
     /// Binds `item`'s generic parameters to `arguments`, evaluated with the
-    /// caller's `params`. Missing trailing arguments take their defaults.
+    /// caller's `names`. Missing trailing arguments take their defaults.
     /// `site` is where the instance is written, or `None` for the top module.
     pub(super) fn bind(
         &self,
         item: &ast::ModuleItem,
         arguments: &[GenericArg],
-        caller: &Params,
+        caller: Names,
         site: Option<Span>,
     ) -> ElabResult<Params> {
         let module = &item.signature.name.value;
@@ -250,31 +150,17 @@ impl Elaborator<'_> {
             let (name, bound) = match &generic.kind {
                 GenericParamKind::Const { name, ty, default } => {
                     let ty = const_type(ty).map_err(trace)?;
-                    let (constant, span) = match (argument, default) {
+                    let value = match (argument, default) {
                         (Some(argument), _) => {
-                            let names = Names {
-                                params: caller,
-                                domains: &self.domains,
-                            };
-                            (constant_argument(argument, names)?, argument_span(argument))
+                            let value = require_argument(argument, caller)?;
+                            const_value(name, ty, value, argument_span(argument))?
                         }
                         (None, Some(default)) => {
-                            let names = Names {
-                                params: &params,
-                                domains: &self.domains,
-                            };
-                            (constant_expr(default, names).map_err(trace)?, default.span)
+                            let names = self.signature_names(&params);
+                            let value = require_value(default, names).map_err(trace)?;
+                            const_value(name, ty, value, default.span).map_err(trace)?
                         }
                         (None, None) => return Err(missing(name, site)),
-                    };
-                    let value = match constant {
-                        Constant::Value(value) => Some(value),
-                        Constant::Domain | Constant::Other => None,
-                    };
-                    let checked = const_value(name, ty, value, span);
-                    let value = match argument {
-                        Some(_) => checked?,
-                        None => checked.map_err(trace)?,
                     };
                     (name, Bound::Value(value))
                 }
@@ -289,10 +175,13 @@ impl Elaborator<'_> {
                     let Some(domain) = argument_name(argument) else {
                         return Err(wrong_kind(&name.value, "a domain", span));
                     };
-                    if caller.value(&domain.value).is_some() {
+                    if caller.constant(domain)?.is_some() {
                         return Err(wrong_kind(&name.value, "a domain", span));
                     }
-                    (name, Bound::Domain(self.domains.resolve(domain, caller)?))
+                    (
+                        name,
+                        Bound::Domain(self.domains.resolve(domain, caller.params)?),
+                    )
                 }
                 GenericParamKind::Type { .. } => {
                     return Err(trace(unsupported("type parameters", generic.span)));
@@ -304,29 +193,51 @@ impl Elaborator<'_> {
     }
 }
 
+/// A const parameter's or `const` item's comptime type.
 #[derive(Clone, Copy)]
-enum ConstType {
+pub(super) enum ConstType {
     Uint,
     Int,
     Bool,
 }
 
-fn const_type(ty: &ast::Type) -> ElabResult<ConstType> {
-    let name = match &ty.kind {
-        TypeKind::Path { path, arguments } if arguments.is_empty() => {
-            path.as_single().map(|name| name.value.as_str())
+impl ConstType {
+    /// The comptime type `ty` names, if it names one.
+    pub(super) fn of(ty: &ast::Type) -> Option<Self> {
+        let TypeKind::Path { path, arguments } = &ty.kind else {
+            return None;
+        };
+        if !arguments.is_empty() {
+            return None;
         }
-        _ => None,
-    };
-    match name {
-        Some("uint") => Ok(ConstType::Uint),
-        Some("int") => Ok(ConstType::Int),
-        Some("bool") => Ok(ConstType::Bool),
-        _ => Err(unsupported(
-            "const parameters other than uint, int and bool",
-            ty.span,
-        )),
+        match path.as_single()?.value.as_str() {
+            "uint" => Some(Self::Uint),
+            "int" => Some(Self::Int),
+            "bool" => Some(Self::Bool),
+            _ => None,
+        }
     }
+
+    pub(super) fn admits(self, value: &Comptime) -> bool {
+        match (self, value) {
+            (Self::Uint, Comptime::Int(value)) => value.sign() != Sign::Minus,
+            (Self::Int, Comptime::Int(_)) | (Self::Bool, Comptime::Bool(_)) => true,
+            _ => false,
+        }
+    }
+
+    pub(super) fn expected(self) -> &'static str {
+        match self {
+            Self::Uint => "a `uint`",
+            Self::Int => "an `int`",
+            Self::Bool => "a `bool`",
+        }
+    }
+}
+
+fn const_type(ty: &ast::Type) -> ElabResult<ConstType> {
+    ConstType::of(ty)
+        .ok_or_else(|| unsupported("const parameters other than uint, int and bool", ty.span))
 }
 
 /// `value` checked against a const parameter's type.
@@ -336,17 +247,9 @@ fn const_value(
     value: Option<Comptime>,
     span: Span,
 ) -> ElabResult<Comptime> {
-    let (valid, expected) = match ty {
-        ConstType::Uint => (
-            matches!(&value, Some(Comptime::Int(value)) if value.sign() != Sign::Minus),
-            "a `uint`",
-        ),
-        ConstType::Int => (matches!(value, Some(Comptime::Int(_))), "an `int`"),
-        ConstType::Bool => (matches!(value, Some(Comptime::Bool(_))), "a `bool`"),
-    };
     match value {
-        Some(value) if valid => Ok(value),
-        _ => Err(wrong_kind(&name.value, expected, span)),
+        Some(value) if ty.admits(&value) => Ok(value),
+        _ => Err(wrong_kind(&name.value, ty.expected(), span)),
     }
 }
 
@@ -357,7 +260,7 @@ fn missing(name: &ast::Ident, site: Option<Span>) -> ElabError {
     )
 }
 
-fn wrong_kind(parameter: &Symbol, expected: &'static str, span: Span) -> ElabError {
+pub(super) fn wrong_kind(parameter: &Symbol, expected: &'static str, span: Span) -> ElabError {
     let problem = GenericProblem::WrongKind {
         parameter: parameter.clone(),
         expected,

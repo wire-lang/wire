@@ -171,7 +171,7 @@ fn rejects_recursive_instances() {
         #[top] module T() -> (y: out bool) { y = A(); }";
     assert_eq!(
         lower_error(recursive),
-        ElabErrorKind::ElaborationLimit(Symbol::from("A"))
+        ElabErrorKind::ElaborationLimit(Limit::Instantiation(Symbol::from("A")))
     );
 }
 

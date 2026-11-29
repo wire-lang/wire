@@ -743,4 +743,35 @@ mod tests {
             500,
         );
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn comptime_matches_verilator() {
+        differential(
+            "const STEP: uint = 3;
+
+            module Counter<const W: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) {
+                reg c: u<W> = 0;
+                let at_max = c == (1 << W) - 1;
+                c.next = if en { c +% 1 } else { c };
+                wrap = en && at_max;
+                count = c;
+            }
+
+            #[top]
+            module Top(en: in bool, a: in u<8>)
+                -> (small: out u<3>, small_wrap: out bool, big: out u<4>, big_wrap: out bool, masked: out u<8>, y: out u<8>) {
+                const MASK: u<8> = 0xf0;
+                let three = Counter::<3>(en);
+                let four = Counter::<4>(en);
+                small = three.count;
+                small_wrap = three.wrap;
+                big = four.count;
+                big_wrap = four.wrap;
+                masked = a & MASK;
+                y = a +% STEP;
+            }",
+            500,
+        );
+    }
 }

@@ -60,12 +60,13 @@ impl<'a> Lowerer<'a, '_> {
         name: Option<&ast::Ident>,
         span: Span,
     ) -> ElabResult<usize> {
-        let id = self.elaborator.instantiate(
-            callee.name,
-            callee.arguments,
-            &self.params,
-            callee.span,
-        )?;
+        let item = self.elaborator.items[&callee.name.value];
+        let params =
+            self.elaborator
+                .bind(item, callee.arguments, self.names(), Some(callee.span))?;
+        let id = self
+            .elaborator
+            .elaborate_instance(item, params, Some(callee.span))?;
         let ports = self.elaborator.signatures[id.0 as usize].clone();
         let index = self.instances.len();
 

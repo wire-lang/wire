@@ -5,6 +5,7 @@ use crate::ir::{NodeId, NodeKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
+use super::comptime::{Comptime, Eval, evaluate};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_range;
 use super::types::{Ty, lower_type};
@@ -29,6 +30,8 @@ struct Slot {
 pub(super) enum Local {
     Value(Value),
     Slot(usize),
+    /// A `let` the claim pass has seen but not lowered.
+    Declared,
 }
 
 pub(super) struct Comb {
@@ -42,7 +45,7 @@ impl Comb {
         self.slots.iter().position(|slot| slot.target == target)
     }
 
-    fn local(&self, name: &Symbol) -> Option<Local> {
+    pub(super) fn local(&self, name: &Symbol) -> Option<Local> {
         self.scopes
             .iter()
             .rev()
@@ -78,6 +81,7 @@ impl<'a> Lowerer<'a, '_> {
         let slot = match comb.local(&name.value) {
             Some(Local::Value(value)) => return Ok(Some(value)),
             Some(Local::Slot(slot)) => slot,
+            Some(Local::Declared) => unreachable!("declared locals don't outlive the claim pass"),
             None => {
                 let output = self.outputs.iter().position(|slot| slot.name == name.value);
                 match output.and_then(|index| comb.slot(Target::Output(index))) {
@@ -101,7 +105,7 @@ impl<'a> Lowerer<'a, '_> {
             return Err(unsupported("this register expression", register.span));
         };
         let name = single_name(path)?;
-        if self.params.contains(&name.value) {
+        if self.is_comptime_name(&name.value) {
             return Err(error(
                 ElabErrorKind::NotAssignable(name.value.clone()),
                 name.span,
@@ -141,31 +145,54 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Claims every output and `.next` assigned anywhere in `block`.
     fn claim_targets(&mut self, block: &ast::Block, slots: &mut Vec<Slot>) -> ElabResult<()> {
+        self.comb().scopes.push(HashMap::new());
+
         for statement in &block.statements {
             match &statement.kind {
                 StmtKind::Assign { target, .. } => self.claim_target(target, slots)?,
                 StmtKind::Expr(expr) => self.claim_nested_targets(expr, slots)?,
+                StmtKind::Let { pattern, .. } => {
+                    // Record the local, so a later condition that names it isn't read as a constant.
+                    if let ast::PatternKind::Path(path) = &pattern.kind
+                        && let Some(name) = path.as_single()
+                    {
+                        let scope = self.comb().scopes.last_mut().expect("a block is open");
+                        scope.insert(name.value.clone(), Local::Declared);
+                    }
+                }
                 _ => {}
             }
         }
-        match &block.tail {
-            Some(tail) => self.claim_nested_targets(tail, slots),
-            None => Ok(()),
+
+        if let Some(tail) = &block.tail {
+            self.claim_nested_targets(tail, slots)?;
         }
+
+        self.comb().scopes.pop();
+
+        Ok(())
     }
 
     fn claim_nested_targets(&mut self, expr: &ast::Expr, slots: &mut Vec<Slot>) -> ElabResult<()> {
         match &expr.kind {
             ExprKind::Block(block) => self.claim_targets(block, slots),
             ExprKind::If {
+                condition,
                 then_branch,
                 else_branch,
-                ..
             } => {
-                self.claim_targets(then_branch, slots)?;
+                let taken = match evaluate(condition, self.names())? {
+                    Eval::Value(Comptime::Bool(taken)) => Some(taken),
+                    _ => None,
+                };
+                if taken != Some(false) {
+                    self.claim_targets(then_branch, slots)?;
+                }
                 match else_branch {
-                    Some(otherwise) => self.claim_nested_targets(otherwise, slots),
-                    None => Ok(()),
+                    Some(otherwise) if taken != Some(true) => {
+                        self.claim_nested_targets(otherwise, slots)
+                    }
+                    _ => Ok(()),
                 }
             }
             _ => Ok(()),
@@ -226,8 +253,16 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Lowers a `comb` block by symbolic execution.
     pub(super) fn lower_comb(&mut self, block: &ast::Block, span: Span) -> ElabResult<()> {
+        // The claim pass needs scopes to tell the block's locals from constants.
+        self.comb = Some(Comb {
+            slots: Vec::new(),
+            env: Vec::new(),
+            scopes: Vec::new(),
+        });
         let mut slots = Vec::new();
-        self.claim_targets(block, &mut slots)?;
+        let claimed = self.claim_targets(block, &mut slots);
+        self.comb = None;
+        claimed?;
 
         let env = slots
             .iter()
@@ -351,7 +386,7 @@ impl<'a> Lowerer<'a, '_> {
                 low,
             } => {
                 let old = self.lower_expr(base, None)?;
-                let (lo, ty) = bit_range(old, high, low, &self.params, target.span)?;
+                let (lo, ty) = bit_range(old, high, low, self.names(), target.span)?;
                 let part = produce(self, ty)?;
                 (base, self.splice(old, lo, part, target.span))
             }
@@ -379,6 +414,9 @@ impl<'a> Lowerer<'a, '_> {
                             name.span,
                         ));
                     }
+                    Some(Local::Declared) => {
+                        unreachable!("declared locals don't outlive the claim pass")
+                    }
                     None => {}
                 }
                 let output = self.outputs.iter().position(|slot| slot.name == name.value);
@@ -387,7 +425,7 @@ impl<'a> Lowerer<'a, '_> {
                     return Ok(slot);
                 }
                 let kind =
-                    if self.scope.contains_key(&name.value) || self.params.contains(&name.value) {
+                    if self.scope.contains_key(&name.value) || self.is_comptime_name(&name.value) {
                         ElabErrorKind::NotAssignable(name.value.clone())
                     } else {
                         ElabErrorKind::UnknownName(name.value.clone())
@@ -463,6 +501,15 @@ impl<'a> Lowerer<'a, '_> {
         then_branch: &ast::Block,
         else_branch: Option<&ast::Expr>,
     ) -> ElabResult<()> {
+        // A compile-time condition elaborates only the taken branch.
+        if let Eval::Value(Comptime::Bool(taken)) = evaluate(condition, self.names())? {
+            return match (taken, else_branch) {
+                (true, _) => self.lower_comb_block(then_branch),
+                (false, Some(otherwise)) => self.lower_comb_control(otherwise),
+                (false, None) => Ok(()),
+            };
+        }
+
         let select = self.lower_expr(condition, Some(Ty::Bool))?;
         self.expect_type(select, Ty::Bool, condition.span)?;
 

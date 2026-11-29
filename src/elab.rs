@@ -1,5 +1,6 @@
 mod array;
 mod comb;
+mod comptime;
 mod domain;
 mod error;
 mod expr;
@@ -12,7 +13,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
-use crate::elab::generics::{Names, Params};
+use crate::elab::generics::{NO_PARAMS, Params};
 use crate::ir::{
     self, ConstId, Design, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, Output,
     Port,
@@ -21,10 +22,11 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use comb::{Comb, Target};
+use comptime::{Constants, Eval, ModuleNames, Names, evaluate};
 use domain::{Domains, SYS};
 pub use error::ElabError;
-use error::{ElabErrorKind, ElabResult, error, loop_error, unsupported};
-use literal::{constant, is_comptime};
+use error::{ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
+use literal::constant;
 use types::{Ty, Types, lower_type};
 
 struct OutputSlot {
@@ -71,6 +73,7 @@ struct Elaborator<'a> {
     /// The modules marked `#[crossing]`.
     crossing: HashSet<Symbol>,
     domains: Domains,
+    constants: Constants<'a>,
     modules: Vec<Module>,
     /// The port types of each module in `modules`.
     signatures: Vec<Signature>,
@@ -87,6 +90,7 @@ struct Lowerer<'a, 'd> {
     /// Whether the module is marked `#[crossing]`.
     crossing: bool,
     params: Params,
+    module: ModuleNames<'a>,
     nodes: Vec<Node>,
     scope: HashMap<Symbol, Binding>,
     outputs: Vec<OutputSlot>,
@@ -107,12 +111,14 @@ impl<'a, 'd> Lowerer<'a, 'd> {
         domain: DomainId,
         crossing: bool,
         params: Params,
+        module: ModuleNames<'a>,
     ) -> Self {
         Self {
             elaborator,
             domain,
             crossing,
             params,
+            module,
             nodes: Vec::new(),
             scope: HashMap::new(),
             outputs: Vec::new(),
@@ -171,34 +177,38 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
             continue;
         };
         if let Some(module) = items.get(&domain.name.value) {
-            return Err(error(
-                ElabErrorKind::DuplicateName(domain.name.value.clone()),
-                domain.name.span,
-            )
-            .with_label(module.signature.name.span, "a module of the same name"));
+            let module = module.signature.name.span;
+            return Err(duplicate(&domain.name.value, module, domain.name.span));
         }
         check_attributes(&item.attributes, &[], &[])?;
         domains.declare(domain)?;
     }
+
+    let mut constants = Constants::default();
+    for item in &file.items {
+        let ast::ItemKind::Const(constant) = &item.kind else {
+            continue;
+        };
+        check_attributes(&item.attributes, &[], &[])?;
+        check_item_name(&constant.name, &items, &domains, &constants)?;
+        constants.insert(constant);
+    }
+
+    let names = Names {
+        params: &NO_PARAMS,
+        domains: &domains,
+        file: &constants,
+        module: None,
+        comb: None,
+    };
+    constants.evaluate_all(names)?;
 
     for item in &file.items {
         let ast::ItemKind::Module(module) = &item.kind else {
             continue;
         };
         for generic in &module.signature.generics {
-            let name = generic.name();
-
-            let defined_at = match (items.get(&name.value), domains.find(&name.value)) {
-                (Some(other), _) => Some(other.signature.name.span),
-                (None, Some(id)) => domains.span(id),
-                (None, None) => continue,
-            };
-
-            let clash = error(ElabErrorKind::DuplicateName(name.value.clone()), name.span);
-            return Err(match defined_at {
-                Some(span) => clash.with_label(span, "first defined here"),
-                None => clash,
-            });
+            check_item_name(generic.name(), &items, &domains, &constants)?;
         }
     }
 
@@ -207,6 +217,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         items,
         crossing,
         domains,
+        constants,
         modules: Vec::new(),
         signatures: Vec::new(),
         spans: Vec::new(),
@@ -253,6 +264,36 @@ fn top_module(file: &ast::SourceFile) -> ElabResult<&ast::ModuleItem> {
     }
 }
 
+/// `DuplicateName` if `name` is also the name of an item in the file.
+fn check_item_name(
+    name: &ast::Ident,
+    items: &HashMap<Symbol, &ast::ModuleItem>,
+    domains: &Domains,
+    constants: &Constants,
+) -> ElabResult<()> {
+    let defined_at = if let Some(module) = items.get(&name.value) {
+        Some(module.signature.name.span)
+    } else if let Some(id) = domains.find(&name.value) {
+        domains.span(id)
+    } else if let Some(constant) = constants.get(&name.value) {
+        Some(constant.name.span)
+    } else {
+        return Ok(());
+    };
+
+    Err(match defined_at {
+        Some(span) => duplicate(&name.value, span, name.span),
+        None => error(ElabErrorKind::DuplicateName(name.value.clone()), name.span),
+    })
+}
+
+/// `DuplicateName` at whichever of `a` and `b` comes later, with the earlier labelled.
+fn duplicate(name: &Symbol, a: Span, b: Span) -> ElabError {
+    let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
+    error(ElabErrorKind::DuplicateName(name.clone()), second)
+        .with_label(first, "first defined here")
+}
+
 fn has_attribute(item: &ast::Item, name: &str) -> bool {
     item.attributes.iter().any(|attribute| {
         attribute
@@ -295,30 +336,21 @@ fn check_attributes(
 }
 
 impl<'a> Elaborator<'a> {
-    /// The instance of module `name` with generic `arguments`, which may
-    /// name the caller's `params`. `site` is the callee expression.
-    fn instantiate(
-        &mut self,
-        name: &ast::Ident,
-        arguments: &[ast::GenericArg],
-        caller: &Params,
-        site: Span,
-    ) -> ElabResult<ModuleId> {
-        let Some(&item) = self.items.get(&name.value) else {
-            return Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                name.span,
-            ));
-        };
-
-        let params = self.bind(item, arguments, caller, Some(site))?;
-        self.elaborate_instance(item, params, Some(site))
-    }
-
     /// The top module, with every generic parameter at its default.
     fn instantiate_top(&mut self, item: &'a ast::ModuleItem) -> ElabResult<ModuleId> {
-        let params = self.bind(item, &[], &Params::default(), None)?;
+        let params = self.bind(item, &[], self.signature_names(&NO_PARAMS), None)?;
         self.elaborate_instance(item, params, None)
+    }
+
+    /// The names generic arguments and defaults see: `params`, and the file's constants and domains.
+    fn signature_names<'n>(&'n self, params: &'n Params) -> Names<'n> {
+        Names {
+            params,
+            domains: &self.domains,
+            file: &self.constants,
+            module: None,
+            comb: None,
+        }
     }
 
     /// The instance of `item` with `params`, elaborated on first use. `site`
@@ -339,7 +371,7 @@ impl<'a> Elaborator<'a> {
 
         if self.active.contains(&key) {
             return Err(error(
-                ElabErrorKind::ElaborationLimit(written),
+                ElabErrorKind::ElaborationLimit(Limit::Instantiation(written)),
                 site.unwrap_or(item.signature.name.span),
             ));
         }
@@ -398,10 +430,12 @@ fn lower<'a>(
     };
 
     let crossing = elaborator.crossing.contains(&signature.name.value);
-    let mut lowerer = Lowerer::new(elaborator, domain, crossing, params);
+    let module = ModuleNames::new(item);
+    let mut lowerer = Lowerer::new(elaborator, domain, crossing, params, module);
     for generic in &signature.generics {
         lowerer.reserve(generic.name())?;
     }
+    lowerer.declare_constants(&item.body)?;
 
     let mut ports = Signature::default();
 
@@ -544,16 +578,42 @@ impl<'a> Lowerer<'a, '_> {
         Names {
             params: &self.params,
             domains: &self.elaborator.domains,
+            file: &self.elaborator.constants,
+            module: Some(&self.module),
+            comb: self.comb.as_ref(),
         }
+    }
+
+    /// Whether `name` is a generic parameter or a constant, which can't be assigned.
+    fn is_comptime_name(&self, name: &Symbol) -> bool {
+        !self.names().is_signal(name)
+            && (self.params.contains(name)
+                || self.module.constants.contains(name)
+                || self.elaborator.constants.contains(name))
+    }
+
+    /// Claims the body's `const` names and evaluates each, so an unused one is still checked.
+    fn declare_constants(&mut self, body: &ast::Block) -> ElabResult<()> {
+        for statement in &body.statements {
+            let StmtKind::Const(constant) = &statement.kind else {
+                continue;
+            };
+            self.reserve(&constant.name)?;
+            let elaborator = &self.elaborator;
+            check_item_name(
+                &constant.name,
+                &elaborator.items,
+                &elaborator.domains,
+                &elaborator.constants,
+            )?;
+        }
+        self.module.constants.evaluate_all(self.names())
     }
 
     /// Claims `name` in the module's scope.
     fn reserve(&mut self, name: &ast::Ident) -> ElabResult<()> {
         if let Some(&previous) = self.definitions.get(&name.value) {
-            return Err(
-                error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
-                    .with_label(previous, "first defined here"),
-            );
+            return Err(duplicate(&name.value, previous, name.span));
         }
         self.definitions.insert(name.value.clone(), name.span);
         Ok(())
@@ -649,7 +709,9 @@ impl<'a> Lowerer<'a, '_> {
 
     fn connect(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
         match &statement.kind {
-            StmtKind::Reg { .. } | StmtKind::Let { .. } | StmtKind::Empty => Ok(()),
+            StmtKind::Reg { .. } | StmtKind::Let { .. } | StmtKind::Const(_) | StmtKind::Empty => {
+                Ok(())
+            }
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             StmtKind::Expr(expr) => self.connect_expr(expr),
             _ => Err(unsupported("this statement", statement.span)),
@@ -664,11 +726,13 @@ impl<'a> Lowerer<'a, '_> {
             self.instantiate_call(module, arguments, expr.span)?;
             return Ok(());
         }
+        if let ExprKind::If { condition, .. } = &expr.kind
+            && let Eval::Value(_) = evaluate(condition, self.names())?
+        {
+            return Err(unsupported("compile-time `if`", expr.span));
+        }
         match &expr.kind {
             ExprKind::Comb(block) => self.lower_comb(block, expr.span),
-            ExprKind::If { condition, .. } if is_comptime(condition, &self.params) => {
-                Err(unsupported("compile-time `if`", expr.span))
-            }
             ExprKind::If { .. } => Err(error(ElabErrorKind::HardwareControlOutsideComb, expr.span)),
             ExprKind::Match { .. } => Err(unsupported("`match`", expr.span)),
             _ => Err(unsupported("this statement", expr.span)),
@@ -802,7 +866,7 @@ impl<'a> Lowerer<'a, '_> {
                 let Some(index) = self.outputs.iter().position(|slot| slot.name == name.value)
                 else {
                     let kind = if self.scope.contains_key(&name.value)
-                        || self.params.contains(&name.value)
+                        || self.is_comptime_name(&name.value)
                     {
                         ElabErrorKind::NotAssignable(name.value.clone())
                     } else {
@@ -834,7 +898,7 @@ impl<'a> Lowerer<'a, '_> {
                 }
 
                 let name = single_name(path)?;
-                if self.params.contains(&name.value) {
+                if self.is_comptime_name(&name.value) {
                     return Err(error(
                         ElabErrorKind::NotAssignable(name.value.clone()),
                         name.span,
@@ -874,6 +938,7 @@ mod tests {
     mod arrays;
     mod bits;
     mod comb;
+    mod comptime;
     mod domain;
     mod generics;
     mod index;

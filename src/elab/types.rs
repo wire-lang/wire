@@ -4,11 +4,13 @@ use std::collections::HashMap;
 use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, GenericArg, TypeKind};
+use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::array::array_length;
+use super::comptime::{Comptime, Names, require_argument};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
-use super::generics::{Names, argument_span, constant_argument, uint_value};
+use super::generics::{argument_span, wrong_kind};
 
 pub const MAX_WIDTH: u32 = 1 << 16;
 
@@ -172,17 +174,18 @@ pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
     }
 }
 
-/// The width or bound of built-in `parameter` (`u`, `Index`, ...): `8`, or a const parameter.
+/// The width or bound of built-in `parameter` (`u`, `Index`, ...), which must be compile-time.
 pub(super) fn width_argument(
     argument: &GenericArg,
     names: Names,
     parameter: &str,
 ) -> ElabResult<u32> {
     let span = argument_span(argument);
-    let constant = constant_argument(argument, names)?;
-    match uint_value(constant, parameter, span)? {
-        Some(value) => u32::try_from(&value).map_err(|_| unsupported("this width", span)),
-        None => Err(unsupported("widths other than integer constants", span)),
+    match require_argument(argument, names)? {
+        Some(Comptime::Int(value)) if value.sign() != Sign::Minus => {
+            u32::try_from(&value).map_err(|_| unsupported("this width", span))
+        }
+        _ => Err(wrong_kind(&Symbol::from(parameter), "a `uint`", span)),
     }
 }
 

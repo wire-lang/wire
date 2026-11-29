@@ -373,7 +373,7 @@ fn elaboration_limit_adds_no_labels_of_its_own() {
     let itself = "module R(a: in bool) -> (y: out bool) { y = R(a); }";
     assert_eq!(
         lower_error(itself),
-        ElabErrorKind::ElaborationLimit(Symbol::from("R"))
+        ElabErrorKind::ElaborationLimit(Limit::Instantiation(Symbol::from("R")))
     );
     assert_labels(itself, &[]);
 

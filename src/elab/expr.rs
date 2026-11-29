@@ -5,9 +5,8 @@ use crate::bits::Bits;
 use crate::ir::{BinaryOp, NodeId, NodeKind, ShiftKind};
 use crate::source::Span;
 
+use super::comptime::{Comptime, Eval, Names, evaluate, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
-use super::generics::{Comptime, Params, comptime};
-use super::literal::comptime_integer;
 use super::types::{Ty, integer, lower_type, width_argument};
 use super::{Lowerer, Value, is_next, single_name};
 
@@ -60,16 +59,17 @@ pub(super) fn bit_range(
     value: Value,
     high: &ast::Expr,
     low: &ast::Expr,
-    params: &Params,
+    names: Names,
     span: Span,
 ) -> ElabResult<(u32, Ty)> {
     let width = bit_width(value, span)?;
-    let (Some(high), Some(low)) = (
-        comptime_integer(high, params),
-        comptime_integer(low, params),
-    ) else {
-        return Err(unsupported("non-literal bit ranges", span));
+    let bound = |expr: &ast::Expr| -> ElabResult<i128> {
+        let Comptime::Int(value) = require(expr, names)? else {
+            return Err(error(ElabErrorKind::NotInteger(Ty::Bool), expr.span));
+        };
+        i128::try_from(&value).map_err(|_| unsupported("bit ranges this large", expr.span))
     };
+    let (high, low) = (bound(high)?, bound(low)?);
 
     if !(0 <= low && low <= high && high < i128::from(width)) {
         return Err(error(
@@ -91,20 +91,29 @@ impl<'a> Lowerer<'a, '_> {
         expr: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<Value> {
+        // Literals keep their written width, parentheses and blocks pass `expected` in, and paths are looked up below.
+        if !matches!(
+            expr.kind,
+            ExprKind::Int(_) | ExprKind::Parenthesized(_) | ExprKind::Block(_) | ExprKind::Path(_)
+        ) && let Eval::Value(value) = evaluate(expr, self.names())?
+        {
+            return self.lower_comptime(&value, expected, expr.span);
+        }
+
         match &expr.kind {
             ExprKind::Path(path) => {
                 let name = single_name(path)?;
-                match self.params.value(&name.value).cloned() {
-                    Some(value) => self.lower_comptime(&value, expected, expr.span),
+                match self.names().constant(name)? {
+                    // A `const` with a hardware type has that type. `expected` only types untyped ones.
+                    Some(constant) => {
+                        let ty = constant.ty.or(expected);
+                        self.lower_comptime(&constant.value, ty, expr.span)
+                    }
                     None => self
                         .lookup(name)
                         .map_err(|failure| self.domain_hint(failure, name)),
                 }
             }
-            ExprKind::Bool(value) => Ok(Value {
-                node: self.push_const(Bits::from_bool(*value), expr.span),
-                ty: Ty::Bool,
-            }),
             ExprKind::Int(literal) => self.lower_literal(literal, expected, expr.span),
             ExprKind::Parenthesized(inner) => self.lower_expr(inner, expected),
             ExprKind::Unary {
@@ -118,10 +127,7 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Unary {
                 operator: UnaryOperator::Negate,
                 operand,
-            } => match comptime(expr, &self.params) {
-                Some(value) => self.lower_comptime(&value, expected, expr.span),
-                None => self.lower_negation(operand, expr.span),
-            },
+            } => self.lower_negation(operand, expr.span),
             ExprKind::Binary {
                 left,
                 operator,
@@ -145,6 +151,16 @@ impl<'a> Lowerer<'a, '_> {
                 let Some(otherwise) = else_branch else {
                     return Err(unsupported("if without else as a value", expr.span));
                 };
+
+                // A compile-time condition elaborates only the taken branch.
+                if let Eval::Value(Comptime::Bool(taken)) = evaluate(condition, self.names())? {
+                    return if taken {
+                        self.lower_value_block(then_branch, expected)
+                    } else {
+                        self.lower_expr(otherwise, expected)
+                    };
+                }
+
                 let select = self.lower_expr(condition, Some(Ty::Bool))?;
                 self.expect_type(select, Ty::Bool, condition.span)?;
 
@@ -316,7 +332,7 @@ impl<'a> Lowerer<'a, '_> {
         right: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<(Value, Value)> {
-        if comptime(left, &self.params).is_some() {
+        if let Eval::Value(_) = evaluate(left, self.names())? {
             let right = self.lower_expr(right, expected)?;
             let left = self.lower_expr(left, Some(right.ty))?;
             Ok((left, right))
@@ -388,7 +404,7 @@ impl<'a> Lowerer<'a, '_> {
 
     fn lower_cast(&mut self, span: Span, value: &ast::Expr, ty: &ast::Type) -> ElabResult<Value> {
         let to = lower_type(ty, self.names())?;
-        if let Some(Comptime::Int(_)) = comptime(value, &self.params) {
+        if let Eval::Value(Comptime::Int(_)) = evaluate(value, self.names())? {
             return self.lower_expr(value, Some(to));
         }
 
@@ -572,7 +588,7 @@ impl<'a> Lowerer<'a, '_> {
         low: &ast::Expr,
     ) -> ElabResult<Value> {
         let value = self.lower_expr(value, None)?;
-        let (lo, ty) = bit_range(value, high, low, &self.params, span)?;
+        let (lo, ty) = bit_range(value, high, low, self.names(), span)?;
         Ok(self.slice(value, lo, ty, span))
     }
 
@@ -606,8 +622,8 @@ impl<'a> Lowerer<'a, '_> {
         let value = self.lower_expr(value, expected)?;
         let (signed, width) = integer_parts(value, span)?;
 
-        let amount = match comptime(amount_expr, &self.params) {
-            Some(Comptime::Int(amount)) => {
+        let amount = match evaluate(amount_expr, self.names())? {
+            Eval::Value(Comptime::Int(amount)) => {
                 if amount.sign() == Sign::Minus {
                     return Err(error(ElabErrorKind::NegativeShiftAmount, amount_expr.span));
                 }

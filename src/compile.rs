@@ -17,8 +17,23 @@ pub enum CompileError {
     NoModule(SourceId),
 }
 
+/// The compiler thread's stack size, with room for `MAX_DEPTH` nested constants in debug builds.
+const STACK_SIZE: usize = 64 << 20;
+
 /// Lexes, parses and elaborates `source`'s top module and its instances.
 pub fn compile(source_id: SourceId, source: &str) -> Result<Design, CompileError> {
+    std::thread::scope(|scope| {
+        let compiling = std::thread::Builder::new()
+            .stack_size(STACK_SIZE)
+            .spawn_scoped(scope, || compile_here(source_id, source))
+            .expect("the compiler thread starts");
+        compiling
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+}
+
+fn compile_here(source_id: SourceId, source: &str) -> Result<Design, CompileError> {
     let tokens = lex(source_id, source)?;
     let file = parse_source_file(source_id, tokens)?;
     if !file

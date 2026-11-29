@@ -39,6 +39,11 @@ pub enum ElabErrorKind {
     NotAssignable(Symbol),
     #[error("expected {expected}, found {actual}")]
     TypeMismatch { expected: Ty, actual: Ty },
+    #[error("`{name}` must be {expected}")]
+    ComptimeTypeMismatch {
+        name: Symbol,
+        expected: &'static str,
+    },
     #[error("expected an integer, found {}{}", .0, .index_hint(*.0))]
     NotInteger(Ty),
     #[error("logical operators need bool operands, found {0}")]
@@ -47,7 +52,7 @@ pub enum ElabErrorKind {
     InvalidCast { from: Ty, to: Ty },
     #[error("cannot truncate {from} to {width} bits")]
     InvalidTruncation { from: Ty, width: u32 },
-    #[error("an integer literal cannot be a bool; use true or false")]
+    #[error("an integer cannot be a bool; use true or false")]
     IntegerAsBool,
     #[error("cannot mix {left} and {right}{}", widen_hint(*.left, *.right))]
     SignednessMismatch { left: Ty, right: Ty },
@@ -112,8 +117,10 @@ pub enum ElabErrorKind {
     NotAValue { name: Symbol, outputs: usize },
     #[error("more than one module could be the top; mark one `#[top]`")]
     AmbiguousTop,
-    #[error("`{0}` instantiates itself")]
-    ElaborationLimit(Symbol),
+    #[error("{0}")]
+    ElaborationLimit(Limit),
+    #[error("division by zero")]
+    DivisionByZero,
 }
 
 /// How values of two domains meet.
@@ -126,6 +133,17 @@ pub enum DomainClash {
     /// A value drives a register, output or instance input of another domain.
     #[error("expected a value in domain `{expected}`, found one in `{actual}`")]
     Driver { expected: Symbol, actual: Symbol },
+}
+
+/// Why elaboration stopped.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum Limit {
+    #[error("`{0}` instantiates itself")]
+    Instantiation(Symbol),
+    #[error("`{0}` depends on itself")]
+    Constant(Symbol),
+    #[error("constants are nested more than {} deep", super::comptime::MAX_DEPTH)]
+    Depth,
 }
 
 /// Why generic arguments don't fit a module's parameters.
