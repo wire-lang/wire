@@ -220,8 +220,7 @@ impl<'n> Names<'n> {
     }
 
     pub(super) fn is_domain(&self, name: &Symbol) -> bool {
-        !self.is_signal(name)
-            && (self.params.domain(name).is_some() || self.domains.find(name).is_some())
+        !self.is_signal(name) && (self.params.is_domain(name) || self.domains.find(name).is_some())
     }
 
     /// The constant `name` stands for: a generic parameter's value or a `const` item.
@@ -439,13 +438,14 @@ pub(super) fn require_value(expr: &ast::Expr, names: Names) -> ElabResult<Option
     require(expr, names).map(Some)
 }
 
-/// A generic argument's value, or `None` if it is a domain or a type.
+/// A generic argument's value, or `None` if it is a domain, a type or `_`.
 pub(super) fn require_argument(
     argument: &GenericArg,
     names: Names,
 ) -> ElabResult<Option<Comptime>> {
     match argument {
         GenericArg::Const(expr) => require_value(expr, names),
+        GenericArg::Infer(_) => Ok(None),
         GenericArg::Type(_) => {
             let Some(name) = argument_name(argument) else {
                 return Ok(None);

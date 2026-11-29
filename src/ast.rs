@@ -313,6 +313,8 @@ pub enum TypeKind {
 pub enum GenericArg {
     Type(Type),
     Const(Expr),
+    /// `_`: inferred from the instance's connections.
+    Infer(Span),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

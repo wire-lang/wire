@@ -158,6 +158,8 @@ pub enum GenericProblem {
         parameter: Symbol,
         expected: &'static str,
     },
+    #[error("cannot infer `{0}`; give it with `::<…>`")]
+    Uninferred(Symbol),
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;

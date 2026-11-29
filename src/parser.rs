@@ -779,6 +779,16 @@ impl Parser {
     }
 
     fn parse_generic_arg(&mut self) -> ParseResult<GenericArg> {
+        if self.at(TokenKind::Underscore)
+            && matches!(
+                self.nth_kind(1),
+                Some(TokenKind::Comma | TokenKind::Greater)
+            )
+        {
+            let underscore = self.advance().unwrap();
+            return Ok(GenericArg::Infer(underscore.span));
+        }
+
         let is_type = match self.kind() {
             Some(TokenKind::Ident) => matches!(
                 self.nth_kind(self.path_length()),
@@ -2031,6 +2041,26 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn underscores_are_inferred_generic_arguments() {
+        let file = parse("const X = M::<_, 8>(x); const Y = M::<_>(x);");
+
+        let generic_arguments = |index| {
+            let ExprKind::Call { callee, .. } = &const_value(&file, index).kind else {
+                panic!("expected call")
+            };
+            let ExprKind::Generic { arguments, .. } = &callee.kind else {
+                panic!("expected generic arguments")
+            };
+            arguments.clone()
+        };
+
+        let both = generic_arguments(0);
+        assert!(matches!(both[0], GenericArg::Infer(_)));
+        assert!(matches!(both[1], GenericArg::Const(_)));
+        assert!(matches!(generic_arguments(1)[..], [GenericArg::Infer(_)]));
     }
 
     #[test]

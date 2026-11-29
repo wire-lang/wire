@@ -3,18 +3,147 @@ use std::collections::HashMap;
 use crate::ast::{self, DomainFieldKind, ExprKind};
 use crate::elab::generics::Params;
 use crate::ir::{
-    Domain, DomainId, Edge, NodeId, NodeKind, Output, Port, Reset, ResetKind, ResetPolarity,
+    Domain, DomainId, Edge, Instance, NodeId, NodeKind, Output, Port, Reset, ResetKind,
+    ResetPolarity,
 };
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::{Span, Spanned};
 
 use super::Lowerer;
 use super::error::{DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::generics::uninferred;
 use super::types::{Ty, lower_type};
 
 /// The default domain `Sys`, built in until `std::Sys` exists. It is always
 /// the first domain.
 pub(super) const SYS: DomainId = DomainId(0);
+
+/// What unification knows about a value's domain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Term {
+    /// No domain: a constant, or a value built only from constants.
+    None,
+    Domain(DomainId),
+    /// A domain parameter of an instance, still to infer.
+    Var(Var),
+}
+
+impl Term {
+    /// The domain of a port of a module whose parameters are all bound.
+    pub(super) fn known(self) -> DomainId {
+        match self {
+            Term::Domain(id) => id,
+            Term::None | Term::Var(_) => unreachable!("every domain parameter is bound"),
+        }
+    }
+}
+
+/// An inference variable, numbered in the order instances create them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Var(pub(super) u32);
+
+/// The domain parameter an inference variable stands for.
+#[derive(Debug, Clone)]
+pub(super) struct Variable {
+    pub(super) param: Symbol,
+    /// The module's source name.
+    pub(super) module: Symbol,
+    /// The instance's callee.
+    pub(super) site: Span,
+}
+
+/// Union-find over inference variables. Each root is bound to at most one domain.
+struct Unifier {
+    parents: Vec<usize>,
+    /// Each root's domain, and the span of the constraint that bound it.
+    bindings: Vec<Option<(DomainId, Span)>>,
+}
+
+impl Unifier {
+    fn new(count: usize) -> Self {
+        Self {
+            parents: (0..count).collect(),
+            bindings: vec![None; count],
+        }
+    }
+
+    fn root(&mut self, var: Var) -> usize {
+        let mut root = var.0 as usize;
+        while self.parents[root] != root {
+            root = self.parents[root];
+        }
+
+        let mut current = var.0 as usize;
+        while current != root {
+            current = std::mem::replace(&mut self.parents[current], root);
+        }
+        root
+    }
+
+    /// The domain and binding span of the variable in `term`, once bound.
+    fn binding(&mut self, term: Term) -> Option<(DomainId, Span)> {
+        let Term::Var(var) = term else {
+            return None;
+        };
+        let root = self.root(var);
+        self.bindings[root]
+    }
+
+    /// The domain `term` stands for, if it is known yet.
+    fn resolve(&mut self, term: Term) -> Option<DomainId> {
+        match term {
+            Term::None => None,
+            Term::Domain(id) => Some(id),
+            Term::Var(_) => self.binding(term).map(|(id, _)| id),
+        }
+    }
+
+    /// Makes `a` and `b` one domain, `span` being the constraint. On a
+    /// conflict, returns the two domains, `a`'s first.
+    fn unify(&mut self, a: Term, b: Term, span: Span) -> Result<(), (DomainId, DomainId)> {
+        match (a, b) {
+            (Term::None, _) | (_, Term::None) => Ok(()),
+            (Term::Domain(x), Term::Domain(y)) if x == y => Ok(()),
+            (Term::Domain(x), Term::Domain(y)) => Err((x, y)),
+            (Term::Var(var), Term::Domain(domain)) => self
+                .bind(var, domain, span)
+                .map_err(|bound| (bound, domain)),
+            (Term::Domain(domain), Term::Var(var)) => self
+                .bind(var, domain, span)
+                .map_err(|bound| (domain, bound)),
+            (Term::Var(a), Term::Var(b)) => {
+                let (a, b) = (self.root(a), self.root(b));
+                if a == b {
+                    return Ok(());
+                }
+                match (self.bindings[a], self.bindings[b]) {
+                    (Some((x, _)), Some((y, _))) if x != y => Err((x, y)),
+                    (Some(_), _) => {
+                        self.parents[b] = a;
+                        Ok(())
+                    }
+                    (None, _) => {
+                        self.parents[a] = b;
+                        Ok(())
+                    }
+                }
+            }
+        }
+    }
+
+    /// Binds `var` to `domain`. If it is bound to another, returns that one.
+    fn bind(&mut self, var: Var, domain: DomainId, span: Span) -> Result<(), DomainId> {
+        let root = self.root(var);
+        match self.bindings[root] {
+            None => {
+                self.bindings[root] = Some((domain, span));
+                Ok(())
+            }
+            Some((bound, _)) if bound == domain => Ok(()),
+            Some((bound, _)) => Err(bound),
+        }
+    }
+}
 
 /// The clock period of a domain that doesn't set `period_ps`.
 const DEFAULT_PERIOD_PS: u64 = 10_000;
@@ -269,15 +398,15 @@ impl Lowerer<'_, '_> {
         }
     }
 
-    /// The domains of this module's registers and of its instances'
+    /// The domains of this module's registers and of its `instances`'
     /// modules, ascending.
-    pub(super) fn domains_in_use(&self) -> Vec<DomainId> {
+    pub(super) fn domains_in_use(&self, instances: &[Instance]) -> Vec<DomainId> {
         let registers = self.nodes.iter().filter_map(|node| match node.kind {
             NodeKind::Reg { domain, .. } => Some(domain),
             _ => None,
         });
 
-        let instances = self.instances.iter().flat_map(|instance| {
+        let instances = instances.iter().flat_map(|instance| {
             self.elaborator.modules[instance.module.0 as usize]
                 .domains
                 .iter()
@@ -293,7 +422,7 @@ impl Lowerer<'_, '_> {
 
     /// What puts `domain` in use: its first register, else the first
     /// instance that uses it.
-    fn domain_use(&self, domain: DomainId) -> Span {
+    fn domain_use(&self, domain: DomainId, instances: &[Instance]) -> Span {
         let register = self.nodes.iter().find(
             |node| matches!(node.kind, NodeKind::Reg { domain: other, .. } if other == domain),
         );
@@ -301,7 +430,7 @@ impl Lowerer<'_, '_> {
         match register {
             Some(register) => register.span,
             None => {
-                self.instances
+                instances
                     .iter()
                     .find(|instance| {
                         self.elaborator.modules[instance.module.0 as usize]
@@ -320,6 +449,7 @@ impl Lowerer<'_, '_> {
     pub(super) fn check_clock_ports(
         &self,
         domains: &[DomainId],
+        instances: &[Instance],
         signature: &ast::ModuleSignature,
     ) -> ElabResult<()> {
         let mut claimed: HashMap<&Symbol, DomainId> = HashMap::new();
@@ -334,7 +464,7 @@ impl Lowerer<'_, '_> {
                     return Err(
                         error(ElabErrorKind::DuplicateName(name.clone()), port.name.span)
                             .with_label(
-                                self.domain_use(id),
+                                self.domain_use(id, instances),
                                 format!(
                                     "this uses domain `{}`, whose {role} port is `{name}`",
                                     domain.name
@@ -346,10 +476,10 @@ impl Lowerer<'_, '_> {
                 if let Some(other) = claimed.insert(name, id) {
                     return Err(error(
                         ElabErrorKind::DuplicateName(name.clone()),
-                        self.domain_use(id),
+                        self.domain_use(id, instances),
                     )
                     .with_label(
-                        self.domain_use(other),
+                        self.domain_use(other, instances),
                         format!(
                             "domain `{}` also has a port `{name}`",
                             self.elaborator.domains.get(other).name
@@ -361,74 +491,22 @@ impl Lowerer<'_, '_> {
         Ok(())
     }
 
-    /// Checks that values of different domains never meet. Ports, registers
+    /// Unifies the domain of every node, in node order. Ports, registers
     /// and instance outputs are in their declared domain, constants in none,
     /// and every other node in the domain its operands share. A register's
-    /// `.next`, an output and an instance input must be in the domain they
-    /// are declared in, except that in a `#[crossing]` module a register's
-    /// `.next` may come from any domain. `assignments[i]` is where output
-    /// `i` is assigned.
-    pub(super) fn check_domains(
+    /// `.next`, an output and an instance input must then be in the domain
+    /// they are declared in, except that in a `#[crossing]` module a
+    /// register's `.next` may come from any domain. `assignments[i]` is
+    /// where output `i` is assigned. Returns each variable's domain.
+    pub(super) fn unify_domains(
         &self,
-        order: &[NodeId],
         inputs: &[Port],
         outputs: &[Output],
         assignments: &[Span],
-    ) -> ElabResult<()> {
-        let mut domains: Vec<Option<DomainId>> = vec![None; self.nodes.len()];
-        for &id in order {
-            let node = &self.nodes[id.0 as usize];
-
-            domains[id.0 as usize] = match node.kind {
-                NodeKind::Input(port) => Some(inputs[port].domain),
-                NodeKind::Reg { domain, .. } => Some(domain),
-                NodeKind::InstanceOutput { instance, port } => {
-                    let module = self.instances[instance.0 as usize].module;
-                    Some(self.elaborator.modules[module.0 as usize].outputs[port].domain)
-                }
-                kind => {
-                    let mut first: Option<(NodeId, DomainId)> = None;
-
-                    for operand in kind.operands() {
-                        let Some(domain) = domains[operand.0 as usize] else {
-                            continue;
-                        };
-
-                        match first {
-                            None => first = Some((operand, domain)),
-                            Some((_, shared)) if shared == domain => {}
-                            Some((other, shared)) => {
-                                let clash = DomainClash::Operands(
-                                    self.domain_name(shared),
-                                    self.domain_name(domain),
-                                );
-
-                                return Err(error(ElabErrorKind::DomainMismatch(clash), node.span)
-                                    .with_label(
-                                        self.nodes[other.0 as usize].span,
-                                        format!("in domain `{}`", self.domain_name(shared)),
-                                    )
-                                    .with_label(
-                                        self.nodes[operand.0 as usize].span,
-                                        format!("in domain `{}`", self.domain_name(domain)),
-                                    ));
-                            }
-                        }
-                    }
-                    first.map(|(_, domain)| domain)
-                }
-            };
-        }
-
-        let check =
-            |value: NodeId, expected: DomainId, at: Span, label: (Span, String)| match domains
-                [value.0 as usize]
-            {
-                Some(actual) if actual != expected => Err(self
-                    .domain_mismatch(expected, actual, at)
-                    .with_label(label.0, label.1)),
-                _ => Ok(()),
-            };
+    ) -> ElabResult<Vec<DomainId>> {
+        let mut unifier = Unifier::new(self.variables.len());
+        let terms = self.node_terms(inputs, &mut unifier)?;
+        let term = |id: NodeId| terms[id.0 as usize];
 
         for (index, node) in self.nodes.iter().enumerate() {
             if let NodeKind::Reg { domain, next, .. } = node.kind
@@ -436,36 +514,165 @@ impl Lowerer<'_, '_> {
                 && let Some(&at) = self.assigned_next.get(&NodeId(index as u32))
             {
                 let name = node.name.as_ref().expect("registers are named");
-                let label = format!("`{name}` is in domain `{}`", self.domain_name(domain));
-                check(next, domain, at, (node.span, label))?;
+                let declared = Term::Domain(domain);
+                let subject = (node.span, name.as_str());
+                self.drive(&mut unifier, term(next), declared, at, subject)?;
             }
         }
 
         for (output, &at) in outputs.iter().zip(assignments) {
-            let label = format!(
-                "`{}` is in domain `{}`",
-                output.name,
-                self.domain_name(output.domain)
-            );
-
             let port = self.nodes[output.driver.0 as usize].span;
-            check(output.driver, output.domain, at, (port, label))?;
+            let declared = Term::Domain(output.domain);
+            let subject = (port, output.name.as_str());
+            self.drive(&mut unifier, term(output.driver), declared, at, subject)?;
         }
 
         for instance in &self.instances {
-            let module = &self.elaborator.modules[instance.module.0 as usize];
-            for (port, &wire) in module.inputs.iter().zip(&instance.inputs) {
-                let label = format!(
-                    "`{}.{}` is in domain `{}`",
-                    module.name,
-                    port.name,
-                    self.domain_name(port.domain)
-                );
+            for (port, &wire) in instance.signature.inputs.iter().zip(&instance.inputs) {
+                let name = format!("{}.{}", instance.module_name, port.name);
+                let subject = (instance.span, name.as_str());
                 let at = self.nodes[wire.0 as usize].span;
-                check(wire, port.domain, at, (instance.span, label))?;
+                self.drive(&mut unifier, term(wire), port.domain, at, subject)?;
             }
         }
-        Ok(())
+
+        self.variables
+            .iter()
+            .enumerate()
+            .map(|(index, variable)| {
+                unifier
+                    .resolve(Term::Var(Var(index as u32)))
+                    .ok_or_else(|| uninferred(&variable.param, variable.site))
+            })
+            .collect()
+    }
+
+    /// Each node's term, computed after its operands'. An operand reached
+    /// again through a loop counts as no domain, and scheduling reports the loop.
+    fn node_terms(&self, inputs: &[Port], unifier: &mut Unifier) -> ElabResult<Vec<Term>> {
+        let mut terms: Vec<Option<Term>> = vec![None; self.nodes.len()];
+        let mut visiting = vec![false; self.nodes.len()];
+        let mut stack = Vec::new();
+
+        for root in 0..self.nodes.len() {
+            stack.push(root);
+            while let Some(&index) = stack.last() {
+                if terms[index].is_some() {
+                    stack.pop();
+                    continue;
+                }
+
+                if !visiting[index] {
+                    visiting[index] = true;
+                    let operands = self.nodes[index].kind.operands();
+                    stack.extend(
+                        operands
+                            .map(|operand| operand.0 as usize)
+                            .filter(|&operand| terms[operand].is_none() && !visiting[operand]),
+                    );
+                    continue;
+                }
+
+                stack.pop();
+                terms[index] = Some(self.node_term(index, inputs, &terms, unifier)?);
+            }
+        }
+        Ok(terms
+            .into_iter()
+            .map(|term| term.expect("every node is visited"))
+            .collect())
+    }
+
+    /// The term of node `index`, whose operands' terms are known.
+    fn node_term(
+        &self,
+        index: usize,
+        inputs: &[Port],
+        terms: &[Option<Term>],
+        unifier: &mut Unifier,
+    ) -> ElabResult<Term> {
+        let node = &self.nodes[index];
+        let kind = match node.kind {
+            NodeKind::Input(port) => return Ok(Term::Domain(inputs[port].domain)),
+            NodeKind::Reg { domain, .. } => return Ok(Term::Domain(domain)),
+            NodeKind::InstanceOutput { instance, port } => {
+                return Ok(self.instances[instance.0 as usize].signature.outputs[port].domain);
+            }
+            kind => kind,
+        };
+
+        let mut first: Option<(NodeId, Term)> = None;
+        for operand in kind.operands() {
+            let term = terms[operand.0 as usize].unwrap_or(Term::None);
+            if term == Term::None {
+                continue;
+            }
+            let Some((other, shared)) = first else {
+                first = Some((operand, term));
+                continue;
+            };
+
+            if let Err((left, right)) = unifier.unify(shared, term, node.span) {
+                let clash = DomainClash::Operands(self.domain_name(left), self.domain_name(right));
+                let mismatch = error(ElabErrorKind::DomainMismatch(clash), node.span)
+                    .with_label(
+                        self.nodes[other.0 as usize].span,
+                        format!("in domain `{}`", self.domain_name(left)),
+                    )
+                    .with_label(
+                        self.nodes[operand.0 as usize].span,
+                        format!("in domain `{}`", self.domain_name(right)),
+                    );
+                return Err(self.with_inferences(mismatch, unifier, [shared, term]));
+            }
+        }
+        Ok(first.map_or(Term::None, |(_, term)| term))
+    }
+
+    /// Unifies `value` with the `declared` domain of `subject`, which it
+    /// drives at `at`.
+    fn drive(
+        &self,
+        unifier: &mut Unifier,
+        value: Term,
+        declared: Term,
+        at: Span,
+        (span, subject): (Span, &str),
+    ) -> ElabResult<()> {
+        let Err((expected, actual)) = unifier.unify(declared, value, at) else {
+            return Ok(());
+        };
+        let label = format!("`{subject}` is in domain `{}`", self.domain_name(expected));
+        let mismatch = self
+            .domain_mismatch(expected, actual, at)
+            .with_label(span, label);
+        Err(self.with_inferences(mismatch, unifier, [declared, value]))
+    }
+
+    /// Labels where each variable among `terms` was inferred.
+    fn with_inferences(
+        &self,
+        mut failure: ElabError,
+        unifier: &mut Unifier,
+        terms: [Term; 2],
+    ) -> ElabError {
+        for term in terms {
+            if let Term::Var(var) = term
+                && let Some((domain, span)) = unifier.binding(term)
+            {
+                let variable = &self.variables[var.0 as usize];
+                failure = failure.with_label(
+                    span,
+                    format!(
+                        "`{}` of `{}` inferred as `{}` here",
+                        variable.param,
+                        variable.module,
+                        self.domain_name(domain)
+                    ),
+                );
+            }
+        }
+        failure
     }
 
     /// A value in `actual` drives something declared in `expected`.

@@ -167,10 +167,6 @@ fn rejects_invalid_arguments() {
             "{argument}"
         );
     }
-    assert!(matches!(
-        lower_error(&with_inv("Inv(b)")),
-        ElabErrorKind::Unsupported(_)
-    ));
     assert_eq!(
         lower_error(&with_inv("Inv::<8>(b)")),
         invalid(GenericProblem::WrongKind {

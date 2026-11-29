@@ -1,0 +1,304 @@
+use super::*;
+use crate::elab::error::{DomainClash, GenericProblem};
+
+const BOARD: &str = "domain Board { clock: bclk, reset: none }";
+
+const INV: &str = "module Inv<domain D>(a: in bool @D) -> (y: out bool @D) { y = !a; }";
+
+const FLOP: &str = "module Flop<domain D>(a: in bool) -> (y: out bool) @D {
+    reg r: bool = false;
+    r.next = a;
+    y = r;
+}";
+
+fn names(design: &Design) -> Vec<&str> {
+    design
+        .modules
+        .iter()
+        .map(|module| module.name.as_str())
+        .collect()
+}
+
+fn text(source: &str, span: Span) -> &str {
+    &source[span.start as usize..span.end as usize]
+}
+
+fn uninferred(parameter: &str) -> ElabErrorKind {
+    ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred(Symbol::from(parameter)))
+}
+
+fn mismatch(expected: &str, actual: &str) -> ElabErrorKind {
+    ElabErrorKind::DomainMismatch(DomainClash::Driver {
+        expected: Symbol::from(expected),
+        actual: Symbol::from(actual),
+    })
+}
+
+#[test]
+fn infers_domains_from_inputs() {
+    let board = format!(
+        "{BOARD} {INV}
+        #[top] module Top(x: in bool @Board) -> (y: out bool @Board) {{ y = Inv(x); }}"
+    );
+    assert_eq!(
+        names(&lower_source(&board).unwrap()),
+        ["Inv__D_Board", "Top"]
+    );
+    assert_eq!(simulate(&board, &[1]), [0]);
+
+    let sys = format!("{INV} #[top] module Top(b: in bool) -> (z: out bool) {{ z = Inv(b); }}");
+    assert_eq!(names(&lower_source(&sys).unwrap()), ["Inv__D_Sys", "Top"]);
+
+    let both = format!(
+        "{BOARD} {INV}
+        #[top]
+        module Top(x: in bool @Board, b: in bool) -> (y: out bool @Board, z: out bool) {{
+            y = Inv(x);
+            z = Inv(b);
+        }}"
+    );
+    assert_eq!(
+        names(&lower_source(&both).unwrap()),
+        ["Inv__D_Board", "Inv__D_Sys", "Top"]
+    );
+
+    let nested = format!(
+        "{BOARD} {INV}
+        #[top] module Top(x: in bool @Board) -> (y: out bool @Board) {{ y = Inv(Inv(x)); }}"
+    );
+    let design = lower_source(&nested).unwrap();
+    assert_eq!(names(&design), ["Inv__D_Board", "Top"]);
+    assert_eq!(design.top().instances.len(), 2);
+    assert_eq!(simulate(&nested, &[1]), [1]);
+}
+
+#[test]
+fn infers_domains_from_outside_the_instance() {
+    let output = format!(
+        "{BOARD}
+        module Lfsr<domain D>() -> (state: out u<8>) @D {{
+            reg s: u<8> = 1;
+            s.next = (s << 1) | ((s[7] ^ s[5] ^ s[4] ^ s[3]) as u<8>);
+            state = s;
+        }}
+        #[top] module Top() -> (state: out u<8> @Board) {{ state = Lfsr(); }}"
+    );
+    let design = lower_source(&output).unwrap();
+    assert_eq!(names(&design), ["Lfsr__D_Board", "Top"]);
+    assert_eq!(design.top().domains, [DomainId(1)]);
+
+    let operation = format!(
+        "{BOARD} {INV}
+        #[top] module Top(b: in bool @Board) -> (y: out bool @Board) {{ y = Inv(true) & b; }}"
+    );
+    assert_eq!(
+        names(&lower_source(&operation).unwrap()),
+        ["Inv__D_Board", "Top"]
+    );
+}
+
+#[test]
+fn instances_feeding_each_other() {
+    let source = |outputs: &str, body: &str| {
+        format!(
+            "{BOARD} {FLOP}
+            #[top]
+            module Top() -> ({outputs}) {{ let f = Flop(g.y); let g = Flop(f.y); {body} }}"
+        )
+    };
+
+    let alone = source("", "");
+    let error = lower_source(&alone).unwrap_err();
+    assert_eq!(error.kind, uninferred("D"));
+    let callee = alone.find("Flop(g.y)").unwrap() as u32;
+    assert_eq!(
+        (error.span.start, error.span.end),
+        (callee, callee + "Flop".len() as u32)
+    );
+
+    let read = source("z: out bool @Board", "z = f.y;");
+    let design = lower_source(&read).unwrap();
+    assert_eq!(names(&design), ["Flop__D_Board", "Top"]);
+    assert_eq!(design.top().instances.len(), 2);
+}
+
+#[test]
+fn conflicting_connections() {
+    let source = format!(
+        "{BOARD}
+        module Both<domain D>(a: in bool @D, b: in bool @D) -> (y: out bool @D) {{ y = a & b; }}
+        #[top]
+        module Top(xb: in bool @Board, ys: in bool) -> (y: out bool @Board) {{
+            let both = Both(xb, ys);
+            y = xb;
+        }}"
+    );
+    let error = lower_source(&source).unwrap_err();
+    assert_eq!(error.kind, mismatch("Board", "Sys"));
+    assert_eq!(text(&source, error.span), "ys");
+    let labels: Vec<(&str, &str)> = error
+        .labels
+        .iter()
+        .map(|(span, label)| (text(&source, *span), label.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Both(xb, ys)", "`Both.b` is in domain `Board`"),
+            ("xb", "`D` of `Both` inferred as `Board` here"),
+        ]
+    );
+
+    let explicit = format!(
+        "{BOARD} {INV}
+        #[top] module Top(xb: in bool @Board) -> (y: out bool) {{ y = Inv::<Sys>(xb); }}"
+    );
+    let error = lower_source(&explicit).unwrap_err();
+    assert_eq!(error.kind, mismatch("Sys", "Board"));
+    assert!(
+        error
+            .labels
+            .iter()
+            .all(|(_, label)| !label.contains("inferred")),
+        "{:?}",
+        error.labels
+    );
+}
+
+#[test]
+fn operations_infer_before_instance_inputs() {
+    let source = format!(
+        "{BOARD} {INV}
+        #[top] module Top(xb: in bool @Board, ys: in bool) -> (y: out bool) {{ y = Inv(xb) & ys; }}"
+    );
+    let error = lower_source(&source).unwrap_err();
+    assert_eq!(error.kind, mismatch("Sys", "Board"));
+    assert_eq!(text(&source, error.span), "xb");
+    let labels: Vec<(&str, &str)> = error
+        .labels
+        .iter()
+        .map(|(span, label)| (text(&source, *span), label.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Inv(xb)", "`Inv.a` is in domain `Sys`"),
+            ("Inv(xb) & ys", "`D` of `Inv` inferred as `Sys` here"),
+        ]
+    );
+}
+
+#[test]
+fn constant_lets_have_no_domain() {
+    // The annotation creates the let's wire before the constant that drives it.
+    let source = format!(
+        "{BOARD}
+        #[top]
+        module Top(a: in u<4>, b: in u<4> @Board) -> (y: out u<4>, z: out u<4> @Board) {{
+            let k: u<4> = 3;
+            y = a +% k;
+            z = b +% k;
+        }}"
+    );
+    let design = lower_source(&source).unwrap();
+    let k = design
+        .top()
+        .nodes
+        .iter()
+        .position(|node| node.name.as_ref().is_some_and(|name| name.as_str() == "k"))
+        .unwrap();
+    let NodeKind::Wire { driver } = design.top().nodes[k].kind else {
+        panic!("`k` is a wire");
+    };
+    assert!(driver.0 as usize > k, "the constant comes after the wire");
+    assert_eq!(simulate(&source, &[1, 2]), [4, 5]);
+}
+
+#[test]
+fn undetermined_domains_are_uninferred() {
+    for callee in ["Inv", "Inv::<_>"] {
+        let source = format!(
+            "{INV}
+            #[top] module Top() -> (y: out bool) {{ let unused = {callee}(true); y = true; }}"
+        );
+        let error = lower_source(&source).unwrap_err();
+        assert_eq!(error.kind, uninferred("D"), "{callee}");
+        assert_eq!(text(&source, error.span), callee);
+        assert_eq!(
+            error.kind.to_string(),
+            "cannot infer `D`; give it with `::<…>`"
+        );
+    }
+}
+
+#[test]
+fn underscores() {
+    let domain = format!(
+        "{BOARD}
+        module M<domain D, const W: uint>(a: in u<W> @D) -> (y: out u<W> @D) {{ y = a; }}
+        #[top] module Top(x: in u<8> @Board) -> (y: out u<8> @Board) {{ y = M::<_, 8>(x); }}"
+    );
+    assert_eq!(
+        names(&lower_source(&domain).unwrap()),
+        ["M__D_Board__W_8", "Top"]
+    );
+
+    let constant = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) { q = d; }
+        #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay::<_>(a); }";
+    assert_eq!(lower_error(constant), uninferred("W"));
+
+    let built_in =
+        |ty: &str, body: &str| format!("module M(a: in u<8>) -> (y: out {ty}) {{ {body} }}");
+    for (source, parameter) in [
+        (built_in("u<_>", "y = a;"), "u"),
+        (built_in("s<_>", "y = a;"), "s"),
+        (built_in("Index<_>", "y = a;"), "Index"),
+        (built_in("u<8>", "y = a.trunc::<_>();"), "trunc"),
+    ] {
+        assert_eq!(
+            lower_error(&source),
+            ElabErrorKind::InvalidGenericArgument(GenericProblem::WrongKind {
+                parameter: Symbol::from(parameter),
+                expected: "a `uint`",
+            }),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn crossing_modules_infer_both_domains() {
+    let source = "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
+        module Counter(en: in bool) -> (wrap: out bool) {
+            reg c: u<3> = 0;
+            c.next = if en { c +% 1 } else { c };
+            wrap = c == 7;
+        }
+        #[crossing]
+        module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {
+            reg s1: bool @Dst = false;
+            reg s2: bool @Dst = false;
+            s1.next = a;
+            s2.next = s1;
+            y = s2;
+        }
+        #[top]
+        module Top(en: in bool) -> (seen: out bool @Fast) {
+            let ctr = Counter(en);
+            seen = Sync2(ctr.wrap);
+        }";
+    let design = lower_source(source).unwrap();
+    assert_eq!(
+        names(&design),
+        ["Counter", "Sync2__Src_Sys__Dst_Fast", "Top"]
+    );
+    assert_eq!(design.top().domains, [SYS, DomainId(1)]);
+}
+
+#[test]
+fn top_domain_parameters_are_still_missing() {
+    assert_eq!(
+        lower_error(INV),
+        ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing(Symbol::from("D")))
+    );
+}

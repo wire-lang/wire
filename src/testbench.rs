@@ -774,4 +774,45 @@ mod tests {
             500,
         );
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn inferred_domains_match_verilator() {
+        differential(
+            "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
+
+            module Counter<const W: uint, const MAX: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) {
+                reg c: u<W> = 0;
+                let at_max = c == MAX;
+                c.next = if en { if at_max { 0 } else { c +% 1 } } else { c };
+                wrap = en && at_max;
+                count = c;
+            }
+
+            module Delay<const W: uint, domain D>(d: in u<W>) -> (q: out u<W>) @D {
+                reg r: u<W> = 0;
+                r.next = d;
+                q = r;
+            }
+
+            #[crossing]
+            module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {
+                reg s1: bool @Dst = false;
+                reg s2: bool @Dst = false;
+                s1.next = a;
+                s2.next = s1;
+                y = s2;
+            }
+
+            #[top]
+            module Top(en: in bool) -> (count: out u<3>, wrap: out bool, late: out u<3>, seen: out bool @Fast) {
+                let ctr = Counter::<3, 5>(en);
+                count = ctr.count;
+                wrap = ctr.wrap;
+                late = Delay::<3>(ctr.count);
+                seen = Sync2(ctr.wrap);
+            }",
+            500,
+        );
+    }
 }

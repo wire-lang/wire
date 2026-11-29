@@ -23,7 +23,7 @@ use crate::source::Span;
 
 use comb::{Comb, Target};
 use comptime::{Constants, Eval, ModuleNames, Names, evaluate};
-use domain::{Domains, SYS};
+use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
 use error::{ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
 use literal::constant;
@@ -60,11 +60,80 @@ struct PendingLet<'a> {
     state: LetState,
 }
 
-/// The ports of an elaborated module, with their types.
-#[derive(Debug, Clone, Default)]
+/// A port of a module instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignaturePort {
+    name: Symbol,
+    ty: Ty,
+    /// A variable while its domain parameter is being inferred.
+    domain: Term,
+}
+
+/// The ports of a module instance, with their types and domains.
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Signature {
-    inputs: Vec<(Symbol, Ty)>,
-    outputs: Vec<(Symbol, Ty)>,
+    inputs: Vec<SignaturePort>,
+    outputs: Vec<SignaturePort>,
+}
+
+impl Signature {
+    /// This signature with each variable replaced by its domain in `inferred`.
+    fn resolved(&self, inferred: &[DomainId]) -> Self {
+        let resolve = |ports: &[SignaturePort]| {
+            ports
+                .iter()
+                .map(|port| SignaturePort {
+                    domain: match port.domain {
+                        Term::Var(var) => Term::Domain(inferred[var.0 as usize]),
+                        domain => domain,
+                    },
+                    ..port.clone()
+                })
+                .collect()
+        };
+        Self {
+            inputs: resolve(&self.inputs),
+            outputs: resolve(&self.outputs),
+        }
+    }
+}
+
+/// An instance in the module being lowered.
+struct InstanceSlot {
+    /// `None` until its inferred domain parameters are known.
+    module: Option<ModuleId>,
+    /// The module's name for messages: its source name while it is pending.
+    module_name: Symbol,
+    signature: Signature,
+    inputs: Vec<NodeId>,
+    outputs: Vec<NodeId>,
+    name: Option<Symbol>,
+    span: Span,
+}
+
+impl InstanceSlot {
+    fn into_instance(self) -> Instance {
+        Instance {
+            module: self
+                .module
+                .expect("instances are elaborated once their domains are inferred"),
+            inputs: self.inputs,
+            outputs: self.outputs,
+            name: self.name,
+            span: self.span,
+        }
+    }
+}
+
+/// An instance elaborated once its domain parameters are inferred.
+struct PendingInstance<'a> {
+    /// Its index in `Lowerer::instances`.
+    index: usize,
+    item: &'a ast::ModuleItem,
+    params: Params,
+    variables: Vec<(Symbol, Var)>,
+    /// The callee: `Inv` or `Inv::<_>`.
+    site: Span,
 }
 
 /// State shared by the elaboration of every module.
@@ -75,7 +144,7 @@ struct Elaborator<'a> {
     domains: Domains,
     constants: Constants<'a>,
     modules: Vec<Module>,
-    /// The port types of each module in `modules`.
+    /// The ports of each module in `modules`.
     signatures: Vec<Signature>,
     /// Where each module in `modules` is defined.
     spans: Vec<Span>,
@@ -100,9 +169,12 @@ struct Lowerer<'a, 'd> {
     let_stack: Vec<usize>,
     comb: Option<Comb>,
     constants: Vec<Bits>,
-    instances: Vec<Instance>,
+    instances: Vec<InstanceSlot>,
     /// `let name = Module(...)` connections, lowered when the connect pass starts.
     connections: Vec<(usize, &'a [ast::Argument], Span)>,
+    pending: Vec<PendingInstance<'a>>,
+    /// The domain parameters of `pending`, as `Var(index)`.
+    variables: Vec<Variable>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -130,6 +202,8 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             constants: Vec::new(),
             instances: Vec::new(),
             connections: Vec::new(),
+            pending: Vec::new(),
+            variables: Vec::new(),
         }
     }
 }
@@ -437,37 +511,34 @@ fn lower<'a>(
     }
     lowerer.declare_constants(&item.body)?;
 
-    let mut ports = Signature::default();
+    let ports = module_ports(item, lowerer.names(), &[])?;
 
     let mut inputs = Vec::new();
-    for (index, port) in signature.inputs.iter().enumerate() {
-        let (ty, domain) = lowerer.domain_type(&port.ty)?;
+    for (index, (port, input)) in signature.inputs.iter().zip(&ports.inputs).enumerate() {
+        let ty = input.ty;
         let node = lowerer.push(NodeKind::Input(index), ty.width(), port.span);
 
         lowerer.define(&port.name, Binding::Value(Value { node, ty }))?;
         inputs.push(Port {
-            name: port.name.value.clone(),
+            name: input.name.clone(),
             width: ty.width(),
             signed: ty.is_signed(),
-            domain,
+            domain: input.domain.known(),
         });
-        ports.inputs.push((port.name.value.clone(), ty));
     }
 
-    for port in &signature.outputs {
-        let (ty, domain) = lowerer.domain_type(&port.ty)?;
-        let wire = lowerer.push_placeholder_wire(ty, port.span);
+    for (port, output) in signature.outputs.iter().zip(&ports.outputs) {
+        let wire = lowerer.push_placeholder_wire(output.ty, port.span);
 
         lowerer.define(&port.name, Binding::Value(wire))?;
         lowerer.outputs.push(OutputSlot {
-            name: port.name.value.clone(),
-            ty,
-            domain,
+            name: output.name.clone(),
+            ty: output.ty,
+            domain: output.domain.known(),
             node: wire.node,
             driven_at: None,
             span: port.span,
         });
-        ports.outputs.push((port.name.value.clone(), ty));
     }
 
     for statement in &item.body.statements {
@@ -490,9 +561,6 @@ fn lower<'a>(
         lowerer.force_let(index)?;
     }
 
-    let domains = lowerer.domains_in_use();
-    lowerer.check_clock_ports(&domains, signature)?;
-
     let mut outputs = vec![];
     let mut assignments = vec![];
     for slot in std::mem::take(&mut lowerer.outputs) {
@@ -509,11 +577,18 @@ fn lower<'a>(
         });
     }
 
-    let dependencies = ir::dependencies(
-        &lowerer.nodes,
-        &lowerer.instances,
-        &lowerer.elaborator.modules,
-    );
+    let inferred = lowerer.unify_domains(&inputs, &outputs, &assignments)?;
+    lowerer.elaborate_pending(&inferred)?;
+
+    let instances: Vec<Instance> = std::mem::take(&mut lowerer.instances)
+        .into_iter()
+        .map(InstanceSlot::into_instance)
+        .collect();
+
+    let domains = lowerer.domains_in_use(&instances);
+    lowerer.check_clock_ports(&domains, &instances, signature)?;
+
+    let dependencies = ir::dependencies(&lowerer.nodes, &instances, &lowerer.elaborator.modules);
 
     let order = ir::schedule(&dependencies).map_err(|cycle| {
         loop_error(
@@ -524,8 +599,6 @@ fn lower<'a>(
         )
     })?;
 
-    lowerer.check_domains(&order, &inputs, &outputs, &assignments)?;
-
     let summary = ir::summarize(&lowerer.nodes, &dependencies, &outputs);
 
     let module = Module {
@@ -535,11 +608,62 @@ fn lower<'a>(
         nodes: lowerer.nodes,
         order,
         constants: lowerer.constants,
-        instances: lowerer.instances,
+        instances,
         summary,
         domains,
     };
     Ok((module, ports))
+}
+
+/// The ports of an instance of `item`, from its signature and body
+/// constants alone. `names` sees the instance's parameters and constants, and
+/// `variables` stand for its domain parameters still to infer.
+fn module_ports(
+    item: &ast::ModuleItem,
+    names: Names,
+    variables: &[(Symbol, Var)],
+) -> ElabResult<Signature> {
+    let module = names.module.expect("ports see the module's constants");
+    module.constants.evaluate_all(names)?;
+
+    let domain = |name: &ast::Ident| {
+        let variable = variables.iter().find(|(param, _)| *param == name.value);
+        match variable {
+            Some(&(_, var)) => Ok(Term::Var(var)),
+            None => names.domains.resolve(name, names.params).map(Term::Domain),
+        }
+    };
+    let default = match &item.signature.domain {
+        Some(name) => domain(name)?,
+        None => Term::Domain(SYS),
+    };
+
+    let port = |port: &ast::Port| {
+        let (ty, domain) = match &port.ty.kind {
+            ast::TypeKind::Domain { ty, domain: name } => (lower_type(ty, names)?, domain(name)?),
+            _ => (lower_type(&port.ty, names)?, default),
+        };
+        Ok(SignaturePort {
+            name: port.name.value.clone(),
+            ty,
+            domain,
+        })
+    };
+
+    Ok(Signature {
+        inputs: item
+            .signature
+            .inputs
+            .iter()
+            .map(&port)
+            .collect::<ElabResult<_>>()?,
+        outputs: item
+            .signature
+            .outputs
+            .iter()
+            .map(&port)
+            .collect::<ElabResult<_>>()?,
+    })
 }
 
 fn single_name(path: &ast::Path) -> ElabResult<&ast::Ident> {
@@ -592,7 +716,8 @@ impl<'a> Lowerer<'a, '_> {
                 || self.elaborator.constants.contains(name))
     }
 
-    /// Claims the body's `const` names and evaluates each, so an unused one is still checked.
+    /// Claims the body's `const` names. `module_ports` evaluates each, so an
+    /// unused one is still checked.
     fn declare_constants(&mut self, body: &ast::Block) -> ElabResult<()> {
         for statement in &body.statements {
             let StmtKind::Const(constant) = &statement.kind else {
@@ -607,7 +732,7 @@ impl<'a> Lowerer<'a, '_> {
                 &elaborator.constants,
             )?;
         }
-        self.module.constants.evaluate_all(self.names())
+        Ok(())
     }
 
     /// Claims `name` in the module's scope.
@@ -942,6 +1067,7 @@ mod tests {
     mod domain;
     mod generics;
     mod index;
+    mod inference;
     mod instance;
     mod lets;
     mod module;

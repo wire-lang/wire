@@ -20,6 +20,8 @@ use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, 
 pub(super) enum Bound {
     Value(Comptime),
     Domain(DomainId),
+    /// A domain parameter to infer from the instance's connections.
+    Inferred,
 }
 
 impl Bound {
@@ -32,6 +34,7 @@ impl Bound {
             Bound::Value(Comptime::Int(value)) => value.to_string(),
             Bound::Value(Comptime::Bool(value)) => value.to_string(),
             Bound::Domain(id) => domains.get(*id).name.to_string(),
+            Bound::Inferred => "_".to_owned(),
         }
     }
 }
@@ -54,19 +57,44 @@ impl Params {
     pub(super) fn value(&self, name: &Symbol) -> Option<&Comptime> {
         match self.get(name)? {
             Bound::Value(value) => Some(value),
-            Bound::Domain(_) => None,
+            Bound::Domain(_) | Bound::Inferred => None,
         }
     }
 
     pub(super) fn domain(&self, name: &Symbol) -> Option<DomainId> {
         match self.get(name)? {
             Bound::Domain(id) => Some(*id),
-            Bound::Value(_) => None,
+            Bound::Value(_) | Bound::Inferred => None,
         }
+    }
+
+    /// Whether `name` is a domain parameter, bound or inferred.
+    pub(super) fn is_domain(&self, name: &Symbol) -> bool {
+        matches!(self.get(name), Some(Bound::Domain(_) | Bound::Inferred))
     }
 
     pub(super) fn contains(&self, name: &Symbol) -> bool {
         self.get(name).is_some()
+    }
+
+    /// The domain parameters still to infer, in declaration order.
+    pub(super) fn inferred(&self) -> impl Iterator<Item = &Symbol> {
+        self.0
+            .iter()
+            .filter(|(_, bound)| *bound == Bound::Inferred)
+            .map(|(param, _)| param)
+    }
+
+    /// Binds inferred domain parameter `param` to `domain`.
+    pub(super) fn infer(&mut self, param: &Symbol, domain: DomainId) {
+        let bound = self
+            .0
+            .iter_mut()
+            .find(|(name, _)| name == param)
+            .map(|(_, bound)| bound)
+            .expect("an inferred parameter is one of the module's");
+        debug_assert_eq!(*bound, Bound::Inferred);
+        *bound = Bound::Domain(domain);
     }
 
     /// `Name::<8, Board>`, as the instance is written.
@@ -111,12 +139,14 @@ pub(super) fn argument_span(argument: &GenericArg) -> Span {
     match argument {
         GenericArg::Const(expr) => expr.span,
         GenericArg::Type(ty) => ty.span,
+        GenericArg::Infer(span) => *span,
     }
 }
 
 impl Elaborator<'_> {
     /// Binds `item`'s generic parameters to `arguments`, evaluated with the
-    /// caller's `names`. Missing trailing arguments take their defaults.
+    /// caller's `names`. Missing trailing arguments take their defaults. A
+    /// domain parameter left out or given as `_` is `Bound::Inferred`.
     /// `site` is where the instance is written, or `None` for the top module.
     pub(super) fn bind(
         &self,
@@ -151,6 +181,9 @@ impl Elaborator<'_> {
                 GenericParamKind::Const { name, ty, default } => {
                     let ty = const_type(ty).map_err(trace)?;
                     let value = match (argument, default) {
+                        (Some(GenericArg::Infer(span)), _) => {
+                            return Err(uninferred(&name.value, *span));
+                        }
                         (Some(argument), _) => {
                             let value = require_argument(argument, caller)?;
                             const_value(name, ty, value, argument_span(argument))?
@@ -164,25 +197,23 @@ impl Elaborator<'_> {
                     };
                     (name, Bound::Value(value))
                 }
-                GenericParamKind::Domain { name } => {
-                    let Some(argument) = argument else {
-                        return Err(match site {
-                            Some(site) => unsupported("inferring domain parameters", site),
-                            None => missing(name, None),
-                        });
-                    };
-                    let span = argument_span(argument);
-                    let Some(domain) = argument_name(argument) else {
-                        return Err(wrong_kind(&name.value, "a domain", span));
-                    };
-                    if caller.constant(domain)?.is_some() {
-                        return Err(wrong_kind(&name.value, "a domain", span));
+                GenericParamKind::Domain { name } => match argument {
+                    None if site.is_none() => return Err(missing(name, None)),
+                    None | Some(GenericArg::Infer(_)) => (name, Bound::Inferred),
+                    Some(argument) => {
+                        let span = argument_span(argument);
+                        let Some(domain) = argument_name(argument) else {
+                            return Err(wrong_kind(&name.value, "a domain", span));
+                        };
+                        if caller.constant(domain)?.is_some() {
+                            return Err(wrong_kind(&name.value, "a domain", span));
+                        }
+                        (
+                            name,
+                            Bound::Domain(self.domains.resolve(domain, caller.params)?),
+                        )
                     }
-                    (
-                        name,
-                        Bound::Domain(self.domains.resolve(domain, caller.params)?),
-                    )
-                }
+                },
                 GenericParamKind::Type { .. } => {
                     return Err(trace(unsupported("type parameters", generic.span)));
                 }
@@ -258,6 +289,11 @@ fn missing(name: &ast::Ident, site: Option<Span>) -> ElabError {
         ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing(name.value.clone())),
         site.unwrap_or(name.span),
     )
+}
+
+pub(super) fn uninferred(parameter: &Symbol, span: Span) -> ElabError {
+    let problem = GenericProblem::Uninferred(parameter.clone());
+    error(ElabErrorKind::InvalidGenericArgument(problem), span)
 }
 
 pub(super) fn wrong_kind(parameter: &Symbol, expected: &'static str, span: Span) -> ElabError {
