@@ -5,6 +5,7 @@ use std::fmt::Write;
 
 use crate::bits::Bits;
 use crate::ir::{Design, Domain, DomainId, Edge, Reset, ResetPolarity};
+use crate::sim::Value;
 use crate::verilog::{ident, range};
 
 /// One edge time: the inputs and resets to apply, the outputs they must
@@ -13,7 +14,7 @@ pub struct Event {
     pub inputs: Vec<Bits>,
     /// Whether each domain's reset is asserted, by id.
     pub resets: Vec<bool>,
-    pub outputs: Vec<Bits>,
+    pub outputs: Vec<Value>,
     pub edges: Vec<DomainId>,
 }
 
@@ -116,11 +117,17 @@ pub fn testbench(design: &Design, events: &[Event]) -> String {
 
         for (output, value) in module.outputs.iter().zip(&event.outputs) {
             let name = ident(&output.name);
-            let expected = literal(value);
-            writeln!(out, "        if ({name} !== {expected}) begin").unwrap();
+            // Poisoned bits may hold anything in Verilog.
+            let actual = if value.is_defined() {
+                name.to_string()
+            } else {
+                format!("({name} & {})", literal(&value.poison.not()))
+            };
+            let expected = literal(&value.bits);
+            writeln!(out, "        if ({actual} !== {expected}) begin").unwrap();
             writeln!(
                 out,
-                "            $display(\"event {index}: {} = %h, expected %h\", {name}, {expected});",
+                "            $display(\"event {index}: {} = %h, expected %h\", {actual}, {expected});",
                 output.name
             )
             .unwrap();
@@ -375,7 +382,7 @@ mod tests {
         let events = [Event {
             inputs: vec![Bits::from_u64(0xff, 8), Bits::from_u64(0xff, 8)],
             resets: vec![false],
-            outputs: vec![Bits::from_u64(0x1fe, 9)],
+            outputs: vec![Value::defined(Bits::from_u64(0x1fe, 9))],
             edges: Vec::new(),
         }];
 
@@ -388,6 +395,32 @@ mod tests {
         assert!(
             !out.contains("tb$clk"),
             "a module without registers needs no clock: {out}"
+        );
+    }
+
+    #[test]
+    fn poisoned_output_bits_are_not_compared() {
+        let design = compile(
+            SourceId::new(0),
+            "module M(a: in u<8>) -> (y: out u<8>) { y = a; }",
+        )
+        .unwrap();
+
+        let events = [Event {
+            inputs: vec![Bits::from_u64(0x0a, 8)],
+            resets: vec![false],
+            outputs: vec![Value {
+                bits: Bits::from_u64(0x0a, 8),
+                poison: Bits::from_u64(0xf0, 8),
+            }],
+            edges: Vec::new(),
+        }];
+
+        let out = testbench(&design, &events);
+
+        assert!(
+            out.contains("        if ((y & 8'hf) !== 8'ha) begin"),
+            "{out}"
         );
     }
 
@@ -550,7 +583,7 @@ mod tests {
         let events = [Event {
             inputs: vec![Bits::from_bool(true)],
             resets: vec![false, true],
-            outputs: vec![Bits::from_bool(false)],
+            outputs: vec![Value::defined(Bits::from_bool(false))],
             edges: vec![DomainId(1)],
         }];
         let out = testbench(&design, &events);
@@ -586,7 +619,10 @@ mod tests {
         let events = [Event {
             inputs: Vec::new(),
             resets: vec![false, false],
-            outputs: vec![Bits::from_bool(false), Bits::from_bool(false)],
+            outputs: vec![
+                Value::defined(Bits::from_bool(false)),
+                Value::defined(Bits::from_bool(false)),
+            ],
             edges: vec![DomainId(0), DomainId(1)],
         }];
         let out = testbench(&design, &events);
@@ -867,6 +903,44 @@ mod tests {
                 low = x[3:0];
             }",
             100,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn poison_matches_verilator() {
+        differential(
+            "domain Cold { clock: cclk, reset: crst sync high, init: unknown, period_ps: 7_000 }
+            module Poison(d: in u<8>, s: in bool) -> (
+                held: out u<8>, joined: out u<16>, picked: out u<8>, warm: out u<4> @Cold
+            ) {
+                reg free: u<8>;
+                free.next = d;
+                held = free;
+                joined = free ++ d;
+                picked = if s { d } else { dontcare };
+                reg w: u<4> @Cold = 9;
+                w.next = w +% 1;
+                warm = w;
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn registers_without_reset_values_match_verilator() {
+        differential(
+            "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }
+            module Loose(d: in u<8>) -> (loose: out u<8>, tight: out u<8>) @Hot {
+                reg l: u<8>;
+                l.next = d;
+                reg t: u<8> = 1;
+                t.next = d;
+                loose = l;
+                tight = t;
+            }",
+            500,
         );
     }
 }

@@ -1,7 +1,7 @@
 use crate::bits::Bits;
 use crate::ir::{
-    BinaryOp, Design, Domain, DomainId, Module, NodeId, NodeKind, Reset, ResetKind, ResetPolarity,
-    ShiftKind,
+    BinaryOp, Design, Domain, DomainId, Init, Module, NodeId, NodeKind, Reset, ResetKind,
+    ResetPolarity, ShiftKind,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -20,13 +20,69 @@ pub enum SimError {
     },
 }
 
+/// A simulated value and its poison mask. Poisoned bits are 0 in `bits`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Value {
+    pub bits: Bits,
+    pub poison: Bits,
+}
+
+impl Value {
+    pub fn defined(bits: Bits) -> Self {
+        let poison = Bits::zero(bits.width());
+        Self { bits, poison }
+    }
+
+    pub fn poison(width: u32) -> Self {
+        Self {
+            bits: Bits::zero(width),
+            poison: Bits::zero(width).not(),
+        }
+    }
+
+    pub fn width(&self) -> u32 {
+        self.bits.width()
+    }
+
+    /// Whether no bit is poison.
+    pub fn is_defined(&self) -> bool {
+        self.poison.is_zero()
+    }
+
+    /// Whether every bit is poison.
+    pub fn is_poison(&self) -> bool {
+        self.poison.not().is_zero()
+    }
+
+    fn extend(&self, width: u32, signed: bool) -> Self {
+        Self {
+            bits: self.bits.extend(width, signed),
+            poison: self.poison.extend(width, signed),
+        }
+    }
+
+    fn slice(&self, lo: u32, width: u32) -> Self {
+        Self {
+            bits: self.bits.slice(lo, width),
+            poison: self.poison.slice(lo, width),
+        }
+    }
+
+    fn concat(high: &Self, low: &Self) -> Self {
+        Self {
+            bits: Bits::concat(&high.bits, &low.bits),
+            poison: Bits::concat(&high.poison, &low.poison),
+        }
+    }
+}
+
 pub struct Simulator {
     module: Module,
     domains: Vec<Domain>,
     inputs: Vec<Bits>,
     /// Whether each domain's reset is asserted, by id.
     resets: Vec<bool>,
-    values: Vec<Bits>,
+    values: Vec<Value>,
     /// Whether `values` hold the combinational values of the current inputs
     /// and state.
     settled: bool,
@@ -44,7 +100,7 @@ impl Simulator {
         let values = module
             .nodes
             .iter()
-            .map(|node| Bits::zero(node.width))
+            .map(|node| Value::defined(Bits::zero(node.width)))
             .collect();
 
         let inputs = module
@@ -70,11 +126,17 @@ impl Simulator {
         simulator
     }
 
-    /// With `init: defined`, every register starts at its reset value.
+    /// Registers with a reset value start at it in an `init: defined`
+    /// domain. Every other register starts as poison.
     fn power_on(&mut self) {
         for (index, node) in self.module.nodes.iter().enumerate() {
-            if let NodeKind::Reg { init, .. } = node.kind {
-                self.values[index] = self.module.constant(init).clone();
+            if let NodeKind::Reg { domain, init, .. } = node.kind {
+                self.values[index] = match init {
+                    Some(init) if self.domains[domain.0 as usize].init == Init::Defined => {
+                        Value::defined(self.module.constant(init).clone())
+                    }
+                    _ => Value::poison(node.width),
+                };
             }
         }
     }
@@ -101,8 +163,8 @@ impl Simulator {
         Ok(())
     }
 
-    /// An output's value, computed from the current inputs and state.
-    pub fn peek(&mut self, port: &str) -> Result<Bits, SimError> {
+    /// An output's value and poison, computed from the current inputs and state.
+    pub fn peek(&mut self, port: &str) -> Result<Value, SimError> {
         let output = self
             .module
             .outputs
@@ -193,24 +255,25 @@ impl Simulator {
         edges
     }
 
-    /// Loads every register of `edges` with its next value, or its reset
-    /// value while its domain's reset is asserted. All next values are
-    /// computed before any register changes.
+    /// Loads every register of `edges` with its next value, or with its reset
+    /// value, if it has one, while its domain's reset is asserted. All next
+    /// values are computed before any register changes.
     fn commit(&mut self, edges: &[DomainId]) {
         self.settle();
 
-        let next: Vec<(usize, Bits)> = self
+        let next: Vec<(usize, Value)> = self
             .module
             .nodes
             .iter()
             .enumerate()
             .filter_map(|(index, node)| match node.kind {
                 NodeKind::Reg { domain, init, next } if edges.contains(&domain) => {
-                    let value = match self.asserted_reset(domain) {
-                        Some(_) => self.module.constant(init),
-                        None => self.get(next),
+                    // A register without a reset value ignores reset.
+                    let value = match (init, self.asserted_reset(domain)) {
+                        (Some(init), Some(_)) => Value::defined(self.module.constant(init).clone()),
+                        _ => self.get(next).clone(),
                     };
-                    Some((index, value.clone()))
+                    Some((index, value))
                 }
                 _ => None,
             })
@@ -230,42 +293,57 @@ impl Simulator {
         }
 
         for index in 0..self.values.len() {
-            if let NodeKind::Reg { domain, init, .. } = self.module.nodes[index].kind
+            if let NodeKind::Reg {
+                domain,
+                init: Some(init),
+                ..
+            } = self.module.nodes[index].kind
                 && self
                     .asserted_reset(domain)
                     .is_some_and(|reset| reset.kind == ResetKind::Async)
             {
-                self.values[index] = self.module.constant(init).clone();
+                self.values[index] = Value::defined(self.module.constant(init).clone());
             }
         }
 
         for &id in &self.module.order {
             let node = self.module.node(id);
             let value = match node.kind {
-                NodeKind::Input(port) => self.inputs[port].clone(),
-                NodeKind::Const(constant) => self.module.constant(constant).clone(),
-                NodeKind::Not(operand) => self.get(operand).not(),
+                NodeKind::Input(port) => Value::defined(self.inputs[port].clone()),
+                NodeKind::Const(constant) => Value::defined(self.module.constant(constant).clone()),
+                NodeKind::Poison => Value::poison(node.width),
+                NodeKind::Not(operand) => {
+                    self.strict(&[operand], node.width, || self.get(operand).bits.not())
+                }
                 NodeKind::Extend { value, signed } => self.get(value).extend(node.width, signed),
                 NodeKind::Slice { value, lo } => self.get(value).slice(lo, node.width),
                 NodeKind::Shift {
                     kind,
                     value,
                     amount,
-                } => shift(kind, self.get(value), self.get(amount)),
-                NodeKind::Concat { high, low } => Bits::concat(self.get(high), self.get(low)),
+                } => self.strict(&[value, amount], node.width, || {
+                    shift(kind, &self.get(value).bits, &self.get(amount).bits)
+                }),
+                NodeKind::Concat { high, low } => Value::concat(self.get(high), self.get(low)),
                 NodeKind::Wire { driver } => self.get(driver).clone(),
-                NodeKind::Binary(op, left, right) => eval(op, self.get(left), self.get(right)),
+                NodeKind::Binary(op, left, right) => {
+                    self.strict(&[left, right], node.width, || {
+                        eval(op, &self.get(left).bits, &self.get(right).bits)
+                    })
+                }
                 NodeKind::Mux {
                     select,
                     then,
                     otherwise,
                 } => {
-                    let chosen = if self.get(select).bit(0) {
-                        then
+                    let select = self.get(select);
+                    if !select.is_defined() {
+                        Value::poison(node.width)
+                    } else if select.bits.bit(0) {
+                        self.get(then).clone()
                     } else {
-                        otherwise
-                    };
-                    self.get(chosen).clone()
+                        self.get(otherwise).clone()
+                    }
                 }
                 NodeKind::Reg { .. } => continue,
                 NodeKind::InstanceOutput { .. } => {
@@ -276,6 +354,18 @@ impl Simulator {
             self.values[id.0 as usize] = value;
         }
         self.settled = true;
+    }
+
+    /// `compute()`, or all poison if any bit of `operands` is poison.
+    fn strict(&self, operands: &[NodeId], width: u32, compute: impl FnOnce() -> Bits) -> Value {
+        if operands
+            .iter()
+            .all(|&operand| self.get(operand).is_defined())
+        {
+            Value::defined(compute())
+        } else {
+            Value::poison(width)
+        }
     }
 
     /// `domain`'s reset, if it has one and it is asserted.
@@ -304,7 +394,7 @@ impl Simulator {
             .any(|&id| self.domains[id.0 as usize].clock.as_str() == port)
     }
 
-    fn get(&self, id: NodeId) -> &Bits {
+    fn get(&self, id: NodeId) -> &Value {
         &self.values[id.0 as usize]
     }
 }
@@ -385,7 +475,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn peek_u64(simulator: &mut Simulator, port: &str) -> u64 {
-        u64::try_from(simulator.peek(port).unwrap().to_biguint()).expect("output fits in a u64")
+        let value = simulator.peek(port).unwrap();
+        assert!(value.is_defined(), "`{port}` holds poison");
+        u64::try_from(value.bits.to_biguint()).expect("output fits in a u64")
     }
 
     pub(crate) fn mask(width: u32) -> u64 {
@@ -593,5 +685,137 @@ pub(crate) mod tests {
                 actual: 2
             })
         );
+    }
+
+    /// A `width`-bit value with the given bits and poison mask.
+    fn value(bits: u64, poison: u64, width: u32) -> Value {
+        Value {
+            bits: Bits::from_u64(bits, width),
+            poison: Bits::from_u64(poison, width),
+        }
+    }
+
+    #[test]
+    fn sign_extension_copies_the_sign_bits_poison() {
+        assert_eq!(
+            value(0b1000, 0b0001, 4).extend(8, true),
+            value(0b1111_1000, 0b0000_0001, 8)
+        );
+        assert_eq!(
+            value(0b0001, 0b1000, 4).extend(8, true),
+            value(0b0000_0001, 0b1111_1000, 8)
+        );
+        assert_eq!(
+            value(0b0001, 0b1000, 4).extend(8, false),
+            value(0b0000_0001, 0b0000_1000, 8)
+        );
+    }
+
+    #[test]
+    fn a_register_without_a_reset_value_is_poison_until_written() {
+        let design = compile(
+            SourceId::new(0),
+            "module M(d: in u<8>) -> (q: out u<8>) { reg r: u<8>; r.next = d; q = r; }",
+        )
+        .unwrap();
+        let mut simulator = Simulator::new(&design);
+        assert_eq!(simulator.peek("q").unwrap(), Value::poison(8));
+
+        simulator.set("rst", Bits::from_bool(true)).unwrap();
+        simulator.set("d", Bits::from_u64(7, 8)).unwrap();
+        simulator.step(DomainId(0));
+        assert_eq!(peek_u64(&mut simulator, "q"), 7, "it ignores reset");
+    }
+
+    #[test]
+    fn init_unknown_starts_every_register_as_poison() {
+        let design = compile(
+            SourceId::new(0),
+            "domain Cold { clock: clk, reset: rst sync high, init: unknown }
+            module M() -> (q: out u<4>) @Cold { reg c: u<4> = 5; c.next = c +% 1; q = c; }",
+        )
+        .unwrap();
+        let cold = DomainId(1);
+        let mut simulator = Simulator::new(&design);
+        assert_eq!(simulator.peek("q").unwrap(), Value::poison(4));
+
+        simulator.step(cold);
+        assert_eq!(simulator.peek("q").unwrap(), Value::poison(4));
+
+        simulator.reset(cold, 1);
+        assert_eq!(peek_u64(&mut simulator, "q"), 5);
+    }
+
+    #[test]
+    fn an_async_reset_defines_registers_at_once() {
+        let design = compile(
+            SourceId::new(0),
+            "domain Hot { clock: clk, reset: rst async high, init: unknown }
+            module M(d: in u<4>) -> (kept: out u<4>, loose: out u<4>) @Hot {
+                reg k: u<4> = 5;
+                k.next = d;
+                reg l: u<4>;
+                l.next = d;
+                kept = k;
+                loose = l;
+            }",
+        )
+        .unwrap();
+        let hot = DomainId(1);
+        let mut simulator = Simulator::new(&design);
+        assert_eq!(simulator.peek("kept").unwrap(), Value::poison(4));
+        assert_eq!(simulator.peek("loose").unwrap(), Value::poison(4));
+
+        simulator.set("rst", Bits::from_bool(true)).unwrap();
+        assert_eq!(peek_u64(&mut simulator, "kept"), 5);
+        assert_eq!(simulator.peek("loose").unwrap(), Value::poison(4));
+
+        simulator.set("d", Bits::from_u64(3, 4)).unwrap();
+        simulator.step(hot);
+        assert_eq!(peek_u64(&mut simulator, "kept"), 5);
+        assert_eq!(peek_u64(&mut simulator, "loose"), 3);
+    }
+
+    #[test]
+    fn poison_propagates_by_node_kind() {
+        let design = compile(
+            SourceId::new(0),
+            "module M(d: in u<4>, s: in bool) -> (
+                joined: out u<8>,
+                low: out u<4>,
+                inverted: out u<4>,
+                sum: out u<5>,
+                chosen: out u<4>,
+                blind: out u<4>,
+            ) {
+                reg r: u<4>;
+                r.next = d;
+                joined = r ++ d;
+                low = joined[3:0];
+                inverted = !r;
+                sum = r + d;
+                chosen = if s { d } else { r };
+                blind = if r[0] { d } else { d };
+            }",
+        )
+        .unwrap();
+        let mut simulator = Simulator::new(&design);
+        simulator.set("d", Bits::from_u64(0b1010, 4)).unwrap();
+        simulator.set("s", Bits::from_bool(true)).unwrap();
+
+        let mut peek = |port: &str| simulator.peek(port).unwrap();
+        assert_eq!(peek("joined"), value(0b0000_1010, 0b1111_0000, 8));
+        assert_eq!(peek("low"), value(0b1010, 0, 4));
+        assert_eq!(peek("inverted"), Value::poison(4));
+        assert_eq!(peek("sum"), Value::poison(5));
+        assert_eq!(peek("chosen"), value(0b1010, 0, 4));
+        assert_eq!(
+            peek("blind"),
+            Value::poison(4),
+            "a poisoned select poisons everything, even when both arms agree"
+        );
+
+        simulator.set("s", Bits::from_bool(false)).unwrap();
+        assert_eq!(simulator.peek("chosen").unwrap(), Value::poison(4));
     }
 }

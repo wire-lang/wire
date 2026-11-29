@@ -188,6 +188,10 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::ArrayRepeat { value, length } => {
                 self.lower_array_repeat(expr.span, value, length, expected)
             }
+            ExprKind::Dontcare => match expected {
+                Some(ty) => Ok(self.push_value(NodeKind::Poison, ty, expr.span)),
+                None => Err(error(ElabErrorKind::UnsizedValue, expr.span)),
+            },
             _ => Err(unsupported("this expression", expr.span)),
         }
     }

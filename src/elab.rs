@@ -1022,15 +1022,13 @@ impl<'a> Lowerer<'a, '_> {
         init: &Option<ast::Expr>,
     ) -> ElabResult<()> {
         let (ty, domain) = self.domain_type(ty)?;
-        let Some(init) = init else {
-            return Err(unsupported(
-                "registers without a reset value",
-                statement.span,
-            ));
+        let init = match init {
+            Some(init) => {
+                let bits = constant(init, ty, self.names())?;
+                Some(self.add_constant(bits))
+            }
+            None => None,
         };
-
-        let init = constant(init, ty, self.names())?;
-        let init = self.add_constant(init);
 
         // Reads itself as `next`, so it holds unless `.next` is assigned.
         let node = NodeId(self.nodes.len() as u32);
@@ -1310,6 +1308,7 @@ mod tests {
     mod instance;
     mod lets;
     mod module;
+    mod poison;
     mod signed;
     mod wide;
 

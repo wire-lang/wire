@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use crate::ast::{self, DomainFieldKind, ExprKind};
 use crate::elab::generics::Params;
 use crate::ir::{
-    Domain, DomainId, Edge, Instance, NodeId, NodeKind, Output, Port, Reset, ResetKind,
+    Domain, DomainId, Edge, Init, Instance, NodeId, NodeKind, Output, Port, Reset, ResetKind,
     ResetPolarity,
 };
 use crate::lexer::{IntLiteral, Symbol};
@@ -165,8 +165,8 @@ pub(super) struct Domains {
 }
 
 impl Domains {
-    /// Only `Sys`: clock `clk`, reset `rst sync high`, rising edge, a period
-    /// of 10 ns.
+    /// Only `Sys`: clock `clk`, reset `rst sync high`, rising edge,
+    /// `init: defined`, a period of 10 ns.
     pub(super) fn new() -> Self {
         let sys = Domain {
             name: Symbol::from("Sys"),
@@ -177,6 +177,7 @@ impl Domains {
                 polarity: ResetPolarity::High,
             }),
             edge: Edge::Rising,
+            init: Init::Defined,
             period_ps: DEFAULT_PERIOD_PS,
         };
 
@@ -242,6 +243,7 @@ fn lower_domain(item: &ast::DomainItem) -> ElabResult<Domain> {
     let mut clock: Option<&ast::Ident> = None;
     let mut reset: Option<(Reset, Span)> = None;
     let mut edge = Edge::Rising;
+    let mut init = Init::Defined;
     let mut period_ps = DEFAULT_PERIOD_PS;
 
     for field in &item.fields {
@@ -285,11 +287,13 @@ fn lower_domain(item: &ast::DomainItem) -> ElabResult<Domain> {
                         _ => return Err(invalid(name, "`rising` or `falling`", value.span)),
                     };
                 }
-                "init" => match setting_value(value) {
-                    Some("defined") => {}
-                    Some("unknown") => return Err(unsupported("`init: unknown`", value.span)),
-                    _ => return Err(invalid(name, "`defined` or `unknown`", value.span)),
-                },
+                "init" => {
+                    init = match setting_value(value) {
+                        Some("defined") => Init::Defined,
+                        Some("unknown") => Init::Unknown,
+                        _ => return Err(invalid(name, "`defined` or `unknown`", value.span)),
+                    };
+                }
                 "period_ps" => {
                     let ExprKind::Int(literal) = &value.kind else {
                         return Err(unsupported(
@@ -331,6 +335,7 @@ fn lower_domain(item: &ast::DomainItem) -> ElabResult<Domain> {
         clock: clock.value.clone(),
         reset: reset.map(|(reset, _)| reset),
         edge,
+        init,
         period_ps,
     })
 }

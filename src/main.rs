@@ -28,6 +28,7 @@ use crate::bits::Bits;
 use crate::compile::compile;
 use crate::diagnostics::Diagnostic;
 use crate::ir::{Design, Port};
+use crate::sim::Value;
 use crate::source::SourceMap;
 
 /// Compile and simulate wire designs
@@ -171,17 +172,23 @@ fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Bo
             eprintln!(
                 "warning: `{name}={value}` does not fit in {}, using {}",
                 port_type(port),
-                shown(&bits, port.signed)
+                shown(&Value::defined(bits.clone()), port.signed)
             );
         }
         simulator.set(name, bits)?;
     }
 
+    let mut warned = vec![false; module.outputs.len()];
+
     for _ in 0..cycles {
         let mut values = Vec::new();
 
-        for output in &module.outputs {
+        for (index, output) in module.outputs.iter().enumerate() {
             let value = simulator.peek(output.name.as_str())?;
+            if !value.is_defined() && !warned[index] {
+                eprintln!("warning: output `{}` holds poison", output.name);
+                warned[index] = true;
+            }
             values.push(format!("{}={}", output.name, shown(&value, output.signed)));
         }
 
@@ -216,8 +223,25 @@ fn port_type(port: &Port) -> String {
     format!("{prefix}<{}>", port.width)
 }
 
-fn shown(bits: &Bits, signed: bool) -> String {
-    bits.to_bigint(signed).to_string()
+/// `value` in decimal if it is defined, else `x` if it is all poison, else binary with an `x` per poisoned bit.
+fn shown(value: &Value, signed: bool) -> String {
+    if value.is_defined() {
+        return value.bits.to_bigint(signed).to_string();
+    }
+    if value.is_poison() {
+        return "x".to_string();
+    }
+    let digits: String = (0..value.width())
+        .rev()
+        .map(
+            |index| match (value.poison.bit(index), value.bits.bit(index)) {
+                (true, _) => 'x',
+                (false, true) => '1',
+                (false, false) => '0',
+            },
+        )
+        .collect();
+    format!("0b{digits}")
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -268,5 +292,19 @@ mod tests {
         let (bits, fits) = input_bits(&huge, &(BigInt::from(1) << 100));
         assert!(!fits);
         assert_eq!(bits, Bits::zero(100));
+    }
+
+    #[test]
+    fn poison_is_shown_as_x() {
+        let partly = Value {
+            bits: Bits::from_u64(0b1000, 4),
+            poison: Bits::from_u64(0b0101, 4),
+        };
+        assert_eq!(shown(&partly, false), "0b1x0x");
+        assert_eq!(shown(&Value::poison(4), false), "x");
+        assert_eq!(
+            shown(&Value::defined(Bits::from_u64(0b1111, 4)), true),
+            "-1"
+        );
     }
 }

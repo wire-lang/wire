@@ -88,7 +88,7 @@ impl Design {
                 NodeKind::Const(constant) => NodeKind::Const(ConstId(constants + constant.0)),
                 NodeKind::Reg { domain, init, next } => NodeKind::Reg {
                     domain,
-                    init: ConstId(constants + init.0),
+                    init: init.map(|init| ConstId(constants + init.0)),
                     next: at(next),
                 },
                 kind => kind.map_operands(at),
@@ -183,6 +183,7 @@ pub struct Domain {
     pub clock: Symbol,
     pub reset: Option<Reset>,
     pub edge: Edge,
+    pub init: Init,
     pub period_ps: u64,
 }
 
@@ -211,6 +212,13 @@ pub enum Edge {
     Falling,
 }
 
+/// Whether registers with a reset value start at it at power-on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Init {
+    Defined,
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 pub struct Node {
     pub kind: NodeKind,
@@ -233,6 +241,8 @@ pub enum ShiftKind {
 pub enum NodeKind {
     Input(usize),
     Const(ConstId),
+    /// An undefined value: poison in simulation, `x` in Verilog.
+    Poison,
     Not(NodeId),
     Binary(BinaryOp, NodeId, NodeId),
     Extend {
@@ -262,7 +272,8 @@ pub enum NodeKind {
     },
     Reg {
         domain: DomainId,
-        init: ConstId,
+        /// The reset value, or `None` for a register without one.
+        init: Option<ConstId>,
         next: NodeId,
     },
     InstanceOutput {
@@ -276,6 +287,7 @@ impl NodeKind {
         let operands = match self {
             NodeKind::Input(_)
             | NodeKind::Const(_)
+            | NodeKind::Poison
             | NodeKind::Reg { .. }
             | NodeKind::InstanceOutput { .. } => [None, None, None],
             NodeKind::Not(operand)
@@ -304,7 +316,7 @@ impl NodeKind {
     /// The same node reading `f(id)` wherever it reads `id`.
     pub fn map_operands(self, f: impl Fn(NodeId) -> NodeId) -> Self {
         match self {
-            Self::Input(_) | Self::Const(_) | Self::InstanceOutput { .. } => self,
+            Self::Input(_) | Self::Const(_) | Self::Poison | Self::InstanceOutput { .. } => self,
             Self::Not(operand) => Self::Not(f(operand)),
             Self::Binary(op, left, right) => Self::Binary(op, f(left), f(right)),
             Self::Extend { value, signed } => Self::Extend {

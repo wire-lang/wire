@@ -62,6 +62,10 @@ impl Bits {
         self.bit(self.width - 1)
     }
 
+    pub fn is_zero(&self) -> bool {
+        self.words.iter().all(|&word| word == 0)
+    }
+
     pub fn to_u32(&self) -> Option<u32> {
         if self.words[1..].iter().any(|&word| word != 0) {
             return None;

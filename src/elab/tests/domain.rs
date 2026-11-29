@@ -92,10 +92,6 @@ fn rejects_invalid_domains() {
         error("domain M { clock: c }"),
         ElabErrorKind::DuplicateName(Symbol::from("M"))
     );
-    assert!(matches!(
-        error("domain D { clock: c, init: unknown }"),
-        ElabErrorKind::Unsupported(_)
-    ));
 }
 
 #[test]

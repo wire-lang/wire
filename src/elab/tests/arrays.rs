@@ -129,7 +129,7 @@ fn arrays_can_be_wider_than_64_bits() {
     for at in 0..3 {
         simulator.set("at", Bits::from_u64(at, 2)).unwrap();
         assert_eq!(
-            simulator.peek("picked").unwrap().to_bigint(false),
+            simulator.peek("picked").unwrap().bits.to_bigint(false),
             BigInt::from(at + 1),
             "at = {at}"
         );

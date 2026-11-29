@@ -5,8 +5,8 @@ use std::fmt::Write;
 use num_bigint::{BigInt, Sign};
 
 use crate::ir::{
-    BinaryOp, Design, Domain, Edge, Module, NodeId, NodeKind, Reset, ResetKind, ResetPolarity,
-    ShiftKind,
+    BinaryOp, Design, Domain, DomainId, Edge, Init, Module, NodeId, NodeKind, Reset, ResetKind,
+    ResetPolarity, ShiftKind,
 };
 use crate::lexer::Symbol;
 
@@ -61,13 +61,26 @@ fn emit_module(design: &Design, module: &Module) -> String {
         }
     }
 
+    // A domain's reset is read by the registers it loads and by instances in the domain.
+    let reset_read = |id: DomainId| {
+        module.nodes.iter().any(
+            |node| matches!(node.kind, NodeKind::Reg { domain, init: Some(_), .. } if domain == id),
+        ) || module
+            .instances
+            .iter()
+            .any(|instance| design.module(instance.module).domains.contains(&id))
+    };
+
     let mut ports = Vec::new();
 
     for &id in &module.domains {
         let domain = design.domain(id);
         ports.push((format!("input wire {}", ident(&domain.clock)), false));
         if let Some(reset) = &domain.reset {
-            ports.push((format!("input wire {}", ident(&reset.name)), false));
+            ports.push((
+                format!("input wire {}", ident(&reset.name)),
+                !reset_read(id),
+            ));
         }
     }
 
@@ -104,21 +117,25 @@ fn emit_module(design: &Design, module: &Module) -> String {
     writeln!(out, ");").unwrap();
 
     for (index, node) in module.nodes.iter().enumerate() {
-        if let NodeKind::Reg { init, .. } = node.kind {
+        if let NodeKind::Reg { domain, init, .. } = node.kind {
             let reg = name(NodeId(index as u32));
             declare(
                 &mut out,
                 unused[index],
                 &format!("reg {}{reg};", range(node.width)),
             );
-            writeln!(
-                out,
-                "    initial {} = {}'d{};",
-                reg.trim_end(),
-                node.width,
-                module.constant(init).to_biguint()
-            )
-            .unwrap();
+            if let Some(init) = init
+                && design.domain(domain).init == Init::Defined
+            {
+                writeln!(
+                    out,
+                    "    initial {} = {}'d{};",
+                    reg.trim_end(),
+                    node.width,
+                    module.constant(init).to_biguint()
+                )
+                .unwrap();
+            }
         }
     }
 
@@ -132,6 +149,7 @@ fn emit_module(design: &Design, module: &Module) -> String {
             NodeKind::Const(constant) => {
                 format!("{}'d{}", node.width, module.constant(constant).to_biguint())
             }
+            NodeKind::Poison => format!("{{{}{{1'bx}}}}", node.width),
             NodeKind::Not(operand) => format!("~{}", name(operand)),
             NodeKind::Extend { value, signed } => {
                 let source = module.node(value).width;
@@ -214,55 +232,64 @@ fn emit_module(design: &Design, module: &Module) -> String {
         declare(&mut out, unused[id.0 as usize], &declaration);
     }
 
-    // One `always` block per domain that has registers here.
+    // Per domain, one `always` block for the registers its reset loads, and
+    // one for every other register of the domain.
     for &id in &module.domains {
-        // The assignments each register gets in reset and out of it.
+        let domain = design.domain(id);
+        // The assignments each reset register gets in reset and out of it.
         let mut resets = Vec::new();
         let mut updates = Vec::new();
+        // Registers that load `.next` at every edge.
+        let mut free = Vec::new();
 
         for (index, node) in module.nodes.iter().enumerate() {
-            let NodeKind::Reg { domain, init, next } = node.kind else {
+            let NodeKind::Reg {
+                domain: owner,
+                init,
+                next,
+            } = node.kind
+            else {
                 continue;
             };
-            if domain != id {
+            if owner != id {
                 continue;
             }
 
             let reg = name(NodeId(index as u32)).trim_end();
-            let init = module.constant(init).to_biguint();
-            resets.push(format!("{reg} <= {}'d{init};", node.width));
-            updates.push(format!("{reg} <= {};", name(next)));
-        }
-
-        if updates.is_empty() {
-            continue;
-        }
-
-        let domain = design.domain(id);
-        writeln!(out, "    always @({}) begin", events(domain)).unwrap();
-
-        match &domain.reset {
-            Some(reset) => {
-                writeln!(out, "        if ({}) begin", asserted(reset)).unwrap();
-                for line in &resets {
-                    writeln!(out, "            {line}").unwrap();
+            let update = format!("{reg} <= {};", name(next));
+            match (init, &domain.reset) {
+                (Some(init), Some(_)) => {
+                    let init = module.constant(init).to_biguint();
+                    resets.push(format!("{reg} <= {}'d{init};", node.width));
+                    updates.push(update);
                 }
-
-                writeln!(out, "        end else begin").unwrap();
-                for line in &updates {
-                    writeln!(out, "            {line}").unwrap();
-                }
-
-                writeln!(out, "        end").unwrap();
-            }
-            None => {
-                for line in &updates {
-                    writeln!(out, "        {line}").unwrap();
-                }
+                _ => free.push(update),
             }
         }
 
-        writeln!(out, "    end").unwrap();
+        if let Some(reset) = &domain.reset
+            && !updates.is_empty()
+        {
+            writeln!(out, "    always @({}) begin", events(domain)).unwrap();
+            writeln!(out, "        if ({}) begin", asserted(reset)).unwrap();
+            for line in &resets {
+                writeln!(out, "            {line}").unwrap();
+            }
+            writeln!(out, "        end else begin").unwrap();
+            for line in &updates {
+                writeln!(out, "            {line}").unwrap();
+            }
+            writeln!(out, "        end").unwrap();
+            writeln!(out, "    end").unwrap();
+        }
+
+        if !free.is_empty() {
+            writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
+            for line in &free {
+                writeln!(out, "        {line}").unwrap();
+            }
+            writeln!(out, "    end").unwrap();
+        }
     }
 
     for (index, instance) in module.instances.iter().enumerate() {
@@ -506,14 +533,19 @@ fn declare(out: &mut String, unread: bool, declaration: &str) {
     }
 }
 
-/// The sensitivity list of a domain's `always` block: its clock's active
-/// edge, and an async reset's asserting edge.
-fn events(domain: &Domain) -> String {
+/// The active edge of a domain's clock.
+fn clock_event(domain: &Domain) -> String {
     let edge = match domain.edge {
         Edge::Rising => "posedge",
         Edge::Falling => "negedge",
     };
-    let mut events = format!("{edge} {}", ident(&domain.clock));
+    format!("{edge} {}", ident(&domain.clock))
+}
+
+/// The sensitivity list of the `always` block a domain's reset loads: its
+/// clock's active edge, and an async reset's asserting edge.
+fn events(domain: &Domain) -> String {
+    let mut events = clock_event(domain);
     if let Some(reset) = &domain.reset
         && reset.kind == ResetKind::Async
     {
@@ -1064,5 +1096,80 @@ mod tests {
             ),
             "{out}"
         );
+    }
+
+    #[test]
+    fn registers_without_a_reset_value_ignore_reset() {
+        let out = verilog(
+            "module M(d: in u<8>) -> (q: out u<8>, r: out u<8>) {
+                reg free: u<8>;
+                free.next = d;
+                reg kept: u<8> = 3;
+                kept.next = d;
+                q = free;
+                r = kept;
+            }",
+        );
+        assert!(!out.contains("initial free"), "{out}");
+        assert!(out.contains("    initial kept = 8'd3;"), "{out}");
+        let blocks = [
+            "    always @(posedge clk) begin",
+            "        if (rst) begin",
+            "            kept <= 8'd3;",
+            "        end else begin",
+            "            kept <= d;",
+            "        end",
+            "    end",
+            "    always @(posedge clk) begin",
+            "        free <= d;",
+            "    end",
+        ];
+        assert!(out.contains(&blocks.join("\n")), "{out}");
+
+        let out = verilog(
+            "module M(d: in u<8>) -> (q: out u<8>) { reg free: u<8>; free.next = d; q = free; }",
+        );
+        assert!(waived(&out, "input wire rst,"), "{out}");
+    }
+
+    #[test]
+    fn an_async_reset_leaves_registers_without_a_reset_value_alone() {
+        let out = verilog(
+            "domain A { clock: clk, reset: rst_n async low }
+            module M(d: in u<8>) -> (q: out u<8>, r: out u<8>) @A {
+                reg free: u<8>;
+                free.next = d;
+                reg kept: u<8> = 3;
+                kept.next = d;
+                q = free;
+                r = kept;
+            }",
+        );
+        assert!(
+            out.contains("    always @(posedge clk or negedge rst_n) begin"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    always @(posedge clk) begin\n        free <= d;\n    end"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn init_unknown_writes_no_initial_values() {
+        let out = verilog(
+            "domain Cold { clock: clk, reset: rst sync high, init: unknown }
+            module M(d: in u<8>) -> (q: out u<8>) @Cold { reg kept: u<8> = 3; kept.next = d; q = kept; }",
+        );
+        assert!(!out.contains("initial"), "{out}");
+        assert!(out.contains("kept <= 8'd3;"), "{out}");
+    }
+
+    #[test]
+    fn dontcare_is_x() {
+        let out = verilog(
+            "module M(s: in bool, d: in u<8>) -> (y: out u<8>) { y = if s { d } else { dontcare }; }",
+        );
+        assert!(out.contains(" = {8{1'bx}};"), "{out}");
     }
 }

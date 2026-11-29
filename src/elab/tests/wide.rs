@@ -19,10 +19,16 @@ fn values_can_be_wider_than_64_bits() {
     simulator.set("a", max.clone()).unwrap();
     simulator.set("b", max).unwrap();
     let m = BigInt::from(u64::MAX);
-    assert_eq!(simulator.peek("sum").unwrap().to_bigint(false), &m + &m);
-    assert_eq!(simulator.peek("product").unwrap().to_bigint(false), &m * &m);
     assert_eq!(
-        simulator.peek("big").unwrap().to_bigint(false),
+        simulator.peek("sum").unwrap().bits.to_bigint(false),
+        &m + &m
+    );
+    assert_eq!(
+        simulator.peek("product").unwrap().bits.to_bigint(false),
+        &m * &m
+    );
+    assert_eq!(
+        simulator.peek("big").unwrap().bits.to_bigint(false),
         (BigInt::from(1) << 99) + 1
     );
 }
