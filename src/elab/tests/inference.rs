@@ -144,7 +144,7 @@ fn conflicting_connections() {
     assert_eq!(
         labels,
         [
-            ("Both(xb, ys)", "`Both.b` is in domain `Board`"),
+            ("Both(xb, ys)", "`both.b` is in domain `Board`"),
             ("xb", "`D` of `Both` inferred as `Board` here"),
         ]
     );
@@ -182,9 +182,73 @@ fn operations_infer_before_instance_inputs() {
     assert_eq!(
         labels,
         [
-            ("Inv(xb)", "`Inv.a` is in domain `Sys`"),
+            ("Inv(xb)", "`Inv::<Sys>.a` is in domain `Sys`"),
             ("Inv(xb) & ys", "`D` of `Inv` inferred as `Sys` here"),
         ]
+    );
+}
+
+#[test]
+fn explicit_instances_are_named_as_written() {
+    let source = format!(
+        "domain Fast {{ clock: fclk, reset: none }}
+        {INV}
+        #[crossing]
+        module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {{
+            reg s1: bool @Dst = false;
+            reg s2: bool @Dst = false;
+            s1.next = a;
+            s2.next = s1;
+            y = s2;
+        }}
+        #[top]
+        module Top(go: in bool) -> (seen: out bool @Fast) {{ seen = Sync2(Inv::<Fast>(go)); }}"
+    );
+    let error = lower_source(&source).unwrap_err();
+    assert_eq!(error.kind, mismatch("Fast", "Sys"));
+    assert_eq!(text(&source, error.span), "go");
+    let labels: Vec<(&str, &str)> = error
+        .labels
+        .iter()
+        .map(|(span, label)| (text(&source, *span), label.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [("Inv::<Fast>(go)", "`Inv::<Fast>.a` is in domain `Fast`")]
+    );
+}
+
+#[test]
+fn inferred_instances_are_named_with_their_domains() {
+    let source = format!(
+        "{BOARD} {INV}
+        #[top] module Top(xs: in bool) -> (y: out bool @Board) {{ y = Inv(xs); }}"
+    );
+    let error = lower_source(&source).unwrap_err();
+    assert_eq!(error.kind, mismatch("Board", "Sys"));
+    assert_eq!(text(&source, error.span), "xs");
+    let labels: Vec<(&str, &str)> = error
+        .labels
+        .iter()
+        .map(|(span, label)| (text(&source, *span), label.as_str()))
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            ("Inv(xs)", "`Inv::<Board>.a` is in domain `Board`"),
+            ("y", "`D` of `Inv` inferred as `Board` here"),
+        ]
+    );
+}
+
+#[test]
+fn pending_instances_name_what_is_known() {
+    let source =
+        "module Delay<const W: uint, domain D>(d: in u<W> @D) -> (q: out u<W> @D) { q = d; }
+        #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay::<8>(x: a); }";
+    assert_eq!(
+        lower_error(source).to_string(),
+        "`Delay::<8, _>` has no input `x`"
     );
 }
 

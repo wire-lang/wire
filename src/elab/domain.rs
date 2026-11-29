@@ -515,7 +515,7 @@ impl Lowerer<'_, '_> {
             {
                 let name = node.name.as_ref().expect("registers are named");
                 let declared = Term::Domain(domain);
-                let subject = (node.span, name.as_str());
+                let subject = (node.span, |_: &mut Unifier| name.to_string());
                 self.drive(&mut unifier, term(next), declared, at, subject)?;
             }
         }
@@ -523,14 +523,15 @@ impl Lowerer<'_, '_> {
         for (output, &at) in outputs.iter().zip(assignments) {
             let port = self.nodes[output.driver.0 as usize].span;
             let declared = Term::Domain(output.domain);
-            let subject = (port, output.name.as_str());
+            let subject = (port, |_: &mut Unifier| output.name.to_string());
             self.drive(&mut unifier, term(output.driver), declared, at, subject)?;
         }
 
-        for instance in &self.instances {
+        for (index, instance) in self.instances.iter().enumerate() {
             for (port, &wire) in instance.signature.inputs.iter().zip(&instance.inputs) {
-                let name = format!("{}.{}", instance.module_name, port.name);
-                let subject = (instance.span, name.as_str());
+                let subject = (instance.span, |unifier: &mut Unifier| {
+                    format!("{}.{}", self.instance_written(index, unifier), port.name)
+                });
                 let at = self.nodes[wire.0 as usize].span;
                 self.drive(&mut unifier, term(wire), port.domain, at, subject)?;
             }
@@ -629,6 +630,26 @@ impl Lowerer<'_, '_> {
         Ok(first.map_or(Term::None, |(_, term)| term))
     }
 
+    /// `ctr` for a named instance, else its module with the domains `unifier` knows so far.
+    fn instance_written(&self, index: usize, unifier: &mut Unifier) -> Symbol {
+        let instance = &self.instances[index];
+        if let Some(name) = &instance.name {
+            return name.clone();
+        }
+        let Some(pending) = self.pending.iter().find(|pending| pending.index == index) else {
+            return instance.module_name.clone();
+        };
+
+        let mut params = pending.params.clone();
+        for (param, var) in &pending.variables {
+            if let Some(domain) = unifier.resolve(Term::Var(*var)) {
+                params.infer(param, domain);
+            }
+        }
+
+        params.written(&pending.item.signature.name.value, &self.elaborator.domains)
+    }
+
     /// Unifies `value` with the `declared` domain of `subject`, which it
     /// drives at `at`.
     fn drive(
@@ -637,11 +658,12 @@ impl Lowerer<'_, '_> {
         value: Term,
         declared: Term,
         at: Span,
-        (span, subject): (Span, &str),
+        (span, subject): (Span, impl FnOnce(&mut Unifier) -> String),
     ) -> ElabResult<()> {
         let Err((expected, actual)) = unifier.unify(declared, value, at) else {
             return Ok(());
         };
+        let subject = subject(unifier);
         let label = format!("`{subject}` is in domain `{}`", self.domain_name(expected));
         let mismatch = self
             .domain_mismatch(expected, actual, at)

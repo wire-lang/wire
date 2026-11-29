@@ -423,10 +423,60 @@ fn errors_in_the_signature_carry_the_trace() {
     assert_labels(
         &clash,
         &[
-            ("Delay__W_8", "also `Delay__W_8` in Verilog"),
+            (
+                "Delay",
+                "`Delay::<8>` gets the same Verilog name as `Delay__W_8`",
+            ),
+            ("Delay__W_8", "`Delay__W_8` has the same Verilog name"),
             ("Delay::<8>", "in `Delay::<8>`, instantiated here"),
         ],
     );
+}
+
+#[test]
+fn unknown_inputs_name_the_instance_as_written() {
+    let source = format!(
+        "{DELAY}
+        #[top] module Top(a: in u<8>) -> (y: out u<8>) {{ y = Delay::<8>(x: a); }}"
+    );
+    assert_eq!(
+        lower_error(&source).to_string(),
+        "`Delay::<8>` has no input `x`"
+    );
+}
+
+#[test]
+fn messages_never_show_verilog_names() {
+    let source = |body: &str| {
+        format!(
+            "domain Board {{ clock: bclk, reset: none }}
+            {DELAY} {INV}
+            #[top]
+            module Top(a: in u<8>, b: in bool) -> (y: out u<8>, z: out bool @Board) {{ {body} }}"
+        )
+    };
+    for (body, kind) in [
+        ("y = a; z = Inv::<Board>(b);", "DomainMismatch"),
+        ("y = a; z = Inv(b);", "DomainMismatch"),
+        ("y = Delay::<8>(x: a); z = false;", "UnknownInput"),
+        ("y = Delay::<8>(a, a); z = false;", "TooManyArguments"),
+        ("y = Delay::<8>(); z = false;", "UndrivenSignal"),
+    ] {
+        let error = lower_source(&source(body)).unwrap_err();
+        assert_eq!(<&str>::from(&error.kind), kind, "{body}");
+
+        let texts: Vec<&str> = std::iter::once(error.message.as_str())
+            .chain(error.labels.iter().map(|(_, label)| label.as_str()))
+            .collect();
+        assert!(
+            texts.iter().any(|text| text.contains("::<")),
+            "{body}: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains("__")),
+            "{body}: {texts:?}"
+        );
+    }
 }
 
 #[test]

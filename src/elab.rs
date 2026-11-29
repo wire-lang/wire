@@ -102,7 +102,7 @@ impl Signature {
 struct InstanceSlot {
     /// `None` until its inferred domain parameters are known.
     module: Option<ModuleId>,
-    /// The module's name for messages: its source name while it is pending.
+    /// The module as messages name it: `Delay::<8, _>` while its domains are pending.
     module_name: Symbol,
     signature: Signature,
     inputs: Vec<NodeId>,
@@ -146,6 +146,8 @@ struct Elaborator<'a> {
     modules: Vec<Module>,
     /// The ports of each module in `modules`.
     signatures: Vec<Signature>,
+    /// Each module in `modules` as messages name it: `Delay::<8>`.
+    written: Vec<Symbol>,
     /// Where each module in `modules` is defined.
     spans: Vec<Span>,
     ids: HashMap<(Symbol, Params), ModuleId>,
@@ -294,6 +296,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         constants,
         modules: Vec::new(),
         signatures: Vec::new(),
+        written: Vec::new(),
         spans: Vec::new(),
         ids: HashMap::new(),
         active: Vec::new(),
@@ -461,29 +464,37 @@ impl<'a> Elaborator<'a> {
         let span = item.signature.name.span;
 
         let (module, signature) = lowered.map_err(trace)?;
-        self.check_verilog_name(&module, span).map_err(trace)?;
+        self.check_verilog_name(&module, &written, span)
+            .map_err(trace)?;
 
         let id = ModuleId(self.modules.len() as u32);
         self.modules.push(module);
         self.signatures.push(signature);
+        self.written.push(written);
         self.spans.push(span);
         self.ids.insert(key, id);
         Ok(id)
     }
 
     /// Rejects `module` if another module in the output has its Verilog name.
-    fn check_verilog_name(&self, module: &Module, span: Span) -> ElabResult<()> {
+    fn check_verilog_name(&self, module: &Module, written: &Symbol, span: Span) -> ElabResult<()> {
         match self
             .modules
             .iter()
             .position(|other| other.name == module.name)
         {
-            Some(other) => Err(
-                error(ElabErrorKind::DuplicateName(module.name.clone()), span).with_label(
+            Some(other) => Err(error(ElabErrorKind::DuplicateName(written.clone()), span)
+                .with_label(
+                    span,
+                    format!(
+                        "`{written}` gets the same Verilog name as `{}`",
+                        self.written[other]
+                    ),
+                )
+                .with_label(
                     self.spans[other],
-                    format!("also `{}` in Verilog", module.name),
-                ),
-            ),
+                    format!("`{}` has the same Verilog name", self.written[other]),
+                )),
             None => Ok(()),
         }
     }
@@ -907,7 +918,7 @@ impl<'a> Lowerer<'a, '_> {
                 ElabErrorKind::UnknownName(name.value.clone()),
                 name.span,
             )),
-            Some(Binding::Instance(index)) => self.instance_value(index, name),
+            Some(Binding::Instance(index)) => self.instance_value(index, name.span),
         }
     }
 

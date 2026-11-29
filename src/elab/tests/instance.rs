@@ -261,6 +261,42 @@ fn instances_without_outputs() {
 }
 
 #[test]
+fn unnamed_instances_read_as_their_module() {
+    let undriven = format!("{COUNTER} #[top] module Top() -> (y: out u<4>) {{ y = Counter(); }}");
+    assert_eq!(
+        lower_error(&undriven).to_string(),
+        "`Counter.en` is never driven"
+    );
+
+    let other = format!(
+        "domain Other {{ clock: clk2, reset: none }} {COUNTER}
+        #[top] module Top(en: in bool @Other) -> (y: out u<4>) {{ y = Counter(en); }}"
+    );
+    let error = lower_source(&other).unwrap_err();
+    let labels: Vec<&str> = error
+        .labels
+        .iter()
+        .map(|(_, label)| label.as_str())
+        .collect();
+    assert_eq!(labels, ["`Counter.en` is in domain `Sys`"]);
+}
+
+#[test]
+fn named_instances_read_as_their_name() {
+    let source = format!(
+        "domain Other {{ clock: clk2, reset: none }} {COUNTER}
+        #[top] module Top(en: in bool @Other) -> (y: out u<4>) {{ let ctr = Counter(en); y = ctr; }}"
+    );
+    let error = lower_source(&source).unwrap_err();
+    let labels: Vec<&str> = error
+        .labels
+        .iter()
+        .map(|(_, label)| label.as_str())
+        .collect();
+    assert_eq!(labels, ["`ctr.en` is in domain `Sys`"]);
+}
+
+#[test]
 fn input_counts_read_correctly() {
     let one = "module Inc(a: in u<8>) -> (y: out u<8>) { y = a; }
         #[top]

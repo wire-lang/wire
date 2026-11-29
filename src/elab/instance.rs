@@ -84,11 +84,11 @@ impl<'a> Lowerer<'a, '_> {
             let id = self
                 .elaborator
                 .elaborate_instance(item, params, Some(callee.span))?;
-            let module_name = self.elaborator.modules[id.0 as usize].name.clone();
+            let module_name = self.elaborator.written[id.0 as usize].clone();
             let signature = self.elaborator.signatures[id.0 as usize].clone();
             (Some(id), module_name, signature)
         } else {
-            let module_name = callee.name.value.clone();
+            let module_name = params.written(&callee.name.value, &self.elaborator.domains);
 
             // Errors in the callee's signature are reported with the call site.
             let constants = ModuleNames::new(item);
@@ -239,12 +239,16 @@ impl<'a> Lowerer<'a, '_> {
 
     /// `ctr.en` for a named instance, `Counter.en` for an unnamed one.
     fn input_name(&self, index: usize, port: &Symbol) -> Symbol {
+        Symbol::from(format!("{}.{port}", self.instance_name(index)).as_str())
+    }
+
+    /// `ctr` for a named instance, `Counter` or `Delay::<8>` for an unnamed one.
+    fn instance_name(&self, index: usize) -> Symbol {
         let instance = &self.instances[index];
-        let owner = match &instance.name {
+        match &instance.name {
             Some(name) => name.clone(),
             None => instance.module_name.clone(),
-        };
-        Symbol::from(format!("{owner}.{port}").as_str())
+        }
     }
 
     /// Creates and connects an unnamed instance for `Module(...)`.
@@ -267,7 +271,7 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> ElabResult<Value> {
         let index = self.instantiate_call(callee, arguments, span)?;
-        self.instance_value(index, callee.name)
+        self.instance_value(index, callee.name.span)
     }
 
     /// The value of output `port` of an instance.
@@ -279,16 +283,16 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// An instance read as a value: its output, if it has exactly one.
-    pub(super) fn instance_value(&self, index: usize, name: &ast::Ident) -> ElabResult<Value> {
+    /// An instance read as a value at `span`: its output, if it has exactly one.
+    pub(super) fn instance_value(&self, index: usize, span: Span) -> ElabResult<Value> {
         match self.instances[index].outputs.as_slice() {
             [_] => Ok(self.instance_output(index, 0)),
             outputs => Err(error(
                 ElabErrorKind::NotAValue {
-                    name: name.value.clone(),
+                    name: self.instance_name(index),
                     outputs: outputs.len(),
                 },
-                name.span,
+                span,
             )),
         }
     }
