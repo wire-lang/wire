@@ -20,11 +20,24 @@ pub enum Ty {
     U(u32),
     S(u32),
     Index(u32),
-    Array { id: TypeId, width: u32 },
+    Array {
+        id: TypeId,
+        width: u32,
+    },
+    /// Equal element types share an id.
+    Tuple {
+        id: TypeId,
+        width: u32,
+    },
+    /// Each struct item has its own id.
+    Struct {
+        id: TypeId,
+        width: u32,
+    },
 }
 
 thread_local! {
-    /// The array types of the elaboration running on this thread.
+    /// The array, tuple and struct types of the elaboration running on this thread.
     static TYPES: RefCell<Option<Types>> = const { RefCell::new(None) };
 }
 
@@ -36,6 +49,23 @@ pub struct TypeId(u32);
 pub struct Array {
     pub element: Ty,
     pub length: u32,
+}
+
+/// A struct item: its name, and its fields in declaration order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Struct {
+    pub name: Symbol,
+    pub fields: Vec<(Symbol, Ty)>,
+}
+
+/// A part of a tuple or struct.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// `None` for a tuple element.
+    pub name: Option<Symbol>,
+    pub ty: Ty,
+    /// Its lowest bit in the value.
+    pub lo: u32,
 }
 
 impl Ty {
@@ -65,12 +95,83 @@ impl Ty {
         }
     }
 
+    /// `(elements...)`. Equal element types share an id.
+    pub fn tuple(elements: Vec<Ty>) -> Self {
+        let width = elements
+            .iter()
+            .fold(0u32, |sum, ty| sum.saturating_add(ty.width()));
+        let id = Types::with(|types| match types.tuple_ids.get(&elements) {
+            Some(&id) => id,
+            None => {
+                let id = TypeId(types.tuples.len() as u32);
+                types.tuples.push(elements.clone());
+                types.tuple_ids.insert(elements, id);
+                id
+            }
+        });
+        Self::Tuple { id, width }
+    }
+
+    /// A new struct type, equal to no other.
+    pub fn new_struct(definition: Struct) -> Self {
+        let width = definition
+            .fields
+            .iter()
+            .fold(0u32, |sum, (_, ty)| sum.saturating_add(ty.width()));
+        let id = Types::with(|types| {
+            types.structs.push(definition);
+            TypeId(types.structs.len() as u32 - 1)
+        });
+        Self::Struct { id, width }
+    }
+
+    pub fn as_struct(self) -> Option<Struct> {
+        match self {
+            Self::Struct { id, .. } => {
+                Some(Types::with(|types| types.structs[id.0 as usize].clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// The parts of a tuple or struct in order. The first has the highest bits.
+    pub fn parts(self) -> Option<Vec<Part>> {
+        let parts: Vec<(Option<Symbol>, Ty)> = match self {
+            Self::Tuple { id, .. } => Types::with(|types| {
+                types.tuples[id.0 as usize]
+                    .iter()
+                    .map(|&ty| (None, ty))
+                    .collect()
+            }),
+            Self::Struct { id, .. } => Types::with(|types| {
+                let fields = &types.structs[id.0 as usize].fields;
+                fields
+                    .iter()
+                    .map(|(name, ty)| (Some(name.clone()), *ty))
+                    .collect()
+            }),
+            _ => return None,
+        };
+        let mut lo = self.width();
+        Some(
+            parts
+                .into_iter()
+                .map(|(name, ty)| {
+                    lo -= ty.width();
+                    Part { name, ty, lo }
+                })
+                .collect(),
+        )
+    }
+
     pub fn width(self) -> u32 {
         match self {
             Self::Bool => 1,
             Self::U(width) | Self::S(width) => width,
             Self::Index(bound) => u32::BITS - (bound - 1).leading_zeros(),
-            Self::Array { width, .. } => width,
+            Self::Array { width, .. } | Self::Tuple { width, .. } | Self::Struct { width, .. } => {
+                width
+            }
         }
     }
 
@@ -85,7 +186,7 @@ impl Ty {
             Self::U(width) => crate::bits::fits(value, width, false),
             Self::S(width) => crate::bits::fits(value, width, true),
             Self::Index(bound) => value.sign() != Sign::Minus && *value < BigInt::from(bound),
-            Self::Array { .. } => false,
+            Self::Array { .. } | Self::Tuple { .. } | Self::Struct { .. } => false,
         }
     }
 }
@@ -101,15 +202,36 @@ impl std::fmt::Display for Ty {
                 let array = self.as_array().expect("an array type");
                 write!(f, "[{}; {}]", array.element, array.length)
             }
+            Self::Tuple { .. } => {
+                let parts = self.parts().expect("a tuple type");
+                f.write_str("(")?;
+                for (index, part) in parts.iter().enumerate() {
+                    if index > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{}", part.ty)?;
+                }
+                if parts.len() == 1 {
+                    f.write_str(",")?;
+                }
+                f.write_str(")")
+            }
+            Self::Struct { .. } => {
+                let definition = self.as_struct().expect("a struct type");
+                write!(f, "{}", definition.name)
+            }
         }
     }
 }
 
-/// The array types of one elaboration.
+/// The array, tuple and struct types of one elaboration.
 #[derive(Debug, Default)]
 pub(super) struct Types {
     arrays: Vec<Array>,
     ids: HashMap<Array, TypeId>,
+    tuples: Vec<Vec<Ty>>,
+    tuple_ids: HashMap<Vec<Ty>, TypeId>,
+    structs: Vec<Struct>,
 }
 
 impl Types {
@@ -144,6 +266,17 @@ pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             let element = lower_type(element, names)?;
             return array_type(element, array_length(length, names)?, ty.span);
         }
+        TypeKind::Tuple(elements) => {
+            if elements.is_empty() {
+                let empty = ElabErrorKind::NotPackable(Symbol::from("()"));
+                return Err(error(empty, ty.span));
+            }
+            let elements = elements
+                .iter()
+                .map(|element| lower_type(element, names))
+                .collect::<ElabResult<_>>()?;
+            return tuple_type(elements, ty.span);
+        }
         TypeKind::Domain { .. } => {
             return Err(unsupported("`@` outside port and register types", ty.span));
         }
@@ -167,10 +300,18 @@ pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             }
             Ok(Ty::Index(bound))
         }
-        _ => Err(unsupported(
+        ("bool" | "u" | "s" | "Index", _) => Err(unsupported(
             "types other than bool, u<N>, s<N>, Index<N> and arrays",
             ty.span,
         )),
+        (_, [_, ..]) => Err(unsupported("generic structs", ty.span)),
+        (_, []) => match names.types.resolve(name, names)? {
+            Some(ty) => Ok(ty),
+            None => Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            )),
+        },
     }
 }
 
@@ -207,4 +348,13 @@ pub(super) fn array_type(element: Ty, length: u32, span: Span) -> ElabResult<Ty>
     }
 
     Ok(Ty::array(element, length))
+}
+
+/// `(elements...)`, if it fits the width limit.
+pub(super) fn tuple_type(elements: Vec<Ty>, span: Span) -> ElabResult<Ty> {
+    let width: u64 = elements.iter().map(|ty| u64::from(ty.width())).sum();
+    if width > u64::from(MAX_WIDTH) {
+        return Err(unsupported("widths outside 1..=65536", span));
+    }
+    Ok(Ty::tuple(elements))
 }

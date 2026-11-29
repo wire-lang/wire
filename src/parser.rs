@@ -957,7 +957,12 @@ impl Parser {
         } else {
             None
         };
-        let value = if self.eat(TokenKind::Equal).is_some() {
+        let single = matches!(&pattern.kind, PatternKind::Path(path) if path.as_single().is_some());
+        let value = if !single {
+            // A destructuring `let` needs a value.
+            self.expect(TokenKind::Equal)?;
+            Some(self.parse_expr()?)
+        } else if self.eat(TokenKind::Equal).is_some() {
             Some(self.parse_expr()?)
         } else {
             None
@@ -2285,6 +2290,16 @@ mod tests {
             parse_error("modul M() {}").kind,
             ParseErrorKind::ExpectedItem {
                 actual: Some(TokenKind::Ident)
+            }
+        );
+    }
+    #[test]
+    fn destructuring_lets_need_a_value() {
+        assert_eq!(
+            parse_error("fn f() { let (a, b): (u<4>, bool); }").kind,
+            ParseErrorKind::ExpectedToken {
+                expected: TokenKind::Equal,
+                actual: Some(TokenKind::Semicolon)
             }
         );
     }

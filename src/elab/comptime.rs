@@ -5,12 +5,11 @@ use std::collections::{HashMap, HashSet};
 
 use num_bigint::{BigInt, Sign};
 
-use crate::ast::{
-    self, BinaryOperator, ExprKind, GenericArg, PatternKind, StmtKind, UnaryOperator,
-};
+use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, StmtKind, UnaryOperator};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
+use super::aggregate::{TypeItems, pattern_names};
 use super::comb::{Comb, Local};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
@@ -150,8 +149,14 @@ fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResult<Constant
     }
 
     let lowered = lower_type(ty, names)?;
-    if lowered.as_array().is_some() {
-        return Err(unsupported("`const` items of array type", ty.span));
+    if matches!(
+        lowered,
+        Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. }
+    ) {
+        return Err(unsupported(
+            "`const` items of array, tuple and struct type",
+            ty.span,
+        ));
     }
 
     let value = require(&item.value, names)?;
@@ -214,11 +219,9 @@ impl<'a> ModuleNames<'a> {
                     signals.insert(name.value.clone());
                 }
                 StmtKind::Let { pattern, .. } => {
-                    if let PatternKind::Path(path) = &pattern.kind
-                        && let Some(name) = path.as_single()
-                    {
-                        signals.insert(name.value.clone());
-                    }
+                    let mut bound = Vec::new();
+                    pattern_names(pattern, &mut bound);
+                    signals.extend(bound.into_iter().map(|name| name.value.clone()));
                 }
                 _ => {}
             }
@@ -281,6 +284,8 @@ pub(super) struct Names<'n> {
     pub(super) params: &'n Params,
     pub(super) domains: &'n Domains,
     pub(super) file: &'n Constants<'n>,
+    /// The file's structs and type aliases.
+    pub(super) types: &'n TypeItems<'n>,
     /// `None` for file constants and generic parameter defaults.
     pub(super) module: Option<&'n ModuleNames<'n>>,
     /// The scope of `module` that names are looked up from.

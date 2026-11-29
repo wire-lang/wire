@@ -7,6 +7,7 @@ use crate::ir::{NodeId, NodeKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
+use super::aggregate::{Bound, bind_pattern, pattern_names};
 use super::comptime::comptime_condition;
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_range;
@@ -186,11 +187,11 @@ impl<'a> Lowerer<'a, '_> {
                     self.loop_span = outer;
                 }
                 StmtKind::Let { pattern, .. } => {
-                    // Record the local, so a later condition that names it isn't read as a constant.
-                    if let ast::PatternKind::Path(path) = &pattern.kind
-                        && let Some(name) = path.as_single()
-                    {
-                        let scope = self.comb().scopes.last_mut().expect("a block is open");
+                    // Record the locals, so a later condition that names one isn't read as a constant.
+                    let mut bound = Vec::new();
+                    pattern_names(pattern, &mut bound);
+                    let scope = self.comb().scopes.last_mut().expect("a block is open");
+                    for name in bound {
                         scope.insert(name.value.clone(), Local::Declared);
                     }
                 }
@@ -230,12 +231,27 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
+    /// What an assignment to `target` stores into: `target` without its
+    /// projections. A register's `.next` and an instance's output are no projections.
+    fn assigned_root<'e>(&self, target: &'e ast::Expr) -> &'e ast::Expr {
+        let mut root = target;
+        loop {
+            root = match &root.kind {
+                ExprKind::Index { value, .. } | ExprKind::Slice { value, .. } => value,
+                ExprKind::Field { value, field }
+                    if !self.is_instance(value)
+                        && !(is_next(&field.value) && self.is_register(value)) =>
+                {
+                    value
+                }
+                _ => return root,
+            };
+        }
+    }
+
     /// Targets other than outputs, value-less `let`s and `.next`s are checked when lowered.
     fn claim_target(&mut self, assigned: &ast::Expr, slots: &mut Vec<Slot>) -> ElabResult<()> {
-        let mut assigned = assigned;
-        while let ExprKind::Index { value, .. } | ExprKind::Slice { value, .. } = &assigned.kind {
-            assigned = value;
-        }
+        let assigned = self.assigned_root(assigned);
 
         let (name, target, ty) = match &assigned.kind {
             ExprKind::Path(path) => {
@@ -451,6 +467,12 @@ impl<'a> Lowerer<'a, '_> {
         target: &ast::Expr,
         produce: &mut dyn FnMut(&mut Self, Ty) -> ElabResult<Value>,
     ) -> ElabResult<()> {
+        // Assigning part of something that can't be assigned is the same error as assigning all of it.
+        let root = self.assigned_root(target);
+        if !std::ptr::eq(root, target) {
+            self.comb_target(root)?;
+        }
+
         let (base, whole) = match &target.kind {
             ExprKind::Index { value: base, index } => {
                 let old = self.lower_expr(base, None)?;
@@ -467,6 +489,15 @@ impl<'a> Lowerer<'a, '_> {
                 let (lo, ty) = bit_range(old, high, low, self.names(), target.span)?;
                 let part = produce(self, ty)?;
                 (base, self.splice(old, lo, part, target.span))
+            }
+            ExprKind::Field { value: base, field }
+                if !self.is_instance(base)
+                    && !(is_next(&field.value) && self.is_register(base)) =>
+            {
+                let old = self.lower_expr(base, None)?;
+                let part = self.part(old.ty, field)?;
+                let new = produce(self, part.ty)?;
+                (base, self.splice(old, part.lo, new, target.span))
             }
             _ => {
                 let slot = self.comb_target(target)?;
@@ -506,7 +537,7 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Field {
                 value: register,
                 field,
-            } if is_next(&field.value) && !self.is_instance(register) => Ok(self
+            } if is_next(&field.value) && self.is_register(register) => Ok(self
                 .next_slot(register)?
                 .expect("every `.next` assigned in a block is claimed by it")),
             ExprKind::Field { .. } => Err(self.field_assignment_error(target)),
@@ -522,7 +553,8 @@ impl<'a> Lowerer<'a, '_> {
         value: Option<&ast::Expr>,
     ) -> ElabResult<()> {
         let ast::PatternKind::Path(path) = &pattern.kind else {
-            return Err(unsupported("destructuring let", pattern.span));
+            let value = value.expect("the parser requires a value");
+            return self.lower_comb_destructuring(pattern, ty, value);
         };
         let name = single_name(path)?;
         self.check_local_name(name)?;
@@ -557,6 +589,33 @@ impl<'a> Lowerer<'a, '_> {
             .last_mut()
             .expect("a block is open")
             .insert(name.value.clone(), local);
+        Ok(())
+    }
+
+    /// `let pattern = value;` in a `comb` block: each bound name is a local holding its part.
+    fn lower_comb_destructuring(
+        &mut self,
+        pattern: &ast::Pattern,
+        ty: Option<&ast::Type>,
+        value: &ast::Expr,
+    ) -> ElabResult<()> {
+        let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
+        let whole = self.lower_expr(value, ty)?;
+        if let Some(ty) = ty {
+            self.expect_type(whole, ty, value.span)?;
+        }
+
+        let mut bound = Vec::new();
+        bind_pattern(pattern, whole.ty, 0, self.names(), &mut bound)?;
+        for Bound { name, lo, ty } in bound {
+            self.check_local_name(name)?;
+            let part = self.slice(whole, lo, ty, name.span);
+            self.comb()
+                .scopes
+                .last_mut()
+                .expect("a block is open")
+                .insert(name.value.clone(), Local::Value(part));
+        }
         Ok(())
     }
 

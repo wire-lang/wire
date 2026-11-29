@@ -1,3 +1,4 @@
+mod aggregate;
 mod array;
 mod comb;
 mod comptime;
@@ -24,12 +25,13 @@ use crate::ir::{
 use crate::lexer::Symbol;
 use crate::source::Span;
 
+use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
 use comb::{Comb, Target};
 use comptime::{BODY, Constants, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
 use error::{ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
-use generate::Statement;
+use generate::{Projection, Statement, part_name};
 use literal::constant;
 use types::{Ty, Types, lower_type};
 
@@ -51,12 +53,13 @@ struct OutputSlot {
 struct Drivers {
     /// Where the whole signal is driven.
     whole: Option<Span>,
-    /// For an array driven element by element: each element's wire, and where it is driven.
+    /// For a signal driven one part at a time: each part's wire, and where it is driven.
+    /// Array elements are in index order, tuple elements and struct fields in declaration order.
     elements: Option<Vec<(NodeId, Option<Span>)>>,
 }
 
 impl Drivers {
-    /// Where the signal, or any element of it, was driven first.
+    /// Where the signal, or any part of it, was driven first.
     fn first(&self) -> Option<Span> {
         self.whole.or_else(|| {
             let elements = self.elements.iter().flatten();
@@ -64,14 +67,14 @@ impl Drivers {
         })
     }
 
-    /// Where the signal is first driven, or `UndrivenSignal` at `span` if it or any element is not.
-    fn check(&self, name: &Symbol, span: Span) -> ElabResult<Span> {
+    /// Where signal `name` of type `ty` is first driven, or `UndrivenSignal` at `span` if it or any part is not.
+    fn check(&self, name: &Symbol, ty: Ty, span: Span) -> ElabResult<Span> {
         if self.whole.is_none()
             && let Some(elements) = &self.elements
             && let Some(index) = elements.iter().position(|(_, at)| at.is_none())
         {
-            let element = Symbol::from(format!("{name}[{index}]").as_str());
-            return Err(error(ElabErrorKind::UndrivenSignal(element), span));
+            let part = part_name(name, ty, index);
+            return Err(error(ElabErrorKind::UndrivenSignal(part), span));
         }
         self.first()
             .ok_or_else(|| error(ElabErrorKind::UndrivenSignal(name.clone()), span))
@@ -85,6 +88,8 @@ enum Binding {
     /// A value-less `let`, in `Lowerer::let_slots`.
     Slot(usize),
     Instance(usize),
+    /// A name bound by a destructuring `let`, in `Lowerer::destructured`.
+    Part(usize),
 }
 
 /// The names declared in one scope of the module body.
@@ -198,6 +203,7 @@ struct Elaborator<'a> {
     crossing: HashSet<Symbol>,
     domains: Domains,
     constants: Constants<'a>,
+    types: TypeItems<'a>,
     modules: Vec<Module>,
     /// The ports of each module in `modules`.
     signatures: Vec<Signature>,
@@ -231,6 +237,8 @@ struct Lowerer<'a, 'd> {
     assigned_next: HashMap<NodeId, Span>,
     lets: Vec<PendingLet<'a>>,
     let_stack: Vec<usize>,
+    /// The module's destructuring `let`s.
+    destructured: Vec<Destructured<'a>>,
     comb: Option<Comb>,
     constants: Vec<Bits>,
     instances: Vec<InstanceSlot>,
@@ -270,6 +278,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             assigned_next: HashMap::new(),
             lets: Vec::new(),
             let_stack: Vec::new(),
+            destructured: Vec::new(),
             comb: None,
             constants: Vec::new(),
             instances: Vec::new(),
@@ -333,12 +342,28 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
     }
 
     let mut constants = Constants::default();
+    let mut types = TypeItems::default();
+    for item in &file.items {
+        let name = match &item.kind {
+            ast::ItemKind::Struct(definition) => &definition.name,
+            ast::ItemKind::TypeAlias(alias) => &alias.name,
+            _ => continue,
+        };
+        check_attributes(&item.attributes, &[], &[])?;
+        check_item_name(name, &items, &domains, &constants, &types)?;
+        match &item.kind {
+            ast::ItemKind::Struct(definition) => types.insert_struct(definition),
+            ast::ItemKind::TypeAlias(alias) => types.insert_alias(alias),
+            _ => unreachable!("only structs and aliases are collected"),
+        }
+    }
+
     for item in &file.items {
         let ast::ItemKind::Const(constant) = &item.kind else {
             continue;
         };
         check_attributes(&item.attributes, &[], &[])?;
-        check_item_name(&constant.name, &items, &domains, &constants)?;
+        check_item_name(&constant.name, &items, &domains, &constants, &types)?;
         constants.insert(constant);
     }
 
@@ -346,6 +371,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         params: &NO_PARAMS,
         domains: &domains,
         file: &constants,
+        types: &types,
         module: None,
         scope: BODY,
         comb: None,
@@ -357,7 +383,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
             continue;
         };
         for generic in &module.signature.generics {
-            check_item_name(generic.name(), &items, &domains, &constants)?;
+            check_item_name(generic.name(), &items, &domains, &constants, &types)?;
         }
     }
 
@@ -367,6 +393,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         crossing,
         domains,
         constants,
+        types,
         modules: Vec::new(),
         signatures: Vec::new(),
         written: Vec::new(),
@@ -420,6 +447,7 @@ fn check_item_name(
     items: &HashMap<Symbol, &ast::ModuleItem>,
     domains: &Domains,
     constants: &Constants,
+    types: &TypeItems,
 ) -> ElabResult<()> {
     let defined_at = if let Some(module) = items.get(&name.value) {
         Some(module.signature.name.span)
@@ -427,6 +455,8 @@ fn check_item_name(
         domains.span(id)
     } else if let Some(constant) = constants.get(&name.value) {
         Some(constant.name.span)
+    } else if let Some(span) = types.span(&name.value) {
+        Some(span)
     } else {
         return Ok(());
     };
@@ -498,6 +528,7 @@ impl<'a> Elaborator<'a> {
             params,
             domains: &self.domains,
             file: &self.constants,
+            types: &self.types,
             module: None,
             scope: BODY,
             comb: None,
@@ -671,12 +702,16 @@ fn lower<'a>(
     for index in 0..lowerer.lets.len() {
         lowerer.force_let(index)?;
     }
+    for index in 0..lowerer.destructured.len() {
+        lowerer.force_destructured(index)?;
+    }
 
     let mut outputs = vec![];
     let mut assignments = vec![];
     let mut elements = vec![];
     for OutputSlot { signal, domain } in std::mem::take(&mut lowerer.outputs) {
-        assignments.push(signal.drivers.check(&signal.name, signal.span)?);
+        let ty = signal.wire.ty;
+        assignments.push(signal.drivers.check(&signal.name, ty, signal.span)?);
         let assigned = signal.drivers.elements.iter().flatten();
         elements.push(
             assigned
@@ -693,7 +728,8 @@ fn lower<'a>(
     }
 
     for signal in &lowerer.let_slots {
-        signal.drivers.check(&signal.name, signal.span)?;
+        let ty = signal.wire.ty;
+        signal.drivers.check(&signal.name, ty, signal.span)?;
     }
 
     let inferred = lowerer.unify_domains(&inputs, &outputs, &assignments, &elements)?;
@@ -823,6 +859,7 @@ impl<'a> Lowerer<'a, '_> {
             params: &self.params,
             domains: &self.elaborator.domains,
             file: &self.elaborator.constants,
+            types: &self.elaborator.types,
             module: Some(&self.module),
             scope: self.current,
             comb: self.comb.as_ref(),
@@ -853,6 +890,7 @@ impl<'a> Lowerer<'a, '_> {
                 &elaborator.items,
                 &elaborator.domains,
                 &elaborator.constants,
+                &elaborator.types,
             )?;
         }
         Ok(())
@@ -948,7 +986,8 @@ impl<'a> Lowerer<'a, '_> {
             StmtKind::Reg { name, ty, init } => self.declare_register(statement, name, ty, init),
             StmtKind::Let { pattern, ty, value } => {
                 let ast::PatternKind::Path(path) = &pattern.kind else {
-                    return Err(unsupported("destructuring let", pattern.span));
+                    let value = value.as_ref().expect("the parser requires a value");
+                    return self.declare_destructured(pattern, ty.as_ref(), value);
                 };
 
                 let name = single_name(path)?;
@@ -984,7 +1023,31 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// `let name: T;`: a placeholder wire, split per element if driven element by element.
+    /// `let pattern = value;`: each name the pattern binds is lowered when first read.
+    fn declare_destructured(
+        &mut self,
+        pattern: &'a ast::Pattern,
+        ty: Option<&'a ast::Type>,
+        value: &'a ast::Expr,
+    ) -> ElabResult<()> {
+        let index = self.destructured.len();
+        self.destructured.push(Destructured {
+            pattern,
+            ty,
+            value,
+            scope: self.current,
+            state: PatternState::Pending,
+        });
+
+        let mut bound = Vec::new();
+        pattern_names(pattern, &mut bound);
+        for name in bound {
+            self.define(name, Binding::Part(index))?;
+        }
+        Ok(())
+    }
+
+    /// `let name: T;`: a placeholder wire, split per part if driven one part at a time.
     fn declare_valueless(
         &mut self,
         statement: &ast::Stmt,
@@ -1117,7 +1180,22 @@ impl<'a> Lowerer<'a, '_> {
                 name.span,
             )),
             Some(Binding::Instance(index)) => self.instance_value(index, name.span),
+            Some(Binding::Part(index)) => self.force_part(index, &name.value),
         }
+    }
+
+    /// Whether `expr` names a register, whose `.next` is its next value rather than a field.
+    fn is_register(&self, expr: &ast::Expr) -> bool {
+        let ExprKind::Path(path) = &expr.kind else {
+            return false;
+        };
+        path.as_single().is_some_and(|name| {
+            matches!(
+                self.binding(&name.value),
+                Some(Binding::Value(value))
+                    if matches!(self.nodes[value.node.0 as usize].kind, NodeKind::Reg { .. })
+            )
+        })
     }
 
     fn force_let(&mut self, index: usize) -> ElabResult<Value> {
@@ -1226,35 +1304,31 @@ impl<'a> Lowerer<'a, '_> {
                 };
                 Ok(())
             }
-            ExprKind::Field {
-                value: register,
-                field,
-            } => {
-                let ExprKind::Path(path) = &register.kind else {
+            ExprKind::Field { value: base, field } => {
+                if let Some((driven, name)) = self.element_target(base) {
+                    let projection = Projection::Field(field);
+                    return self.lower_element_assign(driven, name, projection, value, target.span);
+                }
+                self.check_nested_part(target)?;
+
+                let ExprKind::Path(path) = &base.kind else {
                     return Err(unsupported("this assignment target", target.span));
                 };
-                if !is_next(&field.value) || self.is_instance(register) {
+                if self.is_instance(base) {
                     return Err(self.field_assignment_error(target));
                 }
 
                 let name = single_name(path)?;
-                if self.names().is_comptime(&name.value) {
-                    return Err(error(
-                        ElabErrorKind::NotAssignable(name.value.clone()),
-                        name.span,
-                    ));
+                if !(is_next(&field.value) && self.is_register(base)) {
+                    // Signals with parts are split, so this one's type has no such field.
+                    if let Some(driven) = self.driven(&name.value) {
+                        self.part(self.signal(driven).wire.ty, field)?;
+                        return Err(unsupported("this assignment target", target.span));
+                    }
+                    // Assigning part of a signal that can't be assigned is the same error as assigning all of it.
+                    return Err(self.assignment_error(name));
                 }
                 let register = self.lookup(name)?;
-
-                if !matches!(
-                    self.nodes[register.node.0 as usize].kind,
-                    NodeKind::Reg { .. }
-                ) {
-                    return Err(error(
-                        ElabErrorKind::NotAssignable(name.value.clone()),
-                        name.span,
-                    ));
-                }
 
                 self.claim_driver(Target::Next(register.node), name, target.span)?;
 
@@ -1267,15 +1341,27 @@ impl<'a> Lowerer<'a, '_> {
                 if let ExprKind::Index { value: base, index } = &target.kind
                     && let Some((driven, name)) = self.element_target(base)
                 {
-                    return self.lower_element_assign(driven, name, index, value, target.span);
+                    let projection = Projection::Index(index);
+                    return self.lower_element_assign(driven, name, projection, value, target.span);
                 }
+                self.check_nested_part(target)?;
 
                 // Assigning part of a signal that can't be assigned is the same error as assigning all of it.
                 let mut whole = target;
-                while let ExprKind::Index { value: inner, .. }
-                | ExprKind::Slice { value: inner, .. } = &whole.kind
-                {
-                    whole = inner;
+                loop {
+                    whole = match &whole.kind {
+                        ExprKind::Index { value: inner, .. }
+                        | ExprKind::Slice { value: inner, .. } => inner,
+                        ExprKind::Field {
+                            value: inner,
+                            field,
+                        } if !self.is_instance(inner)
+                            && !(is_next(&field.value) && self.is_register(inner)) =>
+                        {
+                            inner
+                        }
+                        _ => break,
+                    };
                 }
                 if let ExprKind::Path(path) = &whole.kind
                     && let Some(name) = path.as_single()
@@ -1295,6 +1381,7 @@ impl<'a> Lowerer<'a, '_> {
 
 #[cfg(test)]
 mod tests {
+    mod aggregates;
     mod arithmetic;
     mod arrays;
     mod bits;

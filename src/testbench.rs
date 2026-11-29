@@ -974,4 +974,28 @@ mod tests {
             500,
         );
     }
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn aggregates_match_verilator() {
+        differential(
+            "struct Pixel { r: u<4>, g: u<4>, b: u<4> }
+            struct Cmd { slot: Index<10>, data: u<4> }
+            module Aggregates(p: in Pixel, code: in u<8>, valid: in bool) -> (
+                gray: out u<6>, swapped: out Pixel, cmd: out Cmd, same: out bool,
+                tagged: out (Pixel, bool), count: out u<4>
+            ) {
+                let Pixel { r, g, b } = p;
+                gray = r + g + b;
+                swapped = Pixel { r: b, g: g, b: r };
+                cmd = Cmd::from_bits(code);
+                same = swapped == p;
+                tagged.0 = swapped;
+                tagged.1 = valid;
+                reg acc: Pixel = Pixel { r: 0, g: 0, b: 0 };
+                comb { if valid { acc.next.r = acc.r +% 1; acc.next.b = b; } }
+                count = acc.r;
+            }",
+            500,
+        );
+    }
 }

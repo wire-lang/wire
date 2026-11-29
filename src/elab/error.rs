@@ -18,7 +18,7 @@ impl ElabError {
         self
     }
 
-    /// Writes the message while the array types it names still exist.
+    /// Writes the message while the types it names still exist.
     pub(super) fn rendered(mut self) -> Self {
         self.message = self.kind.to_string();
         self
@@ -127,6 +127,12 @@ pub enum ElabErrorKind {
     ElaborationLimit(Limit),
     #[error("division by zero")]
     DivisionByZero,
+    #[error("missing field `{field}` of `{ty}`")]
+    MissingField { ty: Ty, field: Symbol },
+    #[error("this pattern doesn't match `{ty}`")]
+    PatternMismatch { ty: Ty },
+    #[error("`{0}` has no bits, so it is not a hardware type")]
+    NotPackable(Symbol),
 }
 
 /// How values of two domains meet.
@@ -154,6 +160,8 @@ pub enum Limit {
     Steps(Symbol),
     #[error("instances are nested more than {} deep", super::comptime::MAX_DEPTH)]
     Nesting,
+    #[error("`{0}` contains itself")]
+    Type(Symbol),
 }
 
 /// Why generic arguments don't fit a module's parameters.

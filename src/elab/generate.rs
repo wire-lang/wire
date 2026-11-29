@@ -1,11 +1,12 @@
-//! Generate constructs: expanding compile-time `if` and `for`, and driving arrays per element.
+//! Generate constructs: expanding compile-time `if` and `for`, and driving
+//! arrays, tuples and structs one part at a time.
 
 use num_bigint::BigInt;
 
 use crate::ast::{self, ExprKind, PatternKind, StmtKind};
 use crate::ir::{NodeId, NodeKind};
 use crate::lexer::Symbol;
-use crate::source::Span;
+use crate::source::{Span, Spanned};
 
 use super::array::Position;
 use super::comb::Target;
@@ -14,8 +15,8 @@ use super::comptime::{
     typed_constant_label,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
-use super::types::Ty;
-use super::{Lowerer, Scope, Value, check_attributes};
+use super::types::{Part, Ty};
+use super::{Lowerer, Scope, Value, check_attributes, single_name};
 
 /// How many steps elaborating one module instance may take.
 pub(super) const MAX_STEPS: u64 = 10_000_000;
@@ -33,6 +34,25 @@ pub(super) enum Statement<'a> {
 pub(super) struct Expanded<'a> {
     pub(super) statement: Statement<'a>,
     pub(super) scope: ScopeId,
+}
+
+/// A part of a signal driven one part at a time: `name[index]`, `name.0` or `name.x`.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Projection<'e> {
+    Index(&'e ast::Expr),
+    Field(&'e Spanned<ast::FieldName>),
+}
+
+/// How messages name part `index` of `name`, a signal of type `ty`: `taps[1]`, `t.1` or `p.x`.
+pub(super) fn part_name(name: &Symbol, ty: Ty, index: usize) -> Symbol {
+    let part = match ty.parts() {
+        Some(parts) => match &parts[index].name {
+            Some(field) => format!("{name}.{field}"),
+            None => format!("{name}.{index}"),
+        },
+        None => format!("{name}[{index}]"),
+    };
+    Symbol::from(part.as_str())
 }
 
 /// A `for` loop's variable, `None` for `_`, and its range with the end excluded.
@@ -235,12 +255,13 @@ impl<'a> Lowerer<'a, '_> {
         error(ElabErrorKind::ElaborationLimit(limit), span)
     }
 
-    /// Records each name assigned element by element, with every scope enclosing such an assignment.
+    /// Records each name assigned one part at a time, with every scope enclosing such an assignment.
+    /// A register's `.next` is recorded too, which is harmless: only outputs and value-less `let`s are split.
     pub(super) fn find_element_targets(&mut self, statements: &[Expanded<'a>]) {
         for expanded in statements {
             if let Statement::Stmt(statement) = expanded.statement
                 && let StmtKind::Assign { target, .. } = &statement.kind
-                && let ExprKind::Index { value, .. } = &target.kind
+                && let ExprKind::Index { value, .. } | ExprKind::Field { value, .. } = &target.kind
                 && let ExprKind::Path(path) = &value.kind
                 && let Some(name) = path.as_single()
             {
@@ -254,11 +275,14 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// Splits `target` into per-element placeholder wires if it is assigned element by element.
+    /// Splits `target` into per-part placeholder wires if it is assigned one part at a time.
     pub(super) fn split_elements(&mut self, target: Target) {
         let signal = self.signal(target);
-        let Some(array) = signal.wire.ty.as_array() else {
-            return;
+        let ty = signal.wire.ty;
+        let parts: Vec<Ty> = match (ty.as_array(), ty.parts()) {
+            (Some(array), _) => vec![array.element; array.length as usize],
+            (None, Some(parts)) => parts.into_iter().map(|part| part.ty).collect(),
+            (None, None) => return,
         };
         if !self
             .element_targets
@@ -268,12 +292,20 @@ impl<'a> Lowerer<'a, '_> {
         }
 
         let (wire, span) = (signal.wire, signal.span);
-        let elements: Vec<Value> = (0..array.length)
-            .map(|_| self.push_placeholder_wire(array.element, span))
+        let elements: Vec<Value> = parts
+            .into_iter()
+            .map(|part| self.push_placeholder_wire(part, span))
             .collect();
-        let value = elements[1..]
-            .iter()
-            .fold(elements[0], |low, &high| self.concat(high, low, span));
+        // Array element 0 is lowest, but the first part of a tuple or struct is highest.
+        let value = if ty.as_array().is_some() {
+            elements[1..]
+                .iter()
+                .fold(elements[0], |low, &high| self.concat(high, low, span))
+        } else {
+            elements[1..]
+                .iter()
+                .fold(elements[0], |high, &low| self.concat(high, low, span))
+        };
         self.nodes[wire.node.0 as usize].kind = NodeKind::Wire { driver: value.node };
 
         let elements = elements
@@ -283,7 +315,7 @@ impl<'a> Lowerer<'a, '_> {
         self.signal_mut(target).drivers.elements = Some(elements);
     }
 
-    /// The output or value-less `let` that `base` names, if it is driven element by element.
+    /// The output or value-less `let` that `base` names, if it is driven one part at a time.
     pub(super) fn element_target<'e>(
         &self,
         base: &'e ast::Expr,
@@ -316,56 +348,147 @@ impl<'a> Lowerer<'a, '_> {
             return Ok(Some(self.element_at(array, element, position, span)));
         };
         let elements = self.signal(driven).drivers.elements.as_ref();
-        let wire = elements.expect("driven element by element")[position as usize].0;
+        let wire = elements.expect("driven one part at a time")[position as usize].0;
         Ok(Some(Value {
             node: wire,
             ty: element,
         }))
     }
 
-    /// `name[index] = value;` for an array driven element by element.
+    /// `base.x` or `base.0` of a tuple or struct driven one part at a time, read from that part's wire alone.
+    pub(super) fn lower_part_read(
+        &mut self,
+        base: &ast::Expr,
+        field: &Spanned<ast::FieldName>,
+    ) -> ElabResult<Option<Value>> {
+        let Some((driven, _)) = self.element_target(base) else {
+            return Ok(None);
+        };
+        let ty = self.signal(driven).wire.ty;
+        let (index, part) = self.indexed_part(ty, field)?;
+        let elements = self.signal(driven).drivers.elements.as_ref();
+        let wire = elements.expect("driven one part at a time")[index].0;
+        Ok(Some(Value {
+            node: wire,
+            ty: part.ty,
+        }))
+    }
+
+    /// The part of `ty` that `field` names, with its position among the parts.
+    fn indexed_part(&self, ty: Ty, field: &Spanned<ast::FieldName>) -> ElabResult<(usize, Part)> {
+        let part = self.part(ty, field)?;
+        let parts = ty.parts().expect("only tuples and structs have parts");
+        let index = parts
+            .iter()
+            .position(|other| *other == part)
+            .expect("a part is one of its type's parts");
+        Ok((index, part))
+    }
+
+    /// `name[index] = value;`, `name.0 = value;` or `name.x = value;` for a signal driven one part at a time.
     pub(super) fn lower_element_assign(
         &mut self,
         driven: Target,
         name: &ast::Ident,
-        index: &ast::Expr,
+        projection: Projection,
         value: &ast::Expr,
         span: Span,
     ) -> ElabResult<()> {
         let ty = self.signal(driven).wire.ty;
-        let array = ty
-            .as_array()
-            .expect("only arrays are driven element by element");
-
-        let position = match evaluate(index, self.names())? {
-            Eval::Value(Comptime::Int(position)) => position,
-            Eval::Value(Comptime::Bool(_)) => {
-                return Err(error(ElabErrorKind::NotInteger(Ty::Bool), index.span));
+        let (index, part) = match projection {
+            Projection::Index(index) => {
+                let Some(array) = ty.as_array() else {
+                    return Err(error(ElabErrorKind::NotInteger(ty), span));
+                };
+                let position = self.fixed_index(index)?;
+                let position = i128::try_from(&position)
+                    .map_err(|_| unsupported("indices this large", index.span))?;
+                if !(0..i128::from(array.length)).contains(&position) {
+                    return Err(error(
+                        ElabErrorKind::IndexOutOfRange {
+                            index: position,
+                            ty,
+                        },
+                        index.span,
+                    ));
+                }
+                (position as usize, array.element)
             }
-            Eval::Runtime { .. } => return Err(self.outside_comb(index.span, index)),
+            Projection::Field(field) => {
+                let (index, part) = self.indexed_part(ty, field)?;
+                (index, part.ty)
+            }
         };
-        let position =
-            i128::try_from(&position).map_err(|_| unsupported("indices this large", index.span))?;
-        if !(0..i128::from(array.length)).contains(&position) {
-            return Err(error(
-                ElabErrorKind::IndexOutOfRange {
-                    index: position,
-                    ty,
-                },
-                index.span,
-            ));
-        }
 
-        let wire = self.claim_element(driven, position as usize, name, span)?;
-        let driver = self.lower_expr(value, Some(array.element))?;
-        self.expect_type(driver, array.element, value.span)?;
+        let wire = self.claim_element(driven, index, name, span)?;
+        let driver = self.lower_expr(value, Some(part))?;
+        self.expect_type(driver, part, value.span)?;
         self.nodes[wire.0 as usize].kind = NodeKind::Wire {
             driver: driver.node,
         };
         Ok(())
     }
 
-    /// Claims element `index` of `driven` for the assignment at `span`, and returns its wire.
+    /// The value of an index into a signal outside a `comb` block, which must be compile-time.
+    fn fixed_index(&self, index: &ast::Expr) -> ElabResult<BigInt> {
+        match evaluate(index, self.names())? {
+            Eval::Value(Comptime::Int(position)) => Ok(position),
+            Eval::Value(Comptime::Bool(_)) => {
+                Err(error(ElabErrorKind::NotInteger(Ty::Bool), index.span))
+            }
+            Eval::Runtime { .. } => Err(self.outside_comb(index.span, index)),
+        }
+    }
+
+    /// `NotAssignable` for a module-level assignment to a part of a part of
+    /// an output or value-less `let`: `q.inner.x = a;` or `taps[0].x = a;`.
+    pub(super) fn check_nested_part(&self, target: &ast::Expr) -> ElabResult<()> {
+        let mut depth = 0;
+        let mut root = target;
+        while let ExprKind::Field { value, .. }
+        | ExprKind::Index { value, .. }
+        | ExprKind::Slice { value, .. } = &root.kind
+        {
+            root = value;
+            depth += 1;
+        }
+
+        let ExprKind::Path(path) = &root.kind else {
+            return Ok(());
+        };
+        let Some(driven) = path.as_single().and_then(|name| self.driven(&name.value)) else {
+            return Ok(());
+        };
+        let ty = self.signal(driven).wire.ty;
+        if depth < 2 || !matches!(ty, Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. }) {
+            return Ok(());
+        }
+
+        let written = Symbol::from(self.written_target(target)?.as_str());
+        Err(error(ElabErrorKind::NotAssignable(written), target.span))
+    }
+
+    /// `target` as messages name it: `q.inner.x`, `taps[2].x`.
+    fn written_target(&self, target: &ast::Expr) -> ElabResult<String> {
+        Ok(match &target.kind {
+            ExprKind::Path(path) => single_name(path)?.value.to_string(),
+            ExprKind::Field { value, field } => match &field.value {
+                ast::FieldName::Named(name) => format!("{}.{name}", self.written_target(value)?),
+                ast::FieldName::Index(index) => format!("{}.{index}", self.written_target(value)?),
+            },
+            ExprKind::Index { value, index } => {
+                let index = self.fixed_index(index)?;
+                format!("{}[{index}]", self.written_target(value)?)
+            }
+            ExprKind::Slice { value, high, low } => {
+                let (high, low) = (self.fixed_index(high)?, self.fixed_index(low)?);
+                format!("{}[{high}:{low}]", self.written_target(value)?)
+            }
+            _ => unreachable!("a target is a path with projections"),
+        })
+    }
+
+    /// Claims part `index` of `driven` for the assignment at `span`, and returns its wire.
     fn claim_element(
         &mut self,
         driven: Target,
@@ -384,15 +507,16 @@ impl<'a> Lowerer<'a, '_> {
         let elements = drivers
             .elements
             .as_mut()
-            .expect("driven element by element");
+            .expect("driven one part at a time");
         let (wire, driver) = &mut elements[index];
         if let Some(first) = driver.replace(span) {
-            let element = Symbol::from(format!("{}[{index}]", name.value).as_str());
-            return Err(error(ElabErrorKind::MultipleDrivers(element), span)
+            let ty = self.signal(driven).wire.ty;
+            let part = part_name(&name.value, ty, index);
+            return Err(error(ElabErrorKind::MultipleDrivers(part), span)
                 .with_label(first, "first driven here"));
         }
 
-        // Domain errors and loops through this element then point at its assignment.
+        // Domain errors and loops through this part then point at its assignment.
         let wire = *wire;
         self.nodes[wire.0 as usize].span = span;
         Ok(wire)

@@ -998,6 +998,15 @@ mod tests {
     }
 
     #[test]
+    fn struct_ports_are_flat_vectors() {
+        let out = verilog(
+            "struct P { x: u<4>, y: bool }
+            module M(p: in P) -> (y: out u<4>) { y = p.x; }",
+        );
+        assert!(out.contains("input wire [4:0] p"), "{out}");
+    }
+
+    #[test]
     fn other_element_widths_scale_the_index_by_multiplying() {
         let out = verilog(
             "module M(words: in [u<3>; 5], at: in Index<5>) -> (picked: out u<3>) {

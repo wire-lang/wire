@@ -1,23 +1,63 @@
 use num_bigint::BigInt;
 
-use crate::ast;
+use crate::ast::{self, ExprKind};
 use crate::bits::Bits;
 use crate::lexer::IntLiteral;
 use crate::source::Span;
 
+use super::aggregate::{struct_inits, struct_type};
 use super::array::array_constant;
 use super::comptime::{Comptime, Names, require};
-use super::error::{ElabErrorKind, ElabResult, error};
-use super::types::{Ty, integer};
-use super::{Lowerer, Value};
+use super::error::{ElabErrorKind, ElabResult, error, unsupported};
+use super::types::{Part, Ty, integer};
+use super::{Lowerer, Value, single_name};
 
 /// A register's reset value: the bits of comptime `expr` in `ty`.
 pub(super) fn constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Bits> {
     if let Some(array) = ty.as_array() {
         return array_constant(expr, array, names);
     }
+    if let Some(parts) = ty.parts() {
+        return aggregate_constant(expr, ty, &parts, names);
+    }
 
     comptime_bits(&require(expr, names)?, ty, expr.span)
+}
+
+/// A tuple or struct literal of compile-time values, first part on top.
+fn aggregate_constant(expr: &ast::Expr, ty: Ty, parts: &[Part], names: Names) -> ElabResult<Bits> {
+    let values: Vec<&ast::Expr> = match (&expr.kind, ty) {
+        (ExprKind::Tuple(elements), Ty::Tuple { .. }) if elements.len() == parts.len() => {
+            elements.iter().collect()
+        }
+        (ExprKind::Struct { path, fields }, Ty::Struct { .. }) => {
+            let named = struct_type(single_name(path)?, names)?;
+            if named != ty {
+                return Err(error(
+                    ElabErrorKind::TypeMismatch {
+                        expected: ty,
+                        actual: named,
+                    },
+                    path.span,
+                ));
+            }
+            struct_inits(ty, fields, expr.span)?
+                .into_iter()
+                .map(|init| &init.value)
+                .collect()
+        }
+        _ => return Err(unsupported("non-literal reset values", expr.span)),
+    };
+
+    let mut bits: Option<Bits> = None;
+    for (value, part) in values.into_iter().zip(parts) {
+        let piece = constant(value, part.ty, names)?;
+        bits = Some(match bits {
+            Some(high) => Bits::concat(&high, &piece),
+            None => piece,
+        });
+    }
+    Ok(bits.expect("a tuple or struct has parts"))
 }
 
 /// The bits of `value` in `ty`, if it is one of `ty`'s values.

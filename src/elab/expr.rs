@@ -3,18 +3,22 @@ use num_bigint::{BigInt, Sign};
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, UnaryOperator};
 use crate::bits::Bits;
 use crate::ir::{BinaryOp, NodeId, NodeKind, ReduceOp, ShiftKind};
-use crate::source::Span;
+use crate::lexer::Symbol;
+use crate::source::{Span, Spanned};
 
+use super::aggregate::{needs_check, struct_inits, struct_type};
 use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
-use super::types::{Ty, integer, lower_type, width_argument};
+use super::types::{Part, Ty, integer, lower_type, tuple_type, width_argument};
 use super::{Lowerer, Value, is_next, single_name};
 
 /// Bitwise operators work on bool, u and s only. On an `Index` they could
-/// leave `0..N`, and arrays aren't integers.
+/// leave `0..N`, and arrays, tuples and structs aren't integers.
 fn require_bitwise(value: Value, span: Span) -> ElabResult<()> {
     match value.ty {
-        Ty::Index(_) | Ty::Array { .. } => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
+        Ty::Index(_) | Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } => {
+            Err(error(ElabErrorKind::NotInteger(value.ty), span))
+        }
         _ => Ok(()),
     }
 }
@@ -50,7 +54,9 @@ pub(super) fn bit_width(value: Value, span: Span) -> ElabResult<u32> {
     match value.ty {
         Ty::U(width) | Ty::S(width) => Ok(width),
         Ty::Bool => Err(error(ElabErrorKind::NotBits(Ty::Bool), span)),
-        Ty::Index(_) | Ty::Array { .. } => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
+        Ty::Index(_) | Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } => {
+            Err(error(ElabErrorKind::NotInteger(value.ty), span))
+        }
     }
 }
 
@@ -179,11 +185,18 @@ impl<'a> Lowerer<'a, '_> {
                 ))
             }
             ExprKind::Field { value, field }
-                if is_next(&field.value) && !self.is_instance(value) =>
+                if self.is_instance(value) || self.module_callee(value).is_some() =>
+            {
+                self.lower_instance_field(value, field, expr.span)
+            }
+            ExprKind::Field { value, field }
+                if is_next(&field.value) && self.is_register(value) =>
             {
                 self.lower_next_read(value, expr.span)
             }
-            ExprKind::Field { value, field } => self.lower_instance_field(value, field, expr.span),
+            ExprKind::Field { value, field } => self.lower_field(value, field, expr.span),
+            ExprKind::Struct { path, fields } => self.lower_struct_literal(path, fields, expr.span),
+            ExprKind::Tuple(elements) => self.lower_tuple(elements, expected, expr.span),
             ExprKind::Array(elements) => self.lower_array(expr.span, elements, expected),
             ExprKind::ArrayRepeat { value, length } => {
                 self.lower_array_repeat(expr.span, value, length, expected)
@@ -399,7 +412,7 @@ impl<'a> Lowerer<'a, '_> {
 
         let equality = matches!(operator, Op::Equal | Op::NotEqual);
         let (left, right, signed) = match left.ty {
-            Ty::Bool | Ty::Array { .. } if equality => {
+            Ty::Bool | Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } if equality => {
                 self.expect_type(right, left.ty, span)?;
                 (left.node, right.node, false)
             }
@@ -485,6 +498,13 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Generic { target, arguments } => (target.as_ref(), arguments.as_slice()),
             _ => (callee, &[]),
         };
+
+        if let ExprKind::Path(path) = &target.kind
+            && let [ty, function] = path.segments.as_slice()
+            && function.value.as_str() == "from_bits"
+        {
+            return self.lower_from_bits(ty, generic_arguments, arguments, span);
+        }
 
         if let ExprKind::Path(path) = &target.kind {
             let name = single_name(path)?;
@@ -853,7 +873,7 @@ impl<'a> Lowerer<'a, '_> {
         let low = self.lower_expr(right, None)?;
 
         for operand in [high, low] {
-            if matches!(operand.ty, Ty::S(_) | Ty::Index(_) | Ty::Array { .. }) {
+            if !matches!(operand.ty, Ty::U(_) | Ty::Bool) {
                 return Err(error(ElabErrorKind::NotConcatenable(operand.ty), span));
             }
         }
@@ -921,6 +941,229 @@ impl<'a> Lowerer<'a, '_> {
             value.ty,
             span,
         ))
+    }
+
+    /// `P { x: a, y: b }`: the fields concatenated, first field on top.
+    fn lower_struct_literal(
+        &mut self,
+        path: &ast::Path,
+        inits: &[ast::FieldInit],
+        span: Span,
+    ) -> ElabResult<Value> {
+        let ty = struct_type(single_name(path)?, self.names())?;
+        let fields = ty.parts().expect("a struct has parts");
+
+        let mut value: Option<Value> = None;
+        for (init, field) in struct_inits(ty, inits, span)?.into_iter().zip(fields) {
+            let part = self.lower_expr(&init.value, Some(field.ty))?;
+            self.expect_type(part, field.ty, init.value.span)?;
+            value = Some(match value {
+                Some(high) => self.concat(high, part, span),
+                None => part,
+            });
+        }
+
+        let node = value.expect("a struct has at least one field").node;
+        Ok(Value { node, ty })
+    }
+
+    /// `(a, b)`: the elements concatenated, first element on top.
+    fn lower_tuple(
+        &mut self,
+        elements: &[ast::Expr],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> ElabResult<Value> {
+        if elements.is_empty() {
+            let empty = ElabErrorKind::NotPackable(Symbol::from("()"));
+            return Err(error(empty, span));
+        }
+
+        let expected: Vec<Option<Ty>> = match expected {
+            Some(ty @ Ty::Tuple { .. }) => {
+                let parts = ty.parts().expect("a tuple has parts");
+                if parts.len() == elements.len() {
+                    parts.into_iter().map(|part| Some(part.ty)).collect()
+                } else {
+                    vec![None; elements.len()]
+                }
+            }
+            _ => vec![None; elements.len()],
+        };
+
+        let mut types = Vec::new();
+        let mut value: Option<Value> = None;
+        for (element, expected) in elements.iter().zip(expected) {
+            let part = self.lower_expr(element, expected)?;
+            types.push(part.ty);
+            value = Some(match value {
+                Some(high) => self.concat(high, part, span),
+                None => part,
+            });
+        }
+
+        let ty = tuple_type(types, span)?;
+        let node = value.expect("a tuple has at least one element").node;
+        Ok(Value { node, ty })
+    }
+
+    /// The part of `ty` that `field` names.
+    pub(super) fn part(&self, ty: Ty, field: &Spanned<ast::FieldName>) -> ElabResult<Part> {
+        let unknown = |name: Symbol, label: String| {
+            error(ElabErrorKind::UnknownName(name), field.span).with_label(field.span, label)
+        };
+        match (&field.value, ty) {
+            (ast::FieldName::Named(name), Ty::Struct { .. }) => ty
+                .parts()
+                .expect("a struct has parts")
+                .into_iter()
+                .find(|part| part.name.as_ref() == Some(name))
+                .ok_or_else(|| unknown(name.clone(), format!("`{ty}` has no field `{name}`"))),
+            (ast::FieldName::Index(index), Ty::Tuple { .. }) => {
+                let parts = ty.parts().expect("a tuple has parts");
+                parts.get(*index as usize).cloned().ok_or_else(|| {
+                    error(
+                        ElabErrorKind::IndexOutOfRange {
+                            index: i128::from(*index),
+                            ty,
+                        },
+                        field.span,
+                    )
+                })
+            }
+            (ast::FieldName::Named(name), _) => Err(unknown(
+                name.clone(),
+                format!("`{ty}` has no field `{name}`"),
+            )),
+            (ast::FieldName::Index(index), _) => Err(unknown(
+                Symbol::from(index.to_string().as_str()),
+                format!("`{ty}` has no element `{index}`"),
+            )),
+        }
+    }
+
+    /// `p.x` or `t.0`: that part's bits.
+    fn lower_field(
+        &mut self,
+        base: &ast::Expr,
+        field: &Spanned<ast::FieldName>,
+        span: Span,
+    ) -> ElabResult<Value> {
+        if let Some(part) = self.lower_part_read(base, field)? {
+            return Ok(part);
+        }
+        let value = self.lower_expr(base, None)?;
+        let part = self.part(value.ty, field)?;
+        Ok(self.slice(value, part.lo, part.ty, span))
+    }
+
+    /// `T::from_bits(x)`: `x` as a `T`, with each out-of-range `Index` part poison.
+    fn lower_from_bits(
+        &mut self,
+        name: &ast::Ident,
+        generic_arguments: &[GenericArg],
+        arguments: &[ast::Argument],
+        span: Span,
+    ) -> ElabResult<Value> {
+        let Some(ty) = self.names().types.resolve(name, self.names())? else {
+            return Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            ));
+        };
+
+        let callee = Symbol::from("from_bits");
+        if !generic_arguments.is_empty() {
+            return Err(error(
+                ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
+                    module: callee,
+                    count: 0,
+                }),
+                span,
+            ));
+        }
+        if let Some(name) = arguments.iter().find_map(|argument| argument.name.as_ref()) {
+            return Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            ));
+        }
+        let [argument] = arguments else {
+            return Err(error(
+                ElabErrorKind::ArgumentCount {
+                    callee,
+                    expected: 1,
+                    found: arguments.len(),
+                },
+                span,
+            ));
+        };
+
+        let bits = Ty::U(ty.width());
+        let x = self.lower_expr(&argument.value, Some(bits))?;
+        self.expect_type(x, bits, argument.value.span)?;
+        let node = self.valid_parts(Value { node: x.node, ty }, span);
+        Ok(Value { node, ty })
+    }
+
+    /// `value` with each `Index<N>` part that holds N or more replaced by poison.
+    fn valid_parts(&mut self, value: Value, span: Span) -> NodeId {
+        if !needs_check(value.ty) {
+            return value.node;
+        }
+
+        match value.ty {
+            Ty::Index(bound) => {
+                let width = value.ty.width();
+                let x = self.extend(value, width + 1, span);
+                let limit = self.push_const(Bits::from_u64(u64::from(bound), width + 1), span);
+                let in_range = self.push(NodeKind::Binary(BinaryOp::LtU, x, limit), 1, span);
+                let poison = self.push(NodeKind::Poison, width, span);
+                self.push(
+                    NodeKind::Mux {
+                        select: in_range,
+                        then: value.node,
+                        otherwise: poison,
+                    },
+                    width,
+                    span,
+                )
+            }
+            Ty::Array { .. } => {
+                let array = value.ty.as_array().expect("an array type");
+                let width = array.element.width();
+
+                // Element 0 is lowest, so concatenate from the last element down.
+                let mut result: Option<Value> = None;
+                for index in (0..array.length).rev() {
+                    let element = self.slice(value, index * width, array.element, span);
+                    let element = Value {
+                        node: self.valid_parts(element, span),
+                        ty: array.element,
+                    };
+                    result = Some(match result {
+                        Some(high) => self.concat(high, element, span),
+                        None => element,
+                    });
+                }
+                result.expect("an array has at least one element").node
+            }
+            _ => {
+                let mut result: Option<Value> = None;
+                for part in value.ty.parts().expect("a tuple or struct") {
+                    let piece = self.slice(value, part.lo, part.ty, span);
+                    let piece = Value {
+                        node: self.valid_parts(piece, span),
+                        ty: part.ty,
+                    };
+                    result = Some(match result {
+                        Some(high) => self.concat(high, piece, span),
+                        None => piece,
+                    });
+                }
+                result.expect("a tuple or struct has parts").node
+            }
+        }
     }
 
     /// `high` above `low`, as a `u` of their combined width.
