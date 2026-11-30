@@ -8,10 +8,9 @@ mod lexer;
 mod parser;
 mod sim;
 mod source;
-mod verilog;
-
-#[cfg(test)]
 mod testbench;
+mod testing;
+mod verilog;
 
 use std::{
     error::Error,
@@ -25,11 +24,12 @@ use bpaf::Bpaf;
 use num_bigint::BigInt;
 
 use crate::bits::Bits;
-use crate::compile::compile_in;
+use crate::compile::{compile_in, compile_tests};
 use crate::diagnostics::Diagnostic;
 use crate::ir::{Design, Port};
 use crate::sim::{SimError, Value};
-use crate::source::SourceMap;
+use crate::source::{SourceId, SourceMap};
+use crate::testing::{Failure as TestFailure, run_test, sim_diagnostic};
 
 /// Compile and simulate wire designs
 #[derive(Debug, Clone, Bpaf)]
@@ -62,6 +62,22 @@ enum Command {
         #[bpaf(positional("FILE"))]
         file: PathBuf,
     },
+
+    /// Run the test modules
+    #[bpaf(command)]
+    Test {
+        /// Also run each test in Verilator on the emitted Verilog
+        #[bpaf(long)]
+        verilator: bool,
+
+        /// Source file
+        #[bpaf(positional("FILE"))]
+        file: PathBuf,
+
+        /// Run only the tests whose names contain FILTER
+        #[bpaf(positional("FILTER"))]
+        filter: Option<String>,
+    },
 }
 
 /// A `--set PORT=VALUE` argument.
@@ -92,7 +108,7 @@ impl FromStr for Assignment {
 
 fn main() -> ExitCode {
     match run(command().run()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             match error.downcast_ref::<Rendered>() {
                 Some(Rendered(text)) => eprint!("{text}"),
@@ -103,29 +119,40 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<(), Box<dyn Error>> {
+fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
     match command {
         Command::Verilog { out, file } => emit(&load(&file)?.0, out.as_deref()),
         Command::Sim { cycles, set, file } => {
             let (design, sources) = load(&file)?;
             simulate(&design, cycles, &set).map_err(|error| match error {
-                Failure::Sim(SimError::PoisonObserved { span, .. }) => {
-                    let diagnostic = Diagnostic::new("PoisonObserved", error.to_string(), span);
-                    Rendered(diagnostic.render(&sources)).into()
-                }
+                Failure::Sim(
+                    error @ (SimError::PoisonObserved { .. } | SimError::AssertionFailed { .. }),
+                ) => Box::new(Rendered(sim_diagnostic(&error).render(&sources))) as Box<dyn Error>,
                 error => error.into(),
-            })
+            })?;
+            Ok(ExitCode::SUCCESS)
         }
+        Command::Test {
+            verilator,
+            file,
+            filter,
+        } => test(&file, filter.as_deref().unwrap_or(""), verilator),
     }
 }
 
-/// Reads and compiles the design in `path`, and returns it with its sources.
-fn load(path: &Path) -> Result<(Design, SourceMap), Box<dyn Error>> {
+/// Reads `path` into a source map, and returns it with the source's id.
+fn read(path: &Path) -> Result<(SourceMap, SourceId), Box<dyn Error>> {
     let text = fs::read_to_string(path)
         .map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
 
     let mut sources = SourceMap::default();
     let source_id = sources.add(path.display().to_string(), text);
+    Ok((sources, source_id))
+}
+
+/// Reads and compiles the design in `path`, and returns it with its sources.
+fn load(path: &Path) -> Result<(Design, SourceMap), Box<dyn Error>> {
+    let (sources, source_id) = read(path)?;
 
     let directory = path.parent().unwrap_or(Path::new(""));
     let design = compile_in(source_id, &sources.file(source_id).text, directory)
@@ -134,15 +161,53 @@ fn load(path: &Path) -> Result<(Design, SourceMap), Box<dyn Error>> {
     Ok((design, sources))
 }
 
+/// Runs the test modules in `path` whose names contain `filter`, and prints
+/// each one's result and a summary. Fails if a test fails.
+fn test(path: &Path, filter: &str, verilator: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let (sources, source_id) = read(path)?;
+    let directory = path.parent().unwrap_or(Path::new(""));
+    let tests = compile_tests(source_id, &sources.file(source_id).text, directory, filter)
+        .map_err(|error| Rendered(Diagnostic::from(error).render(&sources)))?;
+
+    let mut passed = 0;
+    let mut failed = 0;
+    for test in tests {
+        let failures = match test.result {
+            Ok((design, settings)) => run_test(&design, settings, verilator),
+            Err(error) => vec![TestFailure::Diagnostic(Diagnostic::from(error))],
+        };
+        if failures.is_empty() {
+            println!("test {} ... ok", test.name);
+            passed += 1;
+            continue;
+        }
+        println!("test {} ... FAILED", test.name);
+        for failure in failures {
+            match failure {
+                TestFailure::Diagnostic(diagnostic) => print!("{}", diagnostic.render(&sources)),
+                TestFailure::Verilator(output) => println!("{}", output.trim_end()),
+            }
+        }
+        failed += 1;
+    }
+
+    let (result, code) = match failed {
+        0 => ("ok", ExitCode::SUCCESS),
+        _ => ("FAILED", ExitCode::FAILURE),
+    };
+    println!("test result: {result}. {passed} passed; {failed} failed");
+    Ok(code)
+}
+
 /// Prints every module, or writes each to `out/Name.v`.
-fn emit(design: &Design, out: Option<&Path>) -> Result<(), Box<dyn Error>> {
+fn emit(design: &Design, out: Option<&Path>) -> Result<ExitCode, Box<dyn Error>> {
     let modules = verilog::emit_verilog(design);
 
     let Some(directory) = out else {
         for (_, text) in &modules {
             print!("{text}");
         }
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     };
 
     fs::create_dir_all(directory)?;
@@ -150,7 +215,7 @@ fn emit(design: &Design, out: Option<&Path>) -> Result<(), Box<dyn Error>> {
         fs::write(directory.join(format!("{name}.v")), text)?;
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Why `simulate` stopped early: an error of the simulator, which may need

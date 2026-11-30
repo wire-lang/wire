@@ -2,6 +2,10 @@
 //! fixed sequence of edges and compares every output with expected values.
 
 use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, fs, process};
 
 use crate::bits::Bits;
 use crate::ir::{Design, Domain, DomainId, Edge, Reset, ResetPolarity};
@@ -178,16 +182,88 @@ fn clock_levels(domain: &Domain) -> (u8, u8) {
 }
 
 /// The level of `reset`'s port when it is `asserted`.
-fn level(reset: &Reset, asserted: bool) -> bool {
+pub fn level(reset: &Reset, asserted: bool) -> bool {
     asserted == (reset.polarity == ResetPolarity::High)
+}
+
+/// A fresh directory per run, so parallel tests don't share files.
+pub fn scratch_directory() -> PathBuf {
+    static RUNS: AtomicUsize = AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, Ordering::Relaxed);
+    let directory = env::temp_dir().join(format!("wire-verilator-{}-{run}", process::id()));
+    fs::create_dir_all(&directory).expect("create a scratch directory");
+    directory
+}
+
+fn verilator(directory: &Path, arguments: &[&str]) -> Result<(), String> {
+    let output = Command::new("verilator")
+        .args(arguments)
+        .current_dir(directory)
+        .output()
+        .map_err(|error| format!("cannot run verilator: {error}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "verilator {} failed:\n{}{}",
+            arguments.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
+}
+
+/// Lints `files` with `-Wall`, builds them with `testbench`, and returns
+/// what the simulation prints. Each file is named after its module.
+pub fn run(
+    directory: &Path,
+    files: &[(String, String)],
+    testbench: &str,
+) -> Result<String, String> {
+    for (file, text) in files {
+        fs::write(directory.join(file), text).map_err(|error| error.to_string())?;
+    }
+    fs::write(directory.join("testbench.v"), testbench).map_err(|error| error.to_string())?;
+    let names: Vec<&str> = files.iter().map(|(file, _)| file.as_str()).collect();
+
+    let mut lint = vec!["--lint-only", "-Wall"];
+    lint.extend(&names);
+    verilator(directory, &lint)?;
+
+    let mut build = vec![
+        "--binary",
+        "--timing",
+        "--timescale",
+        "1ns/1ns",
+        "-Wno-fatal",
+        "-j",
+        "0",
+        "--top-module",
+        "wire_testbench",
+        "-o",
+        "testbench",
+        "testbench.v",
+    ];
+    build.extend(&names);
+    verilator(directory, &build)?;
+
+    let output = Command::new(directory.join("obj_dir/testbench"))
+        .output()
+        .map_err(|error| format!("cannot run the testbench: {error}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() {
+        Ok(stdout)
+    } else {
+        Err(format!(
+            "the testbench failed:\n{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::{env, fs, process};
+    use std::fs;
 
     use num_bigint::{BigInt, BigUint};
 
@@ -249,81 +325,6 @@ mod tests {
         let mask = Bits::zero(part.width()).not().extend(width, false).shl(lo);
         let part = part.extend(width, false).shl(lo);
         value.and(&mask.not()).or(&part)
-    }
-
-    /// A fresh directory per run, so parallel tests don't share files.
-    fn scratch_directory() -> PathBuf {
-        static RUNS: AtomicUsize = AtomicUsize::new(0);
-        let run = RUNS.fetch_add(1, Ordering::Relaxed);
-        let directory = env::temp_dir().join(format!("wire-verilator-{}-{run}", process::id()));
-        fs::create_dir_all(&directory).expect("create a scratch directory");
-        directory
-    }
-
-    fn verilator(directory: &Path, arguments: &[&str]) -> Result<(), String> {
-        let output = Command::new("verilator")
-            .args(arguments)
-            .current_dir(directory)
-            .output()
-            .map_err(|error| format!("cannot run verilator: {error}"))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
-                "verilator {} failed:\n{}{}",
-                arguments.join(" "),
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
-    }
-
-    /// Lints `files` with `-Wall`, builds them with `testbench`, and returns
-    /// what the simulation prints. Each file is named after its module.
-    fn run(
-        directory: &Path,
-        files: &[(String, String)],
-        testbench: &str,
-    ) -> Result<String, String> {
-        for (file, text) in files {
-            fs::write(directory.join(file), text).map_err(|error| error.to_string())?;
-        }
-        fs::write(directory.join("testbench.v"), testbench).map_err(|error| error.to_string())?;
-        let names: Vec<&str> = files.iter().map(|(file, _)| file.as_str()).collect();
-
-        let mut lint = vec!["--lint-only", "-Wall"];
-        lint.extend(&names);
-        verilator(directory, &lint)?;
-
-        let mut build = vec![
-            "--binary",
-            "--timing",
-            "--timescale",
-            "1ns/1ns",
-            "-Wno-fatal",
-            "-j",
-            "0",
-            "--top-module",
-            "wire_testbench",
-            "-o",
-            "testbench",
-            "testbench.v",
-        ];
-        build.extend(&names);
-        verilator(directory, &build)?;
-
-        let output = Command::new(directory.join("obj_dir/testbench"))
-            .output()
-            .map_err(|error| format!("cannot run the testbench: {error}"))?;
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        if output.status.success() {
-            Ok(stdout)
-        } else {
-            Err(format!(
-                "the testbench failed:\n{stdout}{}",
-                String::from_utf8_lossy(&output.stderr)
-            ))
-        }
     }
 
     /// Runs `source` for `events` random edge times in the simulator, then
@@ -1292,6 +1293,34 @@ mod tests {
                 r = n.read(ra);
             }",
             300,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn assertions_match_verilator() {
+        differential(
+            "module Check(x: in u<8>) -> (y: out u<8>) {
+                y = x;
+                assert y == x, \"passes through\";
+                cover x[0];
+            }
+            #[top]
+            module M(a: in u<8>, b: in bool) -> (y: out u<8>) {
+                let check = Check(x: a);
+                reg r: u<8> = 0;
+                r.next = a;
+                comb {
+                    y = check.y;
+                    if b {
+                        y = r;
+                        assert y == r;
+                        cover r > 128;
+                    }
+                }
+                assume (a ^ a) == 0;
+            }",
+            64,
         );
     }
 }

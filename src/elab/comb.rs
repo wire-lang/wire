@@ -506,6 +506,11 @@ impl<'a> Lowerer<'a, '_> {
             StmtKind::Reg { .. } => Err(not_in_comb("declare a register", statement.span)),
             StmtKind::Mem { .. } => Err(not_in_comb("declare a memory", statement.span)),
             StmtKind::Connect { .. } => Err(not_in_comb("connect with `<>`", statement.span)),
+            StmtKind::Assertion {
+                kind,
+                condition,
+                message,
+            } => self.lower_assertion(*kind, condition, message.as_ref()),
             _ => Err(unsupported(
                 "this statement in a `comb` block",
                 statement.span,

@@ -172,6 +172,25 @@ pub enum ElabErrorKind {
     InvalidMemoryType(Ty),
     #[error("{0}")]
     InvalidInitFile(Box<InitFileProblem>),
+    #[error("`{kind}` failed{}", .message.as_ref().map(|message| format!(": {message}")).unwrap_or_default())]
+    StaticAssertFailed {
+        /// `assert` or `assume`.
+        kind: &'static str,
+        message: Option<Box<str>>,
+    },
+    #[error("{0}")]
+    InvalidTest(TestProblem),
+}
+
+/// Why a test module is used where it can't be.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum TestProblem {
+    #[error("a test module has no ports")]
+    Ports,
+    #[error("a test module cannot be the top module")]
+    Top,
+    #[error("`{0}` is a test module, which cannot be instantiated")]
+    Instantiated(Symbol),
 }
 
 /// Something named that has no value.

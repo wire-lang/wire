@@ -117,9 +117,19 @@ fn rejects_unknown_attributes() {
         ElabErrorKind::UnexpectedArguments(Symbol::from("top"))
     );
     assert!(matches!(
-        lower_error(&format!("#[test(cycles = 3)] {module}")),
-        ElabErrorKind::Unsupported(_)
+        lower_error(&format!(
+            "#[test(cycles = 3)] module t(a: in bool) {{}} {module}"
+        )),
+        ElabErrorKind::InvalidTest(_)
     ));
+    assert_eq!(
+        lower_error(&format!("#[top] #[top] {module}")),
+        ElabErrorKind::DuplicateName(Symbol::from("top"))
+    );
+    assert_eq!(
+        lower_error("module M() -> (y: out bool) { #[keep] #[keep] y = true; }"),
+        ElabErrorKind::UnknownName(Symbol::from("keep"))
+    );
     assert_eq!(
         lower_error(&format!("#[top] domain D {{ clock: c }} {module}")),
         ElabErrorKind::UnknownName(Symbol::from("top"))

@@ -55,11 +55,12 @@ impl Design {
             constants: Vec::new(),
             memories: Vec::new(),
             observed: Vec::new(),
+            assertions: Vec::new(),
             instances: Vec::new(),
             summary: top.summary.clone(),
             domains: top.domains.clone(),
         };
-        let base = self.inline(&mut flat, top, None);
+        let base = self.inline(&mut flat, top, None, &[]);
         flat.outputs = top
             .outputs
             .iter()
@@ -75,8 +76,15 @@ impl Design {
 
     /// Appends `module`'s nodes to `flat`, then its instances' recursively,
     /// and returns the index of its first node. `inputs` replace its `Input`
-    /// nodes. The top has none and keeps its `Input` nodes.
-    fn inline(&self, flat: &mut Module, module: &Module, inputs: Option<&[NodeId]>) -> u32 {
+    /// nodes. The top has none and keeps its `Input` nodes. `instances` leads
+    /// from the top to `module`.
+    fn inline(
+        &self,
+        flat: &mut Module,
+        module: &Module,
+        inputs: Option<&[NodeId]>,
+        instances: &[(Option<Symbol>, Span)],
+    ) -> u32 {
         let base = flat.nodes.len() as u32;
         let constants = flat.constants.len() as u32;
         flat.constants.extend(module.constants.iter().cloned());
@@ -109,6 +117,19 @@ impl Design {
                 ..observed.clone()
             }
         }));
+        flat.assertions
+            .extend(module.assertions.iter().map(|assertion| {
+                Assertion {
+                    condition: at(assertion.condition),
+                    path: assertion
+                        .path
+                        .iter()
+                        .map(|&(node, value)| (at(node), value))
+                        .collect(),
+                    instances: instances.to_vec(),
+                    ..assertion.clone()
+                }
+            }));
 
         for node in &module.nodes {
             let kind = match node.kind {
@@ -146,7 +167,9 @@ impl Design {
             .iter()
             .map(|instance| {
                 let inputs: Vec<NodeId> = instance.inputs.iter().map(|&input| at(input)).collect();
-                self.inline(flat, self.module(instance.module), Some(&inputs))
+                let mut nested = instances.to_vec();
+                nested.push((instance.name.clone(), instance.span));
+                self.inline(flat, self.module(instance.module), Some(&inputs), &nested)
             })
             .collect();
 
@@ -185,11 +208,12 @@ pub struct Module {
     pub memories: Vec<Memory>,
     /// The values the simulator checks for poison, besides write ports.
     pub observed: Vec<Observed>,
+    pub assertions: Vec<Assertion>,
     pub instances: Vec<Instance>,
     /// For each output, the inputs it reads combinationally, ascending.
     pub summary: Vec<Vec<usize>>,
     /// The domains whose clock and reset ports the module has: those of
-    /// its registers and of its instances, ascending.
+    /// its registers, clocked memories, assertions and instances, ascending.
     pub domains: Vec<DomainId>,
 }
 
@@ -251,6 +275,40 @@ pub struct Observed {
     /// Where it runs: each node must hold the given value.
     pub path: Vec<(NodeId, bool)>,
     pub span: Span,
+}
+
+/// An `assert`, `assume` or `cover` with a hardware condition.
+#[derive(Debug, Clone)]
+pub struct Assertion {
+    pub kind: AssertionKind,
+    pub domain: DomainId,
+    pub condition: NodeId,
+    pub message: Option<Box<str>>,
+    /// Where it runs: each node must hold the given value.
+    pub path: Vec<(NodeId, bool)>,
+    /// The condition.
+    pub span: Span,
+    /// The instances from the top module down to the assertion's module,
+    /// each with its name and where it is instantiated. Only `flatten` sets them.
+    pub instances: Vec<(Option<Symbol>, Span)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssertionKind {
+    Assert,
+    Assume,
+    Cover,
+}
+
+impl AssertionKind {
+    /// The keyword: `assert`.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Assert => "assert",
+            Self::Assume => "assume",
+            Self::Cover => "cover",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

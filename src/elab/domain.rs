@@ -408,8 +408,8 @@ impl Lowerer<'_, '_> {
         }
     }
 
-    /// The domains of this module's registers, of its clocked memories and
-    /// of its `instances`' modules, ascending.
+    /// The domains of this module's registers, of its clocked memories, of
+    /// its assertions and of its `instances`' modules, ascending.
     pub(super) fn domains_in_use(&self, instances: &[Instance]) -> Vec<DomainId> {
         let registers = self.nodes.iter().filter_map(|node| match node.kind {
             NodeKind::Reg { domain, .. } => Some(domain),
@@ -426,7 +426,13 @@ impl Lowerer<'_, '_> {
                 .copied()
         });
 
-        let mut domains: Vec<DomainId> = registers.chain(memories).chain(instances).collect();
+        let assertions = self.assertions.iter().map(|assertion| assertion.domain);
+
+        let mut domains: Vec<DomainId> = registers
+            .chain(memories)
+            .chain(assertions)
+            .chain(instances)
+            .collect();
 
         domains.sort_unstable();
         domains.dedup();
@@ -450,7 +456,7 @@ impl Lowerer<'_, '_> {
     }
 
     /// What puts `domain` in use: its first register, else its first
-    /// clocked memory, else the first instance that uses it.
+    /// clocked memory, else its first assertion, else the first instance that uses it.
     fn domain_use(&self, domain: DomainId, instances: &[Instance]) -> Span {
         let register = self.nodes.iter().find(
             |node| matches!(node.kind, NodeKind::Reg { domain: other, .. } if other == domain),
@@ -460,10 +466,16 @@ impl Lowerer<'_, '_> {
             .map(|index| &self.memories[index].memory)
             .find(|memory| memory.domain == domain);
 
-        match (register, memory) {
-            (Some(register), _) => register.span,
-            (None, Some(memory)) => memory.span,
-            (None, None) => {
+        let assertion = self
+            .assertions
+            .iter()
+            .find(|assertion| assertion.domain == domain);
+
+        match (register, memory, assertion) {
+            (Some(register), _, _) => register.span,
+            (None, Some(memory), _) => memory.span,
+            (None, None, Some(assertion)) => assertion.span,
+            (None, None, None) => {
                 instances
                     .iter()
                     .find(|instance| {
@@ -471,7 +483,7 @@ impl Lowerer<'_, '_> {
                             .domains
                             .contains(&domain)
                     })
-                    .expect("a domain in use has a register or an instance")
+                    .expect("a domain in use has a register, memory, assertion or instance")
                     .span
             }
         }
@@ -592,6 +604,37 @@ impl Lowerer<'_, '_> {
             let declared = Term::Domain(memory.domain);
             let subject = (memory.span, |_: &mut Unifier| memory.name.to_string());
             self.drive(&mut unifier, term(operand), declared, at, subject)?;
+        }
+
+        // An assertion's condition and the conditions it runs under share a domain.
+        for assertion in &self.assertions {
+            let nodes = std::iter::once(assertion.condition)
+                .chain(assertion.path.iter().map(|&(node, _)| node));
+            let mut first: Option<(NodeId, Term)> = None;
+            for node in nodes {
+                let shared = term(node);
+                if shared == Term::None {
+                    continue;
+                }
+                let Some((other, term)) = first else {
+                    first = Some((node, shared));
+                    continue;
+                };
+                if let Err((left, right)) = unifier.unify(term, shared, assertion.span) {
+                    let clash =
+                        DomainClash::Operands(self.domain_name(left), self.domain_name(right));
+                    let mismatch = error(ElabErrorKind::DomainMismatch(clash), assertion.span)
+                        .with_label(
+                            self.nodes[other.0 as usize].span,
+                            format!("in domain `{}`", self.domain_name(left)),
+                        )
+                        .with_label(
+                            self.nodes[node.0 as usize].span,
+                            format!("in domain `{}`", self.domain_name(right)),
+                        );
+                    return Err(self.with_inferences(mismatch, &mut unifier, [term, shared]));
+                }
+            }
         }
 
         for (output, &at) in outputs.iter().zip(assignments) {

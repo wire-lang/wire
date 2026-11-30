@@ -6,8 +6,8 @@ use num_bigint::{BigInt, Sign};
 
 use crate::bits::Bits;
 use crate::ir::{
-    BinaryOp, Design, Domain, DomainId, Edge, Init, Memory, Module, NodeId, NodeKind,
-    ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind,
+    AssertionKind, BinaryOp, Design, Domain, DomainId, Edge, Init, Memory, Module, NodeId,
+    NodeKind, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind,
 };
 use crate::lexer::Symbol;
 
@@ -79,15 +79,18 @@ fn emit_module(design: &Design, module: &Module) -> String {
         }
     }
 
-    // A domain's reset is read by the registers it loads and by instances in the domain.
-    let reset_read = |id: DomainId| {
-        module.nodes.iter().any(
+    // A domain's reset is read by the registers it loads, by its assertions
+    // and by instances in the domain.
+    let reset_read =
+        |id: DomainId| {
+            module.nodes.iter().any(
             |node| matches!(node.kind, NodeKind::Reg { domain, init: Some(_), .. } if domain == id),
-        ) || module
+        ) || module.assertions.iter().any(|assertion| assertion.domain == id)
+            || module
             .instances
             .iter()
             .any(|instance| design.module(instance.module).domains.contains(&id))
-    };
+        };
 
     // Each port's declaration, whether nothing reads it, and its name.
     let mut ports: Vec<(String, bool, &Symbol)> = Vec::new();
@@ -497,6 +500,8 @@ fn emit_module(design: &Design, module: &Module) -> String {
         }
     }
 
+    emit_assertions(&mut out, design, module, &name, &mut taken);
+
     for output in &module.outputs {
         let driver = name(output.driver);
         let value = if output.signed {
@@ -651,10 +656,126 @@ fn constant_literal(bits: &Bits) -> String {
     format!("{}'d{}", bits.width(), bits.to_biguint())
 }
 
+/// Per domain with assertions, an `always` block that checks them where
+/// they run while the domain's reset is deasserted, outside synthesis.
+/// Each cover reports its first hit once.
+fn emit_assertions<'n>(
+    out: &mut String,
+    design: &Design,
+    module: &Module,
+    name: &impl Fn(NodeId) -> &'n str,
+    taken: &mut HashSet<String>,
+) {
+    if module.assertions.is_empty() {
+        return;
+    }
+    writeln!(out, "`ifndef SYNTHESIS").unwrap();
+
+    let covers: Vec<usize> = (0..module.assertions.len())
+        .filter(|&index| module.assertions[index].kind == AssertionKind::Cover)
+        .collect();
+    let mut flags = HashMap::new();
+    for &index in &covers {
+        let flag = fresh(taken, format!("_cover{}", flags.len()));
+        writeln!(out, "    reg {flag};").unwrap();
+        writeln!(out, "    initial {flag} = 1'b0;").unwrap();
+        flags.insert(index, flag);
+    }
+
+    for &id in &module.domains {
+        let assertions = module
+            .assertions
+            .iter()
+            .enumerate()
+            .filter(|(_, assertion)| assertion.domain == id);
+        let mut lines = Vec::new();
+        for (index, assertion) in assertions {
+            // An escaped name keeps its terminating space before `&&` and `)`.
+            let mut terms: Vec<String> = assertion
+                .path
+                .iter()
+                .map(|&(node, value)| match value {
+                    true => name(node).to_string(),
+                    false => format!("!{}", name(node)),
+                })
+                .collect();
+            let condition = name(assertion.condition);
+            match assertion.kind {
+                AssertionKind::Cover => {
+                    let flag = &flags[&index];
+                    let number = covers.iter().position(|&cover| cover == index);
+                    let number = number.expect("a cover");
+                    terms.push(condition.to_string());
+                    terms.push(format!("!{flag}"));
+                    lines.push(format!("if ({}) begin", terms.join(" && ")));
+                    lines.push(format!("    {flag} <= 1'b1;"));
+                    lines.push(format!("    $display(\"wire$cover %m {number}\");"));
+                    lines.push("end".to_string());
+                }
+                kind => {
+                    terms.push(format!("!{condition}"));
+                    let message = match &assertion.message {
+                        Some(message) => string_literal(message),
+                        None => string_literal(&format!("{} failed", kind.keyword())),
+                    };
+                    lines.push(format!("if ({}) $error({message});", terms.join(" && ")));
+                }
+            }
+        }
+        if lines.is_empty() {
+            continue;
+        }
+
+        let domain = design.domain(id);
+        writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
+        let indent = match &domain.reset {
+            Some(reset) => {
+                writeln!(out, "        if (!({})) begin", asserted(reset)).unwrap();
+                "            "
+            }
+            None => "        ",
+        };
+        for line in &lines {
+            writeln!(out, "{indent}{line}").unwrap();
+        }
+        if domain.reset.is_some() {
+            writeln!(out, "        end").unwrap();
+        }
+        writeln!(out, "    end").unwrap();
+    }
+    writeln!(out, "`endif").unwrap();
+}
+
+/// `text` as a Verilog string literal that `$display` and `$error` print
+/// as written: `%` is doubled, and quotes, backslashes, backticks and
+/// characters outside printable ASCII are escaped.
+fn string_literal(text: &str) -> String {
+    let mut literal = String::from("\"");
+    for byte in text.bytes() {
+        match byte {
+            b'"' => literal.push_str("\\\""),
+            b'\\' => literal.push_str("\\\\"),
+            b'%' => literal.push_str("%%"),
+            b'\n' => literal.push_str("\\n"),
+            b'\t' => literal.push_str("\\t"),
+            b'`' => literal.push_str("\\140"),
+            b' '..=b'~' => literal.push(byte as char),
+            _ => write!(literal, "\\{byte:03o}").unwrap(),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
 /// The nodes a module reads at clock edges: registers' next values, the
-/// addresses of reads from declared memories, and write-port operands.
+/// addresses of reads from declared memories, write-port operands, and the
+/// conditions of assertions and those they run under.
 fn edge_operands(module: &Module) -> Vec<NodeId> {
     let mut operands = Vec::new();
+    for assertion in &module.assertions {
+        operands.push(assertion.condition);
+        operands.extend(assertion.path.iter().map(|&(node, _)| node));
+    }
     for node in &module.nodes {
         match node.kind {
             NodeKind::Reg { next, .. } => operands.push(next),
@@ -1523,5 +1644,90 @@ mod tests {
             .trim_end_matches(';');
         assert!(out.contains(&format!(" = ram[{address}];")), "{out}");
         assert!(out.contains(&format!("{address} <= a;")), "{out}");
+    }
+
+    #[test]
+    fn assertions_are_checked_outside_reset_and_synthesis() {
+        let out = verilog(
+            "domain D { clock: c, reset: r_n async low }
+            module M(a: in u<4> @D) -> (y: out u<4> @D) @D {
+                y = a;
+                assert a != 1, \"not one\";
+                comb {
+                    if a > 2 {
+                        assume a != 7;
+                        cover a == 9;
+                    }
+                }
+            }",
+        );
+        let block = "`ifndef SYNTHESIS
+    reg _cover0;
+    initial _cover0 = 1'b0;
+    always @(posedge c) begin
+        if (!(!r_n)) begin
+            if (!_t3) $error(\"not one\");
+            if (_t5 && !_t7) $error(\"assume failed\");
+            if (_t5 && _t9 && !_cover0) begin
+                _cover0 <= 1'b1;
+                $display(\"wire$cover %m 0\");
+            end
+        end
+    end
+`endif
+";
+        assert!(out.contains(block), "{out}");
+        assert!(
+            out.starts_with("module M (\n    input wire c,\n    input wire r_n,"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_domain_without_reset_checks_assertions_at_every_edge() {
+        let out = verilog(
+            "domain D { clock: c }
+            module M(a: in bool @D) -> (y: out bool @D) @D { y = a; assert a; }",
+        );
+        assert!(
+            out.contains(
+                "    always @(posedge c) begin\n        if (!a) $error(\"assert failed\");\n    end"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn messages_print_as_written() {
+        assert_eq!(string_literal("50% \"done\""), r#""50%% \"done\"""#);
+        assert_eq!(
+            string_literal("`a`\\\n\u{e9}"),
+            r#""\140a\140\\\n\303\251""#
+        );
+    }
+
+    #[test]
+    fn escaped_names_in_assertions_keep_their_terminating_space() {
+        let out = verilog(
+            "module M(a: in u<4>) -> (y: out u<4>) {
+                let logic = a != 3;
+                let bit = a != 4;
+                y = a;
+                comb {
+                    if logic {
+                        assert logic;
+                        cover bit;
+                    }
+                }
+            }",
+        );
+        assert!(
+            out.contains("if (\\logic  && !\\logic ) $error(\"assert failed\");"),
+            "{out}"
+        );
+        assert!(
+            out.contains("if (\\logic  && \\bit  && !_cover0) begin"),
+            "{out}"
+        );
     }
 }

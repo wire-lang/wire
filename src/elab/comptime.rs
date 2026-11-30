@@ -12,6 +12,7 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::aggregate::{TypeItems, pattern_names};
+use super::assertion::static_failure;
 use super::check_reserved_word;
 use super::comb::{Comb, Local};
 use super::domain::Domains;
@@ -1357,7 +1358,25 @@ impl Runner<'_> {
                 statement.span,
             )),
             StmtKind::Assign { target, .. } => hardware(not_assignable(target)),
-            StmtKind::Assertion { .. } => hardware(unsupported("assertions", statement.span)),
+            // A `cover` is hardware even with a compile-time condition.
+            StmtKind::Assertion {
+                kind: ast::AssertionKind::Cover,
+                ..
+            } => hardware(error(
+                ElabErrorKind::NotInFunction("contain a `cover` when it runs at compile time"),
+                statement.span,
+            )),
+            StmtKind::Assertion {
+                kind,
+                condition,
+                message,
+            } => match eval(condition, self.names(), self.mode)? {
+                Eval::Value(value) => match boolean(value, condition)? {
+                    true => Ok(Ran::End(None)),
+                    false => Err(static_failure(*kind, message.as_ref(), condition.span)),
+                },
+                Eval::Runtime { at } => self.runtime(at),
+            },
             StmtKind::Connect { .. } | StmtKind::Stage => {
                 hardware(unsupported("this statement", statement.span))
             }

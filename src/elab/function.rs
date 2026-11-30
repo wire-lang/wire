@@ -592,8 +592,13 @@ impl<'a> Lowerer<'a, '_> {
                     return Err(self.hardware_statement("declare a memory", statement.span));
                 }
                 StmtKind::Assign { target, .. } => return Err(not_assignable(target)),
-                StmtKind::Assertion { .. } => {
-                    return Err(unsupported("assertions", statement.span));
+                StmtKind::Assertion {
+                    kind,
+                    condition,
+                    message,
+                } => {
+                    self.lower_assertion(*kind, condition, message.as_ref())?;
+                    Flow::Next
                 }
                 StmtKind::Connect { .. } | StmtKind::Stage => {
                     return Err(unsupported("this statement", statement.span));

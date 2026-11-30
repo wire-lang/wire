@@ -1,0 +1,404 @@
+//! Runs test modules: in the simulator with the reset schedule of their
+//! settings, and optionally in Verilator on the emitted Verilog.
+
+use std::collections::HashSet;
+use std::fs;
+
+use crate::bits::Bits;
+use crate::diagnostics::Diagnostic;
+use crate::elab::TestSettings;
+use crate::ir::{Assertion, AssertionKind, Design, DomainId};
+use crate::lexer::Symbol;
+use crate::sim::{SimError, Simulator, failed};
+use crate::source::Span;
+use crate::testbench::{Event, level, run, scratch_directory, testbench};
+use crate::verilog::emit_verilog;
+
+/// Why a test failed.
+pub enum Failure {
+    Diagnostic(Diagnostic),
+    /// The Verilator run, with what it printed.
+    Verilator(String),
+}
+
+/// Runs the test `design` with `settings` in the simulator, then, if
+/// `verilator`, in Verilator. Returns every failure, none if it passed.
+pub fn run_test(design: &Design, settings: TestSettings, verilator: bool) -> Vec<Failure> {
+    let mut simulator = Simulator::new(design);
+    let (events, error) = simulate(design, settings, &mut simulator);
+
+    let mut failures = Vec::new();
+    if let Some(error) = error {
+        failures.push(Failure::Diagnostic(sim_diagnostic(&error)));
+    }
+    let covers = simulator.covers();
+    if failures.is_empty() {
+        for (cover, _) in covers.iter().filter(|(_, hits)| *hits == 0) {
+            failures.push(Failure::Diagnostic(never_hit(cover)));
+        }
+    }
+    if verilator && let Err(failure) = run_verilator(design, &events, covers.len()) {
+        failures.push(Failure::Verilator(failure));
+    }
+    failures
+}
+
+/// Holds each domain's reset for `settings.reset_cycles` of its edges, then
+/// runs `settings.cycles` edges of the fastest domain. Returns the edge
+/// times it ran, and the error that stopped it, if one did.
+fn simulate(
+    design: &Design,
+    settings: TestSettings,
+    simulator: &mut Simulator,
+) -> (Vec<Event>, Option<SimError>) {
+    let top = design.top();
+    let mut resets = vec![false; design.domains.len()];
+    let mut held: Vec<(DomainId, u64)> = Vec::new();
+    for &id in &top.domains {
+        if design.domain(id).reset.is_some() && settings.reset_cycles > 0 {
+            held.push((id, settings.reset_cycles));
+            resets[id.0 as usize] = true;
+        }
+    }
+    let drive = |simulator: &mut Simulator, id: DomainId, asserted: bool| {
+        let reset = design
+            .domain(id)
+            .reset
+            .as_ref()
+            .expect("a held domain has a reset");
+        let level = Bits::from_bool(level(reset, asserted));
+        simulator
+            .set(reset.name.as_str(), level)
+            .expect("the top module has the reset port of each domain in use");
+    };
+    for &(id, _) in &held {
+        drive(simulator, id, true);
+    }
+
+    // The smallest period, the first declared on a tie.
+    let fastest = top
+        .domains
+        .iter()
+        .copied()
+        .min_by_key(|&id| (design.domain(id).period_ps, id.0));
+    let mut events = Vec::new();
+    let mut ran = 0;
+    loop {
+        let running = held.is_empty();
+        if running && (fastest.is_none() || ran == settings.cycles) {
+            return (events, None);
+        }
+        let (_, edges) = simulator.next_edge().expect("a domain is in use");
+        events.push(Event {
+            inputs: Vec::new(),
+            resets: resets.clone(),
+            outputs: Vec::new(),
+            edges: edges.clone(),
+        });
+        if let Err(error) = simulator.step(edges[0]) {
+            return (events, Some(error));
+        }
+
+        if running && edges.iter().any(|&id| Some(id) == fastest) {
+            ran += 1;
+        }
+        for (id, left) in &mut held {
+            if edges.contains(id) {
+                *left -= 1;
+            }
+        }
+        for &(id, _) in held.iter().filter(|(_, left)| *left == 0) {
+            drive(simulator, id, false);
+            resets[id.0 as usize] = false;
+        }
+        held.retain(|(_, left)| *left > 0);
+    }
+}
+
+/// Labels each instance site of `instances`, innermost first.
+fn with_instances(mut diagnostic: Diagnostic, instances: &[(Option<Symbol>, Span)]) -> Diagnostic {
+    for (name, span) in instances.iter().rev() {
+        let label = match name {
+            Some(name) => format!("in `{name}`, instantiated here"),
+            None => "in this instance".to_string(),
+        };
+        diagnostic.labels.push((*span, label));
+    }
+    diagnostic
+}
+
+/// The diagnostic for an error that stopped the simulator.
+pub fn sim_diagnostic(error: &SimError) -> Diagnostic {
+    match error {
+        SimError::PoisonObserved { span, .. } => {
+            Diagnostic::new("PoisonObserved", error.to_string(), *span)
+        }
+        SimError::AssertionFailed {
+            span, instances, ..
+        } => with_instances(
+            Diagnostic::new("AssertionFailed", error.to_string(), *span),
+            instances,
+        ),
+        _ => unreachable!("a test drives only reset ports, with their own values"),
+    }
+}
+
+fn never_hit(cover: &Assertion) -> Diagnostic {
+    let message = failed(
+        AssertionKind::Cover,
+        cover.message.as_deref(),
+        &cover.instances,
+        "",
+    );
+    with_instances(
+        Diagnostic::new("CoverNotHit", message, cover.span),
+        &cover.instances,
+    )
+}
+
+/// Runs the Verilog of `design` through `events` in Verilator. It fails if
+/// an assertion fires, or if fewer than `covers` covers report a hit.
+fn run_verilator(design: &Design, events: &[Event], covers: usize) -> Result<(), String> {
+    let directory = scratch_directory();
+    let files: Vec<(String, String)> = emit_verilog(design)
+        .into_iter()
+        .map(|(name, text)| (format!("{name}.v"), text))
+        .collect();
+    let kept = |failure: String| format!("{failure}files kept in {}", directory.display());
+
+    let output = run(&directory, &files, &testbench(design, events)).map_err(kept)?;
+    let hit: HashSet<&str> = output
+        .lines()
+        .filter(|line| line.starts_with("wire$cover "))
+        .collect();
+    if hit.len() < covers {
+        return Err(kept(format!(
+            "{} of {covers} covers were hit in Verilator:\n{output}",
+            hit.len()
+        )));
+    }
+    let _ = fs::remove_dir_all(&directory);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::compile::compile_tests;
+    use crate::source::SourceId;
+
+    /// The design and settings of `source`'s only test.
+    fn test(source: &str) -> (Design, TestSettings) {
+        let mut tests = compile_tests(SourceId::new(0), source, Path::new(""), "").unwrap();
+        assert_eq!(tests.len(), 1);
+        tests.remove(0).result.unwrap()
+    }
+
+    /// The codes of the failures of `source`'s only test, in the simulator alone.
+    fn failures(source: &str) -> Vec<&'static str> {
+        let (design, settings) = test(source);
+        run_test(&design, settings, false)
+            .into_iter()
+            .map(|failure| match failure {
+                Failure::Diagnostic(diagnostic) => diagnostic.code,
+                Failure::Verilator(_) => unreachable!("Verilator does not run"),
+            })
+            .collect()
+    }
+
+    /// Each edge time's domains and the domains held in reset then, by name.
+    fn schedule(source: &str) -> Vec<(Vec<String>, Vec<String>)> {
+        let (design, settings) = test(source);
+        let mut simulator = Simulator::new(&design);
+        let (events, error) = simulate(&design, settings, &mut simulator);
+        assert!(error.is_none());
+        let names = |ids: Vec<DomainId>| -> Vec<String> {
+            ids.iter()
+                .map(|&id| design.domain(id).name.to_string())
+                .collect()
+        };
+        events
+            .into_iter()
+            .map(|event| {
+                let held = (0..event.resets.len())
+                    .filter(|&id| event.resets[id])
+                    .map(|id| DomainId(id as u32))
+                    .collect();
+                (names(event.edges), names(held))
+            })
+            .collect()
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn reset_comes_first_then_the_cycles() {
+        let source = "#[test(cycles = 3, reset_cycles = 2)]
+            module t() { reg n: u<4> = 5; n.next = n +% 1; assert n < 8; }";
+        let sys = names(&["Sys"]);
+        assert_eq!(
+            schedule(source),
+            [
+                (sys.clone(), sys.clone()),
+                (sys.clone(), sys.clone()),
+                (sys.clone(), vec![]),
+                (sys.clone(), vec![]),
+                (sys.clone(), vec![]),
+            ]
+        );
+        assert!(failures(source).is_empty());
+    }
+
+    #[test]
+    fn each_reset_counts_its_own_edges_and_the_fastest_domain_runs() {
+        let source = "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5000 }
+            #[test(cycles = 2, reset_cycles = 2)]
+            module t() {
+                reg a: u<4> @Fast = 0;
+                a.next = a +% 1;
+                reg b: u<4> = 0;
+                b.next = b +% 1;
+            }";
+        let both = names(&["Sys", "Fast"]);
+        assert_eq!(
+            schedule(source),
+            [
+                (both.clone(), both.clone()),
+                (names(&["Fast"]), both.clone()),
+                (both.clone(), names(&["Sys"])),
+                (names(&["Fast"]), vec![]),
+                (both.clone(), vec![]),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_test_without_domains_runs_no_edges() {
+        let source = "#[test(cycles = 3)] module t() { assert 1 < 2; }";
+        assert!(schedule(source).is_empty());
+        assert!(failures(source).is_empty());
+    }
+
+    #[test]
+    fn a_reset_of_zero_cycles_is_never_asserted() {
+        let source = "#[test(cycles = 2, reset_cycles = 0)]
+            module t() { reg n: u<4> = 5; n.next = n +% 1; }";
+        let sys = names(&["Sys"]);
+        assert_eq!(schedule(source), [(sys.clone(), vec![]), (sys, vec![])]);
+    }
+
+    #[test]
+    fn a_failed_assertion_fails_the_test() {
+        let source = "#[test(cycles = 10)]
+            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n < 5; cover n == 9; }";
+        assert_eq!(failures(source), ["AssertionFailed"]);
+    }
+
+    #[test]
+    fn a_cover_never_hit_fails_the_test() {
+        let source = "module Count(en: in bool) -> (n: out u<4>) {
+                reg c: u<4> = 0;
+                c.next = if en { c +% 1 } else { c };
+                n = c;
+                cover c == 3, \"reaches 3\";
+            }
+            #[test(cycles = 3)]
+            module t() {
+                let count = Count(en: true);
+                cover count.n == 2;
+                cover count.n == 1;
+            }";
+        assert_eq!(failures(source), ["CoverNotHit"]);
+        let (design, settings) = test(source);
+        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+            panic!("the simulator reports it");
+        };
+        assert_eq!(
+            diagnostic.message,
+            "`cover` was never hit, in `count`: reaches 3"
+        );
+        assert_eq!(diagnostic.labels.len(), 1);
+    }
+
+    #[test]
+    fn observed_poison_fails_the_test() {
+        let source = "#[test(cycles = 2)]
+            module t() {
+                reg r: bool;
+                r.next = r;
+                reg n: u<4> = 0;
+                comb { n.next = n; if r { n.next = 1; } }
+            }";
+        assert_eq!(failures(source), ["PoisonObserved"]);
+    }
+
+    #[test]
+    fn the_filter_picks_tests_by_name() {
+        let source = "#[test(cycles = 1)] module alpha() {}
+            #[test(cycles = 1)] module beta() {}
+            #[test(cycles = 1)] module alphabet() {}
+            module Top() -> (y: out bool) { y = true; }";
+        let tests = compile_tests(SourceId::new(0), source, Path::new(""), "alpha").unwrap();
+        let names: Vec<&str> = tests.iter().map(|test| test.name.as_str()).collect();
+        assert_eq!(names, ["alpha", "alphabet"]);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn verilator_agrees_on_passing_and_failing_tests() {
+        let passing = "domain Fast { clock: fclk, reset: frst sync low, period_ps: 3000 }
+            module Count(en: in bool) -> (n: out u<4>) {
+                reg c: u<4> = 0;
+                c.next = if en { c +% 1 } else { c };
+                n = c;
+                cover c == 3, \"reaches 3 %d\";
+                assert c != 15, \"say \\\"no\\\" to `15`\";
+            }
+            #[test(cycles = 30, reset_cycles = 2)]
+            module t() {
+                let slow = Count(en: true);
+                reg f: u<4> @Fast = 0;
+                f.next = f +% 1;
+                comb {
+                    if f > 2 {
+                        cover f == 4;
+                        assert f > 1;
+                    }
+                }
+                cover slow.n == 2;
+            }";
+        let (design, settings) = test(passing);
+        let failures = run_test(&design, settings, true);
+        let text: Vec<String> = failures
+            .iter()
+            .map(|failure| match failure {
+                Failure::Diagnostic(diagnostic) => diagnostic.message.clone(),
+                Failure::Verilator(output) => output.clone(),
+            })
+            .collect();
+        assert!(failures.is_empty(), "{text:#?}");
+
+        let failing = "#[test(cycles = 9)]
+            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n < 6, \"stays small\"; }";
+        let (design, settings) = test(failing);
+        let failures = run_test(&design, settings, true);
+        assert_eq!(failures.len(), 2);
+        let Failure::Verilator(output) = &failures[1] else {
+            panic!("Verilator fails too");
+        };
+        assert!(output.contains("stays small"), "{output}");
+
+        let uncovered = "#[test(cycles = 3)]
+            module t() { reg n: u<4> = 0; n.next = n +% 1; cover n == 7; }";
+        let (design, settings) = test(uncovered);
+        let failures = run_test(&design, settings, true);
+        let Failure::Verilator(output) = &failures[1] else {
+            panic!("Verilator misses the cover too");
+        };
+        assert!(output.contains("0 of 1 covers"), "{output}");
+    }
+}

@@ -1,5 +1,6 @@
 mod aggregate;
 mod array;
+mod assertion;
 mod comb;
 mod comptime;
 mod domain;
@@ -31,11 +32,12 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
+pub use assertion::TestSettings;
 use comb::{Comb, Local, Target};
 use comptime::{BODY, Budget, Constants, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
-use error::{ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
+use error::{ElabErrorKind, ElabResult, Limit, TestProblem, error, loop_error, unsupported};
 use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
 use instance::{DeferredInstance, DeferredState};
@@ -213,6 +215,8 @@ struct PendingInstance<'a> {
 /// State shared by the elaboration of every module.
 struct Elaborator<'a> {
     items: HashMap<Symbol, &'a ast::ModuleItem>,
+    /// The test modules.
+    tests: HashSet<Symbol>,
     /// The modules marked `#[crossing]`.
     crossing: HashSet<Symbol>,
     domains: Domains,
@@ -282,6 +286,7 @@ struct Lowerer<'a, 'd> {
     /// the value it must hold, outermost first.
     path: Vec<(NodeId, bool)>,
     observed: Vec<Observed>,
+    assertions: Vec<ir::Assertion>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -324,6 +329,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             loop_span: None,
             path: Vec::new(),
             observed: Vec::new(),
+            assertions: Vec::new(),
             locals: Vec::new(),
             function: None,
         }
@@ -339,23 +345,62 @@ struct Value {
 /// Elaborates the file's top module and every module it instantiates.
 /// Paths in `file` are relative to `directory`.
 pub fn lower_design(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
-    Types::scope(|| elaborate(file, directory).map_err(ElabError::rendered))
+    let lowered = Types::scope(|| elaborate(file, directory, None).map_err(ElabError::rendered));
+    lowered.map(|(design, _)| design)
 }
 
-fn elaborate(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
+/// Elaborates test module `name` as the top module, with its settings.
+pub fn lower_test(
+    file: &ast::SourceFile,
+    directory: &Path,
+    name: &Symbol,
+) -> ElabResult<(Design, TestSettings)> {
+    Types::scope(|| elaborate(file, directory, Some(name)).map_err(ElabError::rendered))
+}
+
+/// The file's test modules, in declaration order.
+pub fn test_modules(file: &ast::SourceFile) -> Vec<&ast::ModuleItem> {
+    file.items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::Module(module) if is_test(item) => Some(module),
+            _ => None,
+        })
+        .collect()
+}
+
+fn is_test(item: &ast::Item) -> bool {
+    has_attribute(item, "test")
+}
+
+/// Elaborates `test`, or else the file's top module, as the top module.
+/// Returns the design and, for a test, its settings.
+fn elaborate(
+    file: &ast::SourceFile,
+    directory: &Path,
+    test: Option<&Symbol>,
+) -> ElabResult<(Design, TestSettings)> {
     let mut items: HashMap<Symbol, &ast::ModuleItem> = HashMap::new();
     let mut crossing = HashSet::new();
+    let mut tests = HashSet::new();
 
     for item in &file.items {
         let ast::ItemKind::Module(module) = &item.kind else {
             continue;
         };
-        check_attributes(
-            &item.attributes,
-            &["top", "crossing"],
-            &[("test", "`#[test]` modules")],
-        )?;
+        // `#[test]`'s arguments are checked once the file's constants are known.
+        for attribute in &item.attributes {
+            let name = single_name(&attribute.path)?;
+            if name.value.as_str() != "test" {
+                check_attributes(std::slice::from_ref(attribute), &["top", "crossing"], &[])?;
+            }
+        }
+        check_unique(&item.attributes)?;
         let name = &module.signature.name;
+        if is_test(item) {
+            check_test(item, module)?;
+            tests.insert(name.value.clone());
+        }
         check_built_in(name)?;
         check_reserved(name)?;
         if let Some(previous) = items.insert(name.value.clone(), module) {
@@ -405,6 +450,7 @@ fn elaborate(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
                 check_attributes(std::slice::from_ref(attribute), &[], &[])?;
             }
         }
+        check_unique(&item.attributes)?;
         check_item_name(
             name,
             &items,
@@ -458,9 +504,10 @@ fn elaborate(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
     // The file's constants have a budget of their own. Running out of it
     // names the top module.
     let top = top_module(file);
-    let owner = match &top {
-        Ok(top) => top.signature.name.value.clone(),
-        Err(_) => file
+    let owner = match (test, &top) {
+        (Some(test), _) => test.clone(),
+        (None, Ok(Some(top))) => top.signature.name.value.clone(),
+        (None, _) => file
             .items
             .iter()
             .find_map(|item| match &item.kind {
@@ -516,9 +563,37 @@ fn elaborate(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
         }
     }
 
-    let top = top?;
+    // Every test's settings are checked, whichever module is the top.
+    let mut settings = None;
+    for item in &file.items {
+        let ast::ItemKind::Module(module) = &item.kind else {
+            continue;
+        };
+        let attribute = item.attributes.iter().find(|attribute| {
+            attribute
+                .path
+                .as_single()
+                .is_some_and(|name| name.value.as_str() == "test")
+        });
+        if let Some(attribute) = attribute {
+            let evaluated = assertion::test_settings(attribute, names)?;
+            if test == Some(&module.signature.name.value) {
+                settings = Some(evaluated);
+            }
+        }
+    }
+
+    let top = match test {
+        Some(name) => *items.get(name).expect("a test module of the file"),
+        None => top?.expect("compile rejects files without a module to be the top"),
+    };
+    let settings = settings.unwrap_or(TestSettings {
+        cycles: 0,
+        reset_cycles: 0,
+    });
     let mut elaborator = Elaborator {
         items,
+        tests,
         crossing,
         domains,
         constants,
@@ -533,18 +608,44 @@ fn elaborate(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
     };
     let top = elaborator.instantiate_top(top)?;
 
-    Ok(Design {
+    let design = Design {
         modules: elaborator.modules,
         domains: elaborator.domains.list,
         top,
-    })
+    };
+    Ok((design, settings))
 }
 
-/// The single module marked `#[top]`, else the file's only module.
-fn top_module(file: &ast::SourceFile) -> ElabResult<&ast::ModuleItem> {
+/// `InvalidTest` for a test module with ports or marked `#[top]`.
+fn check_test(item: &ast::Item, module: &ast::ModuleItem) -> ElabResult<()> {
+    let signature = &module.signature;
+    if let Some(port) = signature.inputs.iter().chain(&signature.outputs).next() {
+        return Err(error(
+            ElabErrorKind::InvalidTest(TestProblem::Ports),
+            port.name.span,
+        ));
+    }
+    let top = item.attributes.iter().find(|attribute| {
+        attribute
+            .path
+            .as_single()
+            .is_some_and(|name| name.value.as_str() == "top")
+    });
+    match top {
+        Some(top) => Err(error(
+            ElabErrorKind::InvalidTest(TestProblem::Top),
+            top.span,
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The single module marked `#[top]`, else the file's only module. Test
+/// modules are never the top. `None` if the file has only test modules.
+fn top_module(file: &ast::SourceFile) -> ElabResult<Option<&ast::ModuleItem>> {
     let modules = || {
         file.items.iter().filter_map(|item| match &item.kind {
-            ast::ItemKind::Module(module) => Some((item, module)),
+            ast::ItemKind::Module(module) if !is_test(item) => Some((item, module)),
             _ => None,
         })
     };
@@ -559,8 +660,8 @@ fn top_module(file: &ast::SourceFile) -> ElabResult<&ast::ModuleItem> {
     };
 
     match candidates.as_slice() {
-        [top] => Ok(top),
-        [] => unreachable!("compile rejects files without modules"),
+        [top] => Ok(Some(top)),
+        [] => Ok(None),
         [first, rest @ ..] => {
             let mut ambiguous = error(ElabErrorKind::AmbiguousTop, first.signature.name.span);
             for other in rest {
@@ -690,6 +791,18 @@ fn check_attributes(
                 ElabErrorKind::UnknownName(name.value.clone()),
                 name.span,
             ));
+        }
+    }
+    check_unique(attributes)
+}
+
+/// `DuplicateName` for an attribute given twice.
+fn check_unique(attributes: &[ast::Attribute]) -> ElabResult<()> {
+    let mut seen: HashMap<&Symbol, Span> = HashMap::new();
+    for attribute in attributes {
+        let name = single_name(&attribute.path)?;
+        if let Some(first) = seen.insert(&name.value, attribute.span) {
+            return Err(duplicate(&name.value, first, attribute.span));
         }
     }
     Ok(())
@@ -971,6 +1084,7 @@ fn lower<'a>(
     for (node, domain) in lowerer.nodes.iter_mut().zip(node_domains) {
         node.domain = domain;
     }
+    lowerer.resolve_assertion_domains();
     lowerer.elaborate_pending(&inferred)?;
 
     let instances: Vec<Instance> = std::mem::take(&mut lowerer.instances)
@@ -1007,6 +1121,7 @@ fn lower<'a>(
             .map(|slot| slot.memory)
             .collect(),
         observed: lowerer.observed,
+        assertions: lowerer.assertions,
         instances,
         summary,
         domains,
@@ -1455,6 +1570,11 @@ impl<'a> Lowerer<'a, '_> {
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             StmtKind::Expr(expr) => self.connect_expr(expr),
             StmtKind::Return(_) => Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span)),
+            StmtKind::Assertion {
+                kind,
+                condition,
+                message,
+            } => self.lower_assertion(*kind, condition, message.as_ref()),
             _ => Err(unsupported("this statement", statement.span)),
         }
     }
@@ -1759,6 +1879,7 @@ mod tests {
     mod aggregates;
     mod arithmetic;
     mod arrays;
+    mod assertions;
     mod bits;
     mod comb;
     mod comptime;

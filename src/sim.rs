@@ -2,9 +2,11 @@ use crate::bits::Bits;
 use std::collections::HashMap;
 
 use crate::ir::{
-    BinaryOp, Design, Domain, DomainId, Init, Memory, Module, NodeId, NodeKind, ObservedKind,
-    ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind,
+    Assertion, AssertionKind, BinaryOp, Design, Domain, DomainId, Init, Memory, Module, NodeId,
+    NodeKind, ObservedKind, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity,
+    ShiftKind,
 };
+use crate::lexer::Symbol;
 use crate::source::Span;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -31,6 +33,48 @@ pub enum SimError {
         domain: String,
         cycle: u64,
     },
+    #[error("{}", failed(*.kind, message.as_deref(), instances, &format!("at {time} ps, in cycle {cycle} of `{domain}`")))]
+    AssertionFailed {
+        /// `Assert` or `Assume`.
+        kind: AssertionKind,
+        message: Option<Box<str>>,
+        /// The condition.
+        span: Span,
+        /// The instances from the top module down to the assertion's module, with their sites.
+        instances: Vec<(Option<Symbol>, Span)>,
+        time: u64,
+        domain: String,
+        cycle: u64,
+    },
+}
+
+/// What a failed assertion says: `` `assert` failed at 20 ps, in cycle 2 of `Sys`, in `dut`: message ``.
+/// `when` says when it failed, and may be empty.
+pub fn failed(
+    kind: AssertionKind,
+    message: Option<&str>,
+    instances: &[(Option<Symbol>, Span)],
+    when: &str,
+) -> String {
+    let verb = match kind {
+        AssertionKind::Cover => "was never hit",
+        AssertionKind::Assert | AssertionKind::Assume => "failed",
+    };
+    let mut text = format!("`{}` {verb}", kind.keyword());
+    if !when.is_empty() {
+        text = format!("{text} {when}");
+    }
+    if !instances.is_empty() {
+        let names: Vec<&str> = instances
+            .iter()
+            .map(|(name, _)| name.as_ref().map_or("_", Symbol::as_str))
+            .collect();
+        text = format!("{text}, in `{}`", names.join("."));
+    }
+    match message {
+        Some(message) => format!("{text}: {message}"),
+        None => text,
+    }
 }
 
 /// What held poison where the simulator observes it.
@@ -149,6 +193,8 @@ pub struct Simulator {
     next_edges: Vec<(DomainId, u64)>,
     /// The edges committed in each domain, by id.
     cycles: Vec<u64>,
+    /// How often each assertion was a hit, by index: only covers count.
+    hits: Vec<u64>,
 }
 
 impl Simulator {
@@ -195,7 +241,9 @@ impl Simulator {
             time: 0,
             next_edges,
             cycles: vec![0; design.domains.len()],
+            hits: Vec::new(),
         };
+        simulator.hits = vec![0; simulator.module.assertions.len()];
 
         simulator.power_on();
         simulator
@@ -309,6 +357,17 @@ impl Simulator {
         Ok(())
     }
 
+    /// Each cover of the flattened design, with the edges at which it held so far.
+    pub fn covers(&self) -> Vec<(&Assertion, u64)> {
+        self.module
+            .assertions
+            .iter()
+            .zip(&self.hits)
+            .filter(|(assertion, _)| assertion.kind == AssertionKind::Cover)
+            .map(|(assertion, &hits)| (assertion, hits))
+            .collect()
+    }
+
     /// Asserts `domain`'s reset, steps `domain` `cycles` times, then
     /// releases it. Stops at the first poison observed.
     /// Panics if `domain` has no reset.
@@ -351,10 +410,10 @@ impl Simulator {
         Ok(edges)
     }
 
-    /// Checks the observed values and write ports of the domains in `edges`
-    /// whose reset is released. A value without a domain is checked if any
-    /// of them is, and counts as in the first.
-    fn observe(&self, edges: &[DomainId]) -> Result<(), SimError> {
+    /// Checks the observed values, write ports and assertions of the domains
+    /// in `edges` whose reset is released, and counts their covers' hits. A
+    /// value without a domain is checked if any of them is, and counts as in the first.
+    fn observe(&mut self, edges: &[DomainId]) -> Result<(), SimError> {
         let checked: Vec<DomainId> = edges
             .iter()
             .copied()
@@ -388,6 +447,34 @@ impl Simulator {
                     continue;
                 };
                 return Err(self.observed(what, port.span, memory.domain));
+            }
+        }
+
+        // A poisoned condition is skipped.
+        for (index, assertion) in self.module.assertions.iter().enumerate() {
+            if !checked.contains(&assertion.domain) || !self.runs(&assertion.path) {
+                continue;
+            }
+            let condition = self.get(assertion.condition);
+            if !condition.is_defined() {
+                continue;
+            }
+            let holds = condition.bits.bit(0);
+            match assertion.kind {
+                AssertionKind::Cover => self.hits[index] += u64::from(holds),
+                kind if !holds => {
+                    let domain = assertion.domain.0 as usize;
+                    return Err(SimError::AssertionFailed {
+                        kind,
+                        message: assertion.message.clone(),
+                        span: assertion.span,
+                        instances: assertion.instances.clone(),
+                        time: self.time,
+                        domain: self.domains[domain].name.to_string(),
+                        cycle: self.cycles[domain],
+                    });
+                }
+                _ => {}
             }
         }
         Ok(())

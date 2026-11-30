@@ -8,7 +8,9 @@ use crate::source::{Span, Spanned};
 
 use super::comptime::{Budget, ModuleNames, Names, ScopeId};
 use super::domain::{Var, Variable};
-use super::error::{ElabError, ElabErrorKind, ElabResult, Valueless, error, unsupported};
+use super::error::{
+    ElabError, ElabErrorKind, ElabResult, TestProblem, Valueless, error, unsupported,
+};
 use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
 use super::types::Ty;
 use super::{Binding, InstanceSlot, Lowerer, PendingInstance, Value, module_ports, single_name};
@@ -60,8 +62,13 @@ impl<'a> Lowerer<'a, '_> {
         })
     }
 
-    /// The explicit generic arguments of `callee`'s module.
+    /// The explicit generic arguments of `callee`'s module, or `InvalidTest`
+    /// if it is a test module.
     pub(super) fn explicit_arguments(&self, callee: Callee<'_>) -> ElabResult<Partial<'a>> {
+        if self.elaborator.tests.contains(&callee.name.value) {
+            let problem = TestProblem::Instantiated(callee.name.value.clone());
+            return Err(error(ElabErrorKind::InvalidTest(problem), callee.span));
+        }
         let item = self.elaborator.items[&callee.name.value];
         let module = &callee.name.value;
         Partial::explicit(

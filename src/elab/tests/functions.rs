@@ -184,10 +184,6 @@ fn what_functions_cannot_do() {
         not_in_function("fn f(x: u<8>) -> u<8> { Inc(x) }"),
         ElabErrorKind::NotInFunction("instantiate a module")
     );
-    assert_eq!(
-        not_in_function("fn f(x: u<8>) -> u<8> { assert x > 0; x }"),
-        ElabErrorKind::Unsupported("assertions")
-    );
 
     assert_eq!(
         lower_error(&program("", "y = a; return 1;")),
