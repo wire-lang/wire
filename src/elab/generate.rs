@@ -11,7 +11,7 @@ use crate::source::{Span, Spanned};
 use super::array::Position;
 use super::comb::Target;
 use super::comptime::{
-    BODY, Comptime, Eval, Names, ScopeId, comptime_condition, evaluate, require,
+    BODY, Comptime, Eval, Names, ScopeId, comptime_condition, evaluate, integer, require,
     typed_constant_label,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
@@ -83,10 +83,7 @@ pub(super) fn loop_range<'e>(
         ));
     };
 
-    let bound = |expr: &ast::Expr| match require(expr, names)? {
-        Comptime::Int(value) => Ok(value),
-        Comptime::Bool(_) => Err(error(ElabErrorKind::NotInteger(Ty::Bool), expr.span)),
-    };
+    let bound = |expr: &ast::Expr| integer(require(expr, names)?, expr);
     let start = bound(start)?;
     let mut end = bound(end)?;
     if *inclusive {
@@ -180,7 +177,7 @@ impl<'a> Lowerer<'a, '_> {
                 _ => unreachable!("an `else` is a block or another `if`"),
             },
         };
-        let inner = self.open_scope(scope, None, None, branch)?;
+        let inner = self.open_scope(scope, None, Vec::new(), branch)?;
         self.expand_block(branch, inner, expanded)
     }
 
@@ -214,7 +211,7 @@ impl<'a> Lowerer<'a, '_> {
                 last.arm.body.span,
             ));
         };
-        let inner = self.open_scope(scope, None, last.binding, body)?;
+        let inner = self.open_scope(scope, None, last.bindings, body)?;
         self.expand_block(body, inner, expanded)
     }
 
@@ -249,7 +246,8 @@ impl<'a> Lowerer<'a, '_> {
         let mut value = start;
         while value < end {
             self.step(span)?;
-            let inner = self.open_scope(scope, Some((variable, value.clone())), None, body)?;
+            let inner =
+                self.open_scope(scope, Some((variable, value.clone())), Vec::new(), body)?;
             self.expand_block(body, inner, expanded)?;
             value += 1;
         }
@@ -258,12 +256,12 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// Enters a scope for `block` inside `parent`, with its loop variable or
-    /// `match` binding, and evaluates its constants.
+    /// `match` bindings, and evaluates its constants.
     fn open_scope(
         &mut self,
         parent: ScopeId,
         iteration: Option<(Option<&ast::Ident>, BigInt)>,
-        binding: Option<(&ast::Ident, Comptime)>,
+        bindings: Vec<(&ast::Ident, Comptime)>,
         block: &'a ast::Block,
     ) -> ElabResult<ScopeId> {
         let variable = iteration.as_ref().and_then(|(variable, _)| *variable);
@@ -276,7 +274,7 @@ impl<'a> Lowerer<'a, '_> {
         if let Some(variable) = variable {
             self.reserve(variable)?;
         }
-        if let Some((name, value)) = binding {
+        for (name, value) in bindings {
             self.reserve(name)?;
             self.module.bind(self.current, name.value.clone(), value);
         }
@@ -450,7 +448,7 @@ impl<'a> Lowerer<'a, '_> {
                     return Err(error(
                         ElabErrorKind::IndexOutOfRange {
                             index: position,
-                            ty,
+                            of: Symbol::from(ty.to_string().as_str()),
                         },
                         index.span,
                     ));
@@ -475,10 +473,7 @@ impl<'a> Lowerer<'a, '_> {
     /// The value of an index into a signal outside a `comb` block, which must be compile-time.
     fn fixed_index(&self, index: &ast::Expr) -> ElabResult<BigInt> {
         match evaluate(index, self.names())? {
-            Eval::Value(Comptime::Int(position)) => Ok(position),
-            Eval::Value(Comptime::Bool(_)) => {
-                Err(error(ElabErrorKind::NotInteger(Ty::Bool), index.span))
-            }
+            Eval::Value(value) => integer(value, index),
             Eval::Runtime { .. } => Err(self.outside_comb(index.span, index)),
         }
     }

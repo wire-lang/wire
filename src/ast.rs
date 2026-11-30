@@ -305,6 +305,11 @@ pub enum TypeKind {
     Tuple(Vec<Type>),
     /// `flip T`
     Flip(Box<Type>),
+    /// `fn(A, B) -> C`, a function type.
+    Function {
+        params: Vec<Type>,
+        returns: Option<Box<Type>>,
+    },
     /// `T @D`
     Domain { ty: Box<Type>, domain: Ident },
 }

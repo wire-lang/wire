@@ -215,7 +215,9 @@ fn control_flow_errors_point_somewhere_useful() {
         ),
         (
             "comb { match a { true => {} } y = a; }",
-            ElabErrorKind::NonExhaustiveMatch { ty: Ty::Bool },
+            ElabErrorKind::NonExhaustiveMatch {
+                ty: Symbol::from("bool"),
+            },
         ),
     ];
 

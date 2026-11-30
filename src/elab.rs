@@ -12,6 +12,7 @@ mod instance;
 mod literal;
 mod matching;
 mod types;
+mod value;
 
 use std::collections::{HashMap, HashSet};
 
@@ -673,7 +674,7 @@ impl<'a> Elaborator<'a> {
         let owner = item.signature.name.value.clone();
         let caller = self.signature_names(&NO_PARAMS, &budget, &owner);
         let generics = &item.signature.generics;
-        let partial = Partial::explicit(&owner, generics, &[], caller, &|failure| failure)?;
+        let partial = Partial::explicit(&owner, generics, &[], caller)?;
         let params = partial.finish(None, Unbound::Missing, true, caller, &|failure| failure)?;
         self.elaborate_instance(item, params, budget, None)
     }
@@ -747,11 +748,17 @@ impl<'a> Elaborator<'a> {
             }
             None => failure,
         };
-        let (module, signature) = lowered.map_err(trace)?;
-        debug_assert!(
-            self.modules.iter().all(|other| other.name != module.name),
-            "Verilog names are distinct by construction"
-        );
+        let (mut module, signature) = lowered.map_err(trace)?;
+
+        // Hashed arguments can collide: later modules get `__2`, `__3`, ...
+        let taken = |name: &Symbol| self.modules.iter().any(|other| other.name == *name);
+        if taken(&module.name) {
+            let base = module.name.clone();
+            module.name = (2..)
+                .map(|count| Symbol::from(format!("{base}__{count}").as_str()))
+                .find(|name| !taken(name))
+                .expect("some suffix is free");
+        }
 
         let id = ModuleId(self.modules.len() as u32);
         self.modules.push(module);
@@ -1350,7 +1357,9 @@ impl<'a> Lowerer<'a, '_> {
         }
         match &expr.kind {
             ExprKind::Comb(block) => self.lower_comb(block, expr.span),
-            ExprKind::Call { callee, .. } if self.function_callee(callee).is_some() => {
+            ExprKind::Call { callee, .. }
+                if matches!(self.function_callee(callee), Ok(Some(_))) =>
+            {
                 self.lower_statement_expr(expr)
             }
             ExprKind::If { .. } | ExprKind::Match { .. } => {
@@ -1629,6 +1638,7 @@ mod tests {
     mod bits;
     mod comb;
     mod comptime;
+    mod comptime_values;
     mod domain;
     mod functions;
     mod generate;
@@ -1647,6 +1657,7 @@ mod tests {
 
     use super::*;
     use crate::compile::{CompileError, compile};
+    use crate::elab::error::ComptimeMismatch;
     use crate::sim::tests::{mask, step_u64, to_signed};
     use crate::source::SourceId;
 

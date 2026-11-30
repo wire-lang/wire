@@ -490,7 +490,9 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Match { scrutinee, arms } => {
                 self.lower_comb_match(scrutinee, arms, expr.span)
             }
-            ExprKind::Call { callee, .. } if self.function_callee(callee).is_some() => {
+            ExprKind::Call { callee, .. }
+                if matches!(self.function_callee(callee), Ok(Some(_))) =>
+            {
                 self.lower_statement_expr(expr)
             }
             _ => Err(unsupported("this statement in a `comb` block", expr.span)),

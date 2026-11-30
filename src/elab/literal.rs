@@ -10,23 +10,57 @@ use super::aggregate::{
 };
 use super::array::array_constant;
 use super::comptime::{Comptime, Names, require};
-use super::error::{ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{ElabErrorKind, ElabResult, error};
 use super::types::{Part, Ty, integer};
+use super::value::{natural_type, to_bits};
 use super::{Lowerer, Value, single_name};
 
-/// A register's reset value: the bits of comptime `expr` in `ty`.
+/// The bits of compile-time `expr` converted to `ty`, as a reset value or
+/// a typed constant. A literal of an array, tuple, struct or enum takes its
+/// parts' types from `ty`.
 pub(super) fn constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Bits> {
     if let Some(bits) = variant_constant(expr, ty, names)? {
         return Ok(bits);
     }
-    if let Some(array) = ty.as_array() {
-        return array_constant(expr, array, names);
+    match (&expr.kind, ty) {
+        (ExprKind::Parenthesized(inner), _) => constant(inner, ty, names),
+        (ExprKind::Array(_) | ExprKind::ArrayRepeat { .. }, Ty::Array { .. }) => {
+            array_constant(expr, ty.as_array().expect("an array type"), names)
+        }
+        (ExprKind::Tuple(elements), Ty::Tuple { .. })
+            if ty
+                .parts()
+                .is_some_and(|parts| parts.len() == elements.len()) =>
+        {
+            aggregate_constant(expr, ty, &ty.parts().expect("a tuple has parts"), names)
+        }
+        (ExprKind::Struct { .. }, Ty::Struct { .. }) => {
+            aggregate_constant(expr, ty, &ty.parts().expect("a struct has parts"), names)
+        }
+        _ => to_bits(&require(expr, names)?, ty, expr.span),
     }
-    if let Some(parts) = ty.parts() {
-        return aggregate_constant(expr, ty, &parts, names);
-    }
+}
 
-    comptime_bits(&require(expr, names)?, ty, expr.span)
+/// The type of struct literal or enum value `expr` written without an
+/// expected type, or `None` if `expr` is neither. A generic one takes its
+/// defaults.
+pub(super) fn literal_type(expr: &ast::Expr, names: Names) -> ElabResult<Option<Ty>> {
+    let path = match &expr.kind {
+        ExprKind::Path(path) | ExprKind::Struct { path, .. } => path,
+        ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Path(path) => path,
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    if let Some((named, _)) = variant_path(path, names.types, names)? {
+        return settle(named, None, expr.span, names).map(Some);
+    }
+    let ExprKind::Struct { .. } = &expr.kind else {
+        return Ok(None);
+    };
+    let named = struct_named(single_name(path)?, names.types, names)?;
+    settle(named, None, expr.span, names).map(Some)
 }
 
 /// A tuple or struct literal of compile-time values, first part on top.
@@ -52,7 +86,7 @@ fn aggregate_constant(expr: &ast::Expr, ty: Ty, parts: &[Part], names: Names) ->
                 .map(|init| &init.value)
                 .collect()
         }
-        _ => return Err(unsupported("non-literal reset values", expr.span)),
+        _ => unreachable!("only a tuple or struct literal is a tuple or struct constant here"),
     };
 
     let mut bits: Option<Bits> = None;
@@ -106,27 +140,6 @@ fn variant_constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Option
     Ok(Some(bits))
 }
 
-/// The bits of `value` in `ty`, if it is one of `ty`'s values.
-pub(super) fn comptime_bits(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Bits> {
-    match (value, ty) {
-        (Comptime::Bool(value), Ty::Bool) => Ok(Bits::from_bool(*value)),
-        (Comptime::Bool(_), _) => Err(error(
-            ElabErrorKind::TypeMismatch {
-                expected: ty,
-                actual: Ty::Bool,
-            },
-            span,
-        )),
-        (Comptime::Int(_), Ty::Bool) => Err(error(ElabErrorKind::IntegerAsBool, span)),
-        (Comptime::Int(_), Ty::Array { .. }) => Err(error(ElabErrorKind::IntegerAsArray, span)),
-        (Comptime::Int(_), Ty::Tuple { .. } | Ty::Struct { .. } | Ty::Enum { .. }) => {
-            Err(error(ElabErrorKind::IntegerAsAggregate(ty), span))
-        }
-        (Comptime::Int(value), _) if ty.fits(value) => Ok(Bits::from_bigint(value, ty.width())),
-        (Comptime::Int(_), _) => Err(error(ElabErrorKind::ValueOutOfRange { ty }, span)),
-    }
-}
-
 impl Lowerer<'_, '_> {
     /// A literal as a constant of `expected`, else of its written width:
     /// `0b1010` is `u<4>`.
@@ -147,7 +160,9 @@ impl Lowerer<'_, '_> {
         self.push_comptime(&value, ty, span)
     }
 
-    /// A comptime value as a constant of `expected`.
+    /// A comptime value as a constant of `expected`. A `bool` or a constant
+    /// keeps its own type, and without `expected` a tuple or array takes the
+    /// types of its elements.
     pub(super) fn lower_comptime(
         &mut self,
         value: &Comptime,
@@ -156,14 +171,18 @@ impl Lowerer<'_, '_> {
     ) -> ElabResult<Value> {
         let ty = match (value, expected) {
             (Comptime::Bool(_), _) => Ty::Bool,
-            (Comptime::Int(_), Some(ty)) => ty,
-            (Comptime::Int(_), None) => return Err(error(ElabErrorKind::UnsizedValue, span)),
+            (Comptime::Constant { ty, .. }, _) => *ty,
+            (_, Some(ty)) => ty,
+            (_, None) => match natural_type(value, span)? {
+                Some(ty) => ty,
+                None => return Err(error(ElabErrorKind::UnsizedValue, span)),
+            },
         };
         self.push_comptime(value, ty, span)
     }
 
     fn push_comptime(&mut self, value: &Comptime, ty: Ty, span: Span) -> ElabResult<Value> {
-        let bits = comptime_bits(value, ty, span)?;
+        let bits = to_bits(value, ty, span)?;
         Ok(Value {
             node: self.push_const(bits, span),
             ty,

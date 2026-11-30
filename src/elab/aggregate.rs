@@ -12,7 +12,7 @@ use crate::ir::NodeKind;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
-use super::comptime::{BODY, Comptime, Eval, Names, ScopeId, evaluate, require};
+use super::comptime::{BODY, Eval, Names, ScopeId, evaluate, integer, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
 use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::types::{
@@ -187,8 +187,7 @@ impl<'a> TypeItems<'a> {
         let Some(&item) = self.items.get(&name.value) else {
             return Ok(None);
         };
-        let label = |failure| signature_label(item, failure, site);
-        let partial = Partial::explicit(&name.value, item.generics(), arguments, names, &label)?;
+        let partial = Partial::explicit(&name.value, item.generics(), arguments, names)?;
         self.instance(item, name.span, partial, site, Unbound::Missing, names)
             .map(Some)
     }
@@ -374,15 +373,7 @@ fn lower_enum(
         let tag = match (encoding, &variant.discriminant) {
             (Some(Encoding::OneHot), _) => BigInt::from(1) << index,
             (Some(Encoding::Gray), _) => BigInt::from(index ^ (index >> 1)),
-            (None, Some(discriminant)) => match require(discriminant, names)? {
-                Comptime::Int(value) => value,
-                Comptime::Bool(_) => {
-                    return Err(error(
-                        ElabErrorKind::NotInteger(Ty::Bool),
-                        discriminant.span,
-                    ));
-                }
-            },
+            (None, Some(discriminant)) => integer(require(discriminant, names)?, discriminant)?,
             (None, None) => tags.last().map_or(BigInt::ZERO, |previous| previous + 1),
         };
         tags.push(tag);
@@ -637,7 +628,7 @@ pub(super) fn settle(
         Named::Type(ty) => return Ok(ty),
         Named::Generic(generic) => generic,
     };
-    let mut partial = Partial::explicit(generic.name(), generic.generics(), &[], names, &|f| f)?;
+    let mut partial = Partial::explicit(generic.name(), generic.generics(), &[], names)?;
     if let Some((item, params)) = expected.and_then(Ty::origin)
         && item == *generic.name()
     {
@@ -966,13 +957,7 @@ impl<'a> Lowerer<'a, '_> {
         expected: Option<Ty>,
         span: Span,
     ) -> ElabResult<Ty> {
-        let mut partial = Partial::explicit(
-            generic.name(),
-            generic.generics(),
-            &[],
-            self.names(),
-            &|f| f,
-        )?;
+        let mut partial = Partial::explicit(generic.name(), generic.generics(), &[], self.names())?;
         self.infer_parts(&mut partial, parts, |partial| {
             if let Some((item, params)) = expected.and_then(Ty::origin)
                 && item == *generic.name()
@@ -1171,7 +1156,7 @@ impl<'a> Lowerer<'a, '_> {
         let Some((generic, parts)) = generic else {
             return Ok(false);
         };
-        let partial = Partial::explicit(generic.name(), generic.generics(), &[], names, &|f| f)?;
+        let partial = Partial::explicit(generic.name(), generic.generics(), &[], names)?;
         for (declared, part) in parts {
             if partial.binds(declared)
                 && !self.is_comptime_value(part)?

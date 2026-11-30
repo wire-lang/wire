@@ -16,21 +16,18 @@ use super::comb::{Comb, Local};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
 use super::function::{
-    Functions, body_end, call_label, compile_time_return, not_assignable, order_arguments,
-    split_callee,
+    Functions, body_end, call_label, not_assignable, order_arguments, split_callee,
 };
 use super::generate::{MAX_STEPS, loop_range};
-use super::generics::{ConstType, NO_PARAMS, Params, Partial, Unbound, argument_name};
-use super::literal::comptime_bits;
-use super::matching::generate_chain;
-use super::types::{MAX_WIDTH, Ty, lower_type};
+use super::generics::{NO_PARAMS, Params, Partial, Unbound, argument_name};
+use super::literal::{constant as typed_bits, literal_type};
+use super::matching::{bind_comptime, generate_chain};
+use super::types::{MAX_WIDTH, Ty};
+pub(super) use super::value::Comptime;
+use super::value::{
+    self, Declared, Function, admit, convert, declared_type, describe, is_comptime_type, mismatch,
+};
 use super::{BLOCK_STATEMENT_ATTRIBUTES, check_attributes, duplicate};
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Comptime {
-    Int(BigInt),
-    Bool(bool),
-}
 
 /// What an expression is at elaboration time.
 pub(super) enum Eval<'e> {
@@ -100,6 +97,19 @@ impl Budget {
     pub(super) fn restore(&self, steps: u64) {
         self.steps.set(steps);
     }
+
+    /// Counts `count` steps at `span`, for building a value of that many parts.
+    pub(super) fn spend(&self, count: u64, span: Span, owner: &Symbol) -> ElabResult<()> {
+        let steps = self.steps.get().saturating_add(count);
+        self.steps.set(steps);
+        if steps <= MAX_STEPS {
+            return Ok(());
+        }
+        Err(error(
+            ElabErrorKind::ElaborationLimit(Limit::Steps(owner.clone())),
+            span,
+        ))
+    }
 }
 
 /// A `const` item's value. `ty` is its hardware type, if it has one.
@@ -107,6 +117,20 @@ impl Budget {
 pub(super) struct Constant {
     pub(super) value: Comptime,
     pub(super) ty: Option<Ty>,
+}
+
+impl Constant {
+    /// A generic argument's or local's value as it is read: a constant of a
+    /// hardware type has that type.
+    pub(super) fn read(value: Comptime) -> Self {
+        match value {
+            Comptime::Constant { ty, bits } => Self {
+                value: value::from_bits(ty, bits),
+                ty: Some(ty),
+            },
+            value => Self { value, ty: None },
+        }
+    }
 }
 
 enum State {
@@ -182,10 +206,7 @@ impl<'a> Constants<'a> {
 /// A `const` item's value, checked against its type.
 pub(super) fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResult<Constant> {
     match &item.ty {
-        Some(ty) => {
-            let aggregate = "`const` items of array, tuple, struct and enum type";
-            typed_value(&item.name.value, ty, &item.value, aggregate, names)
-        }
+        Some(ty) => typed_value(&item.name.value, ty, &item.value, names),
         None => Ok(Constant {
             value: require(&item.value, names)?,
             ty: None,
@@ -193,44 +214,26 @@ pub(super) fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResu
     }
 }
 
-/// `value`, checked against `ty`, the type `name` is declared with.
-/// `aggregate` is what an array, tuple, struct or enum `ty` reports as unsupported.
+/// `value`, converted to `ty`, the type `name` is declared with.
 fn typed_value(
     name: &Symbol,
     ty: &ast::Type,
     value: &ast::Expr,
-    aggregate: &'static str,
     names: Names,
 ) -> ElabResult<Constant> {
-    if let Some(kind) = ConstType::of(ty) {
-        let evaluated = require(value, names)?;
-        if !kind.admits(&evaluated) {
-            let mismatch = ElabErrorKind::ComptimeTypeMismatch {
-                name: name.clone(),
-                expected: kind.expected(),
-            };
-            return Err(error(mismatch, value.span));
+    match declared_type(ty, names)? {
+        Declared::Comptime(kind) => {
+            let evaluated = require(value, names)?;
+            Ok(Constant {
+                value: admit(evaluated, &kind, Some(name), value.span, names)?,
+                ty: None,
+            })
         }
-        return Ok(Constant {
-            value: evaluated,
-            ty: None,
-        });
+        Declared::Hardware(lowered) => {
+            let bits = typed_bits(value, lowered, names)?;
+            Ok(Constant::read(Comptime::Constant { ty: lowered, bits }))
+        }
     }
-
-    let lowered = lower_type(ty, names)?;
-    if matches!(
-        lowered,
-        Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } | Ty::Enum { .. }
-    ) {
-        return Err(unsupported(aggregate, ty.span));
-    }
-
-    let evaluated = require(value, names)?;
-    comptime_bits(&evaluated, lowered, value.span)?;
-    Ok(Constant {
-        value: evaluated,
-        ty: Some(lowered),
-    })
 }
 
 /// The `const` items of a block being entered. They may refer to each
@@ -291,8 +294,8 @@ struct Scope<'a> {
     parent: Option<ScopeId>,
     /// An iteration's loop variable, `None` for `_`, and its value.
     iteration: Option<(Option<Symbol>, BigInt)>,
-    /// The name a generate `match` arm binds, and its value.
-    binding: Option<(Symbol, Comptime)>,
+    /// The names a generate `match` arm binds, and their values.
+    bindings: Vec<(Symbol, Comptime)>,
     constants: Constants<'a>,
     signals: HashSet<Symbol>,
 }
@@ -344,7 +347,7 @@ impl<'a> ModuleNames<'a> {
         self.scopes.push(Scope {
             parent,
             iteration,
-            binding: None,
+            bindings: Vec::new(),
             constants,
             signals,
         });
@@ -353,7 +356,7 @@ impl<'a> ModuleNames<'a> {
 
     /// Binds `name` to `value` in `scope`, the scope of a generate `match` arm.
     pub(super) fn bind(&mut self, scope: ScopeId, name: Symbol, value: Comptime) {
-        self.scopes[scope.0].binding = Some((name, value));
+        self.scopes[scope.0].bindings.push((name, value));
     }
 
     /// `scope` and the scopes enclosing it, innermost first.
@@ -379,13 +382,16 @@ impl<'a> ModuleNames<'a> {
     fn variable(&self, scope: ScopeId, name: &Symbol) -> Option<Comptime> {
         self.chain(scope).find_map(|scope| {
             let scope = &self.scopes[scope.0];
-            match (&scope.iteration, &scope.binding) {
-                (Some((Some(variable), value)), _) if variable == name => {
-                    Some(Comptime::Int(value.clone()))
-                }
-                (_, Some((binding, value))) if binding == name => Some(value.clone()),
-                _ => None,
+            if let Some((Some(variable), value)) = &scope.iteration
+                && variable == name
+            {
+                return Some(Comptime::Int(value.clone()));
             }
+            scope
+                .bindings
+                .iter()
+                .find(|(binding, _)| binding == name)
+                .map(|(_, value)| value.clone())
         })
     }
 
@@ -501,9 +507,8 @@ impl<'n> Names<'n> {
     /// The constant `name` stands for: a generic parameter's value, a `const`
     /// item, a loop variable, a generate `match` binding or another compile-time local.
     pub(super) fn constant(self, name: &ast::Ident) -> ElabResult<Option<Constant>> {
-        let variable = |value: Comptime| Constant { value, ty: None };
         match self.find(&name.value) {
-            Some(Found::Local(Local::Variable(value))) => return Ok(Some(variable(value))),
+            Some(Found::Local(Local::Variable(value))) => return Ok(Some(Constant::read(value))),
             Some(Found::Local(_)) => return Ok(None),
             Some(Found::Constant(constants)) => return constants.value(name).map(Some),
             None => {}
@@ -514,13 +519,12 @@ impl<'n> Names<'n> {
         }
 
         if let Some(value) = self.params.value(&name.value) {
-            let value = value.clone();
-            return Ok(Some(Constant { value, ty: None }));
+            return Ok(Some(Constant::read(value.clone())));
         }
 
         if let Some(module) = self.module {
             if let Some(value) = module.variable(self.scope, &name.value) {
-                return Ok(Some(variable(value)));
+                return Ok(Some(Constant::read(value)));
             }
             for scope in module.chain(self.scope) {
                 let names = Names {
@@ -579,6 +583,7 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
     let value = match &expr.kind {
         ExprKind::Int(literal) => Comptime::Int(BigInt::from(literal.value.clone())),
         ExprKind::Bool(value) => Comptime::Bool(*value),
+        ExprKind::String(text) => Comptime::Str(Symbol::from(&**text)),
         ExprKind::Parenthesized(inner) => return eval(inner, names, mode),
         ExprKind::Block(block) if block.statements.is_empty() => match &block.tail {
             Some(tail) => return eval(tail, names, mode),
@@ -587,24 +592,47 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
         ExprKind::Block(_) | ExprKind::If { .. } | ExprKind::Match { .. } => {
             return value_of(expr, names, mode);
         }
-        ExprKind::Call { callee, arguments } => return call(expr, callee, arguments, names),
+        ExprKind::Call { callee, arguments } => {
+            return call(expr, callee, arguments, names, mode);
+        }
         ExprKind::Path(path) => {
             let Some(name) = path.as_single() else {
-                return Ok(runtime);
+                return literal(expr, names, mode);
             };
             match names.constant(name)? {
                 Some(constant) if constant.ty.is_none() || mode == Mode::CompileTime => {
                     constant.value
                 }
-                _ => return Ok(runtime),
+                Some(_) => return Ok(runtime),
+                None if names.is_signal(&name.value) => return Ok(runtime),
+                None => match function_value(name, &[], names)? {
+                    Some(function) => function,
+                    None => return Ok(runtime),
+                },
             }
         }
+        ExprKind::Generic { target, arguments } => {
+            let ExprKind::Path(path) = &target.kind else {
+                return Ok(runtime);
+            };
+            let Some(name) = path.as_single() else {
+                return Ok(runtime);
+            };
+            if names.constant(name)?.is_some() || names.is_signal(&name.value) {
+                return Ok(runtime);
+            }
+            match function_value(name, arguments, names)? {
+                Some(function) => function,
+                None => return Ok(runtime),
+            }
+        }
+        ExprKind::Struct { .. } => return literal(expr, names, mode),
         ExprKind::Unary { operator, operand } => {
             let value = operand!(operand, names, mode);
             match (operator, value) {
                 (UnaryOperator::Negate, value) => Comptime::Int(-integer(value, operand)?),
                 (UnaryOperator::Not, Comptime::Bool(value)) => Comptime::Bool(!value),
-                (UnaryOperator::Not, Comptime::Int(value)) => Comptime::Int(-value - 1),
+                (UnaryOperator::Not, value) => Comptime::Int(-integer(value, operand)? - 1),
             }
         }
         ExprKind::Binary {
@@ -612,9 +640,93 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
             operator,
             right,
         } => return binary(expr, left, *operator, right, names, mode),
+        ExprKind::Tuple(elements) if !elements.is_empty() => {
+            let mut values = Vec::new();
+            for element in elements {
+                values.push(operand!(element, names, mode));
+            }
+            Comptime::Tuple(values)
+        }
+        ExprKind::Array(elements) => {
+            let mut values = Vec::new();
+            for element in elements {
+                values.push(operand!(element, names, mode));
+            }
+            Comptime::Array(values)
+        }
+        ExprKind::ArrayRepeat { value, length } => {
+            let element = operand!(value, names, mode);
+            let count = comptime_length(length, names)?;
+            let size = value::size(&element).saturating_mul(u64::from(count));
+            names.budget.spend(size, expr.span, names.owner)?;
+            Comptime::Array(vec![element; count as usize])
+        }
+        ExprKind::Field { value, field } => {
+            let base = operand!(value, names, mode);
+            value::field(&base, field)?
+        }
+        ExprKind::Index { value, index } => {
+            let base = operand!(value, names, mode);
+            let position = operand!(index, names, mode);
+            if let Comptime::Str(_) | Comptime::Tuple(_) | Comptime::Function(_) = base {
+                let expected = Symbol::from("an array");
+                return Err(value::mismatch(None, expected, describe(&base), value.span));
+            }
+            if value::elements(&base).is_none() {
+                return Ok(runtime);
+            }
+            let position = integer(position, index)?;
+            value::element(&base, &position, index.span)?.expect("an array")
+        }
         _ => return Ok(runtime),
     };
     Ok(Eval::Value(value))
+}
+
+/// The length `[x; N]` gives a comptime array.
+fn comptime_length(length: &ast::Expr, names: Names) -> ElabResult<u32> {
+    match require(length, names)? {
+        Comptime::Int(value) if value.sign() != Sign::Minus => {
+            u32::try_from(&value).map_err(|_| unsupported("this array length", length.span))
+        }
+        value => Err(mismatch(
+            Some(&Symbol::from("length")),
+            Symbol::from("a `uint`"),
+            describe(&value),
+            length.span,
+        )),
+    }
+}
+
+/// A struct literal or enum value in compile-time code: a constant of its
+/// type. In a hardware expression it is lowered as hardware.
+fn literal<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval<'e>> {
+    if mode == Mode::Hardware {
+        return Ok(Eval::Runtime { at: expr });
+    }
+    let Some(ty) = literal_type(expr, names)? else {
+        return Ok(Eval::Runtime { at: expr });
+    };
+    let bits = typed_bits(expr, ty, names)?;
+    Ok(Eval::Value(value::from_bits(ty, bits)))
+}
+
+/// Function `name` as a value, with explicit generic `arguments`, or
+/// `None` if the file has no function of that name.
+fn function_value(
+    name: &ast::Ident,
+    arguments: &[GenericArg],
+    names: Names,
+) -> ElabResult<Option<Comptime>> {
+    let Some(function) = names.functions.get(&name.value) else {
+        return Ok(None);
+    };
+    let partial = Partial::explicit(&name.value, &function.generics, arguments, names)?;
+    let function = Function {
+        name: name.value.clone(),
+        arguments: partial.slots(),
+    };
+    Ok(Some(Comptime::Function(Box::new(function))))
 }
 
 fn binary<'e>(
@@ -627,14 +739,28 @@ fn binary<'e>(
 ) -> ElabResult<Eval<'e>> {
     use BinaryOperator as Op;
 
-    if operator == Op::Concat {
-        return Ok(Eval::Runtime { at: expr });
-    }
-
     let left_value = operand!(left, names, mode);
     let right_value = operand!(right, names, mode);
 
+    // Integers and `bool`s compare below.
+    let scalar = |value: &Comptime| matches!(value, Comptime::Int(_) | Comptime::Bool(_));
     let value = match (operator, left_value) {
+        (Op::Concat, left_value) => {
+            match value::concat(&left_value, &right_value, right.span)? {
+                Some(value) => {
+                    names
+                        .budget
+                        .spend(value::size(&value), expr.span, names.owner)?;
+                    value
+                }
+                // Integers keep their written widths in hardware.
+                None => return Ok(Eval::Runtime { at: expr }),
+            }
+        }
+        (Op::Equal | Op::NotEqual, left_value) if !scalar(&left_value) || !scalar(&right_value) => {
+            let equal = value::equal(&left_value, &right_value, right.span)?;
+            Comptime::Bool(equal == (operator == Op::Equal))
+        }
         (Op::And | Op::Or, left_value) => {
             let a = boolean(left_value, left)?;
             let b = boolean(right_value, right)?;
@@ -717,62 +843,146 @@ fn shift_right(value: BigInt, amount: &BigInt) -> BigInt {
     }
 }
 
-fn integer(value: Comptime, operand: &ast::Expr) -> ElabResult<BigInt> {
+pub(super) fn integer(value: Comptime, operand: &ast::Expr) -> ElabResult<BigInt> {
     match value {
         Comptime::Int(value) => Ok(value),
         Comptime::Bool(_) => Err(error(ElabErrorKind::NotInteger(Ty::Bool), operand.span)),
+        Comptime::Constant { ty, .. } => Err(error(ElabErrorKind::NotInteger(ty), operand.span)),
+        value => Err(mismatch(
+            None,
+            Symbol::from("an integer"),
+            describe(&value),
+            operand.span,
+        )),
     }
 }
 
-fn boolean(value: Comptime, operand: &ast::Expr) -> ElabResult<bool> {
+pub(super) fn boolean(value: Comptime, operand: &ast::Expr) -> ElabResult<bool> {
     match value {
         Comptime::Bool(value) => Ok(value),
         Comptime::Int(_) => Err(error(ElabErrorKind::IntegerAsBool, operand.span)),
+        Comptime::Constant { ty, .. } => Err(error(ElabErrorKind::NotBool(ty), operand.span)),
+        value => Err(mismatch(
+            None,
+            Symbol::from("a `bool`"),
+            describe(&value),
+            operand.span,
+        )),
     }
 }
 
-/// A call to a compile-time function: its value. A call to any other function is `Runtime`.
-fn call<'e>(
-    expr: &'e ast::Expr,
-    callee: &ast::Expr,
-    arguments: &[ast::Argument],
+/// The name of the function a call's callee names, without its generic
+/// arguments, and the value it is if it is a function value. `None` if it
+/// names no function.
+pub(super) fn callee(
+    target: &ast::Expr,
     names: Names,
-) -> ElabResult<Eval<'e>> {
-    let runtime = Eval::Runtime { at: expr };
-    let (target, generic_arguments) = split_callee(callee);
+) -> ElabResult<Option<(Symbol, Option<Function>)>> {
     let ExprKind::Path(path) = &target.kind else {
-        return Ok(runtime);
+        return Ok(None);
     };
     let Some(name) = path.as_single() else {
+        return Ok(None);
+    };
+    match names.constant(name)? {
+        Some(Constant {
+            value: Comptime::Function(function),
+            ..
+        }) => Ok(Some((function.name.clone(), Some(*function)))),
+        Some(_) => Ok(None),
+        None if names.is_signal(&name.value) => Ok(None),
+        None => Ok(names
+            .functions
+            .get(&name.value)
+            .map(|_| (name.value.clone(), None))),
+    }
+}
+
+/// A call: `x.len()`, a struct-like enum value in compile-time code, or a
+/// call to a compile-time function, which has a value. A call to any other
+/// function is `Runtime`.
+fn call<'e>(
+    expr: &'e ast::Expr,
+    callee_expr: &'e ast::Expr,
+    arguments: &'e [ast::Argument],
+    names: Names,
+    mode: Mode,
+) -> ElabResult<Eval<'e>> {
+    let runtime = Eval::Runtime { at: expr };
+    let (target, generic_arguments) = split_callee(callee_expr);
+
+    if let ExprKind::Field { value, field } = &target.kind
+        && field.value == ast::FieldName::Named(Symbol::from("len"))
+        && arguments.is_empty()
+        && generic_arguments.is_empty()
+    {
+        let receiver = operand!(value, names, mode);
+        return match value::length(&receiver) {
+            Some(length) => Ok(Eval::Value(Comptime::Int(length))),
+            None if mode == Mode::Hardware => Ok(runtime),
+            None => Err(mismatch(
+                None,
+                Symbol::from("a comptime array, string or array constant"),
+                describe(&receiver),
+                value.span,
+            )),
+        };
+    }
+    if let ExprKind::Path(path) = &target.kind
+        && path.as_single().is_none()
+    {
+        return literal(expr, names, mode);
+    }
+
+    let Some((function, bound)) = callee(target, names)? else {
         return Ok(runtime);
     };
-    let Some(function) = names.functions.get(&name.value) else {
-        return Ok(runtime);
-    };
-    if compile_time_return(function).is_none() {
+    let function = names
+        .functions
+        .get(&function)
+        .expect("a callee names a function");
+    if !is_compile_time(function) {
         return Ok(runtime);
     }
-    call_function(function, generic_arguments, arguments, expr.span, names).map(Eval::Value)
+    let value = call_function(
+        function,
+        bound.as_ref(),
+        generic_arguments,
+        arguments,
+        expr.span,
+        names,
+    )?;
+    Ok(Eval::Value(value))
 }
 
 /// The value of the call at `span` to `function`, a compile-time function,
-/// with `arguments` evaluated with the caller's `names`. Its body runs at
-/// elaboration time, where everything must be compile-time.
+/// or to `bound`, a value of it, with `arguments` evaluated with the
+/// caller's `names`. Its body runs at elaboration time, where everything
+/// must be compile-time.
 pub(super) fn call_function(
     function: &ast::FunctionItem,
+    bound: Option<&Function>,
     generic_arguments: &[GenericArg],
     arguments: &[ast::Argument],
     span: Span,
     names: Names,
 ) -> ElabResult<Comptime> {
-    let returns = compile_time_return(function).expect("only a compile-time function runs here");
     let ordered = order_arguments(function, arguments, span)?;
-
-    // Its parameters' types are comptime types, so its generic arguments
-    // are explicit or defaults.
     let name = &function.name.value;
     let label = |failure| call_label(failure, name, span);
-    let partial = Partial::explicit(name, &function.generics, generic_arguments, names, &label)?;
+    let mut partial = match bound {
+        Some(bound) => Partial::bound(name, &function.generics, bound, generic_arguments)?,
+        None => Partial::explicit(name, &function.generics, generic_arguments, names)?,
+    };
+
+    // Each argument binds what its parameter's type leaves unbound.
+    let mut values = Vec::new();
+    for (param, argument) in function.parameters.iter().zip(&ordered) {
+        let (value, ty) = typed_argument(&argument.value, names)?;
+        partial.infer_comptime(&param.ty, &value, ty, argument.value.span)?;
+        values.push(value);
+    }
+
     let file = Names {
         params: &NO_PARAMS,
         module: None,
@@ -784,29 +994,29 @@ pub(super) fn call_function(
     };
     let params = partial.finish(Some(span), Unbound::Call, false, file, &label)?;
     let written = params.written(name, names.domains);
+    let trace = |failure| call_label(failure, &written, span);
+    let signature = Names {
+        params: &params,
+        ..file
+    };
 
     let mut locals = Vec::new();
-    for (param, argument) in function.parameters.iter().zip(ordered) {
-        let value = require(&argument.value, names)?;
-        let kind =
-            ConstType::of(&param.ty).expect("a compile-time function's parameters are typed");
-        if !kind.admits(&value) {
-            let mismatch = ElabErrorKind::ComptimeTypeMismatch {
-                name: param.name.value.clone(),
-                expected: kind.expected(),
-            };
-            return Err(error(mismatch, argument.value.span));
-        }
+    for ((param, argument), value) in function.parameters.iter().zip(&ordered).zip(values) {
+        let declared = declared_type(&param.ty, signature).map_err(trace)?;
+        let span = argument.value.span;
+        let value = convert(value, &declared, Some(&param.name.value), span, names)?;
         locals.push((param.name.value.clone(), Local::Variable(value)));
     }
+    let returns = function
+        .return_type
+        .as_ref()
+        .expect("a compile-time function returns a value");
+    let returns = declared_type(returns, signature).map_err(trace)?;
 
     // The body sees its parameters, its locals and the file's items.
     names.budget.enter(span)?;
     let mut runner = Runner {
-        names: Names {
-            params: &params,
-            ..file
-        },
+        names: signature,
         mode: Mode::CompileTime,
         in_function: true,
         may_return: true,
@@ -815,7 +1025,6 @@ pub(super) fn call_function(
     let ran = runner.block_in_scope(&function.body);
     names.budget.leave();
 
-    let trace = |failure| call_label(failure, &written, span);
     let mismatch = |at| {
         let returns = ElabErrorKind::ReturnMismatch {
             function: written.clone(),
@@ -830,14 +1039,66 @@ pub(super) fn call_function(
         Ran::Return(None, at) => return Err(mismatch(at)),
         Ran::Runtime(_) => unreachable!("a function body reports what isn't compile-time"),
     };
-    if !returns.admits(&value) {
-        let mismatch = ElabErrorKind::ComptimeTypeMismatch {
-            name: name.clone(),
-            expected: returns.expected(),
-        };
-        return Err(trace(error(mismatch, at)));
+    convert(value, &returns, Some(name), at, signature).map_err(trace)
+}
+
+/// A compile-time argument's value, and its type if it names a constant with one.
+pub(super) fn typed_argument(expr: &ast::Expr, names: Names) -> ElabResult<(Comptime, Option<Ty>)> {
+    match &expr.kind {
+        ExprKind::Parenthesized(inner) => return typed_argument(inner, names),
+        ExprKind::Path(path) => {
+            if let Some(name) = path.as_single()
+                && let Some(constant) = names.constant(name)?
+            {
+                return Ok((constant.value, constant.ty));
+            }
+        }
+        // A part of a tuple, struct or array constant has the part's type.
+        ExprKind::Field { value, field } => {
+            let (base, _) = typed_argument(value, names)?;
+            let part = value::field(&base, field)?;
+            let ty = match (&base, &field.value) {
+                (Comptime::Constant { ty, .. }, ast::FieldName::Index(index)) => ty
+                    .parts()
+                    .and_then(|parts| parts.into_iter().nth(*index as usize))
+                    .map(|part| part.ty),
+                (Comptime::Constant { ty, .. }, ast::FieldName::Named(name)) => ty
+                    .parts()
+                    .and_then(|parts| {
+                        parts
+                            .into_iter()
+                            .find(|part| part.name.as_ref() == Some(name))
+                    })
+                    .map(|part| part.ty),
+                _ => None,
+            };
+            return Ok((part, ty));
+        }
+        ExprKind::Index { value, index } => {
+            let (base, _) = typed_argument(value, names)?;
+            if value::elements(&base).is_some() {
+                let position = integer(require(index, names)?, index)?;
+                let element = value::element(&base, &position, index.span)?;
+                let ty = match &base {
+                    Comptime::Constant { ty, .. } => ty.as_array().map(|array| array.element),
+                    _ => None,
+                };
+                return Ok((element.expect("an array"), ty));
+            }
+        }
+        _ => {}
     }
-    Ok(value)
+    Ok((require(expr, names)?, None))
+}
+
+/// Whether `function` is compile-time: every parameter is `const` with a
+/// comptime type, and it returns a comptime type.
+pub(super) fn is_compile_time(function: &ast::FunctionItem) -> bool {
+    function.return_type.as_ref().is_some_and(is_comptime_type)
+        && function
+            .parameters
+            .iter()
+            .all(|param| param.is_const && is_comptime_type(&param.ty))
 }
 
 /// The value of a block, `if` or `match` expression outside any function body.
@@ -984,10 +1245,7 @@ impl Runner<'_> {
                 else_branch,
             } => {
                 let taken = match eval(condition, self.names(), self.mode)? {
-                    Eval::Value(Comptime::Bool(taken)) => taken,
-                    Eval::Value(Comptime::Int(_)) => {
-                        return Err(error(ElabErrorKind::IntegerAsBool, condition.span));
-                    }
+                    Eval::Value(value) => boolean(value, condition)?,
                     Eval::Runtime { at } => return self.runtime(at),
                 };
                 match (taken, else_branch.as_deref()) {
@@ -1012,7 +1270,7 @@ impl Runner<'_> {
                 }
 
                 let depth = self.locals.len();
-                if let Some((name, value)) = last.binding {
+                for (name, value) in last.bindings {
                     self.check_name(name)?;
                     self.locals
                         .push((name.value.clone(), Local::Variable(value)));
@@ -1105,31 +1363,14 @@ impl Runner<'_> {
         }
     }
 
-    /// `let pattern: ty = value;`. A name binds the value, `_` drops it.
+    /// `let pattern: ty = value;`. Each name of the pattern binds its part
+    /// of the value, `_` drops it.
     fn bind<'b>(
         &mut self,
         pattern: &'b ast::Pattern,
         ty: Option<&'b ast::Type>,
         value: &'b ast::Expr,
     ) -> ElabResult<Ran<'b>> {
-        // Only the hardware path destructures.
-        let in_function = self.in_function;
-        let destructuring = || match in_function {
-            true => Err(unsupported(
-                "destructuring in compile-time functions",
-                pattern.span,
-            )),
-            false => Ok(Ran::Runtime(None)),
-        };
-        let name = match &pattern.kind {
-            PatternKind::Wildcard => None,
-            PatternKind::Path(path) => match path.as_single() {
-                Some(name) => Some(name),
-                None => return destructuring(),
-            },
-            _ => return destructuring(),
-        };
-
         let value = match ty {
             None => match eval(value, self.names(), self.mode)? {
                 Eval::Value(value) => value,
@@ -1138,16 +1379,32 @@ impl Runner<'_> {
             // In a hardware expression, a typed `let` binds a hardware value.
             Some(_) if self.mode == Mode::Hardware => return Ok(Ran::Runtime(None)),
             Some(ty) => {
-                let held = name.map_or_else(|| Symbol::from("_"), |name| name.value.clone());
-                let aggregate = "`let`s of array, tuple, struct and enum type in compile-time code";
-                typed_value(&held, ty, value, aggregate, self.names())?.value
+                let held = match &pattern.kind {
+                    PatternKind::Path(path) => path.as_single().map(|name| name.value.clone()),
+                    _ => None,
+                };
+                let held = held.unwrap_or_else(|| Symbol::from("_"));
+                typed_value(&held, ty, value, self.names())?.value
             }
         };
-        if let Some(name) = name {
+
+        let Some(bindings) = bind_comptime(pattern, &value, self.names())? else {
+            let ty = super::matching::type_name(&value);
+            let kind = ElabErrorKind::NonExhaustiveMatch { ty };
+            return Err(error(kind, pattern.span));
+        };
+        let mut bound: Vec<(Symbol, Local)> = Vec::new();
+        for (name, value) in bindings {
             self.check_name(name)?;
-            self.locals
-                .push((name.value.clone(), Local::Variable(value)));
+            if bound.iter().any(|(other, _)| *other == name.value) {
+                return Err(error(
+                    ElabErrorKind::DuplicateName(name.value.clone()),
+                    name.span,
+                ));
+            }
+            bound.push((name.value.clone(), Local::Variable(value)));
         }
+        self.locals.extend(bound);
         Ok(Ran::End(None))
     }
 
@@ -1211,8 +1468,7 @@ impl Runner<'_> {
 /// A condition's value in `mode`, `None` if it reads a hardware value.
 pub(super) fn condition(expr: &ast::Expr, names: Names, mode: Mode) -> ElabResult<Option<bool>> {
     match eval(expr, names, mode)? {
-        Eval::Value(Comptime::Bool(taken)) => Ok(Some(taken)),
-        Eval::Value(Comptime::Int(_)) => Err(error(ElabErrorKind::IntegerAsBool, expr.span)),
+        Eval::Value(value) => boolean(value, expr).map(Some),
         Eval::Runtime { .. } => Ok(None),
     }
 }
@@ -1272,10 +1528,15 @@ pub(super) fn require_argument(
             let Some(name) = argument_name(argument) else {
                 return Ok(None);
             };
-            match names.constant(name)? {
-                Some(constant) => Ok(Some(constant.value)),
-                None if names.is_domain(&name.value) => Ok(None),
-                None => Err(name_error(name, names)),
+            if let Some(constant) = names.constant(name)? {
+                return Ok(Some(constant.value));
+            }
+            if let Some(function) = function_value(name, &[], names)? {
+                return Ok(Some(function));
+            }
+            match names.is_domain(&name.value) {
+                true => Ok(None),
+                false => Err(name_error(name, names)),
             }
         }
     }

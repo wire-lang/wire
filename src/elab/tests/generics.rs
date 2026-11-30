@@ -415,13 +415,13 @@ fn errors_in_the_signature_carry_the_trace() {
     assert_eq!(lower_error(default), wrong_kind("W", "a `uint`"));
     assert_labels(default, &[("D::<-1>", "in `D`, instantiated here")]);
 
-    let parameter_type = "module M<const W: u<8>>(a: in bool) -> (y: out bool) { y = a; }
+    let parameter_type = "module M<const W: Missing>(a: in bool) -> (y: out bool) { y = a; }
         #[top]
         module T(a: in bool) -> (y: out bool) { y = M::<1>(a); }";
-    assert!(matches!(
+    assert_eq!(
         lower_error(parameter_type),
-        ElabErrorKind::Unsupported(_)
-    ));
+        ElabErrorKind::UnknownName(Symbol::from("Missing"))
+    );
     assert_labels(parameter_type, &[("M::<1>", "in `M`, instantiated here")]);
 
     // An error at the call itself needs no trace.

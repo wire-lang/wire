@@ -1,3 +1,5 @@
+use std::fmt;
+
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -45,11 +47,8 @@ pub enum ElabErrorKind {
     NotAssignable(Symbol),
     #[error("expected {expected}, found {actual}")]
     TypeMismatch { expected: Ty, actual: Ty },
-    #[error("`{name}` must be {expected}")]
-    ComptimeTypeMismatch {
-        name: Symbol,
-        expected: &'static str,
-    },
+    #[error("{0}")]
+    ComptimeTypeMismatch(Box<ComptimeMismatch>),
     #[error("expected an integer, found {}{}", .0, .index_hint(*.0))]
     NotInteger(Ty),
     #[error("logical operators need bool operands, found {0}")]
@@ -100,8 +99,12 @@ pub enum ElabErrorKind {
     IntegerAsArray,
     #[error("an array needs at least one element")]
     EmptyArray,
-    #[error("index {index} is out of range for {ty}")]
-    IndexOutOfRange { index: i128, ty: Ty },
+    #[error("index {index} is out of range for {of}")]
+    IndexOutOfRange {
+        index: i128,
+        /// The indexed value's type, or what it is: "an array of 3 elements".
+        of: Symbol,
+    },
     #[error("{0}")]
     DomainMismatch(DomainClash),
     #[error("{0}")]
@@ -133,8 +136,9 @@ pub enum ElabErrorKind {
     DivisionByZero,
     #[error("missing field `{field}` of `{ty}`")]
     MissingField { ty: Ty, field: Symbol },
+    /// `ty` is the rendered type of the value matched.
     #[error("this pattern doesn't match `{ty}`")]
-    PatternMismatch { ty: Ty },
+    PatternMismatch { ty: Symbol },
     #[error("`{0}` is not a hardware type")]
     NotPackable(Symbol),
     #[error("`{variant}` has the same tag as `{other}`")]
@@ -143,8 +147,9 @@ pub enum ElabErrorKind {
     VariantForm { variant: Symbol, form: &'static str },
     #[error("an integer cannot be a `{0}`")]
     IntegerAsAggregate(Ty),
+    /// `ty` is the rendered type of the value matched.
     #[error("this match doesn't cover every value of `{ty}`")]
-    NonExhaustiveMatch { ty: Ty },
+    NonExhaustiveMatch { ty: Symbol },
     #[error("expected {expected} bits, found {actual}")]
     WidthMismatch { expected: u32, actual: u32 },
     #[error("a function cannot {0}")]
@@ -237,6 +242,32 @@ fn counted(count: &usize, noun: &str) -> String {
         1 => format!("1 {noun}"),
         _ => format!("{count} {noun}s"),
     }
+}
+
+/// A comptime value of the wrong type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComptimeMismatch {
+    /// What must have the type, if it has a name.
+    pub name: Option<Symbol>,
+    /// The type, with an article: "a `uint`".
+    pub expected: Symbol,
+    /// What it is instead: "`-1`", "a string".
+    pub found: Symbol,
+}
+
+impl fmt::Display for ComptimeMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (expected, found) = (&self.expected, &self.found);
+        match &self.name {
+            Some(name) => write!(f, "`{name}` must be {expected}, found {found}"),
+            None => write!(f, "expected {expected}, found {found}"),
+        }
+    }
+}
+
+/// `1 element`, `2 elements`.
+pub(super) fn count_of(count: usize, noun: &str) -> String {
+    counted(&count, noun)
 }
 
 fn not_a_value(name: &Symbol, outputs: &usize) -> String {

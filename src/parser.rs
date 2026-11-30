@@ -571,7 +571,11 @@ impl Parser {
         if !matches!(
             self.nth_kind(1),
             Some(
-                TokenKind::Ident | TokenKind::LeftParen | TokenKind::LeftBracket | TokenKind::Flip
+                TokenKind::Ident
+                    | TokenKind::LeftParen
+                    | TokenKind::LeftBracket
+                    | TokenKind::Flip
+                    | TokenKind::Fn
             )
         ) {
             return None;
@@ -765,6 +769,36 @@ impl Parser {
                 self.advance();
                 TypeKind::Flip(Box::new(self.parse_type_atom()?))
             }
+            // Parameter kinds, not types: elaboration rejects them.
+            Some(kind @ (TokenKind::Type | TokenKind::Domain)) => {
+                let token = self.advance().unwrap();
+                let name = if kind == TokenKind::Type {
+                    "type"
+                } else {
+                    "domain"
+                };
+                let ident = Spanned {
+                    value: Symbol::from(name),
+                    span: token.span,
+                };
+                TypeKind::Path {
+                    path: make_path(vec![ident]),
+                    arguments: Vec::new(),
+                }
+            }
+            Some(TokenKind::Fn) => {
+                self.advance();
+                let params = self.parse_delimited(
+                    TokenKind::LeftParen,
+                    TokenKind::RightParen,
+                    Self::parse_type,
+                )?;
+                let returns = match self.eat(TokenKind::Arrow) {
+                    Some(_) => Some(Box::new(self.parse_type()?)),
+                    None => None,
+                };
+                TypeKind::Function { params, returns }
+            }
             actual => return Err(self.error(ParseErrorKind::ExpectedType { actual })),
         };
 
@@ -795,7 +829,7 @@ impl Parser {
                 Some(TokenKind::Comma | TokenKind::Greater | TokenKind::Less | TokenKind::At)
             ),
             Some(TokenKind::LeftParen) => self.parenthesized_type_ahead(),
-            Some(TokenKind::LeftBracket | TokenKind::Flip) => true,
+            Some(TokenKind::LeftBracket | TokenKind::Flip | TokenKind::Fn) => true,
             _ => false,
         };
 
@@ -2046,6 +2080,46 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn parses_function_types() {
+        let file = parse(
+            "type A = fn(u<8>, bool) -> (u<8>, bool); type B = fn(); type C = M<fn(T) -> T>; \
+             module M(f: in fn(uint) -> uint) {}",
+        );
+
+        let TypeKind::Function { params, returns } = &alias_type(&file, 0).kind else {
+            panic!("expected a function type");
+        };
+        assert_eq!(params.len(), 2);
+        assert!(matches!(
+            returns.as_deref(),
+            Some(Type {
+                kind: TypeKind::Tuple(_),
+                ..
+            })
+        ));
+
+        let TypeKind::Function { params, returns } = &alias_type(&file, 1).kind else {
+            panic!("expected a function type");
+        };
+        assert!(params.is_empty() && returns.is_none());
+
+        assert!(matches!(
+            type_arguments(alias_type(&file, 2))[0],
+            GenericArg::Type(Type {
+                kind: TypeKind::Function { .. },
+                ..
+            })
+        ));
+
+        let ItemKind::Module(module) = &file.items[3].kind else {
+            panic!("expected a module");
+        };
+        let port = &module.signature.inputs[0];
+        assert!(port.direction.is_some());
+        assert!(matches!(port.ty.kind, TypeKind::Function { .. }));
     }
 
     #[test]

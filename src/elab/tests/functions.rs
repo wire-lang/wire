@@ -72,10 +72,11 @@ fn compile_time_calls() {
     let negative = format!("{CLOG2}\nmodule M() -> (y: out u<16>) {{ y = clog2(-1); }}");
     assert_eq!(
         lower_error(&negative),
-        ElabErrorKind::ComptimeTypeMismatch {
-            name: Symbol::from("n"),
-            expected: "a `uint`"
-        }
+        ElabErrorKind::ComptimeTypeMismatch(Box::new(ComptimeMismatch {
+            name: Some(Symbol::from("n")),
+            expected: Symbol::from("a `uint`"),
+            found: Symbol::from("`-1`"),
+        }))
     );
 }
 
@@ -316,15 +317,8 @@ fn compile_time_functions_run_only_at_elaboration_time() {
     );
     assert_eq!(error_text(&hardware), "max(n, n)");
 
-    let destructuring = program(
-        "fn pair(const n: uint) -> uint { let (p, q) = (n, n); p }",
-        "y = pair(1);",
-    );
-    assert_eq!(
-        lower_error(&destructuring),
-        ElabErrorKind::Unsupported("destructuring in compile-time functions")
-    );
-    assert_eq!(error_text(&destructuring), "(p, q)");
+    let destructuring = "fn pair(const n: uint) -> uint { let (p, q) = (n, n + 1); p * q }";
+    assert_eq!(value(destructuring, "pair(3)"), 12);
 }
 
 #[test]

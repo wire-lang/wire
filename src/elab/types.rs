@@ -431,6 +431,13 @@ pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
         TypeKind::Domain { .. } => {
             return Err(unsupported("`@` outside port and register types", ty.span));
         }
+        TypeKind::Function { .. } => {
+            let written = super::value::declared_type(ty, names)?.to_string();
+            return Err(error(
+                ElabErrorKind::NotPackable(Symbol::from(written.as_str())),
+                ty.span,
+            ));
+        }
         _ => return Err(unsupported("this kind of type", ty.span)),
     };
     let Some(name) = path.as_single() else {

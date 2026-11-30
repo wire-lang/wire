@@ -69,7 +69,6 @@ impl<'a> Lowerer<'a, '_> {
             &item.signature.generics,
             callee.arguments,
             self.names(),
-            &|failure| signature_label(failure, module, callee.span),
         )
     }
 

@@ -11,8 +11,19 @@ use super::aggregate::{
 };
 use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, no_value, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
-use super::types::{Part, Ty, integer, lower_type, named_type, tuple_type, width_argument};
+use super::types::{
+    Part, Ty, array_type, integer, lower_type, named_type, tuple_type, width_argument,
+};
 use super::{Lowerer, Value, is_next, single_name};
+
+/// Whether `value` is or holds a comptime integer, which has no width of its own.
+fn holds_integer(value: &Comptime) -> bool {
+    match value {
+        Comptime::Int(_) => true,
+        Comptime::Tuple(elements) | Comptime::Array(elements) => elements.iter().any(holds_integer),
+        _ => false,
+    }
+}
 
 /// Bitwise operators work on bool, u and s only. On an `Index` they could
 /// leave `0..N`, and arrays, tuples, structs and enums aren't integers.
@@ -107,11 +118,15 @@ impl<'a> Lowerer<'a, '_> {
             return Ok(value);
         }
 
-        // Literals keep their written width. Parentheses, blocks, `if` and
-        // `match` pass `expected` in, and paths are looked up below.
+        // Literals, tuples and arrays keep their written widths. Parentheses,
+        // blocks, `if` and `match` pass `expected` in, and paths are looked
+        // up below.
         if !matches!(
             expr.kind,
             ExprKind::Int(_)
+                | ExprKind::Tuple(_)
+                | ExprKind::Array(_)
+                | ExprKind::ArrayRepeat { .. }
                 | ExprKind::Parenthesized(_)
                 | ExprKind::Block(_)
                 | ExprKind::If { .. }
@@ -137,6 +152,12 @@ impl<'a> Lowerer<'a, '_> {
                         let ty = constant.ty.or(expected);
                         self.lower_comptime(&constant.value, ty, expr.span)
                     }
+                    None if self.elaborator.functions.get(&name.value).is_some()
+                        && !self.names().is_signal(&name.value) =>
+                    {
+                        let function = require(expr, self.names())?;
+                        self.lower_comptime(&function, expected, expr.span)
+                    }
                     None => self
                         .lookup(name)
                         .map_err(|failure| self.domain_hint(failure, name)),
@@ -161,7 +182,7 @@ impl<'a> Lowerer<'a, '_> {
                 operator,
                 right,
             } => self.lower_binary(expr.span, left, *operator, right, expected),
-            ExprKind::Index { value, index } => self.lower_index(expr.span, value, index),
+            ExprKind::Index { value, index } => self.lower_index(expr.span, value, index, expected),
             ExprKind::Slice { value, high, low } => {
                 self.lower_bit_range(expr.span, value, high, low)
             }
@@ -560,8 +581,9 @@ impl<'a> Lowerer<'a, '_> {
             return self.lower_from_bits(ty, generic_arguments, arguments, span);
         }
 
-        if let Some(function) = self.function_callee(target) {
-            let value = self.lower_function_call(function, callee, arguments, span, expected)?;
+        if let Some((function, bound)) = self.function_callee(target)? {
+            let value =
+                self.lower_function_call(function, bound, callee, arguments, span, expected)?;
             return value.ok_or_else(|| no_value(span));
         }
 
@@ -838,16 +860,31 @@ impl<'a> Lowerer<'a, '_> {
         ))
     }
 
+    /// `value[index]` with a hardware `index`. A comptime array takes
+    /// `expected` as its element type.
     fn lower_index(
         &mut self,
         span: Span,
         value: &ast::Expr,
         index: &ast::Expr,
+        expected: Option<Ty>,
     ) -> ElabResult<Value> {
         if let Some(element) = self.lower_element_read(value, index, span)? {
             return Ok(element);
         }
-        let value = self.lower_expr(value, None)?;
+        // A value is evaluated once. Integers keep their written widths, which
+        // `lower_expr` reads from the expression.
+        let value = match (evaluate(value, self.names())?, expected) {
+            (Eval::Value(Comptime::Array(elements)), Some(element)) => {
+                let length = u32::try_from(elements.len()).expect("an array length fits");
+                let ty = array_type(element, length, value.span)?;
+                self.lower_comptime(&Comptime::Array(elements), Some(ty), value.span)?
+            }
+            (Eval::Value(evaluated), _) if !holds_integer(&evaluated) => {
+                self.lower_comptime(&evaluated, None, value.span)?
+            }
+            _ => self.lower_expr(value, None)?,
+        };
         let (element, position) = self.lower_position(value, index, span)?;
         Ok(self.element_at(value, element, position, span))
     }
@@ -1101,7 +1138,7 @@ impl<'a> Lowerer<'a, '_> {
                     error(
                         ElabErrorKind::IndexOutOfRange {
                             index: i128::from(*index),
-                            ty,
+                            of: Symbol::from(ty.to_string().as_str()),
                         },
                         field.span,
                     )

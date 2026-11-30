@@ -52,7 +52,7 @@ pub(super) fn array_constant(expr: &ast::Expr, array: Array, names: Names) -> El
             }
             vec![constant(value, array.element, names)?; count as usize]
         }
-        _ => return Err(unsupported("non-literal reset values", expr.span)),
+        _ => unreachable!("only an array literal is an array constant here"),
     };
 
     Ok(elements
@@ -154,7 +154,7 @@ impl<'a> Lowerer<'a, '_> {
                 let kind = match value.ty {
                     Ty::Array { .. } => ElabErrorKind::IndexOutOfRange {
                         index: position,
-                        ty: value.ty,
+                        of: Symbol::from(value.ty.to_string().as_str()),
                     },
                     _ => ElabErrorKind::BitOutOfRange {
                         index: position,

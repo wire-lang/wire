@@ -12,14 +12,15 @@ use crate::source::Span;
 use super::aggregate::pattern_names;
 use super::comb::Local;
 use super::comptime::{
-    BODY, BlockConstants, Comptime, Eval, Names, call_function, comptime_condition, evaluate,
-    require,
+    self, BODY, BlockConstants, Comptime, Eval, Names, call_function, comptime_condition, evaluate,
+    is_compile_time, typed_argument,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
 use super::generate::loop_range;
-use super::generics::{ConstType, NO_PARAMS, Params, Partial, Unbound};
+use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
+use super::value::{Function, Signature, convert, declared_type};
 use super::{BLOCK_STATEMENT_ATTRIBUTES, Lowerer, Value, check_attributes, duplicate, single_name};
 
 /// The file's `fn` items.
@@ -55,15 +56,63 @@ pub(super) fn check_parameters(function: &ast::FunctionItem) -> ElabResult<()> {
     Ok(())
 }
 
-/// The return type of `function` if it is compile-time: every parameter is
-/// `const` with a compile-time type, and it returns a compile-time type.
-pub(super) fn compile_time_return(function: &ast::FunctionItem) -> Option<ConstType> {
-    let returns = ConstType::of(function.return_type.as_ref()?)?;
-    function
-        .parameters
-        .iter()
-        .all(|param| param.is_const && ConstType::of(&param.ty).is_some())
-        .then_some(returns)
+/// Function value `function` with its open generic arguments bound from
+/// `expected`, then from defaults, and its type. Inference binds them from
+/// each parameter type against the expected type's, then from the return types.
+pub(super) fn resolve_function(
+    function: &Function,
+    expected: Option<&Signature>,
+    span: Span,
+    names: Names,
+) -> ElabResult<(Function, Signature)> {
+    let name = &function.name;
+    let item = names
+        .functions
+        .get(name)
+        .expect("a function value names a function");
+    let mut partial = Partial::bound(name, &item.generics, function, &[])?;
+    if let Some(expected) = expected {
+        for (param, declared) in item.parameters.iter().zip(&expected.params) {
+            partial.infer_declared(&param.ty, declared, span)?;
+        }
+        if let (Some(returns), Some(declared)) = (&item.return_type, &expected.returns) {
+            partial.infer_declared(returns, declared, span)?;
+        }
+    }
+
+    let file = Names {
+        params: &NO_PARAMS,
+        module: None,
+        comb: None,
+        scope: BODY,
+        locals: &[],
+        block: None,
+        ..names
+    };
+    let params = partial.finish(Some(span), Unbound::Call, false, file, &|failure| failure)?;
+    let signature_names = Names {
+        params: &params,
+        ..file
+    };
+    let written = params.written(name, names.domains);
+    let trace = |failure| call_label(failure, &written, span);
+    let declared = |ty| declared_type(ty, signature_names).map_err(trace);
+    let signature = Signature {
+        params: item
+            .parameters
+            .iter()
+            .map(|param| declared(&param.ty))
+            .collect::<ElabResult<_>>()?,
+        returns: match &item.return_type {
+            Some(returns) => Some(Box::new(declared(returns)?)),
+            None => None,
+        },
+    };
+    let resolved = Function {
+        name: name.clone(),
+        arguments: params.bounds().cloned().map(Some).collect(),
+    };
+    Ok((resolved, signature))
 }
 
 /// The arguments of the call to `function` at `span`, in parameter order:
@@ -191,12 +240,17 @@ pub(super) enum Flow {
 }
 
 impl<'a> Lowerer<'a, '_> {
-    /// The function `callee` names, without generic arguments or with them.
-    pub(super) fn function_callee(&self, callee: &ast::Expr) -> Option<&'a ast::FunctionItem> {
-        let ExprKind::Path(path) = &split_callee(callee).0.kind else {
-            return None;
+    /// The function `callee` names, without generic arguments or with them,
+    /// and the value it is if it is a function value.
+    pub(super) fn function_callee(
+        &self,
+        callee: &ast::Expr,
+    ) -> ElabResult<Option<(&'a ast::FunctionItem, Option<Function>)>> {
+        let Some((name, bound)) = comptime::callee(split_callee(callee).0, self.names())? else {
+            return Ok(None);
         };
-        self.elaborator.functions.get(&path.as_single()?.value)
+        let function = self.elaborator.functions.get(&name);
+        Ok(Some((function.expect("a callee names a function"), bound)))
     }
 
     /// Whether `expr` calls a function that returns nothing.
@@ -204,8 +258,10 @@ impl<'a> Lowerer<'a, '_> {
         let ExprKind::Call { callee, .. } = &expr.kind else {
             return false;
         };
-        self.function_callee(callee)
-            .is_some_and(|function| function.return_type.is_none())
+        matches!(
+            self.function_callee(callee),
+            Ok(Some((function, _))) if function.return_type.is_none()
+        )
     }
 
     /// Whether a function body is being lowered, which sees none of the module's names.
@@ -230,14 +286,23 @@ impl<'a> Lowerer<'a, '_> {
     pub(super) fn lower_function_call(
         &mut self,
         function: &'a ast::FunctionItem,
+        bound: Option<Function>,
         callee: &ast::Expr,
         arguments: &[ast::Argument],
         span: Span,
         expected: Option<Ty>,
     ) -> ElabResult<Option<Value>> {
         let (_, generic_arguments) = split_callee(callee);
-        if compile_time_return(function).is_some() {
-            let value = call_function(function, generic_arguments, arguments, span, self.names())?;
+        if is_compile_time(function) {
+            let names = self.names();
+            let value = call_function(
+                function,
+                bound.as_ref(),
+                generic_arguments,
+                arguments,
+                span,
+                names,
+            )?;
             return self.lower_comptime(&value, expected, span).map(Some);
         }
 
@@ -246,13 +311,20 @@ impl<'a> Lowerer<'a, '_> {
         // Generic arguments: explicit, then from the arguments, then from `expected`.
         let name = &function.name.value;
         let label = |failure| call_label(failure, name, span);
-        let mut partial = Partial::explicit(
-            name,
-            &function.generics,
-            generic_arguments,
-            self.names(),
-            &label,
-        )?;
+        let mut partial = match &bound {
+            Some(bound) => Partial::bound(name, &function.generics, bound, generic_arguments)?,
+            None => Partial::explicit(name, &function.generics, generic_arguments, self.names())?,
+        };
+        let mut constants = Vec::new();
+        for (param, argument) in function.parameters.iter().zip(&ordered) {
+            if !param.is_const {
+                continue;
+            }
+            let (value, ty) = typed_argument(&argument.value, self.names())?;
+            partial.infer_comptime(&param.ty, &value, ty, argument.value.span)?;
+            constants.push(value);
+        }
+        let mut constants = constants.into_iter();
         let parts: Vec<(&ast::Type, &ast::Expr)> = function
             .parameters
             .iter()
@@ -273,27 +345,17 @@ impl<'a> Lowerer<'a, '_> {
 
             let mut locals = Vec::new();
             for (param, argument) in function.parameters.iter().zip(ordered) {
+                let names = Names {
+                    params: &params,
+                    ..lowerer.file_names()
+                };
                 let local = if param.is_const {
-                    let Some(kind) = ConstType::of(&param.ty) else {
-                        return Err(trace(unsupported(
-                            "`const` parameters of other types",
-                            param.ty.span,
-                        )));
-                    };
-                    let value = require(&argument.value, lowerer.names())?;
-                    if !kind.admits(&value) {
-                        let mismatch = ElabErrorKind::ComptimeTypeMismatch {
-                            name: param.name.value.clone(),
-                            expected: kind.expected(),
-                        };
-                        return Err(error(mismatch, argument.value.span));
-                    }
-                    Local::Variable(value)
+                    let value = constants.next().expect("a value per const parameter");
+                    let declared = declared_type(&param.ty, names).map_err(trace)?;
+                    let span = argument.value.span;
+                    let name = Some(&param.name.value);
+                    Local::Variable(convert(value, &declared, name, span, names)?)
                 } else {
-                    let names = Names {
-                        params: &params,
-                        ..lowerer.file_names()
-                    };
                     let ty = lower_type(&param.ty, names).map_err(trace)?;
                     Local::Value(lowerer.lower_part(&argument.value, ty)?)
                 };
@@ -409,11 +471,11 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Match { scrutinee, arms } => {
                 match self.match_kind(scrutinee, arms, tail.span)? {
                     MatchKind::Generate { alternatives, last } if alternatives.is_empty() => {
-                        if let Some((name, _)) = &last.binding {
+                        for (name, _) in &last.bindings {
                             self.check_local_name(name)?;
                         }
                         let mark = self.open_locals();
-                        if let Some((name, value)) = last.binding {
+                        for (name, value) in last.bindings {
                             self.bind_local(name.value.clone(), Local::Variable(value));
                         }
                         let value = match &last.arm.body.kind {
@@ -689,11 +751,11 @@ impl<'a> Lowerer<'a, '_> {
                     return Err(self.outside_comb(expr.span, guard));
                 }
 
-                if let Some((name, _)) = &last.binding {
+                for (name, _) in &last.bindings {
                     self.check_local_name(name)?;
                 }
                 let mark = self.open_locals();
-                if let Some((name, value)) = last.binding {
+                for (name, value) in last.bindings {
                     self.bind_local(name.value.clone(), Local::Variable(value));
                 }
                 let flow = match &last.arm.body.kind {
@@ -741,9 +803,9 @@ impl<'a> Lowerer<'a, '_> {
             return Ok(());
         }
         if let ExprKind::Call { callee, arguments } = &expr.kind
-            && let Some(function) = self.function_callee(callee)
+            && let Some((function, bound)) = self.function_callee(callee)?
         {
-            self.lower_function_call(function, callee, arguments, expr.span, None)?;
+            self.lower_function_call(function, bound, callee, arguments, expr.span, None)?;
             return Ok(());
         }
         self.lower_expr(expr, None)?;

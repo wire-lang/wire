@@ -16,6 +16,7 @@ use super::comb::Local;
 use super::comptime::{Budget, Comptime, Eval, Mode, Names, condition, evaluate};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
 use super::types::{Form, Part, Ty};
+use super::value;
 use super::{Lowerer, Value, duplicate};
 
 /// A pattern checked against a type.
@@ -80,7 +81,7 @@ pub(super) enum MatchKind<'e> {
 /// An arm of a generate `match`'s chain, and the name its pattern binds with its value.
 pub(super) struct ChainArm<'e> {
     pub(super) arm: &'e ast::MatchArm,
-    pub(super) binding: Option<(&'e ast::Ident, Comptime)>,
+    pub(super) bindings: Vec<(&'e ast::Ident, Comptime)>,
 }
 
 /// How a variant pattern is written: `E::V`, `E::V(a, b)` or `E::V { f, .. }`.
@@ -92,6 +93,11 @@ enum Shape<'p> {
         fields: &'p [ast::FieldPattern],
         has_rest: bool,
     },
+}
+
+/// `ty` as `PatternMismatch` and `NonExhaustiveMatch` name it.
+fn type_symbol(ty: Ty) -> Symbol {
+    Symbol::from(ty.to_string().as_str())
 }
 
 fn literal_value(literal: &IntLiteral, negative: bool) -> BigInt {
@@ -112,7 +118,12 @@ fn require_integer(ty: Ty, span: Span) -> ElabResult<()> {
     match ty {
         Ty::U(_) | Ty::S(_) | Ty::Index(_) => Ok(()),
         Ty::Bool => Err(error(ElabErrorKind::IntegerAsBool, span)),
-        _ => Err(error(ElabErrorKind::PatternMismatch { ty }, span)),
+        _ => Err(error(
+            ElabErrorKind::PatternMismatch {
+                ty: type_symbol(ty),
+            },
+            span,
+        )),
     }
 }
 
@@ -122,19 +133,6 @@ fn require_value(value: &BigInt, ty: Ty, span: Span) -> ElabResult<()> {
         Ok(())
     } else {
         Err(error(ElabErrorKind::ValueOutOfRange { ty }, span))
-    }
-}
-
-/// How messages name the type of a generate `match`'s compile-time
-/// scrutinee: `bool`, else the narrowest integer type holding it.
-fn comptime_type(value: &Comptime) -> Ty {
-    let width = |bits: u64| u32::try_from(bits.max(1)).unwrap_or(u32::MAX);
-    match value {
-        Comptime::Bool(_) => Ty::Bool,
-        Comptime::Int(value) if value.sign() == Sign::Minus => {
-            Ty::S(width((-value - 1u8).bits() + 1))
-        }
-        Comptime::Int(value) => Ty::U(width(value.bits())),
     }
 }
 
@@ -173,7 +171,9 @@ impl<'a> Lowerer<'a, '_> {
         let checked = self.check_pattern(pattern, ty, Site::Let)?;
         if !self.exhaustive(std::slice::from_ref(&checked.pat), ty, pattern.span)? {
             return Err(error(
-                ElabErrorKind::NonExhaustiveMatch { ty },
+                ElabErrorKind::NonExhaustiveMatch {
+                    ty: type_symbol(ty),
+                },
                 pattern.span,
             ));
         }
@@ -188,7 +188,14 @@ impl<'a> Lowerer<'a, '_> {
         lo: u32,
         bindings: &mut Bindings<'p>,
     ) -> ElabResult<Pat> {
-        let mismatch = || error(ElabErrorKind::PatternMismatch { ty }, pattern.span);
+        let mismatch = || {
+            error(
+                ElabErrorKind::PatternMismatch {
+                    ty: type_symbol(ty),
+                },
+                pattern.span,
+            )
+        };
         match &pattern.kind {
             PatternKind::Wildcard => Ok(Pat::Wild),
             PatternKind::Path(path) => match path.segments.as_slice() {
@@ -340,7 +347,14 @@ impl<'a> Lowerer<'a, '_> {
         lo: u32,
         bindings: &mut Bindings<'p>,
     ) -> ElabResult<Pat> {
-        let mismatch = || error(ElabErrorKind::PatternMismatch { ty }, pattern.span);
+        let mismatch = || {
+            error(
+                ElabErrorKind::PatternMismatch {
+                    ty: type_symbol(ty),
+                },
+                pattern.span,
+            )
+        };
         let [name, variant] = path.segments.as_slice() else {
             return Err(unsupported("qualified names", path.span));
         };
@@ -595,7 +609,9 @@ impl<'a> Lowerer<'a, '_> {
             .collect();
         if !self.exhaustive(&unguarded, value.ty, span)? {
             return Err(error(
-                ElabErrorKind::NonExhaustiveMatch { ty: value.ty },
+                ElabErrorKind::NonExhaustiveMatch {
+                    ty: type_symbol(value.ty),
+                },
                 span,
             ));
         }
@@ -747,11 +763,11 @@ impl<'a> Lowerer<'a, '_> {
                 .guard
                 .as_ref()
                 .filter(|_| index < alternatives.len());
-            if let Some((name, _)) = &chained.binding {
+            for (name, _) in &chained.bindings {
                 self.check_local_name(name)?;
             }
             let mark = self.open_locals();
-            if let Some((name, value)) = &chained.binding {
+            for (name, value) in &chained.bindings {
                 self.bind_local(name.value.clone(), Local::Variable(value.clone()));
             }
             let arm_value = self.lower_chain_arm(guard, &chained.arm.body, ty.or(expected));
@@ -861,11 +877,17 @@ impl<'a> Lowerer<'a, '_> {
         Ok(())
     }
 
-    /// The `comb` scope of an arm of a generate `match`, which holds its binding.
+    /// The `comb` scope of an arm of a generate `match`, which holds its bindings.
     pub(super) fn chain_scope(&self, chained: &ChainArm) -> ElabResult<HashMap<Symbol, Local>> {
         let mut scope = HashMap::new();
-        if let Some((name, value)) = &chained.binding {
+        for (name, value) in &chained.bindings {
             self.check_local_name(name)?;
+            if scope.contains_key(&name.value) {
+                return Err(error(
+                    ElabErrorKind::DuplicateName(name.value.clone()),
+                    name.span,
+                ));
+            }
             scope.insert(name.value.clone(), Local::Variable(value.clone()));
         }
         Ok(scope)
@@ -922,9 +944,9 @@ impl<'a> Lowerer<'a, '_> {
 
 /// The chain of a generate `match` on `value`, with guards evaluated in
 /// `mode`. It acts like an `if` chain over the arms whose pattern matches the
-/// value: a guard is evaluated with its arm's binding, one that reads hardware
-/// makes its arm an alternative, and the chain ends at the first arm whose
-/// guard is absent or true. Returns the alternatives, then that arm.
+/// value: a guard is evaluated with its arm's bindings, one that reads
+/// hardware makes its arm an alternative, and the chain ends at the first
+/// arm whose guard is absent or true. Returns the alternatives, then that arm.
 pub(super) fn generate_chain<'e>(
     value: Comptime,
     arms: &'e [ast::MatchArm],
@@ -933,32 +955,25 @@ pub(super) fn generate_chain<'e>(
     mode: Mode,
 ) -> ElabResult<(Vec<ChainArm<'e>>, ChainArm<'e>)> {
     // The arms after the one that ends the chain are never checked.
-    let ty = comptime_type(&value);
+    let ty = type_name(&value);
     let mut alternatives = Vec::new();
     for arm in arms {
-        if !generate_matches(&arm.pattern, &value, ty, names)? {
+        let mut bindings = Vec::new();
+        if !generate_matches(&arm.pattern, &value, &ty, names, &mut bindings)? {
             continue;
         }
-        let binding = top_binding(&arm.pattern, names)?;
-        let chained = ChainArm {
-            arm,
-            binding: binding.map(|name| (name, value.clone())),
-        };
+        let chained = ChainArm { arm, bindings };
         let Some(guard) = &arm.guard else {
             return Ok((alternatives, chained));
         };
 
-        let mut locals;
-        let guarded = match binding {
-            Some(name) => {
-                locals = names.locals.to_vec();
-                locals.push((name.value.clone(), Local::Variable(value.clone())));
-                Names {
-                    locals: &locals,
-                    ..names
-                }
-            }
-            None => names,
+        let mut locals = names.locals.to_vec();
+        for (name, value) in &chained.bindings {
+            locals.push((name.value.clone(), Local::Variable(value.clone())));
+        }
+        let guarded = Names {
+            locals: &locals,
+            ..names
         };
         match condition(guard, guarded, mode)? {
             Some(true) => return Ok((alternatives, chained)),
@@ -969,43 +984,152 @@ pub(super) fn generate_chain<'e>(
     Err(error(ElabErrorKind::NonExhaustiveMatch { ty }, span))
 }
 
-/// The name `pattern` binds the whole scrutinee to, if it is a name that isn't a constant.
-fn top_binding<'p>(pattern: &'p ast::Pattern, names: Names) -> ElabResult<Option<&'p ast::Ident>> {
-    let PatternKind::Path(path) = &pattern.kind else {
-        return Ok(None);
+/// The names `pattern` of a `let` binds in compile-time `value`, or `None`
+/// if the value doesn't match it.
+pub(super) fn bind_comptime<'p>(
+    pattern: &'p ast::Pattern,
+    value: &Comptime,
+    names: Names,
+) -> ElabResult<Option<Vec<(&'p ast::Ident, Comptime)>>> {
+    let mut bindings = Vec::new();
+    let ty = type_name(value);
+    let matched = let_matches(pattern, value, &ty, names, &mut bindings)?;
+    Ok(matched.then_some(bindings))
+}
+
+/// How messages name the type of a compile-time value: `bool`, the
+/// narrowest integer type holding an integer, `str`, or the type of a constant.
+pub(super) fn type_name(value: &Comptime) -> Symbol {
+    let width = |bits: u64| u32::try_from(bits.max(1)).unwrap_or(u32::MAX);
+    let listed = |elements: &[Comptime]| {
+        let names: Vec<String> = elements.iter().map(part_name).collect();
+        names.join(", ")
     };
-    match path.as_single() {
-        Some(name) if names.constant(name)?.is_none() => Ok(Some(name)),
-        _ => Ok(None),
+    let name = match value {
+        Comptime::Bool(_) => "bool".to_owned(),
+        Comptime::Int(value) if value.sign() == Sign::Minus => {
+            Ty::S(width((-value - 1u8).bits() + 1)).to_string()
+        }
+        Comptime::Int(value) => Ty::U(width(value.bits())).to_string(),
+        Comptime::Str(_) => "str".to_owned(),
+        Comptime::Tuple(elements) if elements.len() == 1 => format!("({},)", listed(elements)),
+        Comptime::Tuple(elements) => format!("({})", listed(elements)),
+        Comptime::Array(elements) => match elements.first() {
+            Some(first) => format!("[{}; {}]", part_name(first), elements.len()),
+            None => "[_; 0]".to_owned(),
+        },
+        Comptime::Function(function) => format!("fn {}", function.name),
+        Comptime::Constant { ty, .. } => ty.to_string(),
+    };
+    Symbol::from(name.as_str())
+}
+
+/// How `type_name` names a part of a tuple or array: an integer is `int`
+/// or `uint`.
+fn part_name(value: &Comptime) -> String {
+    match value {
+        Comptime::Int(value) if value.sign() == Sign::Minus => "int".to_owned(),
+        Comptime::Int(_) => "uint".to_owned(),
+        _ => type_name(value).to_string(),
     }
 }
 
-/// Whether compile-time `value` matches `pattern` of a generate `match`.
-/// `ty` names the value's type in errors.
-fn generate_matches(
-    pattern: &ast::Pattern,
+/// Whether the pattern of a `let` matches `value`. Every name binds.
+fn let_matches<'p>(
+    pattern: &'p ast::Pattern,
     value: &Comptime,
-    ty: Ty,
+    ty: &Symbol,
     names: Names,
+    bindings: &mut Vec<(&'p ast::Ident, Comptime)>,
 ) -> ElabResult<bool> {
-    let mismatch = || error(ElabErrorKind::PatternMismatch { ty }, pattern.span);
+    if let PatternKind::Path(path) = &pattern.kind
+        && let Some(name) = path.as_single()
+    {
+        bindings.push((name, value.clone()));
+        return Ok(true);
+    }
+    matches_value(pattern, value, ty, names, Site::Let, bindings)
+}
+
+/// Whether compile-time `value` matches `pattern` of a generate `match`,
+/// whose names that aren't constants bind. `ty` names the value's type in errors.
+fn generate_matches<'p>(
+    pattern: &'p ast::Pattern,
+    value: &Comptime,
+    ty: &Symbol,
+    names: Names,
+    bindings: &mut Vec<(&'p ast::Ident, Comptime)>,
+) -> ElabResult<bool> {
+    matches_value(pattern, value, ty, names, Site::Arm, bindings)
+}
+
+/// Whether `value` matches `pattern` written at `site`, collecting the names it binds.
+fn matches_value<'p>(
+    pattern: &'p ast::Pattern,
+    value: &Comptime,
+    ty: &Symbol,
+    names: Names,
+    site: Site,
+    bindings: &mut Vec<(&'p ast::Ident, Comptime)>,
+) -> ElabResult<bool> {
+    let mismatch = || {
+        error(
+            ElabErrorKind::PatternMismatch { ty: ty.clone() },
+            pattern.span,
+        )
+    };
+    let part = |pattern: &'p ast::Pattern,
+                value: &Comptime,
+                bindings: &mut Vec<(&'p ast::Ident, Comptime)>| {
+        let ty = type_name(value);
+        match site {
+            Site::Let => let_matches(pattern, value, &ty, names, bindings),
+            Site::Arm => matches_value(pattern, value, &ty, names, site, bindings),
+        }
+    };
+
+    // A literal pattern doesn't cover every value, so a `let` never matches it.
+    let literal = matches!(
+        pattern.kind,
+        PatternKind::Int { .. }
+            | PatternKind::BitPattern(_)
+            | PatternKind::Bool(_)
+            | PatternKind::String(_)
+            | PatternKind::Range { .. }
+    );
+    if literal && site == Site::Let {
+        matches_value(pattern, value, ty, names, Site::Arm, bindings)?;
+        return Ok(false);
+    }
+
     match (&pattern.kind, value) {
         (PatternKind::Wildcard, _) => Ok(true),
         (PatternKind::Path(path), _) => {
             let Some(name) = path.as_single() else {
-                return Err(mismatch());
+                return matches_variant(
+                    pattern,
+                    path,
+                    Shape::Unit,
+                    value,
+                    ty,
+                    names,
+                    site,
+                    bindings,
+                );
             };
-            match names.constant(name)?.map(|constant| constant.value) {
-                Some(Comptime::Int(constant)) => match value {
-                    Comptime::Int(value) => Ok(constant == *value),
-                    Comptime::Bool(_) => Err(error(ElabErrorKind::IntegerAsBool, pattern.span)),
-                },
-                Some(Comptime::Bool(constant)) => match value {
-                    Comptime::Bool(value) => Ok(constant == *value),
-                    Comptime::Int(_) => Err(mismatch()),
-                },
+            let Some(constant) = names.constant(name)? else {
                 // A name binds the whole value.
-                None => Ok(true),
+                bindings.push((name, value.clone()));
+                return Ok(true);
+            };
+            match (constant.value, value) {
+                (Comptime::Int(constant), Comptime::Int(value)) => Ok(constant == *value),
+                (Comptime::Int(_), Comptime::Bool(_)) => {
+                    Err(error(ElabErrorKind::IntegerAsBool, pattern.span))
+                }
+                (Comptime::Bool(constant), Comptime::Bool(value)) => Ok(constant == *value),
+                (Comptime::Bool(_), Comptime::Int(_)) => Err(mismatch()),
+                (constant, value) => value::equal(value, &constant, pattern.span),
             }
         }
         (
@@ -1042,23 +1166,251 @@ fn generate_matches(
             Ok(fits && masked == BigInt::from(written.value.clone()))
         }
         (PatternKind::Bool(written), Comptime::Bool(value)) => Ok(written == value),
+        (PatternKind::String(written), Comptime::Str(value)) => Ok(**written == *value.as_str()),
+        (PatternKind::Tuple(elements), _)
+            if matches!(
+                value,
+                Comptime::Tuple(_)
+                    | Comptime::Constant {
+                        ty: Ty::Tuple { .. },
+                        ..
+                    }
+            ) =>
+        {
+            let parts = value::parts(value).expect("a tuple has parts");
+            if parts.len() != elements.len() {
+                return Err(mismatch());
+            }
+            let mut matched = true;
+            for (element, (_, part_value)) in elements.iter().zip(&parts) {
+                matched &= part(element, part_value, bindings)?;
+            }
+            Ok(matched)
+        }
+        (
+            PatternKind::Struct {
+                path,
+                fields,
+                has_rest,
+            },
+            Comptime::Constant {
+                ty: struct_ty @ Ty::Struct { .. },
+                ..
+            },
+        ) => {
+            let [name] = path.segments.as_slice() else {
+                return matches_variant(
+                    pattern,
+                    path,
+                    Shape::Struct {
+                        fields,
+                        has_rest: *has_rest,
+                    },
+                    value,
+                    ty,
+                    names,
+                    site,
+                    bindings,
+                );
+            };
+            let named = named(name, names.types, names)?;
+            if !named.is_some_and(|named| named.names(*struct_ty)) {
+                return Err(mismatch());
+            }
+            let parts = value::parts(value).expect("a struct has parts");
+            let parts = struct_parts(*struct_ty, &parts);
+            matches_fields(
+                pattern, fields, *has_rest, &parts, *struct_ty, part, bindings,
+            )
+        }
+        (
+            PatternKind::Struct {
+                path,
+                fields,
+                has_rest,
+            },
+            _,
+        ) => {
+            let shape = Shape::Struct {
+                fields,
+                has_rest: *has_rest,
+            };
+            matches_variant(pattern, path, shape, value, ty, names, site, bindings)
+        }
+        (PatternKind::TupleStruct { path, elements }, _) => {
+            let shape = Shape::Tuple(elements);
+            matches_variant(pattern, path, shape, value, ty, names, site, bindings)
+        }
         (PatternKind::Or(alternatives), _) => {
             let mut matches = false;
             for alternative in alternatives {
-                if let Some(name) = top_binding(alternative, names)? {
+                let mut inner = Vec::new();
+                matches |= matches_value(alternative, value, ty, names, site, &mut inner)?;
+                if let Some((name, _)) = inner.first() {
                     return Err(unsupported("bindings in `|` patterns", name.span));
                 }
-                matches |= generate_matches(alternative, value, ty, names)?;
             }
             Ok(matches)
         }
-        (PatternKind::String(_), _) => Err(unsupported("string patterns", pattern.span)),
         _ => Err(mismatch()),
     }
 }
 
-/// A pattern of a compile-time scrutinee, as a constant names it.
+/// The parts of a struct constant with their types, for `matches_fields`.
+fn struct_parts(ty: Ty, values: &[(Option<Symbol>, Comptime)]) -> Vec<(Part, Comptime)> {
+    ty.parts()
+        .expect("a struct has parts")
+        .into_iter()
+        .zip(values.iter().map(|(_, value)| value.clone()))
+        .collect()
+}
+
+/// Whether the `fields` of a struct pattern match `parts`, the parts of
+/// struct or variant `ty` with their values. `part` matches one of them.
+fn matches_fields<'p>(
+    pattern: &ast::Pattern,
+    fields: &'p [ast::FieldPattern],
+    has_rest: bool,
+    parts: &[(Part, Comptime)],
+    ty: Ty,
+    part: impl Fn(&'p ast::Pattern, &Comptime, &mut Vec<(&'p ast::Ident, Comptime)>) -> ElabResult<bool>,
+    bindings: &mut Vec<(&'p ast::Ident, Comptime)>,
+) -> ElabResult<bool> {
+    let mut seen: HashMap<&Symbol, Span> = HashMap::new();
+    let mut matched = true;
+    for field in fields {
+        if let Some(first) = seen.insert(&field.name.value, field.name.span) {
+            return Err(duplicate(&field.name.value, first, field.name.span));
+        }
+        let Some((_, value)) = parts
+            .iter()
+            .find(|(part, _)| part.name.as_ref() == Some(&field.name.value))
+        else {
+            return Err(error(
+                ElabErrorKind::UnknownName(field.name.value.clone()),
+                field.name.span,
+            ));
+        };
+        match &field.pattern {
+            Some(inner) => matched &= part(inner, value, bindings)?,
+            // `x` is short for `x: x`.
+            None => bindings.push((&field.name, value.clone())),
+        }
+    }
+
+    if !has_rest
+        && let Some((missing, _)) = parts.iter().find(|(part, _)| {
+            part.name
+                .as_ref()
+                .is_some_and(|name| !seen.contains_key(name))
+        })
+    {
+        return Err(error(
+            ElabErrorKind::MissingField {
+                ty,
+                field: missing.name.clone().expect("struct fields are named"),
+            },
+            pattern.span,
+        ));
+    }
+    Ok(matched)
+}
+
+/// Whether enum constant `value` matches variant pattern `path`, written in `shape`.
+#[allow(clippy::too_many_arguments)]
+fn matches_variant<'p>(
+    pattern: &'p ast::Pattern,
+    path: &'p ast::Path,
+    shape: Shape<'p>,
+    value: &Comptime,
+    ty: &Symbol,
+    names: Names,
+    site: Site,
+    bindings: &mut Vec<(&'p ast::Ident, Comptime)>,
+) -> ElabResult<bool> {
+    let mismatch = || {
+        error(
+            ElabErrorKind::PatternMismatch { ty: ty.clone() },
+            pattern.span,
+        )
+    };
+    let [name, variant] = path.segments.as_slice() else {
+        return Err(unsupported("qualified names", path.span));
+    };
+    let Comptime::Constant {
+        ty: enum_ty @ Ty::Enum { .. },
+        bits,
+    } = value
+    else {
+        return Err(mismatch());
+    };
+    let named = named(name, names.types, names)?;
+    if !named.is_some_and(|named| named.names(*enum_ty)) {
+        return Err(mismatch());
+    }
+    let definition = enum_ty.as_enum().expect("an enum type");
+    let Some(index) = definition.variant(&variant.value) else {
+        return Err(error(
+            ElabErrorKind::UnknownName(variant.value.clone()),
+            variant.span,
+        ));
+    };
+
+    let declared = &definition.variants[index];
+    let (held, payload) = value::variant_of(*enum_ty, bits);
+    let part = |pattern: &'p ast::Pattern,
+                value: &Comptime,
+                bindings: &mut Vec<(&'p ast::Ident, Comptime)>| {
+        let ty = type_name(value);
+        match site {
+            Site::Let => let_matches(pattern, value, &ty, names, bindings),
+            Site::Arm => matches_value(pattern, value, &ty, names, site, bindings),
+        }
+    };
+    let parts: Vec<(Part, Comptime)> = definition.parts(index).into_iter().zip(payload).collect();
+    // In a `let`, a variant pattern covers every value only if it names the only variant.
+    let covers = site == Site::Arm || definition.variants.len() == 1;
+    let mut matched = held == index && covers;
+    match (shape, declared.form) {
+        (Shape::Unit, Form::Unit) => {}
+        (Shape::Tuple(elements), Form::Tuple) => {
+            if elements.len() != parts.len() {
+                return Err(mismatch());
+            }
+            // The payload of another variant doesn't exist, so its parts aren't matched.
+            if matched {
+                for (element, (_, value)) in elements.iter().zip(&parts) {
+                    matched &= part(element, value, bindings)?;
+                }
+            }
+        }
+        (Shape::Struct { fields, has_rest }, Form::Struct) if matched => {
+            matched &= matches_fields(pattern, fields, has_rest, &parts, *enum_ty, part, bindings)?;
+        }
+        (Shape::Struct { .. }, Form::Struct) => {}
+        (_, form) => {
+            return Err(error(
+                ElabErrorKind::VariantForm {
+                    variant: declared.name.clone(),
+                    form: form.name(),
+                },
+                pattern.span,
+            ));
+        }
+    }
+    Ok(matched)
+}
+
+/// A pattern of a hardware scrutinee of type `ty`, as a constant names it.
 fn constant_pattern(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Pat> {
+    let mismatch = || {
+        error(
+            ElabErrorKind::PatternMismatch {
+                ty: type_symbol(ty),
+            },
+            span,
+        )
+    };
     match value {
         Comptime::Int(value) => {
             require_integer(ty, span)?;
@@ -1069,7 +1421,41 @@ fn constant_pattern(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Pat> {
             ))]))
         }
         Comptime::Bool(value) if ty == Ty::Bool => Ok(Pat::Bool(*value)),
-        Comptime::Bool(_) => Err(error(ElabErrorKind::PatternMismatch { ty }, span)),
+        Comptime::Constant { ty: held, bits } if *held == ty => match ty {
+            Ty::Enum { .. } => {
+                let (index, payload) = value::variant_of(ty, bits);
+                let definition = ty.as_enum().expect("an enum type");
+                let pats = payload
+                    .iter()
+                    .zip(definition.parts(index))
+                    .map(|(value, part)| constant_pattern(value, part.ty, span))
+                    .collect::<ElabResult<_>>()?;
+                Ok(Pat::Variant(index, pats))
+            }
+            Ty::Tuple { .. } | Ty::Struct { .. } => {
+                let parts = value::parts(value).expect("a tuple or struct has parts");
+                let pats = parts
+                    .iter()
+                    .zip(ty.parts().expect("a tuple or struct has parts"))
+                    .map(|((_, value), part)| constant_pattern(value, part.ty, span))
+                    .collect::<ElabResult<_>>()?;
+                Ok(Pat::Parts(pats))
+            }
+            _ => Err(mismatch()),
+        },
+        Comptime::Tuple(elements) if matches!(ty, Ty::Tuple { .. }) => {
+            let parts = ty.parts().expect("a tuple has parts");
+            if parts.len() != elements.len() {
+                return Err(mismatch());
+            }
+            let pats = elements
+                .iter()
+                .zip(parts)
+                .map(|(value, part)| constant_pattern(value, part.ty, span))
+                .collect::<ElabResult<_>>()?;
+            Ok(Pat::Parts(pats))
+        }
+        _ => Err(mismatch()),
     }
 }
 

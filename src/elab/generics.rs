@@ -12,8 +12,12 @@ use crate::source::Span;
 
 use super::comptime::{BODY, Comptime, Names, require_argument, require_value};
 use super::domain::Domains;
-use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
+use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error};
 use super::types::{Ty, lower_type};
+use super::value::{self, ConstType, Declared, Function, admit, declared_type, to_constant};
+
+/// Mangled arguments longer than this are hashed.
+const MAX_MANGLED: usize = 64;
 
 /// What a generic parameter is bound to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -27,24 +31,27 @@ pub(super) enum Bound {
 
 impl Bound {
     /// The bound value as messages write it.
-    fn written(&self, domains: &Domains) -> String {
+    pub(super) fn written(&self, domains: &Domains) -> String {
         match self {
             Bound::Type(ty) => ty.to_string(),
-            _ => self.mangled(domains, "-"),
+            Bound::Value(value) => value::written(value, domains),
+            Bound::Domain(id) => domains.get(*id).name.to_string(),
+            Bound::Inferred => "_".to_owned(),
         }
     }
 
-    /// The bound value in a Verilog name, with `minus` before a negative number's magnitude.
-    fn mangled(&self, domains: &Domains, minus: &str) -> String {
-        match self {
-            Bound::Value(Comptime::Int(value)) if value.sign() == Sign::Minus => {
-                format!("{minus}{}", value.magnitude())
-            }
-            Bound::Value(Comptime::Int(value)) => value.to_string(),
-            Bound::Value(Comptime::Bool(value)) => value.to_string(),
+    /// The bound value in a Verilog name. One longer than `MAX_MANGLED` is
+    /// `h` and the FNV-1a hash of its mangled form.
+    pub(super) fn mangled(&self, domains: &Domains) -> String {
+        let mangled = match self {
+            Bound::Value(value) => value::mangled(value, domains),
             Bound::Type(ty) => ty.mangled(),
             Bound::Domain(id) => domains.get(*id).name.to_string(),
             Bound::Inferred => "_".to_owned(),
+        };
+        match mangled.len() > MAX_MANGLED {
+            true => format!("h{:016x}", fnv1a(mangled.as_bytes())),
+            false => mangled,
         }
     }
 }
@@ -146,7 +153,7 @@ impl Params {
     pub(super) fn mangled(&self, name: &Symbol, domains: &Domains) -> Symbol {
         let mut mangled = name.to_string();
         for (param, bound) in &self.0 {
-            write!(mangled, "__{param}_{}", bound.mangled(domains, "n")).unwrap();
+            write!(mangled, "__{param}_{}", bound.mangled(domains)).unwrap();
         }
         Symbol::from(mangled.as_str())
     }
@@ -155,10 +162,17 @@ impl Params {
     pub(super) fn type_mangled(&self, name: &Symbol, domains: &Domains) -> Symbol {
         let mut mangled = format!("{}{name}", name.as_str().len());
         for (_, bound) in &self.0 {
-            write!(mangled, "_{}", bound.mangled(domains, "n")).unwrap();
+            write!(mangled, "_{}", bound.mangled(domains)).unwrap();
         }
         Symbol::from(mangled.as_str())
     }
+}
+
+/// The 64-bit FNV-1a hash of `bytes`.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 /// The name a type-shaped argument consists of: `W` in `u<W>`.
@@ -219,18 +233,21 @@ pub(super) struct Partial<'g> {
     slots: Vec<Option<Bound>>,
     /// Where `_` was written for each parameter.
     holes: Vec<Option<Span>>,
+    /// Where the value of each const parameter bound before `finish` was
+    /// written. It is converted to the parameter's type there, once the
+    /// parameters before it are bound.
+    unchecked: Vec<Option<Span>>,
 }
 
 impl<'g> Partial<'g> {
     /// `item`'s `generics`, bound to the explicit `arguments`, which are
     /// evaluated with the caller's `names`. A `_` leaves its parameter
-    /// unbound. `trace` labels errors in the item's own signature.
+    /// unbound. A const argument is converted to its parameter's type in `finish`.
     pub(super) fn explicit(
         item: &Symbol,
         generics: &'g [GenericParam],
         arguments: &[GenericArg],
         caller: Names,
-        trace: &dyn Fn(ElabError) -> ElabError,
     ) -> ElabResult<Self> {
         if let Some(extra) = arguments.get(generics.len()) {
             let problem = GenericProblem::TooMany {
@@ -248,6 +265,7 @@ impl<'g> Partial<'g> {
             generics,
             slots: vec![None; generics.len()],
             holes: vec![None; generics.len()],
+            unchecked: vec![None; generics.len()],
         };
         for (index, (generic, argument)) in generics.iter().zip(arguments).enumerate() {
             if let GenericArg::Infer(span) = argument {
@@ -257,9 +275,11 @@ impl<'g> Partial<'g> {
             let span = argument_span(argument);
             let bound = match &generic.kind {
                 GenericParamKind::Const { name, ty, .. } => {
-                    let ty = const_type(ty).map_err(trace)?;
-                    let value = require_argument(argument, caller)?;
-                    Bound::Value(const_value(&name.value, ty, value, span)?)
+                    let Some(value) = require_argument(argument, caller)? else {
+                        return Err(wrong_kind(&name.value, expected_kind(ty), span));
+                    };
+                    partial.unchecked[index] = Some(span);
+                    Bound::Value(value)
                 }
                 GenericParamKind::Type { name, .. } => {
                     Bound::Type(type_argument(&name.value, argument, caller)?)
@@ -277,6 +297,38 @@ impl<'g> Partial<'g> {
             partial.slots[index] = Some(bound);
         }
         Ok(partial)
+    }
+
+    /// The generic arguments of function value `function`. Generic arguments
+    /// written at a call through it are `InvalidGenericArgument`.
+    pub(super) fn bound(
+        item: &Symbol,
+        generics: &'g [GenericParam],
+        function: &Function,
+        arguments: &[GenericArg],
+    ) -> ElabResult<Self> {
+        if let Some(extra) = arguments.first() {
+            let problem = GenericProblem::TooMany {
+                module: function.name.clone(),
+                count: 0,
+            };
+            return Err(error(
+                ElabErrorKind::InvalidGenericArgument(problem),
+                argument_span(extra),
+            ));
+        }
+        Ok(Self {
+            item: item.clone(),
+            generics,
+            slots: function.arguments.clone(),
+            holes: vec![None; generics.len()],
+            unchecked: vec![None; generics.len()],
+        })
+    }
+
+    /// The arguments bound so far, in parameter order.
+    pub(super) fn slots(&self) -> Vec<Option<Bound>> {
+        self.slots.clone()
     }
 
     /// Whether a type or const parameter is still unbound.
@@ -398,14 +450,9 @@ impl<'g> Partial<'g> {
                         }
                         for (argument, bound) in arguments.iter().zip(origin.bounds()) {
                             match (argument, bound) {
-                                (_, Bound::Value(Comptime::Int(value))) => {
+                                (_, Bound::Value(value)) => {
                                     if let Some(name) = bare_name(argument) {
-                                        self.infer_value(name, value.clone(), span)?;
-                                    }
-                                }
-                                (_, Bound::Value(Comptime::Bool(value))) => {
-                                    if let Some(name) = bare_name(argument) {
-                                        self.infer_bool(name, *value, span)?;
+                                        self.infer_const(name, value.clone(), span)?;
                                     }
                                 }
                                 (GenericArg::Type(ty), Bound::Type(bound)) => {
@@ -441,26 +488,79 @@ impl<'g> Partial<'g> {
         self.infer_const(name, Comptime::Int(value), span)
     }
 
-    fn infer_bool(&mut self, name: &ast::Ident, value: bool, span: Span) -> ElabResult<()> {
-        self.infer_const(name, Comptime::Bool(value), span)
-    }
-
     fn infer_const(&mut self, name: &ast::Ident, value: Comptime, span: Span) -> ElabResult<()> {
         if !self.is_open_const(name) {
             return Ok(());
         }
         let index = self.open(&name.value).expect("an open parameter");
-        let GenericParamKind::Const { ty, .. } = &self.generics[index].kind else {
-            unreachable!("a const parameter");
-        };
-        let kind = const_type(ty)?;
-        self.slots[index] = Some(Bound::Value(const_value(
-            &name.value,
-            kind,
-            Some(value),
-            span,
-        )?));
+        self.slots[index] = Some(Bound::Value(value));
+        self.unchecked[index] = Some(span);
         Ok(())
+    }
+
+    /// Binds the unbound parameters in `declared` from `expected`, the type
+    /// a function type expects there.
+    pub(super) fn infer_declared(
+        &mut self,
+        declared: &ast::Type,
+        expected: &Declared,
+        span: Span,
+    ) -> ElabResult<()> {
+        match (&declared.kind, expected) {
+            (_, Declared::Hardware(ty)) => self.infer(declared, *ty, span),
+            (
+                TypeKind::Array { element, length },
+                Declared::Comptime(ConstType::Array(inner, n)),
+            ) => {
+                self.infer_length(length, *n as usize, span)?;
+                self.infer_declared(element, &Declared::Comptime((**inner).clone()), span)
+            }
+            (TypeKind::Tuple(types), Declared::Comptime(ConstType::Tuple(inner)))
+                if types.len() == inner.len() =>
+            {
+                for (element, inner) in types.iter().zip(inner) {
+                    self.infer_declared(element, &Declared::Comptime(inner.clone()), span)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Binds the unbound parameters in `declared` from compile-time `value`
+    /// at `span`, whose hardware type is `ty` if it names a constant with one.
+    /// A comptime array binds an array's length and its elements, a comptime
+    /// tuple its elements, and a constant of a hardware type its type.
+    pub(super) fn infer_comptime(
+        &mut self,
+        declared: &ast::Type,
+        value: &Comptime,
+        ty: Option<Ty>,
+        span: Span,
+    ) -> ElabResult<()> {
+        if let Some(ty) = ty {
+            return self.infer(declared, ty, span);
+        }
+        match (&declared.kind, value) {
+            (_, Comptime::Constant { ty, .. }) => self.infer(declared, *ty, span),
+            (TypeKind::Domain { ty, .. }, _) => self.infer_comptime(ty, value, None, span),
+            (TypeKind::Array { element, length }, Comptime::Array(elements)) => {
+                self.infer_length(length, elements.len(), span)?;
+                for element_value in elements {
+                    self.infer_comptime(element, element_value, None, span)?;
+                }
+                Ok(())
+            }
+            (TypeKind::Tuple(types), Comptime::Tuple(elements))
+                if types.len() == elements.len() =>
+            {
+                for (element, element_value) in types.iter().zip(elements) {
+                    self.infer_comptime(element, element_value, None, span)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Binds each unbound parameter to its argument in `params`, those of
@@ -495,11 +595,6 @@ impl<'g> Partial<'g> {
         let mut params = Params::default();
         for (index, (generic, slot)) in self.generics.iter().zip(self.slots).enumerate() {
             let name = generic.name();
-            if let Some(bound) = slot {
-                params.0.push((name.value.clone(), bound));
-                continue;
-            }
-
             let owner = match instance {
                 true => params.written(&self.item, base.domains),
                 false => base.owner.clone(),
@@ -514,6 +609,18 @@ impl<'g> Partial<'g> {
                 owner: &owner,
                 ..base
             };
+            if let Some(bound) = slot {
+                let bound = match (&generic.kind, bound, self.unchecked[index]) {
+                    (GenericParamKind::Const { ty, .. }, Bound::Value(value), Some(span)) => {
+                        let declared = declared_type(ty, names).map_err(trace)?;
+                        Bound::Value(const_value(&name.value, &declared, value, span, names)?)
+                    }
+                    (_, bound, _) => bound,
+                };
+                params.0.push((name.value.clone(), bound));
+                continue;
+            }
+
             let missing = || match (self.holes[index], unbound) {
                 (Some(hole), _) => uninferred(&name.value, hole),
                 (None, Unbound::Missing) => error(
@@ -541,11 +648,13 @@ impl<'g> Partial<'g> {
                     default: Some(default),
                     ..
                 } => {
-                    let kind = const_type(ty).map_err(trace)?;
-                    let value = require_value(default, names).map_err(trace)?;
-                    Bound::Value(
-                        const_value(&name.value, kind, value, default.span).map_err(trace)?,
-                    )
+                    let declared = declared_type(ty, names).map_err(trace)?;
+                    let Some(value) = require_value(default, names).map_err(trace)? else {
+                        let expected = expected_kind(ty);
+                        return Err(trace(wrong_kind(&name.value, expected, default.span)));
+                    };
+                    let value = const_value(&name.value, &declared, value, default.span, names);
+                    Bound::Value(value.map_err(trace)?)
                 }
                 GenericParamKind::Type {
                     default: Some(default),
@@ -576,63 +685,54 @@ fn type_argument(param: &Symbol, argument: &GenericArg, caller: Names) -> ElabRe
     lower_type(ty, caller)
 }
 
-/// A const parameter's or `const` item's comptime type.
-#[derive(Clone, Copy)]
-pub(super) enum ConstType {
-    Uint,
-    Int,
-    Bool,
-}
-
-impl ConstType {
-    /// The comptime type `ty` names, if it names one.
-    pub(super) fn of(ty: &ast::Type) -> Option<Self> {
-        let TypeKind::Path { path, arguments } = &ty.kind else {
-            return None;
-        };
-        if !arguments.is_empty() {
-            return None;
-        }
-        match path.as_single()?.value.as_str() {
-            "uint" => Some(Self::Uint),
-            "int" => Some(Self::Int),
-            "bool" => Some(Self::Bool),
-            _ => None,
-        }
-    }
-
-    pub(super) fn admits(self, value: &Comptime) -> bool {
-        match (self, value) {
-            (Self::Uint, Comptime::Int(value)) => value.sign() != Sign::Minus,
-            (Self::Int, Comptime::Int(_)) | (Self::Bool, Comptime::Bool(_)) => true,
-            _ => false,
-        }
-    }
-
-    pub(super) fn expected(self) -> &'static str {
-        match self {
-            Self::Uint => "a `uint`",
-            Self::Int => "an `int`",
-            Self::Bool => "a `bool`",
-        }
+/// What a const parameter declared with `ty` expects, as `WrongKind` names it.
+fn expected_kind(ty: &ast::Type) -> &'static str {
+    let TypeKind::Path { path, arguments } = &ty.kind else {
+        return "a compile-time value";
+    };
+    match (
+        path.as_single().map(|name| name.value.as_str()),
+        arguments.is_empty(),
+    ) {
+        (Some("uint"), true) => "a `uint`",
+        (Some("int"), true) => "an `int`",
+        (Some("bool"), true) => "a `bool`",
+        _ => "a compile-time value",
     }
 }
 
-fn const_type(ty: &ast::Type) -> ElabResult<ConstType> {
-    ConstType::of(ty)
-        .ok_or_else(|| unsupported("const parameters other than uint, int and bool", ty.span))
-}
-
-/// `value` checked against a const parameter's type.
+/// `value`, written at `span`, converted to the type `declared` of const
+/// parameter `name`. A constant of a hardware type keeps its type.
 fn const_value(
     name: &Symbol,
-    ty: ConstType,
-    value: Option<Comptime>,
+    declared: &Declared,
+    value: Comptime,
     span: Span,
+    names: Names,
 ) -> ElabResult<Comptime> {
-    match value {
-        Some(value) if ty.admits(&value) => Ok(value),
-        _ => Err(wrong_kind(name, ty.expected(), span)),
+    let value = match declared {
+        Declared::Comptime(_) => value::normalized(value),
+        Declared::Hardware(_) => value,
+    };
+    match declared {
+        Declared::Comptime(kind @ (ConstType::Uint | ConstType::Int | ConstType::Bool)) => {
+            let admitted = match (kind, &value) {
+                (ConstType::Uint, Comptime::Int(int)) => int.sign() != Sign::Minus,
+                (ConstType::Int, Comptime::Int(_)) | (ConstType::Bool, Comptime::Bool(_)) => true,
+                _ => false,
+            };
+            let expected = match kind {
+                ConstType::Uint => "a `uint`",
+                ConstType::Int => "an `int`",
+                _ => "a `bool`",
+            };
+            match admitted {
+                true => Ok(value),
+                false => Err(wrong_kind(name, expected, span)),
+            }
+        }
+        Declared::Comptime(kind) => admit(value, kind, Some(name), span, names),
+        Declared::Hardware(ty) => to_constant(&value, *ty, span),
     }
 }
 

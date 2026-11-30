@@ -1109,4 +1109,38 @@ mod tests {
             500,
         );
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn comptime_values_match_verilator() {
+        differential(
+            "struct Cfg { step: u<8>, saturate: bool }
+            const CFG: Cfg = Cfg { step: 3, saturate: true };
+            const TABLE = [5, 17, 42, 200];
+            const NAMES = (\"up\", \"down\");
+
+            fn up(x: u<8>) -> u<8> { x +% CFG.step }
+            fn down(x: u<8>) -> u<8> { x -% CFG.step }
+            fn twice<T>(x: T) -> T { x +% x }
+            fn code(const s: str) -> uint { match s { \"up\" => 1, \"down\" => 2, _ => 0 } }
+
+            module Step<const F: fn(u<8>) -> u<8>, const LIMIT: u<8>>(x: in u<8>) -> (y: out u<8>) {
+                reg r: u<8> = LIMIT;
+                r.next = if r == LIMIT { x } else { F(r) };
+                y = r;
+            }
+
+            #[top]
+            module Values(a: in u<8>, i: in u<2>) -> (
+                t: out u<8>, u: out u<8>, v: out u<8>, w: out u<8>, c: out u<4>
+            ) {
+                t = TABLE[i];
+                u = Step::<up, 250>(a);
+                v = Step::<down, {TABLE[0]}>(a);
+                w = Step::<twice, 0>(a);
+                c = (code(NAMES.0) * 4 + code(NAMES.1)) as u<4>;
+            }",
+            500,
+        );
+    }
 }

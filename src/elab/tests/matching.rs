@@ -430,7 +430,9 @@ fn pattern_errors() {
         ),
         (
             "match w { (a, b) => 0 }",
-            ElabErrorKind::PatternMismatch { ty: Ty::U(4) },
+            ElabErrorKind::PatternMismatch {
+                ty: Symbol::from("u<4>"),
+            },
         ),
         (
             "match s { State::Run { n } => n, _ => 0 }",
@@ -547,7 +549,9 @@ fn generate_match() {
     let flag = "const F: bool = true; module M() -> (y: out u<4>) { y = match F { false => 1 }; }";
     assert_eq!(
         lower_error(flag),
-        ElabErrorKind::NonExhaustiveMatch { ty: Ty::Bool }
+        ElabErrorKind::NonExhaustiveMatch {
+            ty: Symbol::from("bool")
+        }
     );
 }
 
@@ -584,7 +588,9 @@ fn generate_match_guards() {
     );
     assert_eq!(
         lower_error(&module("comb { match W { 8 if en => { y = a; } } }")),
-        ElabErrorKind::NonExhaustiveMatch { ty: Ty::U(4) }
+        ElabErrorKind::NonExhaustiveMatch {
+            ty: Symbol::from("u<4>")
+        }
     );
 }
 

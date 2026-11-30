@@ -272,17 +272,19 @@ fn typed_constants() {
     );
     assert_eq!(
         lower_error(&module("const X: uint = -1;")),
-        ElabErrorKind::ComptimeTypeMismatch {
-            name: Symbol::from("X"),
-            expected: "a `uint`"
-        }
+        ElabErrorKind::ComptimeTypeMismatch(Box::new(ComptimeMismatch {
+            name: Some(Symbol::from("X")),
+            expected: Symbol::from("a `uint`"),
+            found: Symbol::from("`-1`"),
+        }))
     );
     assert_eq!(
         lower_error(&module("const B: bool = 1;")),
-        ElabErrorKind::ComptimeTypeMismatch {
-            name: Symbol::from("B"),
-            expected: "a `bool`"
-        }
+        ElabErrorKind::ComptimeTypeMismatch(Box::new(ComptimeMismatch {
+            name: Some(Symbol::from("B")),
+            expected: Symbol::from("a `bool`"),
+            found: Symbol::from("`1`"),
+        }))
     );
 }
 
