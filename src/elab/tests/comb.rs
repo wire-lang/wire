@@ -209,10 +209,13 @@ fn control_flow_errors_point_somewhere_useful() {
             "if { a } { y = a; } else { y = b; }",
             ElabErrorKind::HardwareControlOutsideComb,
         ),
-        ("match a { _ => {} }", ElabErrorKind::Unsupported("`match`")),
         (
-            "comb { match a { _ => {} } y = a; }",
-            ElabErrorKind::Unsupported("`match`"),
+            "match a { _ => {} } y = a;",
+            ElabErrorKind::HardwareControlOutsideComb,
+        ),
+        (
+            "comb { match a { true => {} } y = a; }",
+            ElabErrorKind::NonExhaustiveMatch { ty: Ty::Bool },
         ),
     ];
 

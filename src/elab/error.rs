@@ -133,6 +133,16 @@ pub enum ElabErrorKind {
     PatternMismatch { ty: Ty },
     #[error("`{0}` has no bits, so it is not a hardware type")]
     NotPackable(Symbol),
+    #[error("`{variant}` has the same tag as `{other}`")]
+    DuplicateTag { variant: Symbol, other: Symbol },
+    #[error("`{variant}` is a {form} variant")]
+    VariantForm { variant: Symbol, form: &'static str },
+    #[error("an integer cannot be a `{0}`")]
+    IntegerAsAggregate(Ty),
+    #[error("this match doesn't cover every value of `{ty}`")]
+    NonExhaustiveMatch { ty: Ty },
+    #[error("expected {expected} bits, found {actual}")]
+    WidthMismatch { expected: u32, actual: u32 },
 }
 
 /// How values of two domains meet.

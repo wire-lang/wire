@@ -151,10 +151,10 @@ fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResult<Constant
     let lowered = lower_type(ty, names)?;
     if matches!(
         lowered,
-        Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. }
+        Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } | Ty::Enum { .. }
     ) {
         return Err(unsupported(
-            "`const` items of array, tuple and struct type",
+            "`const` items of array, tuple, struct and enum type",
             ty.span,
         ));
     }
@@ -167,7 +167,7 @@ fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResult<Constant
     })
 }
 
-/// A scope of a module body: the body itself, a taken branch or an iteration.
+/// A scope of a module body: the body itself, a taken branch, a taken `match` arm or an iteration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct ScopeId(pub(super) usize);
 
@@ -179,6 +179,8 @@ struct Scope<'a> {
     parent: Option<ScopeId>,
     /// An iteration's loop variable, `None` for `_`, and its value.
     iteration: Option<(Option<Symbol>, BigInt)>,
+    /// The name a generate `match` arm binds, and its value.
+    binding: Option<(Symbol, Comptime)>,
     constants: Constants<'a>,
     signals: HashSet<Symbol>,
 }
@@ -230,10 +232,16 @@ impl<'a> ModuleNames<'a> {
         self.scopes.push(Scope {
             parent,
             iteration,
+            binding: None,
             constants,
             signals,
         });
         ScopeId(self.scopes.len() - 1)
+    }
+
+    /// Binds `name` to `value` in `scope`, the scope of a generate `match` arm.
+    pub(super) fn bind(&mut self, scope: ScopeId, name: Symbol, value: Comptime) {
+        self.scopes[scope.0].binding = Some((name, value));
     }
 
     /// `scope` and the scopes enclosing it, innermost first.
@@ -255,16 +263,21 @@ impl<'a> ModuleNames<'a> {
         values
     }
 
-    /// The value of the loop variable `name` visible in `scope`, if there is one.
-    fn variable(&self, scope: ScopeId, name: &Symbol) -> Option<&BigInt> {
-        self.chain(scope)
-            .find_map(|scope| match &self.scopes[scope.0].iteration {
-                Some((Some(variable), value)) if variable == name => Some(value),
+    /// The value of the loop variable or `match` binding `name` visible in `scope`, if there is one.
+    fn variable(&self, scope: ScopeId, name: &Symbol) -> Option<Comptime> {
+        self.chain(scope).find_map(|scope| {
+            let scope = &self.scopes[scope.0];
+            match (&scope.iteration, &scope.binding) {
+                (Some((Some(variable), value)), _) if variable == name => {
+                    Some(Comptime::Int(value.clone()))
+                }
+                (_, Some((binding, value))) if binding == name => Some(value.clone()),
                 _ => None,
-            })
+            }
+        })
     }
 
-    /// Whether a `const` or loop variable named `name` is visible in `scope`.
+    /// Whether a `const`, loop variable or `match` binding named `name` is visible in `scope`.
     pub(super) fn is_comptime(&self, scope: ScopeId, name: &Symbol) -> bool {
         self.variable(scope, name).is_some()
             || self
@@ -292,11 +305,24 @@ pub(super) struct Names<'n> {
     pub(super) scope: ScopeId,
     /// The `comb` block being lowered, whose locals hide file constants.
     pub(super) comb: Option<&'n Comb>,
+    /// The names bound by the generate `match` arms being lowered, innermost last.
+    pub(super) matched: &'n [(Symbol, Comptime)],
 }
 
 impl<'n> Names<'n> {
+    /// The value a generate `match` arm being lowered binds to `name`.
+    fn matched(&self, name: &Symbol) -> Option<&Comptime> {
+        self.matched
+            .iter()
+            .rev()
+            .find_map(|(bound, value)| (bound == name).then_some(value))
+    }
+
     /// Whether `name` is a signal here, which hides file constants and domains.
     pub(super) fn is_signal(&self, name: &Symbol) -> bool {
+        if self.matched(name).is_some() {
+            return false;
+        }
         if let Some(local) = self.comb.and_then(|comb| comb.local(name)) {
             return !matches!(local, Local::Variable(_));
         }
@@ -304,8 +330,11 @@ impl<'n> Names<'n> {
             .is_some_and(|module| module.is_signal(self.scope, name))
     }
 
-    /// Whether `name` is a generic parameter, a constant or a loop variable here.
+    /// Whether `name` is a generic parameter, a constant, a loop variable or a `match` binding here.
     pub(super) fn is_comptime(&self, name: &Symbol) -> bool {
+        if self.matched(name).is_some() {
+            return true;
+        }
         if let Some(local) = self.comb.and_then(|comb| comb.local(name)) {
             return matches!(local, Local::Variable(_));
         }
@@ -321,18 +350,20 @@ impl<'n> Names<'n> {
         !self.is_signal(name) && (self.params.is_domain(name) || self.domains.find(name).is_some())
     }
 
-    /// The constant `name` stands for: a generic parameter's value or a `const` item.
+    /// The constant `name` stands for: a generic parameter's value, a `const`
+    /// item, a loop variable or a generate `match` binding.
     pub(super) fn constant(self, name: &ast::Ident) -> ElabResult<Option<Constant>> {
+        let variable = |value: Comptime| Constant { value, ty: None };
+        if let Some(value) = self.matched(&name.value) {
+            return Ok(Some(variable(value.clone())));
+        }
+
         if self.is_signal(&name.value) {
             return Ok(None);
         }
 
-        let variable = |value: &BigInt| Constant {
-            value: Comptime::Int(value.clone()),
-            ty: None,
-        };
         if let Some(Local::Variable(value)) = self.comb.and_then(|comb| comb.local(&name.value)) {
-            return Ok(Some(variable(&value)));
+            return Ok(Some(variable(value)));
         }
 
         if let Some(value) = self.params.value(&name.value) {
@@ -348,6 +379,7 @@ impl<'n> Names<'n> {
                 let names = Names {
                     comb: None,
                     scope,
+                    matched: &[],
                     ..self
                 };
                 if let Some(constant) = module.constants(scope).force(name, names)? {
@@ -360,6 +392,7 @@ impl<'n> Names<'n> {
             params: &NO_PARAMS,
             module: None,
             comb: None,
+            matched: &[],
             ..self
         };
         self.file.force(name, scope)

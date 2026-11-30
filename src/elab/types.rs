@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, GenericArg, TypeKind};
+use crate::bits::Bits;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -34,10 +35,15 @@ pub enum Ty {
         id: TypeId,
         width: u32,
     },
+    /// Each enum item has its own id.
+    Enum {
+        id: TypeId,
+        width: u32,
+    },
 }
 
 thread_local! {
-    /// The array, tuple and struct types of the elaboration running on this thread.
+    /// The array, tuple, struct and enum types of the elaboration running on this thread.
     static TYPES: RefCell<Option<Types>> = const { RefCell::new(None) };
 }
 
@@ -58,7 +64,77 @@ pub struct Struct {
     pub fields: Vec<(Symbol, Ty)>,
 }
 
-/// A part of a tuple or struct.
+/// An enum item: its tag width and its variants in declaration order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enum {
+    pub name: Symbol,
+    pub tag_width: u32,
+    pub variants: Vec<Variant>,
+}
+
+/// How a variant is declared and written: `V`, `V(a, b)` or `V { f: a }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    Unit,
+    Tuple,
+    Struct,
+}
+
+impl Form {
+    /// How messages name this form: `unit`, `tuple` or `struct`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Unit => "unit",
+            Self::Tuple => "tuple",
+            Self::Struct => "struct",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Variant {
+    pub name: Symbol,
+    pub form: Form,
+    pub tag: Bits,
+    /// The payload's parts in order, named only in a struct variant.
+    pub payload: Vec<(Option<Symbol>, Ty)>,
+}
+
+impl Enum {
+    /// The width of the widest payload.
+    pub fn payload_width(&self) -> u32 {
+        self.variants
+            .iter()
+            .map(|variant| variant.payload.iter().map(|(_, ty)| ty.width()).sum())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The parts of variant `index`'s payload, placed right below the tag.
+    pub fn parts(&self, index: usize) -> Vec<Part> {
+        let mut lo = self.payload_width();
+        self.variants[index]
+            .payload
+            .iter()
+            .map(|(name, ty)| {
+                lo -= ty.width();
+                Part {
+                    name: name.clone(),
+                    ty: *ty,
+                    lo,
+                }
+            })
+            .collect()
+    }
+
+    pub fn variant(&self, name: &Symbol) -> Option<usize> {
+        self.variants
+            .iter()
+            .position(|variant| variant.name == *name)
+    }
+}
+
+/// A part of a tuple, struct or enum variant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Part {
     /// `None` for a tuple element.
@@ -134,6 +210,23 @@ impl Ty {
         }
     }
 
+    /// A new enum type, equal to no other.
+    pub fn new_enum(definition: Enum) -> Self {
+        let width = definition.tag_width + definition.payload_width();
+        let id = Types::with(|types| {
+            types.enums.push(definition);
+            TypeId(types.enums.len() as u32 - 1)
+        });
+        Self::Enum { id, width }
+    }
+
+    pub fn as_enum(self) -> Option<Enum> {
+        match self {
+            Self::Enum { id, .. } => Some(Types::with(|types| types.enums[id.0 as usize].clone())),
+            _ => None,
+        }
+    }
+
     /// The parts of a tuple or struct in order. The first has the highest bits.
     pub fn parts(self) -> Option<Vec<Part>> {
         let parts: Vec<(Option<Symbol>, Ty)> = match self {
@@ -169,9 +262,10 @@ impl Ty {
             Self::Bool => 1,
             Self::U(width) | Self::S(width) => width,
             Self::Index(bound) => u32::BITS - (bound - 1).leading_zeros(),
-            Self::Array { width, .. } | Self::Tuple { width, .. } | Self::Struct { width, .. } => {
-                width
-            }
+            Self::Array { width, .. }
+            | Self::Tuple { width, .. }
+            | Self::Struct { width, .. }
+            | Self::Enum { width, .. } => width,
         }
     }
 
@@ -186,7 +280,9 @@ impl Ty {
             Self::U(width) => crate::bits::fits(value, width, false),
             Self::S(width) => crate::bits::fits(value, width, true),
             Self::Index(bound) => value.sign() != Sign::Minus && *value < BigInt::from(bound),
-            Self::Array { .. } | Self::Tuple { .. } | Self::Struct { .. } => false,
+            Self::Array { .. } | Self::Tuple { .. } | Self::Struct { .. } | Self::Enum { .. } => {
+                false
+            }
         }
     }
 }
@@ -220,11 +316,15 @@ impl std::fmt::Display for Ty {
                 let definition = self.as_struct().expect("a struct type");
                 write!(f, "{}", definition.name)
             }
+            Self::Enum { .. } => {
+                let definition = self.as_enum().expect("an enum type");
+                write!(f, "{}", definition.name)
+            }
         }
     }
 }
 
-/// The array, tuple and struct types of one elaboration.
+/// The array, tuple, struct and enum types of one elaboration.
 #[derive(Debug, Default)]
 pub(super) struct Types {
     arrays: Vec<Array>,
@@ -232,6 +332,7 @@ pub(super) struct Types {
     tuples: Vec<Vec<Ty>>,
     tuple_ids: HashMap<Vec<Ty>, TypeId>,
     structs: Vec<Struct>,
+    enums: Vec<Enum>,
 }
 
 impl Types {

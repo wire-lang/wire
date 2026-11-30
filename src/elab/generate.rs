@@ -1,5 +1,5 @@
-//! Generate constructs: expanding compile-time `if` and `for`, and driving
-//! arrays, tuples and structs one part at a time.
+//! Generate constructs: expanding compile-time `if`, `match` and `for`, and
+//! driving arrays, tuples and structs one part at a time.
 
 use num_bigint::BigInt;
 
@@ -15,6 +15,7 @@ use super::comptime::{
     typed_constant_label,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
+use super::matching::MatchKind;
 use super::types::{Part, Ty};
 use super::{Lowerer, Scope, Value, check_attributes, single_name};
 
@@ -124,6 +125,10 @@ impl<'a> Lowerer<'a, '_> {
                     check_attributes(&statement.attributes, &[], &[])?;
                     self.expand_if(expr, scope, expanded)?;
                 }
+                StmtKind::Expr(expr) if matches!(expr.kind, ExprKind::Match { .. }) => {
+                    check_attributes(&statement.attributes, &[], &[])?;
+                    self.expand_match(expr, scope, expanded)?;
+                }
                 _ => expanded.push(Expanded {
                     statement: Statement::Stmt(statement),
                     scope,
@@ -135,6 +140,7 @@ impl<'a> Lowerer<'a, '_> {
             self.step(tail.span)?;
             match tail.kind {
                 ExprKind::If { .. } => self.expand_if(tail, scope, expanded)?,
+                ExprKind::Match { .. } => self.expand_match(tail, scope, expanded)?,
                 _ => expanded.push(Expanded {
                     statement: Statement::Tail(tail),
                     scope,
@@ -174,8 +180,42 @@ impl<'a> Lowerer<'a, '_> {
                 _ => unreachable!("an `else` is a block or another `if`"),
             },
         };
-        let inner = self.open_scope(scope, None, branch)?;
+        let inner = self.open_scope(scope, None, None, branch)?;
         self.expand_block(branch, inner, expanded)
+    }
+
+    /// Expands the arm a generate `match` takes, with its binding a
+    /// compile-time value in its scope. A guard that reads hardware is
+    /// hardware control, which needs a `comb` block.
+    fn expand_match(
+        &mut self,
+        expr: &'a ast::Expr,
+        scope: ScopeId,
+        expanded: &mut Vec<Expanded<'a>>,
+    ) -> ElabResult<()> {
+        let ExprKind::Match { scrutinee, arms } = &expr.kind else {
+            unreachable!("only `match` expressions are expanded");
+        };
+
+        self.current = scope;
+        let (alternatives, last) = match self.match_kind(scrutinee, arms, expr.span)? {
+            MatchKind::Generate { alternatives, last } => (alternatives, last),
+            MatchKind::Hardware => return Err(self.outside_comb(expr.span, scrutinee)),
+        };
+        if let Some(alternative) = alternatives.first() {
+            let guard = alternative.arm.guard.as_ref();
+            let guard = guard.expect("an alternative's guard reads hardware");
+            return Err(self.outside_comb(expr.span, guard));
+        }
+
+        let ExprKind::Block(body) = &last.arm.body.kind else {
+            return Err(unsupported(
+                "`match` arms that aren't blocks outside `comb` blocks",
+                last.arm.body.span,
+            ));
+        };
+        let inner = self.open_scope(scope, None, last.binding, body)?;
+        self.expand_block(body, inner, expanded)
     }
 
     /// `HardwareControlOutsideComb` at `span`, labelling a typed constant that makes `operand` hardware.
@@ -209,7 +249,7 @@ impl<'a> Lowerer<'a, '_> {
         let mut value = start;
         while value < end {
             self.step(span)?;
-            let inner = self.open_scope(scope, Some((variable, value.clone())), body)?;
+            let inner = self.open_scope(scope, Some((variable, value.clone())), None, body)?;
             self.expand_block(body, inner, expanded)?;
             value += 1;
         }
@@ -217,11 +257,13 @@ impl<'a> Lowerer<'a, '_> {
         Ok(())
     }
 
-    /// Enters a scope for `block` inside `parent`, with its loop variable, and evaluates its constants.
+    /// Enters a scope for `block` inside `parent`, with its loop variable or
+    /// `match` binding, and evaluates its constants.
     fn open_scope(
         &mut self,
         parent: ScopeId,
         iteration: Option<(Option<&ast::Ident>, BigInt)>,
+        binding: Option<(&ast::Ident, Comptime)>,
         block: &'a ast::Block,
     ) -> ElabResult<ScopeId> {
         let variable = iteration.as_ref().and_then(|(variable, _)| *variable);
@@ -233,6 +275,10 @@ impl<'a> Lowerer<'a, '_> {
 
         if let Some(variable) = variable {
             self.reserve(variable)?;
+        }
+        if let Some((name, value)) = binding {
+            self.reserve(name)?;
+            self.module.bind(self.current, name.value.clone(), value);
         }
         self.declare_constants(block)?;
         self.module
@@ -250,7 +296,7 @@ impl<'a> Lowerer<'a, '_> {
         Err(self.step_limit(self.loop_span.unwrap_or(span)))
     }
 
-    fn step_limit(&self, span: Span) -> ElabError {
+    pub(super) fn step_limit(&self, span: Span) -> ElabError {
         let limit = Limit::Steps(self.written.clone());
         error(ElabErrorKind::ElaborationLimit(limit), span)
     }

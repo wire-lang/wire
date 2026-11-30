@@ -1,17 +1,16 @@
 use std::collections::HashMap;
 
-use num_bigint::BigInt;
-
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::ir::{NodeId, NodeKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
-use super::aggregate::{Bound, bind_pattern, pattern_names};
-use super::comptime::comptime_condition;
+use super::aggregate::pattern_names;
+use super::comptime::{Comptime, comptime_condition};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_range;
 use super::generate::loop_range;
+use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
 use super::{Binding, Lowerer, Value, check_attributes, is_next, single_name};
 
@@ -38,8 +37,8 @@ pub(super) enum Local {
     Slot(usize),
     /// A `let` the claim pass has seen but not lowered.
     Declared,
-    /// A `for` loop variable.
-    Variable(BigInt),
+    /// A `for` loop variable, or the name a generate `match` arm binds.
+    Variable(Comptime),
 }
 
 /// The locals of one block.
@@ -47,11 +46,17 @@ type Locals = HashMap<Symbol, Local>;
 
 pub(super) struct Comb {
     slots: Vec<Slot>,
-    env: Vec<Option<NodeId>>,
-    scopes: Vec<HashMap<Symbol, Local>>,
+    /// Each slot's value on the path being lowered, by index.
+    pub(super) env: Vec<Option<NodeId>>,
+    pub(super) scopes: Vec<HashMap<Symbol, Local>>,
 }
 
 impl Comb {
+    /// The type of each slot, by index.
+    pub(super) fn slot_types(&self) -> Vec<Ty> {
+        self.slots.iter().map(|slot| slot.ty).collect()
+    }
+
     fn slot(&self, target: Target) -> Option<usize> {
         self.slots.iter().position(|slot| slot.target == target)
     }
@@ -105,7 +110,7 @@ impl<'a> Lowerer<'a, '_> {
         comb.read(slot, name).map(Some)
     }
 
-    fn comb(&mut self) -> &mut Comb {
+    pub(super) fn comb(&mut self) -> &mut Comb {
         self.comb
             .as_mut()
             .expect("only called inside a `comb` block")
@@ -210,6 +215,26 @@ impl<'a> Lowerer<'a, '_> {
 
     fn claim_nested_targets(&mut self, expr: &ast::Expr, slots: &mut Vec<Slot>) -> ElabResult<()> {
         match &expr.kind {
+            ExprKind::Match { scrutinee, arms } => {
+                match self.match_kind(scrutinee, arms, expr.span)? {
+                    // The arms of the chain: the alternatives and the arm that ends it.
+                    MatchKind::Generate { alternatives, last } => {
+                        for chained in alternatives.iter().chain([&last]) {
+                            let scope = self.chain_scope(chained)?;
+                            self.comb().scopes.push(scope);
+                            self.claim_nested_targets(&chained.arm.body, slots)?;
+                            self.comb().scopes.pop();
+                        }
+                        Ok(())
+                    }
+                    MatchKind::Hardware => {
+                        for arm in arms {
+                            self.claim_nested_targets(&arm.body, slots)?;
+                        }
+                        Ok(())
+                    }
+                }
+            }
             ExprKind::Block(block) => self.claim_targets(block, slots),
             ExprKind::If {
                 condition,
@@ -419,7 +444,8 @@ impl<'a> Lowerer<'a, '_> {
         while value < end {
             let mut scope = HashMap::new();
             if let Some(variable) = variable {
-                scope.insert(variable.value.clone(), Local::Variable(value.clone()));
+                let local = Local::Variable(Comptime::Int(value.clone()));
+                scope.insert(variable.value.clone(), local);
             }
             iteration(self, scope)?;
             value += 1;
@@ -428,7 +454,7 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// `DuplicateName` if a block-local `name` repeats a name of the module body.
-    fn check_local_name(&self, name: &ast::Ident) -> ElabResult<()> {
+    pub(super) fn check_local_name(&self, name: &ast::Ident) -> ElabResult<()> {
         match self.definition(&name.value) {
             Some(previous) => Err(error(
                 ElabErrorKind::DuplicateName(name.value.clone()),
@@ -439,7 +465,7 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    fn lower_comb_control(&mut self, expr: &ast::Expr) -> ElabResult<()> {
+    pub(super) fn lower_comb_control(&mut self, expr: &ast::Expr) -> ElabResult<()> {
         match &expr.kind {
             ExprKind::Block(block) => self.lower_comb_block(block),
             ExprKind::If {
@@ -447,7 +473,9 @@ impl<'a> Lowerer<'a, '_> {
                 then_branch,
                 else_branch,
             } => self.lower_comb_if(expr.span, condition, then_branch, else_branch.as_deref()),
-            ExprKind::Match { .. } => Err(unsupported("`match`", expr.span)),
+            ExprKind::Match { scrutinee, arms } => {
+                self.lower_comb_match(scrutinee, arms, expr.span)
+            }
             _ => Err(unsupported("this statement in a `comb` block", expr.span)),
         }
     }
@@ -552,11 +580,13 @@ impl<'a> Lowerer<'a, '_> {
         ty: Option<&ast::Type>,
         value: Option<&ast::Expr>,
     ) -> ElabResult<()> {
-        let ast::PatternKind::Path(path) = &pattern.kind else {
-            let value = value.expect("the parser requires a value");
-            return self.lower_comb_destructuring(pattern, ty, value);
+        let name = match &pattern.kind {
+            ast::PatternKind::Path(path) if path.as_single().is_some() => single_name(path)?,
+            _ => {
+                let value = value.expect("the parser requires a value");
+                return self.lower_comb_destructuring(pattern, ty, value);
+            }
         };
-        let name = single_name(path)?;
         self.check_local_name(name)?;
 
         let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
@@ -605,9 +635,8 @@ impl<'a> Lowerer<'a, '_> {
             self.expect_type(whole, ty, value.span)?;
         }
 
-        let mut bound = Vec::new();
-        bind_pattern(pattern, whole.ty, 0, self.names(), &mut bound)?;
-        for Bound { name, lo, ty } in bound {
+        let checked = self.check_irrefutable(pattern, whole.ty)?;
+        for (name, lo, ty) in checked.bindings {
             self.check_local_name(name)?;
             let part = self.slice(whole, lo, ty, name.span);
             self.comb()
@@ -653,7 +682,7 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Joins the two paths of an `if`. A target with different values gets a
     /// mux. A target unassigned on either path stays unassigned.
-    fn merge(
+    pub(super) fn merge(
         &mut self,
         select: NodeId,
         then: &[Option<NodeId>],

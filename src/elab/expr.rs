@@ -6,20 +6,22 @@ use crate::ir::{BinaryOp, NodeId, NodeKind, ReduceOp, ShiftKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
-use super::aggregate::{needs_check, struct_inits, struct_type};
+use super::aggregate::{Written, enum_path, needs_check, struct_inits, struct_type, variant_path};
 use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
 use super::types::{Part, Ty, integer, lower_type, tuple_type, width_argument};
 use super::{Lowerer, Value, is_next, single_name};
 
 /// Bitwise operators work on bool, u and s only. On an `Index` they could
-/// leave `0..N`, and arrays, tuples and structs aren't integers.
+/// leave `0..N`, and arrays, tuples, structs and enums aren't integers.
 fn require_bitwise(value: Value, span: Span) -> ElabResult<()> {
     match value.ty {
-        Ty::Index(_) | Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } => {
-            Err(error(ElabErrorKind::NotInteger(value.ty), span))
-        }
-        _ => Ok(()),
+        Ty::Index(_)
+        | Ty::Array { .. }
+        | Ty::Tuple { .. }
+        | Ty::Struct { .. }
+        | Ty::Enum { .. } => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
+        Ty::Bool | Ty::U(_) | Ty::S(_) => Ok(()),
     }
 }
 
@@ -54,9 +56,11 @@ pub(super) fn bit_width(value: Value, span: Span) -> ElabResult<u32> {
     match value.ty {
         Ty::U(width) | Ty::S(width) => Ok(width),
         Ty::Bool => Err(error(ElabErrorKind::NotBits(Ty::Bool), span)),
-        Ty::Index(_) | Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } => {
-            Err(error(ElabErrorKind::NotInteger(value.ty), span))
-        }
+        Ty::Index(_)
+        | Ty::Array { .. }
+        | Ty::Tuple { .. }
+        | Ty::Struct { .. }
+        | Ty::Enum { .. } => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
     }
 }
 
@@ -108,6 +112,9 @@ impl<'a> Lowerer<'a, '_> {
 
         match &expr.kind {
             ExprKind::Path(path) => {
+                if let Some((ty, index)) = variant_path(path, self.names())? {
+                    return self.lower_variant(ty, index, Written::Unit, path, expr.span);
+                }
                 let name = single_name(path)?;
                 match self.names().constant(name)? {
                     // A `const` with a hardware type has that type. `expected` only types untyped ones.
@@ -205,6 +212,9 @@ impl<'a> Lowerer<'a, '_> {
                 Some(ty) => Ok(self.push_value(NodeKind::Poison, ty, expr.span)),
                 None => Err(error(ElabErrorKind::UnsizedValue, expr.span)),
             },
+            ExprKind::Match { scrutinee, arms } => {
+                self.lower_match_expr(scrutinee, arms, expected, expr.span)
+            }
             _ => Err(unsupported("this expression", expr.span)),
         }
     }
@@ -412,7 +422,13 @@ impl<'a> Lowerer<'a, '_> {
 
         let equality = matches!(operator, Op::Equal | Op::NotEqual);
         let (left, right, signed) = match left.ty {
-            Ty::Bool | Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } if equality => {
+            Ty::Bool
+            | Ty::Array { .. }
+            | Ty::Tuple { .. }
+            | Ty::Struct { .. }
+            | Ty::Enum { .. }
+                if equality =>
+            {
                 self.expect_type(right, left.ty, span)?;
                 (left.node, right.node, false)
             }
@@ -498,6 +514,35 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Generic { target, arguments } => (target.as_ref(), arguments.as_slice()),
             _ => (callee, &[]),
         };
+
+        // A variant named `from_bits` hides the built-in.
+        if let ExprKind::Path(path) = &target.kind
+            && let Some((ty, variant)) = enum_path(path, self.names())?
+        {
+            let definition = ty.as_enum().expect("an enum type");
+            match definition.variant(&variant.value) {
+                Some(index) => {
+                    if !generic_arguments.is_empty() {
+                        return Err(error(
+                            ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
+                                module: variant.value.clone(),
+                                count: 0,
+                            }),
+                            span,
+                        ));
+                    }
+                    let written = Written::Tuple(arguments);
+                    return self.lower_variant(ty, index, written, path, span);
+                }
+                None if variant.value.as_str() != "from_bits" => {
+                    return Err(error(
+                        ElabErrorKind::UnknownName(variant.value.clone()),
+                        variant.span,
+                    ));
+                }
+                None => {}
+            }
+        }
 
         if let ExprKind::Path(path) = &target.kind
             && let [ty, function] = path.segments.as_slice()
@@ -943,18 +988,25 @@ impl<'a> Lowerer<'a, '_> {
         ))
     }
 
-    /// `P { x: a, y: b }`: the fields concatenated, first field on top.
+    /// `P { x: a, y: b }`: the fields concatenated, first field on top. `E::V { x: a }` is an enum value.
     fn lower_struct_literal(
         &mut self,
         path: &ast::Path,
         inits: &[ast::FieldInit],
         span: Span,
     ) -> ElabResult<Value> {
+        if let Some((ty, index)) = variant_path(path, self.names())? {
+            return self.lower_variant(ty, index, Written::Struct(inits), path, span);
+        }
+
         let ty = struct_type(single_name(path)?, self.names())?;
         let fields = ty.parts().expect("a struct has parts");
 
         let mut value: Option<Value> = None;
-        for (init, field) in struct_inits(ty, inits, span)?.into_iter().zip(fields) {
+        for (init, field) in struct_inits(&fields, ty, inits, span)?
+            .into_iter()
+            .zip(&fields)
+        {
             let part = self.lower_expr(&init.value, Some(field.ty))?;
             self.expect_type(part, field.ty, init.value.span)?;
             value = Some(match value {
@@ -1057,7 +1109,7 @@ impl<'a> Lowerer<'a, '_> {
         Ok(self.slice(value, part.lo, part.ty, span))
     }
 
-    /// `T::from_bits(x)`: `x` as a `T`, with each out-of-range `Index` part poison.
+    /// `T::from_bits(x)`: `x` as a `T`, with each out-of-range `Index` part and invalid enum tag poison.
     fn lower_from_bits(
         &mut self,
         name: &ast::Ident,
@@ -1106,13 +1158,49 @@ impl<'a> Lowerer<'a, '_> {
         Ok(Value { node, ty })
     }
 
-    /// `value` with each `Index<N>` part that holds N or more replaced by poison.
+    /// `value` with each `Index<N>` part that holds N or more replaced by
+    /// poison, each enum with an invalid tag poison, and enum padding cleared.
     fn valid_parts(&mut self, value: Value, span: Span) -> NodeId {
         if !needs_check(value.ty) {
             return value.node;
         }
 
         match value.ty {
+            Ty::Enum { .. } => {
+                let definition = value.ty.as_enum().expect("an enum type");
+                let tag_ty = Ty::U(definition.tag_width);
+                let tag = self.slice(value, definition.payload_width(), tag_ty, span);
+
+                // A tag that is no variant's is poison.
+                let mut result = self.push(NodeKind::Poison, value.ty.width(), span);
+                for (index, variant) in definition.variants.iter().enumerate().rev() {
+                    let parts: Vec<Value> = definition
+                        .parts(index)
+                        .into_iter()
+                        .map(|part| {
+                            let piece = self.slice(value, part.lo, part.ty, span);
+                            Value {
+                                node: self.valid_parts(piece, span),
+                                ty: part.ty,
+                            }
+                        })
+                        .collect();
+                    let normalized = self.variant_value(value.ty, index, &parts, span);
+                    let expected = self.push_const(variant.tag.clone(), span);
+                    let select =
+                        self.push(NodeKind::Binary(BinaryOp::Eq, tag.node, expected), 1, span);
+                    result = self.push(
+                        NodeKind::Mux {
+                            select,
+                            then: normalized.node,
+                            otherwise: result,
+                        },
+                        value.ty.width(),
+                        span,
+                    );
+                }
+                result
+            }
             Ty::Index(bound) => {
                 let width = value.ty.width();
                 let x = self.extend(value, width + 1, span);

@@ -9,6 +9,7 @@ mod generate;
 mod generics;
 mod instance;
 mod literal;
+mod matching;
 mod types;
 
 use std::collections::{HashMap, HashSet};
@@ -27,7 +28,7 @@ use crate::source::Span;
 
 use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
 use comb::{Comb, Target};
-use comptime::{BODY, Constants, ModuleNames, Names, ScopeId};
+use comptime::{BODY, Comptime, Constants, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
 use error::{ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
@@ -251,6 +252,10 @@ struct Lowerer<'a, 'd> {
     steps: u64,
     /// The innermost `for` being expanded or unrolled.
     loop_span: Option<Span>,
+    /// The names bound by the generate `match` arms being lowered, innermost last.
+    matched: Vec<(Symbol, Comptime)>,
+    /// The names bound by the hardware `match` arms being lowered, innermost last.
+    arm_bindings: Vec<(Symbol, Value)>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -287,6 +292,8 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             variables: Vec::new(),
             steps: 0,
             loop_span: None,
+            matched: Vec::new(),
+            arm_bindings: Vec::new(),
         }
     }
 }
@@ -346,15 +353,27 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
     for item in &file.items {
         let name = match &item.kind {
             ast::ItemKind::Struct(definition) => &definition.name,
+            ast::ItemKind::Enum(definition) => &definition.name,
             ast::ItemKind::TypeAlias(alias) => &alias.name,
             _ => continue,
         };
-        check_attributes(&item.attributes, &[], &[])?;
+        // An enum's `#[encoding]` is checked by `insert_enum`.
+        for attribute in &item.attributes {
+            let encoding = matches!(item.kind, ast::ItemKind::Enum(_))
+                && attribute
+                    .path
+                    .as_single()
+                    .is_some_and(|name| name.value.as_str() == "encoding");
+            if !encoding {
+                check_attributes(std::slice::from_ref(attribute), &[], &[])?;
+            }
+        }
         check_item_name(name, &items, &domains, &constants, &types)?;
         match &item.kind {
             ast::ItemKind::Struct(definition) => types.insert_struct(definition),
+            ast::ItemKind::Enum(definition) => types.insert_enum(definition, &item.attributes)?,
             ast::ItemKind::TypeAlias(alias) => types.insert_alias(alias),
-            _ => unreachable!("only structs and aliases are collected"),
+            _ => unreachable!("only structs, enums and aliases are collected"),
         }
     }
 
@@ -375,6 +394,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         module: None,
         scope: BODY,
         comb: None,
+        matched: &[],
     };
     constants.evaluate_all(names)?;
 
@@ -532,6 +552,7 @@ impl<'a> Elaborator<'a> {
             module: None,
             scope: BODY,
             comb: None,
+            matched: &[],
         }
     }
 
@@ -863,6 +884,7 @@ impl<'a> Lowerer<'a, '_> {
             module: Some(&self.module),
             scope: self.current,
             comb: self.comb.as_ref(),
+            matched: &self.matched,
         }
     }
 
@@ -985,12 +1007,15 @@ impl<'a> Lowerer<'a, '_> {
         match &statement.kind {
             StmtKind::Reg { name, ty, init } => self.declare_register(statement, name, ty, init),
             StmtKind::Let { pattern, ty, value } => {
-                let ast::PatternKind::Path(path) = &pattern.kind else {
-                    let value = value.as_ref().expect("the parser requires a value");
-                    return self.declare_destructured(pattern, ty.as_ref(), value);
+                let name = match &pattern.kind {
+                    ast::PatternKind::Path(path) if path.as_single().is_some() => {
+                        single_name(path)?
+                    }
+                    _ => {
+                        let value = value.as_ref().expect("the parser requires a value");
+                        return self.declare_destructured(pattern, ty.as_ref(), value);
+                    }
                 };
-
-                let name = single_name(path)?;
 
                 let Some(value) = value else {
                     return self.declare_valueless(statement, name, ty.as_ref());
@@ -1129,8 +1154,9 @@ impl<'a> Lowerer<'a, '_> {
         }
         match &expr.kind {
             ExprKind::Comb(block) => self.lower_comb(block, expr.span),
-            ExprKind::If { .. } => unreachable!("`if` statements are expanded before lowering"),
-            ExprKind::Match { .. } => Err(unsupported("`match`", expr.span)),
+            ExprKind::If { .. } | ExprKind::Match { .. } => {
+                unreachable!("`if` and `match` statements are expanded before lowering")
+            }
             _ => Err(unsupported("this statement", expr.span)),
         }
     }
@@ -1168,6 +1194,14 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     fn lookup(&mut self, name: &ast::Ident) -> ElabResult<Value> {
+        if let Some(&(_, value)) = self
+            .arm_bindings
+            .iter()
+            .rev()
+            .find(|(bound, _)| *bound == name.value)
+        {
+            return Ok(value);
+        }
         if let Some(value) = self.lookup_comb(name)? {
             return Ok(value);
         }
@@ -1225,9 +1259,14 @@ impl<'a> Lowerer<'a, '_> {
         self.lets[index].state = LetState::InProgress { wire };
         self.let_stack.push(index);
 
+        // Module-level names don't see the locals and `match` bindings around the read.
         let comb = self.comb.take();
+        let matched = std::mem::take(&mut self.matched);
+        let arms = std::mem::take(&mut self.arm_bindings);
         let value = self.lower_expr(pending.value, wire.map(|wire| wire.ty));
         self.comb = comb;
+        self.matched = matched;
+        self.arm_bindings = arms;
 
         self.let_stack.pop();
         let value = value?;
@@ -1394,6 +1433,7 @@ mod tests {
     mod inference;
     mod instance;
     mod lets;
+    mod matching;
     mod methods;
     mod module;
     mod poison;

@@ -974,6 +974,7 @@ mod tests {
             500,
         );
     }
+
     #[test]
     #[ignore = "needs Verilator 5"]
     fn aggregates_match_verilator() {
@@ -994,6 +995,46 @@ mod tests {
                 reg acc: Pixel = Pixel { r: 0, g: 0, b: 0 };
                 comb { if valid { acc.next.r = acc.r +% 1; acc.next.b = b; } }
                 count = acc.r;
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn enums_and_match_match_verilator() {
+        differential(
+            "enum State { Idle, Run(u<4>), Done }
+
+            enum Op: u<2> { Add = 0, Sub = 1, Shl = 2 }
+
+            module Match(start: in bool, code: in u<2>, a: in u<8>, b: in u<8>) -> (
+                busy: out bool, left: out u<4>, result: out u<8>, kind: out u<2>, op: out Op
+            ) {
+                reg state: State = State::Idle;
+                comb {
+                    match state {
+                        State::Idle => { if start { state.next = State::Run(3); } }
+                        State::Run(0) => { state.next = State::Done; }
+                        State::Run(n) => { state.next = State::Run(n -% 1); }
+                        State::Done => { state.next = State::Idle; }
+                    }
+                }
+                busy = match state { State::Run(_) => true, _ => false };
+                left = match state { State::Run(n) => n, _ => 0 };
+
+                op = Op::from_bits(code);
+                result = match op {
+                    Op::Add => a +% b,
+                    Op::Sub => a -% b,
+                    Op::Shl => a << 1,
+                };
+                kind = match a {
+                    0 => 0,
+                    1..=15 => 1,
+                    0b1???_???? => 3,
+                    _ => 2,
+                };
             }",
             500,
         );

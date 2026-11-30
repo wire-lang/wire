@@ -5,7 +5,7 @@ use crate::bits::Bits;
 use crate::lexer::IntLiteral;
 use crate::source::Span;
 
-use super::aggregate::{struct_inits, struct_type};
+use super::aggregate::{Written, struct_inits, struct_type, variant_path, variant_payload};
 use super::array::array_constant;
 use super::comptime::{Comptime, Names, require};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
@@ -14,6 +14,9 @@ use super::{Lowerer, Value, single_name};
 
 /// A register's reset value: the bits of comptime `expr` in `ty`.
 pub(super) fn constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Bits> {
+    if let Some(bits) = variant_constant(expr, ty, names)? {
+        return Ok(bits);
+    }
     if let Some(array) = ty.as_array() {
         return array_constant(expr, array, names);
     }
@@ -41,7 +44,7 @@ fn aggregate_constant(expr: &ast::Expr, ty: Ty, parts: &[Part], names: Names) ->
                     path.span,
                 ));
             }
-            struct_inits(ty, fields, expr.span)?
+            struct_inits(parts, ty, fields, expr.span)?
                 .into_iter()
                 .map(|init| &init.value)
                 .collect()
@@ -60,6 +63,45 @@ fn aggregate_constant(expr: &ast::Expr, ty: Ty, parts: &[Part], names: Names) ->
     Ok(bits.expect("a tuple or struct has parts"))
 }
 
+/// The bits of `expr` if it is an enum value `E::V`, `E::V(...)` or
+/// `E::V { ... }` of type `ty` with a compile-time payload, or `None` if `expr`
+/// is no enum value.
+fn variant_constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Option<Bits>> {
+    let (path, written) = match &expr.kind {
+        ExprKind::Path(path) => (path, Written::Unit),
+        ExprKind::Call { callee, arguments } => match &callee.kind {
+            ExprKind::Path(path) => (path, Written::Tuple(arguments)),
+            _ => return Ok(None),
+        },
+        ExprKind::Struct { path, fields } => (path, Written::Struct(fields)),
+        _ => return Ok(None),
+    };
+    let Some((named, index)) = variant_path(path, names)? else {
+        return Ok(None);
+    };
+    if named != ty {
+        return Err(error(
+            ElabErrorKind::TypeMismatch {
+                expected: ty,
+                actual: named,
+            },
+            path.span,
+        ));
+    }
+
+    let payload = variant_payload(ty, index, written, path, expr.span)?;
+    let definition = ty.as_enum().expect("an enum type");
+    let mut bits = definition.variants[index].tag.clone();
+    for (value, part) in payload.into_iter().zip(definition.parts(index)) {
+        bits = Bits::concat(&bits, &constant(value, part.ty, names)?);
+    }
+    let padding = ty.width() - bits.width();
+    if padding > 0 {
+        bits = Bits::concat(&bits, &Bits::zero(padding));
+    }
+    Ok(Some(bits))
+}
+
 /// The bits of `value` in `ty`, if it is one of `ty`'s values.
 pub(super) fn comptime_bits(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Bits> {
     match (value, ty) {
@@ -73,6 +115,9 @@ pub(super) fn comptime_bits(value: &Comptime, ty: Ty, span: Span) -> ElabResult<
         )),
         (Comptime::Int(_), Ty::Bool) => Err(error(ElabErrorKind::IntegerAsBool, span)),
         (Comptime::Int(_), Ty::Array { .. }) => Err(error(ElabErrorKind::IntegerAsArray, span)),
+        (Comptime::Int(_), Ty::Tuple { .. } | Ty::Struct { .. } | Ty::Enum { .. }) => {
+            Err(error(ElabErrorKind::IntegerAsAggregate(ty), span))
+        }
         (Comptime::Int(value), _) if ty.fits(value) => Ok(Bits::from_bigint(value, ty.width())),
         (Comptime::Int(_), _) => Err(error(ElabErrorKind::ValueOutOfRange { ty }, span)),
     }
