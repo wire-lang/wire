@@ -15,9 +15,12 @@ use super::aggregate::{TypeItems, pattern_names};
 use super::comb::{Comb, Local};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
-use super::function::{Functions, body_end, compile_time_return, not_assignable, order_arguments};
+use super::function::{
+    Functions, body_end, call_label, compile_time_return, not_assignable, order_arguments,
+    split_callee,
+};
 use super::generate::{MAX_STEPS, loop_range};
-use super::generics::{ConstType, NO_PARAMS, Params, argument_name};
+use super::generics::{ConstType, NO_PARAMS, Params, Partial, Unbound, argument_name};
 use super::literal::comptime_bits;
 use super::matching::generate_chain;
 use super::types::{MAX_WIDTH, Ty, lower_type};
@@ -736,7 +739,8 @@ fn call<'e>(
     names: Names,
 ) -> ElabResult<Eval<'e>> {
     let runtime = Eval::Runtime { at: expr };
-    let ExprKind::Path(path) = &callee.kind else {
+    let (target, generic_arguments) = split_callee(callee);
+    let ExprKind::Path(path) = &target.kind else {
         return Ok(runtime);
     };
     let Some(name) = path.as_single() else {
@@ -748,7 +752,7 @@ fn call<'e>(
     if compile_time_return(function).is_none() {
         return Ok(runtime);
     }
-    call_function(function, arguments, expr.span, names).map(Eval::Value)
+    call_function(function, generic_arguments, arguments, expr.span, names).map(Eval::Value)
 }
 
 /// The value of the call at `span` to `function`, a compile-time function,
@@ -756,12 +760,31 @@ fn call<'e>(
 /// elaboration time, where everything must be compile-time.
 pub(super) fn call_function(
     function: &ast::FunctionItem,
+    generic_arguments: &[GenericArg],
     arguments: &[ast::Argument],
     span: Span,
     names: Names,
 ) -> ElabResult<Comptime> {
     let returns = compile_time_return(function).expect("only a compile-time function runs here");
     let ordered = order_arguments(function, arguments, span)?;
+
+    // Its parameters' types are comptime types, so its generic arguments
+    // are explicit or defaults.
+    let name = &function.name.value;
+    let label = |failure| call_label(failure, name, span);
+    let partial = Partial::explicit(name, &function.generics, generic_arguments, names, &label)?;
+    let file = Names {
+        params: &NO_PARAMS,
+        module: None,
+        comb: None,
+        scope: BODY,
+        locals: &[],
+        block: None,
+        ..names
+    };
+    let params = partial.finish(Some(span), Unbound::Call, false, file, &label)?;
+    let written = params.written(name, names.domains);
+
     let mut locals = Vec::new();
     for (param, argument) in function.parameters.iter().zip(ordered) {
         let value = require(&argument.value, names)?;
@@ -781,13 +804,8 @@ pub(super) fn call_function(
     names.budget.enter(span)?;
     let mut runner = Runner {
         names: Names {
-            params: &NO_PARAMS,
-            module: None,
-            comb: None,
-            scope: BODY,
-            locals: &[],
-            block: None,
-            ..names
+            params: &params,
+            ..file
         },
         mode: Mode::CompileTime,
         in_function: true,
@@ -797,15 +815,15 @@ pub(super) fn call_function(
     let ran = runner.block_in_scope(&function.body);
     names.budget.leave();
 
-    let name = &function.name.value;
+    let trace = |failure| call_label(failure, &written, span);
     let mismatch = |at| {
         let returns = ElabErrorKind::ReturnMismatch {
-            function: name.clone(),
+            function: written.clone(),
             returns: true,
         };
-        error(returns, at)
+        trace(error(returns, at))
     };
-    let (value, at) = match ran? {
+    let (value, at) = match ran.map_err(trace)? {
         Ran::End(Some(result)) => result,
         Ran::Return(Some(value), at) => (value, at),
         Ran::End(None) | Ran::Empty(_) => return Err(mismatch(body_end(&function.body))),
@@ -817,7 +835,7 @@ pub(super) fn call_function(
             name: name.clone(),
             expected: returns.expected(),
         };
-        return Err(error(mismatch, at));
+        return Err(trace(error(mismatch, at)));
     }
     Ok(value)
 }

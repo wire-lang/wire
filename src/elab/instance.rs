@@ -6,9 +6,11 @@ use crate::ir::{DomainId, InstanceId, NodeKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
-use super::comptime::{Budget, ModuleNames, Names};
+use super::comptime::{Budget, ModuleNames, Names, ScopeId};
 use super::domain::{Var, Variable};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
+use super::types::Ty;
 use super::{Binding, InstanceSlot, Lowerer, PendingInstance, Value, module_ports, single_name};
 
 /// A call's module and its generic arguments.
@@ -50,30 +52,89 @@ impl<'a> Lowerer<'a, '_> {
         let ExprKind::Path(path) = &expr.kind else {
             return false;
         };
-        path.as_single()
-            .is_some_and(|name| matches!(self.binding(&name.value), Some(Binding::Instance(_))))
+        path.as_single().is_some_and(|name| {
+            matches!(
+                self.binding(&name.value),
+                Some(Binding::Instance(_) | Binding::Deferred(_))
+            )
+        })
     }
 
-    /// Creates an instance of `module`. Each input gets a placeholder wire
-    /// for `connect_instance` to drive, each output a node that reads it.
-    /// An instance with domain parameters to infer stays pending until
-    /// `elaborate_pending`.
+    /// The explicit generic arguments of `callee`'s module.
+    pub(super) fn explicit_arguments(&self, callee: Callee<'_>) -> ElabResult<Partial<'a>> {
+        let item = self.elaborator.items[&callee.name.value];
+        let module = &callee.name.value;
+        Partial::explicit(
+            module,
+            &item.signature.generics,
+            callee.arguments,
+            self.names(),
+            &|failure| signature_label(failure, module, callee.span),
+        )
+    }
+
+    /// Whether an instance of `callee` with `partial` has arguments to infer from its inputs.
+    pub(super) fn infers_from_inputs(&self, callee: Callee<'_>, partial: &Partial) -> bool {
+        let item = self.elaborator.items[&callee.name.value];
+        partial.is_open()
+            && item
+                .signature
+                .inputs
+                .iter()
+                .any(|port| partial.binds(&port.ty))
+    }
+
+    /// Creates an instance of `callee` connected to `arguments`, whose
+    /// single output, if it is read as a value, is `expected`.
     pub(super) fn create_instance(
         &mut self,
         callee: Callee<'_>,
         name: Option<&ast::Ident>,
         span: Span,
+        arguments: &[ast::Argument],
+        expected: Option<Ty>,
+    ) -> ElabResult<usize> {
+        let partial = self.explicit_arguments(callee)?;
+        self.create_with(callee, partial, name, span, arguments, expected)
+    }
+
+    /// Creates an instance of `callee` with the explicit arguments of
+    /// `partial`. Each parameter they leave open is inferred from the
+    /// inputs in `arguments`, then from `expected`, then from its default.
+    /// Inputs lowered for it stay in `inferred` for `connect_instance`,
+    /// which the caller runs within `with_inferred`. Each input gets a placeholder
+    /// wire for `connect_instance` to drive, each output a node that reads
+    /// it. An instance with domain parameters to infer stays pending until
+    /// `elaborate_pending`.
+    pub(super) fn create_with(
+        &mut self,
+        callee: Callee<'_>,
+        mut partial: Partial<'a>,
+        name: Option<&ast::Ident>,
+        span: Span,
+        arguments: &[ast::Argument],
+        expected: Option<Ty>,
     ) -> ElabResult<usize> {
         let item = self.elaborator.items[&callee.name.value];
+        let module = &callee.name.value;
+
+        if partial.is_open() {
+            let parts = input_parts(item, arguments);
+            let outputs = item.signature.outputs.as_slice();
+            self.infer_parts(&mut partial, &parts, |partial| match (expected, outputs) {
+                (Some(expected), [output]) => partial.infer(&output.ty, expected, span),
+                _ => Ok(()),
+            })?;
+        }
+
         // The instance's budget covers its generic defaults, its ports and its body.
         let budget = Budget::default();
-        let params = self.elaborator.bind(
-            item,
-            callee.arguments,
-            self.names(),
-            Some(callee.span),
-            &budget,
-        )?;
+        let params = {
+            let base = self.elaborator.signature_names(&NO_PARAMS, &budget, module);
+            partial.finish(Some(callee.span), Unbound::Call, true, base, &|failure| {
+                signature_label(failure, module, callee.span)
+            })?
+        };
         let index = self.instances.len();
 
         let mut variables: Vec<(Symbol, Var)> = Vec::new();
@@ -268,27 +329,81 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// Creates and connects an unnamed instance for `Module(...)`.
+    /// Creates and connects an unnamed instance for `Module(...)`, whose
+    /// single output, if it is read as a value, is `expected`.
     pub(super) fn instantiate_call(
         &mut self,
         callee: Callee<'_>,
         arguments: &[ast::Argument],
         span: Span,
+        expected: Option<Ty>,
     ) -> ElabResult<usize> {
-        let index = self.create_instance(callee, None, span)?;
-        self.connect_instance(index, arguments, span)?;
-        Ok(index)
+        self.with_inferred(|lowerer| {
+            let index = lowerer.create_instance(callee, None, span, arguments, expected)?;
+            lowerer.connect_instance(index, arguments, span)?;
+            Ok(index)
+        })
     }
 
-    /// `Module(...)` used as a value.
+    /// `Module(...)` used as a value of type `expected`.
     pub(super) fn lower_inline_instance(
         &mut self,
         callee: Callee<'_>,
         arguments: &[ast::Argument],
         span: Span,
+        expected: Option<Ty>,
     ) -> ElabResult<Value> {
-        let index = self.instantiate_call(callee, arguments, span)?;
+        let index = self.instantiate_call(callee, arguments, span, expected)?;
         self.instance_value(index, callee.name.span)
+    }
+
+    /// The instance a module-level name is bound to, created now if it was deferred.
+    pub(super) fn instance_binding(
+        &mut self,
+        binding: Option<Binding>,
+    ) -> ElabResult<Option<usize>> {
+        match binding {
+            Some(Binding::Instance(index)) => Ok(Some(index)),
+            Some(Binding::Deferred(index)) => self.force_deferred(index).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Creates and connects deferred instance `index` in its scope, unless it already is.
+    pub(super) fn force_deferred(&mut self, index: usize) -> ElabResult<usize> {
+        let entry = &mut self.deferred[index];
+        let partial = match &mut entry.state {
+            DeferredState::Done(instance) => return Ok(*instance),
+            DeferredState::InProgress => {
+                return Err(uninferred(&entry.open, entry.callee.span));
+            }
+            DeferredState::Pending(_) => {
+                let DeferredState::Pending(partial) =
+                    std::mem::replace(&mut entry.state, DeferredState::InProgress)
+                else {
+                    unreachable!("the state is pending");
+                };
+                partial
+            }
+        };
+        let (callee, name, arguments, span) =
+            (entry.callee, entry.name, entry.arguments, entry.span);
+        let outer = std::mem::replace(&mut self.current, entry.scope);
+
+        // Module-level names don't see the locals around the read.
+        let comb = self.comb.take();
+        let locals = std::mem::take(&mut self.locals);
+        let connected = self.with_inferred(|lowerer| {
+            let instance =
+                lowerer.create_with(callee, partial, Some(name), span, arguments, None)?;
+            lowerer.deferred[index].state = DeferredState::Done(instance);
+            lowerer.connect_instance(instance, arguments, span)?;
+            Ok(instance)
+        });
+        self.comb = comb;
+        self.locals = locals;
+        self.current = outer;
+        connected
     }
 
     /// The value of output `port` of an instance.
@@ -322,12 +437,15 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> ElabResult<Value> {
         let index = match &base.kind {
-            ExprKind::Path(path) => match self.binding(&single_name(path)?.value) {
-                Some(Binding::Instance(index)) => index,
-                _ => return Err(unsupported("fields of this value", span)),
-            },
+            ExprKind::Path(path) => {
+                let binding = self.binding(&single_name(path)?.value);
+                match self.instance_binding(binding)? {
+                    Some(index) => index,
+                    None => return Err(unsupported("fields of this value", span)),
+                }
+            }
             ExprKind::Call { arguments, .. } => match self.module_callee(base) {
-                Some(callee) => self.instantiate_call(callee, arguments, base.span)?,
+                Some(callee) => self.instantiate_call(callee, arguments, base.span, None)?,
                 None => return Err(unsupported("fields of this value", span)),
             },
             _ => return Err(unsupported("fields of this value", span)),
@@ -360,7 +478,7 @@ impl<'a> Lowerer<'a, '_> {
         if let ExprKind::Field { value, field } = &target.kind
             && let ExprKind::Path(path) = &value.kind
             && let Some(name) = path.as_single()
-            && let Some(Binding::Instance(_)) = self.binding(&name.value)
+            && let Some(Binding::Instance(_) | Binding::Deferred(_)) = self.binding(&name.value)
             && let ast::FieldName::Named(port) = &field.value
         {
             let signal = Symbol::from(format!("{}.{port}", name.value).as_str());
@@ -368,4 +486,53 @@ impl<'a> Lowerer<'a, '_> {
         }
         unsupported("assigning to fields", target.span)
     }
+}
+
+/// `failure`, an error in the signature of `module`, labelled with the instantiation `site`.
+fn signature_label(failure: ElabError, module: &Symbol, site: Span) -> ElabError {
+    failure.with_label(site, format!("in `{module}`, instantiated here"))
+}
+
+/// The inputs `arguments` connect, each with the type its port is declared
+/// with. Arguments that name no input, or repeat one, are left to
+/// `connect_instance` to report.
+fn input_parts<'a, 'e>(
+    item: &'a ast::ModuleItem,
+    arguments: &'e [ast::Argument],
+) -> Vec<(&'a ast::Type, &'e ast::Expr)> {
+    let ports = &item.signature.inputs;
+    let mut seen = vec![false; ports.len()];
+    let mut parts = Vec::new();
+    for (position, argument) in arguments.iter().enumerate() {
+        let port = match &argument.name {
+            Some(name) => ports.iter().position(|port| port.name.value == name.value),
+            None => (position < ports.len()).then_some(position),
+        };
+        if let Some(port) = port
+            && !std::mem::replace(&mut seen[port], true)
+        {
+            parts.push((&ports[port].ty, &argument.value));
+        }
+    }
+    parts
+}
+
+/// A named instance whose arguments are inferred from its inputs, created
+/// at its first use or when the connect pass starts.
+pub(super) struct DeferredInstance<'a> {
+    pub(super) callee: Callee<'a>,
+    pub(super) name: &'a ast::Ident,
+    pub(super) arguments: &'a [ast::Argument],
+    pub(super) span: Span,
+    pub(super) scope: ScopeId,
+    /// The first parameter to infer, which a dependency on its own outputs leaves undetermined.
+    pub(super) open: Symbol,
+    pub(super) state: DeferredState<'a>,
+}
+
+pub(super) enum DeferredState<'a> {
+    /// Not created yet, with its explicit arguments.
+    Pending(Partial<'a>),
+    InProgress,
+    Done(usize),
 }

@@ -309,7 +309,13 @@ fn underscores() {
 
     let constant = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) { q = d; }
         #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay::<_>(a); }";
-    assert_eq!(lower_error(constant), uninferred("W"));
+    assert_eq!(
+        names(&lower_source(constant).unwrap()),
+        ["Delay__W_8", "Top"]
+    );
+    let unbound = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) { q = d; }
+        #[top] module Top(a: in u<8>) -> (y: out u<8>) { let d = Delay::<_>(3); y = d; }";
+    assert_eq!(lower_error(unbound), uninferred("W"));
 
     let built_in =
         |ty: &str, body: &str| format!("module M(a: in u<8>) -> (y: out {ty}) {{ {body} }}");

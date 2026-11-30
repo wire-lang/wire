@@ -12,11 +12,12 @@ use crate::source::Span;
 use super::aggregate::pattern_names;
 use super::comb::Local;
 use super::comptime::{
-    BODY, BlockConstants, Comptime, Eval, call_function, comptime_condition, evaluate, require,
+    BODY, BlockConstants, Comptime, Eval, Names, call_function, comptime_condition, evaluate,
+    require,
 };
-use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
 use super::generate::loop_range;
-use super::generics::{ConstType, NO_PARAMS};
+use super::generics::{ConstType, NO_PARAMS, Params, Partial, Unbound};
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
 use super::{BLOCK_STATEMENT_ATTRIBUTES, Lowerer, Value, check_attributes, duplicate, single_name};
@@ -57,9 +58,6 @@ pub(super) fn check_parameters(function: &ast::FunctionItem) -> ElabResult<()> {
 /// The return type of `function` if it is compile-time: every parameter is
 /// `const` with a compile-time type, and it returns a compile-time type.
 pub(super) fn compile_time_return(function: &ast::FunctionItem) -> Option<ConstType> {
-    if !function.generics.is_empty() {
-        return None;
-    }
     let returns = ConstType::of(function.return_type.as_ref()?)?;
     function
         .parameters
@@ -155,8 +153,19 @@ pub(super) fn not_assignable(target: &ast::Expr) -> ElabError {
     }
 }
 
+/// `failure`, an error in the call at `site` to `function` as written,
+/// labelled with the call. A depth limit keeps only the outermost call's label.
+pub(super) fn call_label(mut failure: ElabError, function: &Symbol, site: Span) -> ElabError {
+    if failure.kind == ElabErrorKind::ElaborationLimit(Limit::Depth) {
+        failure
+            .labels
+            .retain(|(_, label)| !label.ends_with(", called here"));
+    }
+    failure.with_label(site, format!("in `{function}`, called here"))
+}
+
 /// A call's callee without its generic arguments, and those arguments.
-fn split_callee(callee: &ast::Expr) -> (&ast::Expr, &[GenericArg]) {
+pub(super) fn split_callee(callee: &ast::Expr) -> (&ast::Expr, &[GenericArg]) {
     match &callee.kind {
         ExprKind::Generic { target, arguments } => (target, arguments),
         _ => (callee, &[]),
@@ -166,9 +175,11 @@ fn split_callee(callee: &ast::Expr) -> (&ast::Expr, &[GenericArg]) {
 /// The function whose body is being lowered.
 #[derive(Debug, Clone)]
 pub(super) struct Called {
+    /// As written, with its generic arguments.
     name: Symbol,
     /// Its return type, or `None` without `-> T`.
     returns: Option<Ty>,
+    pub(super) params: Params,
 }
 
 /// How running statements ends.
@@ -225,56 +236,92 @@ impl<'a> Lowerer<'a, '_> {
         expected: Option<Ty>,
     ) -> ElabResult<Option<Value>> {
         let (_, generic_arguments) = split_callee(callee);
-        if !function.generics.is_empty() || !generic_arguments.is_empty() {
-            return Err(unsupported("generic functions", span));
-        }
-
         if compile_time_return(function).is_some() {
-            let value = call_function(function, arguments, span, self.names())?;
+            let value = call_function(function, generic_arguments, arguments, span, self.names())?;
             return self.lower_comptime(&value, expected, span).map(Some);
         }
 
         let ordered = order_arguments(function, arguments, span)?;
 
-        let mut params = Vec::new();
-        for (param, argument) in function.parameters.iter().zip(ordered) {
-            let local = if param.is_const {
-                let Some(kind) = ConstType::of(&param.ty) else {
-                    return Err(unsupported(
-                        "`const` parameters of other types",
-                        param.ty.span,
-                    ));
-                };
-                let value = require(&argument.value, self.names())?;
-                if !kind.admits(&value) {
-                    let mismatch = ElabErrorKind::ComptimeTypeMismatch {
-                        name: param.name.value.clone(),
-                        expected: kind.expected(),
+        // Generic arguments: explicit, then from the arguments, then from `expected`.
+        let name = &function.name.value;
+        let label = |failure| call_label(failure, name, span);
+        let mut partial = Partial::explicit(
+            name,
+            &function.generics,
+            generic_arguments,
+            self.names(),
+            &label,
+        )?;
+        let parts: Vec<(&ast::Type, &ast::Expr)> = function
+            .parameters
+            .iter()
+            .zip(&ordered)
+            .filter(|(param, _)| !param.is_const)
+            .map(|(param, argument)| (&param.ty, &argument.value))
+            .collect();
+        let params_and_locals = self.with_inferred(|lowerer| {
+            let returns = &function.return_type;
+            lowerer.infer_parts(&mut partial, &parts, |partial| match (expected, returns) {
+                (Some(expected), Some(returns)) => partial.infer(returns, expected, span),
+                _ => Ok(()),
+            })?;
+            let file = lowerer.file_names();
+            let params = partial.finish(Some(callee.span), Unbound::Call, false, file, &label)?;
+            let written = params.written(name, &lowerer.elaborator.domains);
+            let trace = |failure| call_label(failure, &written, span);
+
+            let mut locals = Vec::new();
+            for (param, argument) in function.parameters.iter().zip(ordered) {
+                let local = if param.is_const {
+                    let Some(kind) = ConstType::of(&param.ty) else {
+                        return Err(trace(unsupported(
+                            "`const` parameters of other types",
+                            param.ty.span,
+                        )));
                     };
-                    return Err(error(mismatch, argument.value.span));
-                }
-                Local::Variable(value)
-            } else {
-                let ty = lower_type(&param.ty, self.file_names())?;
-                let value = self.lower_expr(&argument.value, Some(ty))?;
-                self.expect_type(value, ty, argument.value.span)?;
-                Local::Value(value)
-            };
-            params.push((param.name.value.clone(), local));
-        }
+                    let value = require(&argument.value, lowerer.names())?;
+                    if !kind.admits(&value) {
+                        let mismatch = ElabErrorKind::ComptimeTypeMismatch {
+                            name: param.name.value.clone(),
+                            expected: kind.expected(),
+                        };
+                        return Err(error(mismatch, argument.value.span));
+                    }
+                    Local::Variable(value)
+                } else {
+                    let names = Names {
+                        params: &params,
+                        ..lowerer.file_names()
+                    };
+                    let ty = lower_type(&param.ty, names).map_err(trace)?;
+                    Local::Value(lowerer.lower_part(&argument.value, ty)?)
+                };
+                locals.push((param.name.value.clone(), local));
+            }
+            Ok((params, locals))
+        });
+        let (params, locals) = params_and_locals?;
+        let written = params.written(name, &self.elaborator.domains);
+        let trace = |failure| call_label(failure, &written, span);
+        let names = Names {
+            params: &params,
+            ..self.file_names()
+        };
         let returns = match &function.return_type {
-            Some(ty) => Some(lower_type(ty, self.file_names())?),
+            Some(ty) => Some(lower_type(ty, names).map_err(trace)?),
             None => None,
         };
 
         // The body sees its parameters, its locals and the file's items.
         self.budget.enter(span)?;
         let called = Called {
-            name: function.name.value.clone(),
+            name: written.clone(),
             returns,
+            params,
         };
         let comb = self.comb.take();
-        let locals = std::mem::replace(&mut self.locals, params);
+        let locals = std::mem::replace(&mut self.locals, locals);
         let current = std::mem::replace(&mut self.current, BODY);
         let outer = self.function.replace(called);
         let loop_span = self.loop_span.take();
@@ -286,20 +333,20 @@ impl<'a> Lowerer<'a, '_> {
         self.loop_span = loop_span;
         self.budget.leave();
 
-        let value = value?;
+        let value = value.map_err(trace)?;
         if returns.is_some() && value.is_none() {
             let mismatch = ElabErrorKind::ReturnMismatch {
-                function: function.name.value.clone(),
+                function: written.clone(),
                 returns: true,
             };
-            return Err(error(mismatch, body_end(&function.body)));
+            return Err(trace(error(mismatch, body_end(&function.body))));
         }
         Ok(value)
     }
 
     /// The names of the file alone, which a function's signature sees.
-    fn file_names(&self) -> super::comptime::Names<'_> {
-        super::comptime::Names {
+    fn file_names(&self) -> Names<'_> {
+        Names {
             params: &NO_PARAMS,
             module: None,
             comb: None,
@@ -393,7 +440,7 @@ impl<'a> Lowerer<'a, '_> {
 
     /// What `expr` gives the function being called, lowered with its return type expected.
     fn returned(&mut self, expr: &ast::Expr) -> ElabResult<Option<Value>> {
-        let Called { name, returns } = self.function.clone().expect("only a function returns");
+        let Called { name, returns, .. } = self.function.clone().expect("only a function returns");
         let mismatch = |returns| {
             let mismatch = ElabErrorKind::ReturnMismatch {
                 function: name.clone(),

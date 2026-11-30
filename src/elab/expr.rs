@@ -6,10 +6,12 @@ use crate::ir::{BinaryOp, NodeId, NodeKind, ReduceOp, ShiftKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
-use super::aggregate::{Written, enum_path, needs_check, struct_inits, struct_type, variant_path};
+use super::aggregate::{
+    Named, Written, enum_path, needs_check, struct_inits, struct_named, variant_path,
+};
 use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, no_value, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
-use super::types::{Part, Ty, integer, lower_type, tuple_type, width_argument};
+use super::types::{Part, Ty, integer, lower_type, named_type, tuple_type, width_argument};
 use super::{Lowerer, Value, is_next, single_name};
 
 /// Bitwise operators work on bool, u and s only. On an `Index` they could
@@ -101,6 +103,10 @@ impl<'a> Lowerer<'a, '_> {
         expr: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<Value> {
+        if let Some(value) = self.inferred_value(expr) {
+            return Ok(value);
+        }
+
         // Literals keep their written width. Parentheses, blocks, `if` and
         // `match` pass `expected` in, and paths are looked up below.
         if !matches!(
@@ -118,8 +124,11 @@ impl<'a> Lowerer<'a, '_> {
 
         match &expr.kind {
             ExprKind::Path(path) => {
-                if let Some((ty, index)) = variant_path(path, self.names())? {
-                    return self.lower_variant(ty, index, Written::Unit, path, expr.span);
+                if let Some((named, index)) =
+                    variant_path(path, &self.elaborator.types, self.names())?
+                {
+                    let unit = Written::Unit;
+                    return self.lower_variant(named, index, unit, path, expr.span, expected);
                 }
                 let name = single_name(path)?;
                 match self.names().constant(name)? {
@@ -160,7 +169,7 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Call { callee, arguments } => match self.module_callee(expr) {
                 Some(module) => {
                     self.check_instantiation(expr.span)?;
-                    self.lower_inline_instance(module, arguments, expr.span)
+                    self.lower_inline_instance(module, arguments, expr.span, expected)
                 }
                 None => self.lower_call(expr.span, callee, arguments, expected),
             },
@@ -213,7 +222,9 @@ impl<'a> Lowerer<'a, '_> {
                 self.lower_next_read(value, expr.span)
             }
             ExprKind::Field { value, field } => self.lower_field(value, field, expr.span),
-            ExprKind::Struct { path, fields } => self.lower_struct_literal(path, fields, expr.span),
+            ExprKind::Struct { path, fields } => {
+                self.lower_struct_literal(path, fields, expr.span, expected)
+            }
             ExprKind::Tuple(elements) => self.lower_tuple(elements, expected, expr.span),
             ExprKind::Array(elements) => self.lower_array(expr.span, elements, expected),
             ExprKind::ArrayRepeat { value, length } => {
@@ -516,10 +527,9 @@ impl<'a> Lowerer<'a, '_> {
 
         // A variant named `from_bits` hides the built-in.
         if let ExprKind::Path(path) = &target.kind
-            && let Some((ty, variant)) = enum_path(path, self.names())?
+            && let Some((named, variant)) = enum_path(path, &self.elaborator.types, self.names())?
         {
-            let definition = ty.as_enum().expect("an enum type");
-            match definition.variant(&variant.value) {
+            match named.variant_index(&variant.value) {
                 Some(index) => {
                     if !generic_arguments.is_empty() {
                         return Err(error(
@@ -531,7 +541,7 @@ impl<'a> Lowerer<'a, '_> {
                         ));
                     }
                     let written = Written::Tuple(arguments);
-                    return self.lower_variant(ty, index, written, path, span);
+                    return self.lower_variant(named, index, written, path, span, expected);
                 }
                 None if variant.value.as_str() != "from_bits" => {
                     return Err(error(
@@ -998,29 +1008,39 @@ impl<'a> Lowerer<'a, '_> {
         path: &ast::Path,
         inits: &[ast::FieldInit],
         span: Span,
+        expected: Option<Ty>,
     ) -> ElabResult<Value> {
-        if let Some((ty, index)) = variant_path(path, self.names())? {
-            return self.lower_variant(ty, index, Written::Struct(inits), path, span);
+        if let Some((named, index)) = variant_path(path, &self.elaborator.types, self.names())? {
+            let written = Written::Struct(inits);
+            return self.lower_variant(named, index, written, path, span, expected);
         }
 
-        let ty = struct_type(single_name(path)?, self.names())?;
-        let fields = ty.parts().expect("a struct has parts");
+        let named = struct_named(single_name(path)?, &self.elaborator.types, self.names())?;
+        self.with_inferred(|lowerer| {
+            let ty = match named {
+                Named::Type(ty) => ty,
+                Named::Generic(generic) => {
+                    let parts = generic.struct_parts(inits);
+                    lowerer.infer_literal(generic, &parts, expected, span)?
+                }
+            };
+            let fields = ty.parts().expect("a struct has parts");
 
-        let mut value: Option<Value> = None;
-        for (init, field) in struct_inits(&fields, ty, inits, span)?
-            .into_iter()
-            .zip(&fields)
-        {
-            let part = self.lower_expr(&init.value, Some(field.ty))?;
-            self.expect_type(part, field.ty, init.value.span)?;
-            value = Some(match value {
-                Some(high) => self.concat(high, part, span),
-                None => part,
-            });
-        }
+            let mut value: Option<Value> = None;
+            for (init, field) in struct_inits(&fields, ty, inits, span)?
+                .into_iter()
+                .zip(&fields)
+            {
+                let part = lowerer.lower_part(&init.value, field.ty)?;
+                value = Some(match value {
+                    Some(high) => lowerer.concat(high, part, span),
+                    None => part,
+                });
+            }
 
-        let node = value.expect("a struct has at least one field").node;
-        Ok(Value { node, ty })
+            let node = value.expect("a struct has at least one field").node;
+            Ok(Value { node, ty })
+        })
     }
 
     /// `(a, b)`: the elements concatenated, first element on top.
@@ -1121,7 +1141,7 @@ impl<'a> Lowerer<'a, '_> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> ElabResult<Value> {
-        let Some(ty) = self.names().types.resolve(name, self.names())? else {
+        let Some(ty) = named_type(name, &[], name.span, self.names())? else {
             return Err(error(
                 ElabErrorKind::UnknownName(name.value.clone()),
                 name.span,

@@ -5,7 +5,9 @@ use crate::bits::Bits;
 use crate::lexer::IntLiteral;
 use crate::source::Span;
 
-use super::aggregate::{Written, struct_inits, struct_type, variant_path, variant_payload};
+use super::aggregate::{
+    Written, settle, struct_inits, struct_named, variant_path, variant_payload,
+};
 use super::array::array_constant;
 use super::comptime::{Comptime, Names, require};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
@@ -34,7 +36,8 @@ fn aggregate_constant(expr: &ast::Expr, ty: Ty, parts: &[Part], names: Names) ->
             elements.iter().collect()
         }
         (ExprKind::Struct { path, fields }, Ty::Struct { .. }) => {
-            let named = struct_type(single_name(path)?, names)?;
+            let named = struct_named(single_name(path)?, names.types, names)?;
+            let named = settle(named, Some(ty), expr.span, names)?;
             if named != ty {
                 return Err(error(
                     ElabErrorKind::TypeMismatch {
@@ -76,9 +79,10 @@ fn variant_constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Option
         ExprKind::Struct { path, fields } => (path, Written::Struct(fields)),
         _ => return Ok(None),
     };
-    let Some((named, index)) = variant_path(path, names)? else {
+    let Some((named, index)) = variant_path(path, names.types, names)? else {
         return Ok(None);
     };
+    let named = settle(named, Some(ty), expr.span, names)?;
     if named != ty {
         return Err(error(
             ElabErrorKind::TypeMismatch {

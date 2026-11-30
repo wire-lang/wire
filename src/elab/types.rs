@@ -11,7 +11,7 @@ use crate::source::Span;
 use super::array::array_length;
 use super::comptime::{Comptime, Names, require_argument};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
-use super::generics::{argument_span, wrong_kind};
+use super::generics::{Params, argument_span, wrong_kind};
 
 pub const MAX_WIDTH: u32 = 1 << 16;
 
@@ -57,17 +57,32 @@ pub struct Array {
     pub length: u32,
 }
 
-/// A struct item: its name, and its fields in declaration order.
+/// The item a struct or enum type instantiates, and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    pub(super) item: Symbol,
+    pub(super) params: Params,
+}
+
+/// A struct item instance: its name as written, and its fields in declaration order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Struct {
+    /// `Pair<u<8>>`
     pub name: Symbol,
+    /// `Pair_u8`
+    pub mangled: Symbol,
+    pub origin: Origin,
     pub fields: Vec<(Symbol, Ty)>,
 }
 
-/// An enum item: its tag width and its variants in declaration order.
+/// An enum item instance: its tag width and its variants in declaration order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enum {
+    /// `Maybe<u<8>>`
     pub name: Symbol,
+    /// `Maybe_u8`
+    pub mangled: Symbol,
+    pub origin: Origin,
     pub tag_width: u32,
     pub variants: Vec<Variant>,
 }
@@ -257,6 +272,41 @@ impl Ty {
         )
     }
 
+    /// The item and arguments a struct or enum type instantiates.
+    pub(super) fn origin(self) -> Option<(Symbol, Params)> {
+        let origin = match self {
+            Self::Struct { .. } => self.as_struct()?.origin,
+            Self::Enum { .. } => self.as_enum()?.origin,
+            _ => return None,
+        };
+        Some((origin.item, origin.params))
+    }
+
+    /// The type's name in a Verilog name: `u8`, `idx10`, `a4_u8`, `t2_u8_bool`, `Pair_u8`.
+    pub fn mangled(self) -> String {
+        match self {
+            Self::Bool => "bool".to_owned(),
+            Self::U(width) => format!("u{width}"),
+            Self::S(width) => format!("s{width}"),
+            Self::Index(bound) => format!("idx{bound}"),
+            Self::Array { .. } => {
+                let array = self.as_array().expect("an array type");
+                format!("a{}_{}", array.length, array.element.mangled())
+            }
+            Self::Tuple { .. } => {
+                let parts = self.parts().expect("a tuple type");
+                let mut mangled = format!("t{}", parts.len());
+                for part in parts {
+                    mangled.push('_');
+                    mangled.push_str(&part.ty.mangled());
+                }
+                mangled
+            }
+            Self::Struct { .. } => self.as_struct().expect("a struct type").mangled.to_string(),
+            Self::Enum { .. } => self.as_enum().expect("an enum type").mangled.to_string(),
+        }
+    }
+
     pub fn width(self) -> u32 {
         match self {
             Self::Bool => 1,
@@ -409,8 +459,7 @@ pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             "types other than bool, u<N>, s<N>, Index<N> and arrays",
             ty.span,
         )),
-        (_, [_, ..]) => Err(unsupported("generic structs", ty.span)),
-        (_, []) => match names.types.resolve(name, names)? {
+        _ => match named_type(name, arguments, ty.span, names)? {
             Some(ty) => Ok(ty),
             None => Err(error(
                 ElabErrorKind::UnknownName(name.value.clone()),
@@ -418,6 +467,30 @@ pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             )),
         },
     }
+}
+
+/// The type `name` with generic `arguments` names at `site`: a type
+/// parameter, or a struct, enum or alias. `None` if it names none of them.
+pub(super) fn named_type(
+    name: &ast::Ident,
+    arguments: &[GenericArg],
+    site: Span,
+    names: Names,
+) -> ElabResult<Option<Ty>> {
+    if let Some(ty) = names.params.ty(&name.value) {
+        if let Some(argument) = arguments.first() {
+            let problem = super::error::GenericProblem::TooMany {
+                module: name.value.clone(),
+                count: 0,
+            };
+            return Err(error(
+                ElabErrorKind::InvalidGenericArgument(problem),
+                argument_span(argument),
+            ));
+        }
+        return Ok(Some(ty));
+    }
+    names.types.resolve(name, arguments, site, names)
 }
 
 /// The width or bound of built-in `parameter` (`u`, `Index`, ...), which must be compile-time.

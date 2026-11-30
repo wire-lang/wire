@@ -158,10 +158,13 @@ fn argument_errors() {
         ElabErrorKind::NotPackable(Symbol::from("uint"))
     );
 
+    // `T` stands nowhere in the parameters or the return type.
     let generic = program("fn id<T>(x: u<8>) -> u<8> { x }", "y = id(a);");
     assert_eq!(
         lower_error(&generic),
-        ElabErrorKind::Unsupported("generic functions")
+        ElabErrorKind::InvalidGenericArgument(crate::elab::error::GenericProblem::Uninferred(
+            Symbol::from("T")
+        ))
     );
 }
 

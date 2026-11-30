@@ -153,9 +153,10 @@ fn rejects_invalid_arguments() {
             count: 1
         })
     );
+    // A comptime argument binds nothing, and a named instance has no expected type.
     assert_eq!(
-        lower_error(&with_delay("Delay(a)")),
-        invalid(GenericProblem::Missing(Symbol::from("W")))
+        lower_error(&top("let d = Delay(3); y = d; z = b;")),
+        invalid(GenericProblem::Uninferred(Symbol::from("W")))
     );
     for argument in ["-1", "true"] {
         assert_eq!(
@@ -225,14 +226,6 @@ fn errors_inside_instances_carry_the_trace() {
         "{:?}",
         error.labels
     );
-}
-
-#[test]
-fn type_parameters_are_not_supported_yet() {
-    assert!(matches!(
-        lower_error("module M<T>(a: in bool) -> (y: out bool) { y = a; }"),
-        ElabErrorKind::Unsupported(_)
-    ));
 }
 
 /// Checks the error's labels, each as the source text it points at.
@@ -695,7 +688,7 @@ fn running_out_of_steps_names_the_instance_as_written() {
     let spin = "fn spin(const n: uint) -> uint { for i in 0..20_000_000 {} n }";
     for module in [
         "module Wide<const N: uint>(a: in u<spin(N)>) -> (y: out bool) { y = true; }",
-        "module Wide<const N: uint, const W: uint = spin(N)>(a: in u<W>) -> (y: out bool) { y = true; }",
+        "module Wide<const N: uint, const W: uint = spin(N)>(a: in u<8>) -> (y: out u<W>) { y = 0; }",
     ] {
         let source = format!(
             "{spin}

@@ -19,7 +19,7 @@ use num_bigint::BigInt;
 
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
-use crate::elab::generics::{NO_PARAMS, Params};
+use crate::elab::generics::{NO_PARAMS, Params, Partial, Unbound, check_no_domains};
 use crate::ir::{
     self, ConstId, Design, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, Output,
     Port,
@@ -35,6 +35,7 @@ pub use error::ElabError;
 use error::{ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
 use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
+use instance::{DeferredInstance, DeferredState};
 use literal::constant;
 use types::{Ty, Types, lower_type};
 
@@ -91,6 +92,8 @@ enum Binding {
     /// A value-less `let`, in `Lowerer::let_slots`.
     Slot(usize),
     Instance(usize),
+    /// An instance created at its first use, in `Lowerer::deferred`.
+    Deferred(usize),
     /// A name bound by a destructuring `let`, in `Lowerer::destructured`.
     Part(usize),
 }
@@ -250,6 +253,11 @@ struct Lowerer<'a, 'd> {
     instances: Vec<InstanceSlot>,
     /// `let name = Module(...)` connections, lowered when the connect pass starts.
     connections: Vec<(usize, &'a [ast::Argument], Span, ScopeId)>,
+    /// Named instances whose arguments are inferred from their inputs.
+    deferred: Vec<DeferredInstance<'a>>,
+    /// Values lowered to bind generic arguments, by expression, kept until
+    /// the call, literal or instance they belong to is lowered.
+    inferred: Vec<(*const ast::Expr, Value)>,
     pending: Vec<PendingInstance<'a>>,
     /// The domain parameters of `pending`, as `Var(index)`.
     variables: Vec<Variable>,
@@ -296,6 +304,8 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             constants: Vec::new(),
             instances: Vec::new(),
             connections: Vec::new(),
+            deferred: Vec::new(),
+            inferred: Vec::new(),
             pending: Vec::new(),
             variables: Vec::new(),
             budget,
@@ -460,18 +470,31 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
     constants.evaluate_all(names)?;
 
     for item in &file.items {
-        let ast::ItemKind::Module(module) = &item.kind else {
-            continue;
+        let generics = match &item.kind {
+            ast::ItemKind::Module(module) => &module.signature.generics,
+            ast::ItemKind::Struct(definition) => &definition.generics,
+            ast::ItemKind::Enum(definition) => &definition.generics,
+            ast::ItemKind::TypeAlias(alias) => &alias.generics,
+            ast::ItemKind::Function(function) => &function.generics,
+            _ => continue,
         };
-        for generic in &module.signature.generics {
-            check_item_name(
-                generic.name(),
-                &items,
-                &domains,
-                &constants,
-                &types,
-                &functions,
-            )?;
+        if !matches!(item.kind, ast::ItemKind::Module(_)) {
+            check_no_domains(generics)?;
+        }
+        let mut seen: HashMap<&Symbol, Span> = HashMap::new();
+        for generic in generics {
+            let name = generic.name();
+            check_item_name(name, &items, &domains, &constants, &types, &functions)?;
+            if let Some(first) = seen.insert(&name.value, name.span) {
+                return Err(duplicate(&name.value, first, name.span));
+            }
+        }
+        if let ast::ItemKind::Function(function) = &item.kind {
+            for param in &function.parameters {
+                if let Some(&generic) = seen.get(&param.name.value) {
+                    return Err(duplicate(&param.name.value, generic, param.name.span));
+                }
+            }
         }
     }
 
@@ -636,7 +659,9 @@ impl<'a> Elaborator<'a> {
         let budget = Budget::default();
         let owner = item.signature.name.value.clone();
         let caller = self.signature_names(&NO_PARAMS, &budget, &owner);
-        let params = self.bind(item, &[], caller, None, &budget)?;
+        let generics = &item.signature.generics;
+        let partial = Partial::explicit(&owner, generics, &[], caller, &|failure| failure)?;
+        let params = partial.finish(None, Unbound::Missing, true, caller, &|failure| failure)?;
         self.elaborate_instance(item, params, budget, None)
     }
 
@@ -819,6 +844,9 @@ fn lower<'a>(
         }
     }
 
+    for index in 0..lowerer.deferred.len() {
+        lowerer.force_deferred(index)?;
+    }
     for (instance, arguments, span, scope) in std::mem::take(&mut lowerer.connections) {
         lowerer.current = scope;
         lowerer.connect_instance(instance, arguments, span)?;
@@ -993,7 +1021,10 @@ impl<'a> Lowerer<'a, '_> {
     fn names(&self) -> Names<'_> {
         let isolated = self.isolated();
         Names {
-            params: if isolated { &NO_PARAMS } else { &self.params },
+            params: match &self.function {
+                Some(called) => &called.params,
+                None => &self.params,
+            },
             domains: &self.elaborator.domains,
             file: &self.elaborator.constants,
             types: &self.elaborator.types,
@@ -1186,7 +1217,23 @@ impl<'a> Lowerer<'a, '_> {
                     if let Some(ty) = ty {
                         return Err(unsupported("a type annotation on an instance", ty.span));
                     }
-                    let instance = self.create_instance(module, Some(name), value.span)?;
+                    let partial = self.explicit_arguments(module)?;
+                    if self.infers_from_inputs(module, &partial) {
+                        let open = partial.first_open().expect("an open parameter");
+                        let index = self.deferred.len();
+                        self.deferred.push(DeferredInstance {
+                            callee: module,
+                            name,
+                            arguments,
+                            span: value.span,
+                            scope: self.current,
+                            open,
+                            state: DeferredState::Pending(partial),
+                        });
+                        return self.define(name, Binding::Deferred(index));
+                    }
+                    let instance =
+                        self.create_with(module, partial, Some(name), value.span, arguments, None)?;
                     let connection = (instance, arguments.as_slice(), value.span, self.current);
                     self.connections.push(connection);
                     return self.define(name, Binding::Instance(instance));
@@ -1309,7 +1356,7 @@ impl<'a> Lowerer<'a, '_> {
         if let ExprKind::Call { arguments, .. } = &expr.kind
             && let Some(module) = self.module_callee(expr)
         {
-            self.instantiate_call(module, arguments, expr.span)?;
+            self.instantiate_call(module, arguments, expr.span, None)?;
             return Ok(());
         }
         match &expr.kind {
@@ -1379,6 +1426,10 @@ impl<'a> Lowerer<'a, '_> {
                 name.span,
             )),
             Some(Binding::Instance(index)) => self.instance_value(index, name.span),
+            Some(Binding::Deferred(index)) => {
+                let index = self.force_deferred(index)?;
+                self.instance_value(index, name.span)
+            }
             Some(Binding::Part(index)) => self.force_part(index, &name.value),
         }
     }
@@ -1602,6 +1653,7 @@ mod tests {
     mod module;
     mod poison;
     mod signed;
+    mod type_parameters;
     mod wide;
 
     use super::*;

@@ -1070,4 +1070,43 @@ mod tests {
             500,
         );
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn type_parameters_match_verilator() {
+        differential(
+            "struct Pair<T, U = T> { hi: T, lo: U }
+            enum Maybe<T> { None, Some(T) }
+            type Word<const W: uint> = u<W>;
+
+            fn swap<T>(p: Pair<T>) -> Pair<T> { Pair { hi: p.lo, lo: p.hi } }
+            fn or_else<T>(m: Maybe<T>, d: T) -> T {
+                match m { Maybe::Some(v) => v, Maybe::None => d }
+            }
+            fn widen<const W: uint>(x: u<W>) -> Word<{W + 1}> { x as u<{W + 1}> }
+
+            module Delay<const N: uint, T>(x: in T) -> (y: out T) {
+                reg r: T;
+                r.next = x;
+                if N == 1 { y = r; } else { y = Delay::<{N - 1}>(r); }
+            }
+
+            #[top]
+            module Generic(a: in u<8>, b: in u<8>, en: in bool) -> (
+                s: out Pair<u<8>>, w: out Word<9>, m: out u<8>, d: out Pair<u<8>>, e: out bool,
+                k: out Maybe<u<4>>
+            ) {
+                let p = Pair { hi: a, lo: b };
+                s = swap(p);
+                w = widen(a);
+                let mb: Maybe<u<8>> = if en { Maybe::Some(a) } else { Maybe::None };
+                m = or_else(mb, 7);
+                let late = Delay::<2>(p);
+                d = late;
+                e = Delay::<1, _>(en);
+                k = if en { Maybe::Some(b[3:0]) } else { Maybe::None };
+            }",
+            500,
+        );
+    }
 }

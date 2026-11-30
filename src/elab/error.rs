@@ -104,6 +104,8 @@ pub enum ElabErrorKind {
     DomainMismatch(DomainClash),
     #[error("{0}")]
     InvalidGenericArgument(GenericProblem),
+    #[error("only modules, pipelines and interfaces take domain parameters")]
+    InvalidDomainParameter,
     #[error("`{setting}` must be {expected}")]
     InvalidDomainSetting {
         setting: Symbol,
@@ -197,6 +199,8 @@ pub enum GenericProblem {
     },
     #[error("cannot infer `{0}`; give it with `::<…>`")]
     Uninferred(Symbol),
+    #[error("cannot infer `{parameter}` of `{item}`; give the value a type")]
+    UninferredType { parameter: Symbol, item: Symbol },
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;

@@ -11,6 +11,7 @@ use crate::ir::{BinaryOp, NodeId, NodeKind};
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
+use super::aggregate::named;
 use super::comb::Local;
 use super::comptime::{Budget, Comptime, Eval, Mode, Names, condition, evaluate};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
@@ -214,9 +215,7 @@ impl<'a> Lowerer<'a, '_> {
                 has_rest,
             } => {
                 let name = path.as_single().expect("a qualified path is a variant");
-                if !matches!(ty, Ty::Struct { .. })
-                    || self.names().types.resolve(name, self.names())? != Some(ty)
-                {
+                if !matches!(ty, Ty::Struct { .. }) || !self.names_type(name, ty)? {
                     return Err(mismatch());
                 }
                 let parts = ty.parts().expect("a struct has parts");
@@ -325,6 +324,12 @@ impl<'a> Lowerer<'a, '_> {
         Ok(Pat::Wild)
     }
 
+    /// Whether `name` in a pattern names `ty`, or the generic item `ty` instantiates.
+    fn names_type(&self, name: &ast::Ident, ty: Ty) -> ElabResult<bool> {
+        let named = named(name, &self.elaborator.types, self.names())?;
+        Ok(named.is_some_and(|named| named.names(ty)))
+    }
+
     /// A pattern `E::V`, `E::V(...)` or `E::V { ... }` of shape `shape`, checked against `ty`.
     fn check_variant<'p>(
         &self,
@@ -339,7 +344,7 @@ impl<'a> Lowerer<'a, '_> {
         let [name, variant] = path.segments.as_slice() else {
             return Err(unsupported("qualified names", path.span));
         };
-        if self.names().types.resolve(name, self.names())? != Some(ty) {
+        if !self.names_type(name, ty)? {
             return Err(mismatch());
         }
         let Some(definition) = ty.as_enum() else {

@@ -6,23 +6,28 @@ use std::collections::HashMap;
 
 use num_bigint::{BigInt, Sign};
 
-use crate::ast::{self, ExprKind, PatternKind, VariantFields};
+use crate::ast::{self, ExprKind, GenericArg, PatternKind, TypeKind, VariantFields};
 use crate::bits::Bits;
 use crate::ir::NodeKind;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
-use super::comptime::{BODY, Comptime, Names, ScopeId, require};
-use super::error::{ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
-use super::generics::NO_PARAMS;
-use super::types::{Enum, Form, MAX_WIDTH, Part, Struct, Ty, Variant, lower_type};
+use super::comptime::{BODY, Comptime, Eval, Names, ScopeId, evaluate, require};
+use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
+use super::generics::{NO_PARAMS, Params, Partial, Unbound};
+use super::types::{
+    Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, lower_type, named_type,
+};
 use super::{Lowerer, Value, check_attributes, duplicate};
 
-/// The file's structs, enums and type aliases, each lowered on first use.
+/// The file's structs, enums and type aliases. Each instance is lowered on first use.
 #[derive(Default)]
 pub(super) struct TypeItems<'a> {
     items: HashMap<Symbol, TypeItem<'a>>,
-    lowered: RefCell<HashMap<Symbol, Lowered>>,
+    /// The instances lowered so far, by item and arguments.
+    lowered: RefCell<HashMap<(Symbol, Params), Ty>>,
+    /// The items being lowered, innermost last.
+    active: RefCell<Vec<Symbol>>,
 }
 
 #[derive(Clone, Copy)]
@@ -33,10 +38,105 @@ enum TypeItem<'a> {
     Alias(&'a ast::TypeAlias),
 }
 
+impl<'a> TypeItem<'a> {
+    fn name(self) -> &'a ast::Ident {
+        match self {
+            TypeItem::Struct(item) => &item.name,
+            TypeItem::Enum(item, _) => &item.name,
+            TypeItem::Alias(alias) => &alias.name,
+        }
+    }
+
+    fn generics(self) -> &'a [ast::GenericParam] {
+        match self {
+            TypeItem::Struct(item) => &item.generics,
+            TypeItem::Enum(item, _) => &item.generics,
+            TypeItem::Alias(alias) => &alias.generics,
+        }
+    }
+}
+
+/// Parts of a value, each with the type it is declared with.
+type Parts<'a, 'e> = Vec<(&'a ast::Type, &'e ast::Expr)>;
+
+/// A generic struct or enum, named in a value or pattern without arguments.
 #[derive(Clone, Copy)]
-enum Lowered {
-    InProgress,
-    Done(Ty),
+pub(super) struct GenericItem<'a>(TypeItem<'a>);
+
+impl<'a> GenericItem<'a> {
+    pub(super) fn name(self) -> &'a Symbol {
+        &self.0.name().value
+    }
+
+    pub(super) fn generics(self) -> &'a [ast::GenericParam] {
+        self.0.generics()
+    }
+
+    /// The type field `name` of a struct is declared with.
+    pub(super) fn field(self, name: &Symbol) -> Option<&'a ast::Type> {
+        let TypeItem::Struct(item) = self.0 else {
+            return None;
+        };
+        item.fields
+            .iter()
+            .find(|field| field.name.value == *name)
+            .map(|field| &field.ty)
+    }
+
+    pub(super) fn is_enum(self) -> bool {
+        matches!(self.0, TypeItem::Enum(..))
+    }
+
+    /// How variant `index` of an enum is declared.
+    fn variant_fields(self, index: usize) -> &'a VariantFields {
+        let TypeItem::Enum(item, _) = self.0 else {
+            unreachable!("only an enum has variants");
+        };
+        &item.variants[index].fields
+    }
+
+    /// The parts of variant `index` as `written`, each with the type it is declared with.
+    fn variant_parts<'e>(self, index: usize, written: Written<'e>) -> Parts<'a, 'e> {
+        match (written, self.variant_fields(index)) {
+            (Written::Tuple(arguments), VariantFields::Tuple(types)) => types
+                .iter()
+                .zip(arguments)
+                .map(|(ty, argument)| (ty, &argument.value))
+                .collect(),
+            (Written::Struct(inits), VariantFields::Struct(fields)) => inits
+                .iter()
+                .filter_map(|init| {
+                    let field = fields
+                        .iter()
+                        .find(|field| field.name.value == init.name.value)?;
+                    Some((&field.ty, &init.value))
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The fields `inits` of a struct literal, each with the type it is declared with.
+    pub(super) fn struct_parts<'e>(self, inits: &'e [ast::FieldInit]) -> Parts<'a, 'e> {
+        inits
+            .iter()
+            .filter_map(|init| Some((self.field(&init.name.value)?, &init.value)))
+            .collect()
+    }
+
+    fn variant_index(self, name: &Symbol) -> Option<usize> {
+        let TypeItem::Enum(item, _) = self.0 else {
+            return None;
+        };
+        item.variants
+            .iter()
+            .position(|variant| variant.name.value == *name)
+    }
+
+    /// Whether `ty` is an instance of this item.
+    pub(super) fn has_instance(self, ty: Ty) -> bool {
+        ty.origin().is_some_and(|(item, _)| item == *self.name())
+    }
 }
 
 impl<'a> TypeItems<'a> {
@@ -64,35 +164,81 @@ impl<'a> TypeItems<'a> {
 
     /// Where the struct, enum or alias `name` is defined.
     pub(super) fn span(&self, name: &Symbol) -> Option<Span> {
-        self.items.get(name).map(|item| match item {
-            TypeItem::Struct(item) => item.name.span,
-            TypeItem::Enum(item, _) => item.name.span,
-            TypeItem::Alias(alias) => alias.name.span,
-        })
+        self.items.get(name).map(|item| item.name().span)
     }
 
-    /// The type `name` names, or `None` if no struct, enum or alias has that name.
-    pub(super) fn resolve(&self, name: &ast::Ident, names: Names) -> ElabResult<Option<Ty>> {
+    /// The generic struct or enum `name`, or `None` if it is something else.
+    pub(super) fn generic(&self, name: &Symbol) -> Option<GenericItem<'a>> {
+        let item = *self.items.get(name)?;
+        let generic = !matches!(item, TypeItem::Alias(_)) && !item.generics().is_empty();
+        generic.then_some(GenericItem(item))
+    }
+
+    /// The type `name` with generic `arguments` names at `site`, or `None`
+    /// if no struct, enum or alias has that name. Arguments left out take
+    /// their defaults.
+    pub(super) fn resolve(
+        &self,
+        name: &ast::Ident,
+        arguments: &[GenericArg],
+        site: Span,
+        names: Names,
+    ) -> ElabResult<Option<Ty>> {
         let Some(&item) = self.items.get(&name.value) else {
             return Ok(None);
         };
+        let label = |failure| signature_label(item, failure, site);
+        let partial = Partial::explicit(&name.value, item.generics(), arguments, names, &label)?;
+        self.instance(item, name.span, partial, site, Unbound::Missing, names)
+            .map(Some)
+    }
 
-        let state = self.lowered.borrow().get(&name.value).copied();
-        match state {
-            Some(Lowered::Done(ty)) => return Ok(Some(ty)),
-            Some(Lowered::InProgress) => {
-                return Err(error(
-                    ElabErrorKind::ElaborationLimit(Limit::Type(name.value.clone())),
-                    name.span,
-                ));
-            }
-            None => {}
+    /// The instance of `generic` with the arguments `partial` binds and the
+    /// defaults of the rest, for a value written at `site`.
+    pub(super) fn instantiate(
+        &self,
+        generic: GenericItem<'a>,
+        partial: Partial,
+        site: Span,
+        names: Names,
+    ) -> ElabResult<Ty> {
+        self.instance(generic.0, site, partial, site, Unbound::Value, names)
+    }
+
+    /// The instance of `item` with `partial`'s arguments, finished with
+    /// defaults. Reaching an item that is being lowered, with any
+    /// arguments, is `ElaborationLimit` at `at`.
+    fn instance(
+        &self,
+        item: TypeItem<'a>,
+        at: Span,
+        partial: Partial,
+        site: Span,
+        unbound: Unbound,
+        names: Names,
+    ) -> ElabResult<Ty> {
+        let name = &item.name().value;
+        if self.active.borrow().contains(name) {
+            return Err(error(
+                ElabErrorKind::ElaborationLimit(Limit::Type(name.clone())),
+                at,
+            ));
         }
-        self.lowered
-            .borrow_mut()
-            .insert(name.value.clone(), Lowered::InProgress);
+        self.active.borrow_mut().push(name.clone());
+        let lowered = self.lower_instance(item, partial, site, unbound, names);
+        self.active.borrow_mut().pop();
+        lowered
+    }
 
-        // Items see only file names.
+    fn lower_instance(
+        &self,
+        item: TypeItem<'a>,
+        partial: Partial,
+        site: Span,
+        unbound: Unbound,
+        names: Names,
+    ) -> ElabResult<Ty> {
+        // Items see only file names and their own parameters.
         let file = Names {
             params: &NO_PARAMS,
             module: None,
@@ -102,29 +248,58 @@ impl<'a> TypeItems<'a> {
             block: None,
             ..names
         };
-        let ty = match item {
-            TypeItem::Struct(item) => lower_struct(item, file)?,
-            TypeItem::Enum(item, encoding) => lower_enum(item, encoding, file)?,
-            TypeItem::Alias(alias) => {
-                if let Some(generic) = alias.generics.first() {
-                    return Err(unsupported("generic type aliases", generic.span));
-                }
-                lower_type(&alias.ty, file)?
-            }
-        };
+        let label = |failure| signature_label(item, failure, site);
+        let params = partial.finish(Some(site), unbound, false, file, &label)?;
 
-        self.lowered
-            .borrow_mut()
-            .insert(name.value.clone(), Lowered::Done(ty));
-        Ok(Some(ty))
+        let name = item.name().value.clone();
+        let key = (name.clone(), params);
+        if let Some(&ty) = self.lowered.borrow().get(&key) {
+            return Ok(ty);
+        }
+
+        let params = &key.1;
+        let naming = Naming {
+            name: params.type_name(&name, names.domains),
+            mangled: params.type_mangled(&name, names.domains),
+            origin: Origin {
+                item: name,
+                params: params.clone(),
+            },
+        };
+        let trace = |failure: ElabError| match params.bounds().next() {
+            Some(_) => failure.with_label(site, format!("in `{}`, used here", naming.name)),
+            None => failure,
+        };
+        let file = Names { params, ..file };
+        let ty = match item {
+            TypeItem::Struct(item) => lower_struct(item, naming.clone(), file),
+            TypeItem::Enum(item, encoding) => lower_enum(item, encoding, naming.clone(), file),
+            TypeItem::Alias(alias) => lower_type(&alias.ty, file),
+        }
+        .map_err(trace)?;
+
+        self.lowered.borrow_mut().insert(key, ty);
+        Ok(ty)
     }
 }
 
-fn lower_struct(item: &ast::StructItem, names: Names) -> ElabResult<Ty> {
-    if let Some(generic) = item.generics.first() {
-        return Err(unsupported("generic structs", generic.span));
+/// `failure`, an error in the signature of generic `item`, labelled with `site`.
+fn signature_label(item: TypeItem, failure: ElabError, site: Span) -> ElabError {
+    match item.generics().is_empty() {
+        true => failure,
+        false => failure.with_label(site, format!("in `{}`, used here", item.name().value)),
     }
+}
 
+/// A struct or enum instance's names and origin.
+#[derive(Clone)]
+struct Naming {
+    name: Symbol,
+    mangled: Symbol,
+    origin: Origin,
+}
+
+fn lower_struct(item: &ast::StructItem, naming: Naming, names: Names) -> ElabResult<Ty> {
     let mut fields: Vec<(Symbol, Ty)> = Vec::new();
     let mut seen: HashMap<&Symbol, Span> = HashMap::new();
     for field in &item.fields {
@@ -147,7 +322,9 @@ fn lower_struct(item: &ast::StructItem, names: Names) -> ElabResult<Ty> {
     }
 
     Ok(Ty::new_struct(Struct {
-        name: item.name.value.clone(),
+        name: naming.name,
+        mangled: naming.mangled,
+        origin: naming.origin,
         fields,
     }))
 }
@@ -161,10 +338,12 @@ enum Encoding {
     Gray,
 }
 
-fn lower_enum(item: &ast::EnumItem, encoding: Option<Encoding>, names: Names) -> ElabResult<Ty> {
-    if let Some(generic) = item.generics.first() {
-        return Err(unsupported("generic enums", generic.span));
-    }
+fn lower_enum(
+    item: &ast::EnumItem,
+    encoding: Option<Encoding>,
+    naming: Naming,
+    names: Names,
+) -> ElabResult<Ty> {
     if item.variants.is_empty() {
         return Err(error(
             ElabErrorKind::NotPackable(item.name.value.clone()),
@@ -289,7 +468,9 @@ fn lower_enum(item: &ast::EnumItem, encoding: Option<Encoding>, names: Names) ->
         })
         .collect();
     Ok(Ty::new_enum(Enum {
-        name: item.name.value.clone(),
+        name: naming.name,
+        mangled: naming.mangled,
+        origin: naming.origin,
         tag_width,
         variants,
     }))
@@ -394,27 +575,119 @@ fn encoding(item: &ast::EnumItem, attributes: &[ast::Attribute]) -> ElabResult<O
     Ok(found.map(|(encoding, _)| encoding))
 }
 
-/// The enum `E` and the name `V` of a path `E::V`, or `None` if the path has another shape or `E` is no enum.
-pub(super) fn enum_path<'p>(
-    path: &'p ast::Path,
+/// What a struct or enum name means where a value or pattern is written.
+#[derive(Clone, Copy)]
+pub(super) enum Named<'a> {
+    Type(Ty),
+    /// A generic struct or enum, whose arguments the value or its context give.
+    Generic(GenericItem<'a>),
+}
+
+impl<'a> Named<'a> {
+    /// Whether `ty` is this type, or an instance of this generic item.
+    pub(super) fn names(self, ty: Ty) -> bool {
+        match self {
+            Named::Type(named) => named == ty,
+            Named::Generic(generic) => generic.has_instance(ty),
+        }
+    }
+
+    fn is_enum(self) -> bool {
+        match self {
+            Named::Type(ty) => matches!(ty, Ty::Enum { .. }),
+            Named::Generic(generic) => generic.is_enum(),
+        }
+    }
+
+    /// The index of variant `name`, if this is an enum that has it.
+    pub(super) fn variant_index(self, name: &Symbol) -> Option<usize> {
+        match self {
+            Named::Type(ty) => ty.as_enum()?.variant(name),
+            Named::Generic(generic) => generic.variant_index(name),
+        }
+    }
+}
+
+/// What `name` names where a value or pattern is written: a type
+/// parameter, a struct, enum or alias, or a generic struct or enum
+/// without arguments. `None` if it names none of them.
+pub(super) fn named<'a>(
+    name: &ast::Ident,
+    types: &TypeItems<'a>,
     names: Names,
-) -> ElabResult<Option<(Ty, &'p ast::Ident)>> {
+) -> ElabResult<Option<Named<'a>>> {
+    if names.params.ty(&name.value).is_none()
+        && let Some(generic) = types.generic(&name.value)
+    {
+        return Ok(Some(Named::Generic(generic)));
+    }
+    Ok(named_type(name, &[], name.span, names)?.map(Named::Type))
+}
+
+/// The type `named` stands for in a value at `site` whose parts bind
+/// nothing: a generic item takes its arguments from `expected`, else
+/// from its defaults.
+pub(super) fn settle(
+    named: Named,
+    expected: Option<Ty>,
+    site: Span,
+    names: Names,
+) -> ElabResult<Ty> {
+    let generic = match named {
+        Named::Type(ty) => return Ok(ty),
+        Named::Generic(generic) => generic,
+    };
+    let mut partial = Partial::explicit(generic.name(), generic.generics(), &[], names, &|f| f)?;
+    if let Some((item, params)) = expected.and_then(Ty::origin)
+        && item == *generic.name()
+    {
+        partial.infer_all(&params);
+    }
+    names.types.instantiate(generic, partial, site, names)
+}
+
+/// The generic enum and the parts of the value `E::V` written as
+/// `written`, or `None` if the path names no variant of a generic enum.
+fn generic_variant<'a, 'e>(
+    path: &ast::Path,
+    written: Written<'e>,
+    types: &TypeItems<'a>,
+    names: Names,
+) -> ElabResult<Option<(GenericItem<'a>, Parts<'a, 'e>)>> {
+    let Some((Named::Generic(generic), variant)) = enum_path(path, types, names)? else {
+        return Ok(None);
+    };
+    Ok(generic
+        .variant_index(&variant.value)
+        .map(|index| (generic, generic.variant_parts(index, written))))
+}
+
+/// The enum `E` and the name `V` of a path `E::V`, or `None` if the path has another shape or `E` is no enum.
+pub(super) fn enum_path<'p, 'a>(
+    path: &'p ast::Path,
+    types: &TypeItems<'a>,
+    names: Names,
+) -> ElabResult<Option<(Named<'a>, &'p ast::Ident)>> {
     let [ty, variant] = path.segments.as_slice() else {
         return Ok(None);
     };
-    match names.types.resolve(ty, names)? {
-        Some(ty @ Ty::Enum { .. }) => Ok(Some((ty, variant))),
+    match named(ty, types, names)? {
+        Some(named) if named.is_enum() => Ok(Some((named, variant))),
         _ => Ok(None),
     }
 }
 
 /// The enum and variant index a path `E::V` names, or `None` if `E` is no enum.
-pub(super) fn variant_path(path: &ast::Path, names: Names) -> ElabResult<Option<(Ty, usize)>> {
-    let Some((ty, variant)) = enum_path(path, names)? else {
+pub(super) fn variant_path<'a>(
+    path: &ast::Path,
+    types: &TypeItems<'a>,
+    names: Names,
+) -> ElabResult<Option<(Named<'a>, usize)>> {
+    let Some((named, variant)) = enum_path(path, types, names)? else {
         return Ok(None);
     };
-    match ty.as_enum().expect("an enum type").variant(&variant.value) {
-        Some(index) => Ok(Some((ty, index))),
+    match named.variant_index(&variant.value) {
+        Some(index) => Ok(Some((named, index))),
         None => Err(error(
             ElabErrorKind::UnknownName(variant.value.clone()),
             variant.span,
@@ -529,10 +802,15 @@ pub(super) fn struct_inits<'i>(
         .collect()
 }
 
-/// The struct type `name` names, directly or through an alias.
-pub(super) fn struct_type(name: &ast::Ident, names: Names) -> ElabResult<Ty> {
-    match names.types.resolve(name, names)? {
-        Some(ty @ Ty::Struct { .. }) => Ok(ty),
+/// The struct `name` names, directly, through an alias or as a generic struct.
+pub(super) fn struct_named<'a>(
+    name: &ast::Ident,
+    types: &TypeItems<'a>,
+    names: Names,
+) -> ElabResult<Named<'a>> {
+    match named(name, types, names)? {
+        Some(named @ Named::Type(Ty::Struct { .. })) => Ok(named),
+        Some(Named::Generic(generic)) if !generic.is_enum() => Ok(Named::Generic(generic)),
         Some(_) => Err(
             error(ElabErrorKind::UnknownName(name.value.clone()), name.span)
                 .with_label(name.span, format!("`{}` is not a struct", name.value)),
@@ -647,24 +925,269 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// The enum value `E::V`, `E::V(a, b)` or `E::V { f: a }` at `span`.
+    /// A generic enum takes its arguments from the payload, then from `expected`.
     pub(super) fn lower_variant(
         &mut self,
-        ty: Ty,
+        named: Named<'a>,
         index: usize,
         written: Written,
         path: &ast::Path,
         span: Span,
+        expected: Option<Ty>,
     ) -> ElabResult<Value> {
-        let payload = variant_payload(ty, index, written, path, span)?;
-        let parts = ty.as_enum().expect("an enum type").parts(index);
+        self.with_inferred(|lowerer| {
+            let ty = match named {
+                Named::Type(ty) => ty,
+                Named::Generic(generic) => {
+                    let parts = generic.variant_parts(index, written);
+                    lowerer.infer_literal(generic, &parts, expected, span)?
+                }
+            };
 
-        let mut values = Vec::new();
-        for (expr, part) in payload.into_iter().zip(parts) {
-            let value = self.lower_expr(expr, Some(part.ty))?;
-            self.expect_type(value, part.ty, expr.span)?;
-            values.push(value);
+            let payload = variant_payload(ty, index, written, path, span)?;
+            let parts = ty.as_enum().expect("an enum type").parts(index);
+
+            let mut values = Vec::new();
+            for (expr, part) in payload.into_iter().zip(parts) {
+                values.push(lowerer.lower_part(expr, part.ty)?);
+            }
+            Ok(lowerer.variant_value(ty, index, &values, span))
+        })
+    }
+
+    /// The type of a struct literal or enum value of `generic` at `span`,
+    /// with `parts` written for parts declared with the given types. Its
+    /// arguments come from those parts, then from `expected`, then from
+    /// defaults. The parts lowered to bind them stay in `inferred`.
+    pub(super) fn infer_literal(
+        &mut self,
+        generic: GenericItem<'a>,
+        parts: &[(&ast::Type, &ast::Expr)],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> ElabResult<Ty> {
+        let mut partial = Partial::explicit(
+            generic.name(),
+            generic.generics(),
+            &[],
+            self.names(),
+            &|f| f,
+        )?;
+        self.infer_parts(&mut partial, parts, |partial| {
+            if let Some((item, params)) = expected.and_then(Ty::origin)
+                && item == *generic.name()
+            {
+                partial.infer_all(&params);
+            }
+            Ok(())
+        })?;
+        self.elaborator
+            .types
+            .instantiate(generic, partial, span, self.names())
+    }
+
+    /// Binds the parameters `partial` leaves unbound from `parts`, then
+    /// from `expected`. A part binds from its own type, which lowering it
+    /// gives. A comptime part binds nothing. A part whose type comes from
+    /// its context binds only after `expected`, and only what is left. The
+    /// parts lowered go in `inferred`, for `lower_expr` to reuse.
+    pub(super) fn infer_parts(
+        &mut self,
+        partial: &mut Partial,
+        parts: &[(&ast::Type, &ast::Expr)],
+        expected: impl FnOnce(&mut Partial) -> ElabResult<()>,
+    ) -> ElabResult<()> {
+        let mut typed = Vec::new();
+        let mut contextual = Vec::new();
+        for &(declared, expr) in parts {
+            self.sort_part(partial, declared, expr, &mut typed, &mut contextual)?;
         }
-        Ok(self.variant_value(ty, index, &values, span))
+        for (declared, expr) in typed {
+            self.infer_part(partial, declared, expr)?;
+        }
+        expected(partial)?;
+        for (declared, expr) in contextual {
+            self.infer_part(partial, declared, expr)?;
+        }
+        Ok(())
+    }
+
+    /// Sorts `expr`, a part declared as `declared` that can bind a
+    /// parameter, into `typed` if it has a type of its own, else into
+    /// `contextual`. A tuple or array literal of a tuple or array type is
+    /// sorted element by element, and binds an array length from its own.
+    fn sort_part<'t, 'e>(
+        &self,
+        partial: &mut Partial,
+        declared: &'t ast::Type,
+        expr: &'e ast::Expr,
+        typed: &mut Vec<(&'t ast::Type, &'e ast::Expr)>,
+        contextual: &mut Vec<(&'t ast::Type, &'e ast::Expr)>,
+    ) -> ElabResult<()> {
+        if !partial.binds(declared) || self.is_comptime_value(expr)? {
+            return Ok(());
+        }
+        match (&declared.kind, &expr.kind) {
+            (_, ExprKind::Parenthesized(inner)) => {
+                self.sort_part(partial, declared, inner, typed, contextual)
+            }
+            (TypeKind::Domain { ty, .. }, _) => {
+                self.sort_part(partial, ty, expr, typed, contextual)
+            }
+            (TypeKind::Tuple(types), ExprKind::Tuple(elements))
+                if types.len() == elements.len() =>
+            {
+                for (declared, element) in types.iter().zip(elements) {
+                    self.sort_part(partial, declared, element, typed, contextual)?;
+                }
+                Ok(())
+            }
+            (TypeKind::Array { element, length }, ExprKind::Array(elements))
+                if !elements.is_empty() =>
+            {
+                partial.infer_length(length, elements.len(), expr.span)?;
+                for value in elements {
+                    self.sort_part(partial, element, value, typed, contextual)?;
+                }
+                Ok(())
+            }
+            _ if self.needs_context(expr)? => {
+                contextual.push((declared, expr));
+                Ok(())
+            }
+            _ => {
+                typed.push((declared, expr));
+                Ok(())
+            }
+        }
+    }
+
+    /// Lowers `expr` without an expected type and binds what `declared`
+    /// still leaves unbound from its type.
+    fn infer_part(
+        &mut self,
+        partial: &mut Partial,
+        declared: &ast::Type,
+        expr: &ast::Expr,
+    ) -> ElabResult<()> {
+        if !partial.binds(declared) {
+            return Ok(());
+        }
+        let value = self.lower_expr(expr, None)?;
+        partial.infer(declared, value.ty, expr.span)?;
+        self.inferred.push((expr, value));
+        Ok(())
+    }
+
+    /// Runs `lower`, then drops the values it lowered to bind generic
+    /// arguments, which only `lower` reads.
+    pub(super) fn with_inferred<T>(
+        &mut self,
+        lower: impl FnOnce(&mut Self) -> ElabResult<T>,
+    ) -> ElabResult<T> {
+        let mark = self.inferred.len();
+        let lowered = lower(self);
+        self.inferred.truncate(mark);
+        lowered
+    }
+
+    /// The value lowered for `expr` to bind generic arguments, if there is one.
+    pub(super) fn inferred_value(&self, expr: &ast::Expr) -> Option<Value> {
+        self.inferred
+            .iter()
+            .rev()
+            .find(|(part, _)| std::ptr::eq(*part, expr))
+            .map(|&(_, value)| value)
+    }
+
+    /// Whether `expr` is a comptime value: one the evaluator computes, or
+    /// an array or tuple of them. Its steps are given back, since lowering
+    /// it spends them again.
+    fn is_comptime_value(&self, expr: &ast::Expr) -> ElabResult<bool> {
+        match &expr.kind {
+            ExprKind::Parenthesized(inner) => self.is_comptime_value(inner),
+            ExprKind::ArrayRepeat { value, .. } => self.is_comptime_value(value),
+            ExprKind::Array(elements) | ExprKind::Tuple(elements) if !elements.is_empty() => {
+                for element in elements {
+                    if !self.is_comptime_value(element)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            _ => {
+                let names = self.names();
+                let steps = names.budget.steps();
+                let evaluated = evaluate(expr, names)?;
+                names.budget.restore(steps);
+                Ok(matches!(evaluated, Eval::Value(_)))
+            }
+        }
+    }
+
+    /// Whether lowering `expr` needs an expected type: a don't-care, a
+    /// struct literal or enum value of a generic item whose parts bind
+    /// nothing, or a tuple or array with such an element or a comptime one.
+    fn needs_context(&self, expr: &ast::Expr) -> ElabResult<bool> {
+        let types = &self.elaborator.types;
+        let names = self.names();
+        let generic = match &expr.kind {
+            ExprKind::Parenthesized(inner) => return self.needs_context(inner),
+            ExprKind::Dontcare => return Ok(true),
+            ExprKind::Tuple(elements) | ExprKind::Array(elements) => {
+                for element in elements {
+                    if self.is_comptime_value(element)? || self.needs_context(element)? {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            ExprKind::ArrayRepeat { value, .. } => {
+                return Ok(self.is_comptime_value(value)? || self.needs_context(value)?);
+            }
+            ExprKind::Path(path) => generic_variant(path, Written::Unit, types, names)?,
+            ExprKind::Call { callee, arguments } => match &callee.kind {
+                ExprKind::Path(path) => {
+                    generic_variant(path, Written::Tuple(arguments), types, names)?
+                }
+                _ => None,
+            },
+            ExprKind::Struct { path, fields } => {
+                match generic_variant(path, Written::Struct(fields), types, names)? {
+                    Some(variant) => Some(variant),
+                    None => match path.as_single() {
+                        Some(name) => match named(name, types, names)? {
+                            Some(Named::Generic(generic)) if !generic.is_enum() => {
+                                Some((generic, generic.struct_parts(fields)))
+                            }
+                            _ => None,
+                        },
+                        None => None,
+                    },
+                }
+            }
+            _ => None,
+        };
+        let Some((generic, parts)) = generic else {
+            return Ok(false);
+        };
+        let partial = Partial::explicit(generic.name(), generic.generics(), &[], names, &|f| f)?;
+        for (declared, part) in parts {
+            if partial.binds(declared)
+                && !self.is_comptime_value(part)?
+                && !self.needs_context(part)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `expr` as a part of type `ty`.
+    pub(super) fn lower_part(&mut self, expr: &ast::Expr, ty: Ty) -> ElabResult<Value> {
+        let value = self.lower_expr(expr, Some(ty))?;
+        self.expect_type(value, ty, expr.span)?;
+        Ok(value)
     }
 
     /// The value destructuring `let` `index` binds to `name`, lowering the `let` on first use.
