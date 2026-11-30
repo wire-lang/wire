@@ -1039,4 +1039,35 @@ mod tests {
             500,
         );
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn functions_match_verilator() {
+        differential(
+            "const WIDTH: uint = 12;
+
+            fn clog2(const n: uint) -> uint {
+                if n <= 1 { return 0; }
+                1 + clog2((n + 1) / 2)
+            }
+
+            fn max(a: u<8>, b: u<8>) -> u<8> { if a > b { a } else { b } }
+
+            fn popcount(x: u<8>, const lo: uint, const n: uint) -> u<4> {
+                if n == 1 { return x[lo] as u<4>; }
+                let half = n / 2;
+                popcount(x, lo, half) +% popcount(x, lo + half, n - half)
+            }
+
+            module Functions(a: in u<8>, b: in u<8>) -> (
+                big: out u<8>, ones: out u<4>, bits: out u<clog2(WIDTH)>, mean: out u<8>
+            ) {
+                big = max(a, b);
+                ones = popcount(a, 0, 8);
+                bits = clog2(1000);
+                mean = { let sum = a + b; (sum >> 1).trunc::<8>() };
+            }",
+            500,
+        );
+    }
 }

@@ -6,13 +6,15 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::aggregate::pattern_names;
-use super::comptime::{Comptime, comptime_condition};
+use super::comptime::{Comptime, Eval, comptime_condition, evaluate};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_range;
 use super::generate::loop_range;
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
-use super::{Binding, Lowerer, Value, check_attributes, is_next, single_name};
+use super::{
+    BLOCK_STATEMENT_ATTRIBUTES, Binding, Lowerer, Value, check_attributes, is_next, single_name,
+};
 
 /// Something a `comb` block assigns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,7 +39,8 @@ pub(super) enum Local {
     Slot(usize),
     /// A `let` the claim pass has seen but not lowered.
     Declared,
-    /// A `for` loop variable, or the name a generate `match` arm binds.
+    /// A compile-time value: a `for` loop variable, the name a generate
+    /// `match` arm binds, a compile-time `let` or a constant.
     Variable(Comptime),
 }
 
@@ -173,6 +176,7 @@ impl<'a> Lowerer<'a, '_> {
         slots: &mut Vec<Slot>,
     ) -> ElabResult<()> {
         self.comb().scopes.push(scope);
+        self.bind_block_constants(block, true)?;
 
         for statement in &block.statements {
             self.step(statement.span)?;
@@ -191,8 +195,20 @@ impl<'a> Lowerer<'a, '_> {
                     })?;
                     self.loop_span = outer;
                 }
-                StmtKind::Let { pattern, .. } => {
-                    // Record the locals, so a later condition that names one isn't read as a constant.
+                StmtKind::Let { pattern, ty, value } => {
+                    // A compile-time `let` binds its value, as lowering does, for
+                    // the generate constructs after it. Other locals are recorded,
+                    // so a later condition that names one isn't read as a constant.
+                    if ty.is_none()
+                        && let ast::PatternKind::Path(path) = &pattern.kind
+                        && let Some(name) = path.as_single()
+                        && let Some(value) = value
+                        && let Eval::Value(value) = evaluate(value, self.names())?
+                    {
+                        let scope = self.comb().scopes.last_mut().expect("a block is open");
+                        scope.insert(name.value.clone(), Local::Variable(value));
+                        continue;
+                    }
                     let mut bound = Vec::new();
                     pattern_names(pattern, &mut bound);
                     let scope = self.comb().scopes.last_mut().expect("a block is open");
@@ -383,6 +399,7 @@ impl<'a> Lowerer<'a, '_> {
     /// `lower_comb_block` with `scope` as the block's scope.
     fn lower_comb_scope(&mut self, block: &ast::Block, scope: Locals) -> ElabResult<()> {
         self.comb().scopes.push(scope);
+        self.bind_block_constants(block, false)?;
 
         for statement in &block.statements {
             self.lower_comb_statement(statement)?;
@@ -398,18 +415,10 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     fn lower_comb_statement(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
-        check_attributes(
-            &statement.attributes,
-            &[],
-            &[
-                ("name", "`#[name]`"),
-                ("read", "memories"),
-                ("read_during_write", "memories"),
-                ("init_file", "memories"),
-            ],
-        )?;
+        check_attributes(&statement.attributes, &[], BLOCK_STATEMENT_ATTRIBUTES)?;
         match &statement.kind {
-            StmtKind::Empty => Ok(()),
+            // A block's constants are bound on entering it.
+            StmtKind::Empty | StmtKind::Const(_) => Ok(()),
             StmtKind::Assign { target, value } => self.lower_comb_assign(target, value),
             StmtKind::Let { pattern, ty, value } => {
                 self.lower_comb_let(statement, pattern, ty.as_ref(), value.as_ref())
@@ -422,6 +431,7 @@ impl<'a> Lowerer<'a, '_> {
             } => self.comb_loop(pattern, iterable, &mut |lowerer, scope| {
                 lowerer.lower_comb_scope(body, scope)
             }),
+            StmtKind::Return(_) => Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span)),
             _ => Err(unsupported(
                 "this statement in a `comb` block",
                 statement.span,
@@ -453,8 +463,12 @@ impl<'a> Lowerer<'a, '_> {
         Ok(())
     }
 
-    /// `DuplicateName` if a block-local `name` repeats a name of the module body.
+    /// `DuplicateName` if a block-local `name` repeats a name of the module
+    /// body. A function body doesn't see those names, so its locals may.
     pub(super) fn check_local_name(&self, name: &ast::Ident) -> ElabResult<()> {
+        if self.isolated() {
+            return Ok(());
+        }
         match self.definition(&name.value) {
             Some(previous) => Err(error(
                 ElabErrorKind::DuplicateName(name.value.clone()),
@@ -475,6 +489,9 @@ impl<'a> Lowerer<'a, '_> {
             } => self.lower_comb_if(expr.span, condition, then_branch, else_branch.as_deref()),
             ExprKind::Match { scrutinee, arms } => {
                 self.lower_comb_match(scrutinee, arms, expr.span)
+            }
+            ExprKind::Call { callee, .. } if self.function_callee(callee).is_some() => {
+                self.lower_statement_expr(expr)
             }
             _ => Err(unsupported("this statement in a `comb` block", expr.span)),
         }
@@ -588,6 +605,16 @@ impl<'a> Lowerer<'a, '_> {
             }
         };
         self.check_local_name(name)?;
+
+        // Without a type, a compile-time value binds that value.
+        if ty.is_none()
+            && let Some(value) = value
+            && let Eval::Value(value) = evaluate(value, self.names())?
+        {
+            let scope = self.comb().scopes.last_mut().expect("a block is open");
+            scope.insert(name.value.clone(), Local::Variable(value));
+            return Ok(());
+        }
 
         let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
         let local = match (ty, value) {

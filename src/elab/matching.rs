@@ -12,9 +12,8 @@ use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
 use super::comb::Local;
-use super::comptime::{Comptime, Eval, evaluate};
+use super::comptime::{Budget, Comptime, Eval, Mode, Names, condition, evaluate};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
-use super::generate::MAX_STEPS;
 use super::types::{Form, Part, Ty};
 use super::{Lowerer, Value, duplicate};
 
@@ -553,148 +552,19 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// Whether a `match` is a generate construct, which its scrutinee decides.
-    /// A generate `match` acts like an `if` chain over the arms whose pattern
-    /// matches the value: a guard is evaluated with its arm's binding, one that
-    /// reads hardware makes its arm an alternative, and the chain ends at the
-    /// first arm whose guard is absent or true.
     pub(super) fn match_kind<'e>(
         &mut self,
         scrutinee: &'e ast::Expr,
         arms: &'e [ast::MatchArm],
         span: Span,
     ) -> ElabResult<MatchKind<'e>> {
-        let value = match evaluate(scrutinee, self.names())? {
-            Eval::Value(value) => value,
-            Eval::Runtime { .. } => return Ok(MatchKind::Hardware),
-        };
-
-        // The arms after the one that ends the chain are never checked.
-        let ty = comptime_type(&value);
-        let mut alternatives = Vec::new();
-        for arm in arms {
-            if !self.generate_matches(&arm.pattern, &value, ty)? {
-                continue;
+        match evaluate(scrutinee, self.names())? {
+            Eval::Value(value) => {
+                let (alternatives, last) =
+                    generate_chain(value, arms, span, self.names(), Mode::Hardware)?;
+                Ok(MatchKind::Generate { alternatives, last })
             }
-            let binding = self.top_binding(&arm.pattern)?;
-            let chained = ChainArm {
-                arm,
-                binding: binding.map(|name| (name, value.clone())),
-            };
-            let Some(guard) = &arm.guard else {
-                return Ok(MatchKind::Generate {
-                    alternatives,
-                    last: chained,
-                });
-            };
-
-            let depth = self.matched.len();
-            if let Some(name) = binding {
-                self.matched.push((name.value.clone(), value.clone()));
-            }
-            let evaluated = evaluate(guard, self.names());
-            self.matched.truncate(depth);
-            match evaluated? {
-                Eval::Value(Comptime::Bool(true)) => {
-                    return Ok(MatchKind::Generate {
-                        alternatives,
-                        last: chained,
-                    });
-                }
-                Eval::Value(Comptime::Bool(false)) => {}
-                Eval::Value(Comptime::Int(_)) => {
-                    return Err(error(ElabErrorKind::IntegerAsBool, guard.span));
-                }
-                Eval::Runtime { .. } => alternatives.push(chained),
-            }
-        }
-        Err(error(ElabErrorKind::NonExhaustiveMatch { ty }, span))
-    }
-
-    /// The name `pattern` binds the whole scrutinee to, if it is a name that isn't a constant.
-    fn top_binding<'p>(&self, pattern: &'p ast::Pattern) -> ElabResult<Option<&'p ast::Ident>> {
-        let PatternKind::Path(path) = &pattern.kind else {
-            return Ok(None);
-        };
-        match path.as_single() {
-            Some(name) if self.names().constant(name)?.is_none() => Ok(Some(name)),
-            _ => Ok(None),
-        }
-    }
-
-    /// Whether compile-time `value` matches `pattern` of a generate `match`.
-    /// `ty` names the value's type in errors.
-    fn generate_matches(
-        &self,
-        pattern: &ast::Pattern,
-        value: &Comptime,
-        ty: Ty,
-    ) -> ElabResult<bool> {
-        let mismatch = || error(ElabErrorKind::PatternMismatch { ty }, pattern.span);
-        match (&pattern.kind, value) {
-            (PatternKind::Wildcard, _) => Ok(true),
-            (PatternKind::Path(path), _) => {
-                let Some(name) = path.as_single() else {
-                    return Err(mismatch());
-                };
-                match self.names().constant(name)?.map(|constant| constant.value) {
-                    Some(Comptime::Int(constant)) => match value {
-                        Comptime::Int(value) => Ok(constant == *value),
-                        Comptime::Bool(_) => Err(error(ElabErrorKind::IntegerAsBool, pattern.span)),
-                    },
-                    Some(Comptime::Bool(constant)) => match value {
-                        Comptime::Bool(value) => Ok(constant == *value),
-                        Comptime::Int(_) => Err(mismatch()),
-                    },
-                    // A name binds the whole value.
-                    None => Ok(true),
-                }
-            }
-            (
-                PatternKind::Int { .. } | PatternKind::Range { .. } | PatternKind::BitPattern(_),
-                Comptime::Bool(_),
-            ) => Err(error(ElabErrorKind::IntegerAsBool, pattern.span)),
-            (
-                PatternKind::Int {
-                    value: literal,
-                    negative,
-                },
-                Comptime::Int(value),
-            ) => Ok(literal_value(literal, *negative) == *value),
-            (
-                PatternKind::Range {
-                    start,
-                    end,
-                    inclusive,
-                },
-                Comptime::Int(value),
-            ) => {
-                let (lo, end) = (range_end(start), range_end(end));
-                let before_end = if *inclusive {
-                    *value <= end
-                } else {
-                    *value < end
-                };
-                Ok(lo <= *value && before_end)
-            }
-            // A `w`-bit pattern holds only the values from 0 up to `2^w - 1`.
-            (PatternKind::BitPattern(written), Comptime::Int(value)) => {
-                let fits = value.sign() != Sign::Minus && value.bits() <= u64::from(written.width);
-                let masked = value & BigInt::from(written.mask.clone());
-                Ok(fits && masked == BigInt::from(written.value.clone()))
-            }
-            (PatternKind::Bool(written), Comptime::Bool(value)) => Ok(written == value),
-            (PatternKind::Or(alternatives), _) => {
-                let mut matches = false;
-                for alternative in alternatives {
-                    if let Some(name) = self.top_binding(alternative)? {
-                        return Err(unsupported("bindings in `|` patterns", name.span));
-                    }
-                    matches |= self.generate_matches(alternative, value, ty)?;
-                }
-                Ok(matches)
-            }
-            (PatternKind::String(_), _) => Err(unsupported("string patterns", pattern.span)),
-            _ => Err(mismatch()),
+            Eval::Runtime { .. } => Ok(MatchKind::Hardware),
         }
     }
 
@@ -732,12 +602,11 @@ impl<'a> Lowerer<'a, '_> {
     fn exhaustive(&mut self, rows: &[Pat], ty: Ty, span: Span) -> ElabResult<bool> {
         let matrix = rows.iter().map(|pat| vec![pat]).collect();
         let mut coverage = Coverage {
-            steps: &mut self.steps,
+            budget: &self.budget,
+            owner: &self.written,
+            span: self.loop_span.unwrap_or(span),
         };
-        match coverage.uncovered(matrix, &[ty]) {
-            Ok(uncovered) => Ok(!uncovered),
-            Err(OutOfSteps) => Err(self.step_limit(self.loop_span.unwrap_or(span))),
-        }
+        Ok(!coverage.uncovered(matrix, &[ty])?)
     }
 
     /// The values `checked` binds in `scrutinee`. None may repeat a name of the module body.
@@ -804,8 +673,10 @@ impl<'a> Lowerer<'a, '_> {
         let mut lowered = Vec::new();
         for (index, (arm, checked)) in arms.iter().zip(&checked).enumerate() {
             let bindings = self.arm_values(checked, value)?;
-            let depth = self.arm_bindings.len();
-            self.arm_bindings.extend(bindings);
+            let mark = self.open_locals();
+            for (name, value) in bindings {
+                self.bind_local(name, Local::Value(value));
+            }
             let arm_value = self.lower_arm(
                 arm,
                 checked,
@@ -813,7 +684,7 @@ impl<'a> Lowerer<'a, '_> {
                 index + 1 == arms.len(),
                 ty.or(expected),
             );
-            self.arm_bindings.truncate(depth);
+            self.close_locals(mark);
 
             let (test, body) = arm_value?;
             if let Some(ty) = ty {
@@ -871,13 +742,15 @@ impl<'a> Lowerer<'a, '_> {
                 .guard
                 .as_ref()
                 .filter(|_| index < alternatives.len());
-            let depth = self.matched.len();
-            if let Some((name, value)) = &chained.binding {
+            if let Some((name, _)) = &chained.binding {
                 self.check_local_name(name)?;
-                self.matched.push((name.value.clone(), value.clone()));
+            }
+            let mark = self.open_locals();
+            if let Some((name, value)) = &chained.binding {
+                self.bind_local(name.value.clone(), Local::Variable(value.clone()));
             }
             let arm_value = self.lower_chain_arm(guard, &chained.arm.body, ty.or(expected));
-            self.matched.truncate(depth);
+            self.close_locals(mark);
 
             let (guard, body) = arm_value?;
             if let Some(ty) = ty {
@@ -1042,6 +915,143 @@ impl<'a> Lowerer<'a, '_> {
     }
 }
 
+/// The chain of a generate `match` on `value`, with guards evaluated in
+/// `mode`. It acts like an `if` chain over the arms whose pattern matches the
+/// value: a guard is evaluated with its arm's binding, one that reads hardware
+/// makes its arm an alternative, and the chain ends at the first arm whose
+/// guard is absent or true. Returns the alternatives, then that arm.
+pub(super) fn generate_chain<'e>(
+    value: Comptime,
+    arms: &'e [ast::MatchArm],
+    span: Span,
+    names: Names,
+    mode: Mode,
+) -> ElabResult<(Vec<ChainArm<'e>>, ChainArm<'e>)> {
+    // The arms after the one that ends the chain are never checked.
+    let ty = comptime_type(&value);
+    let mut alternatives = Vec::new();
+    for arm in arms {
+        if !generate_matches(&arm.pattern, &value, ty, names)? {
+            continue;
+        }
+        let binding = top_binding(&arm.pattern, names)?;
+        let chained = ChainArm {
+            arm,
+            binding: binding.map(|name| (name, value.clone())),
+        };
+        let Some(guard) = &arm.guard else {
+            return Ok((alternatives, chained));
+        };
+
+        let mut locals;
+        let guarded = match binding {
+            Some(name) => {
+                locals = names.locals.to_vec();
+                locals.push((name.value.clone(), Local::Variable(value.clone())));
+                Names {
+                    locals: &locals,
+                    ..names
+                }
+            }
+            None => names,
+        };
+        match condition(guard, guarded, mode)? {
+            Some(true) => return Ok((alternatives, chained)),
+            Some(false) => {}
+            None => alternatives.push(chained),
+        }
+    }
+    Err(error(ElabErrorKind::NonExhaustiveMatch { ty }, span))
+}
+
+/// The name `pattern` binds the whole scrutinee to, if it is a name that isn't a constant.
+fn top_binding<'p>(pattern: &'p ast::Pattern, names: Names) -> ElabResult<Option<&'p ast::Ident>> {
+    let PatternKind::Path(path) = &pattern.kind else {
+        return Ok(None);
+    };
+    match path.as_single() {
+        Some(name) if names.constant(name)?.is_none() => Ok(Some(name)),
+        _ => Ok(None),
+    }
+}
+
+/// Whether compile-time `value` matches `pattern` of a generate `match`.
+/// `ty` names the value's type in errors.
+fn generate_matches(
+    pattern: &ast::Pattern,
+    value: &Comptime,
+    ty: Ty,
+    names: Names,
+) -> ElabResult<bool> {
+    let mismatch = || error(ElabErrorKind::PatternMismatch { ty }, pattern.span);
+    match (&pattern.kind, value) {
+        (PatternKind::Wildcard, _) => Ok(true),
+        (PatternKind::Path(path), _) => {
+            let Some(name) = path.as_single() else {
+                return Err(mismatch());
+            };
+            match names.constant(name)?.map(|constant| constant.value) {
+                Some(Comptime::Int(constant)) => match value {
+                    Comptime::Int(value) => Ok(constant == *value),
+                    Comptime::Bool(_) => Err(error(ElabErrorKind::IntegerAsBool, pattern.span)),
+                },
+                Some(Comptime::Bool(constant)) => match value {
+                    Comptime::Bool(value) => Ok(constant == *value),
+                    Comptime::Int(_) => Err(mismatch()),
+                },
+                // A name binds the whole value.
+                None => Ok(true),
+            }
+        }
+        (
+            PatternKind::Int { .. } | PatternKind::Range { .. } | PatternKind::BitPattern(_),
+            Comptime::Bool(_),
+        ) => Err(error(ElabErrorKind::IntegerAsBool, pattern.span)),
+        (
+            PatternKind::Int {
+                value: literal,
+                negative,
+            },
+            Comptime::Int(value),
+        ) => Ok(literal_value(literal, *negative) == *value),
+        (
+            PatternKind::Range {
+                start,
+                end,
+                inclusive,
+            },
+            Comptime::Int(value),
+        ) => {
+            let (lo, end) = (range_end(start), range_end(end));
+            let before_end = if *inclusive {
+                *value <= end
+            } else {
+                *value < end
+            };
+            Ok(lo <= *value && before_end)
+        }
+        // A `w`-bit pattern holds only the values from 0 up to `2^w - 1`.
+        (PatternKind::BitPattern(written), Comptime::Int(value)) => {
+            let fits = value.sign() != Sign::Minus && value.bits() <= u64::from(written.width);
+            let masked = value & BigInt::from(written.mask.clone());
+            Ok(fits && masked == BigInt::from(written.value.clone()))
+        }
+        (PatternKind::Bool(written), Comptime::Bool(value)) => Ok(written == value),
+        (PatternKind::Or(alternatives), _) => {
+            let mut matches = false;
+            for alternative in alternatives {
+                if let Some(name) = top_binding(alternative, names)? {
+                    return Err(unsupported("bindings in `|` patterns", name.span));
+                }
+                matches |= generate_matches(alternative, value, ty, names)?;
+            }
+            Ok(matches)
+        }
+        (PatternKind::String(_), _) => Err(unsupported("string patterns", pattern.span)),
+        _ => Err(mismatch()),
+    }
+}
+
 /// A pattern of a compile-time scrutinee, as a constant names it.
 fn constant_pattern(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Pat> {
     match value {
@@ -1074,13 +1084,14 @@ fn bounds(ty: Ty) -> (BigInt, BigInt) {
 /// What fills a constructor's parts when a row that starts with `_` is specialized.
 static WILD: Pat = Pat::Wild;
 
-/// Elaboration ran out of steps while checking exhaustiveness.
-struct OutOfSteps;
-
 /// Maranget's usefulness check, which counts each comparison of a region of
 /// integer values with a row as a step of elaboration.
 struct Coverage<'s> {
-    steps: &'s mut u64,
+    budget: &'s Budget,
+    /// Whose steps `budget` counts.
+    owner: &'s Symbol,
+    /// Where running out of steps is reported.
+    span: Span,
 }
 
 /// A row whose first column is an integer or `Index`.
@@ -1092,18 +1103,13 @@ struct IntRow<'p> {
 }
 
 impl Coverage<'_> {
-    fn step(&mut self) -> Result<(), OutOfSteps> {
-        *self.steps += 1;
-        if *self.steps <= MAX_STEPS {
-            Ok(())
-        } else {
-            Err(OutOfSteps)
-        }
+    fn step(&mut self) -> ElabResult<()> {
+        self.budget.step(self.span, self.owner)
     }
 
     /// Whether some value of `types`, one per column, matches no row of `rows`:
     /// Maranget's usefulness of a row of wildcards.
-    fn uncovered(&mut self, rows: Vec<Vec<&Pat>>, types: &[Ty]) -> Result<bool, OutOfSteps> {
+    fn uncovered(&mut self, rows: Vec<Vec<&Pat>>, types: &[Ty]) -> ElabResult<bool> {
         let Some((&ty, rest)) = types.split_first() else {
             return Ok(rows.is_empty());
         };
@@ -1169,7 +1175,7 @@ impl Coverage<'_> {
         parts: &[Ty],
         rest: &[Ty],
         head: &dyn Fn(&'p Pat) -> Option<Vec<&'p Pat>>,
-    ) -> Result<bool, OutOfSteps> {
+    ) -> ElabResult<bool> {
         let rows = specialize(rows, parts.len(), head);
         let types: Vec<Ty> = parts.iter().chain(rest).copied().collect();
         self.uncovered(rows, &types)
@@ -1182,12 +1188,7 @@ impl Coverage<'_> {
     /// cover the other columns. If they don't, and no row matches only part
     /// of the region, it holds an uncovered value. Otherwise it is split in
     /// two on the highest bit that such a row fixes and the region doesn't.
-    fn uncovered_integers(
-        &mut self,
-        rows: &[Vec<&Pat>],
-        ty: Ty,
-        rest: &[Ty],
-    ) -> Result<bool, OutOfSteps> {
+    fn uncovered_integers(&mut self, rows: &[Vec<&Pat>], ty: Ty, rest: &[Ty]) -> ElabResult<bool> {
         let width = ty.width();
         let full = (BigUint::from(1u8) << width) - 1u8;
         let rows: Vec<IntRow> = rows

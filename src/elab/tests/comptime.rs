@@ -213,7 +213,7 @@ fn constants_nest_at_most_256_deep() {
 
     assert_eq!(
         Limit::Depth.to_string(),
-        "constants are nested more than 256 deep"
+        "calls and constants nest more than 256 deep"
     );
 }
 

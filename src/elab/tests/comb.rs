@@ -224,3 +224,18 @@ fn control_flow_errors_point_somewhere_useful() {
         assert_eq!(lower_error(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn compile_time_lets_steer_the_generate_constructs_after_them() {
+    let looped = "module M(a: in u<8>) -> (y: out u<8>) {
+        comb { let n = 4; y = a; for i in 0..n { y = y +% 1; } }
+    }";
+    assert_eq!(simulate(looped, &[10]), vec![14]);
+
+    // Only the taken branch claims its targets, so `z` is driven outside the block.
+    let branch = "module M(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        comb { let n = 2; if n == 2 { y = a; } else { z = a; } }
+        z = 3;
+    }";
+    assert_eq!(simulate(branch, &[7]), vec![7, 3]);
+}

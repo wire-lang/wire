@@ -133,3 +133,35 @@ fn rejects_unknown_attributes() {
         ElabErrorKind::UnknownName(Symbol::from("keep"))
     );
 }
+
+#[test]
+fn built_in_type_names_are_names_of_every_file() {
+    let structure = "struct uint { v: bool }
+    module M() -> (y: out u<8>) { y = 0; }";
+    let failure = lower_source(structure).unwrap_err();
+    assert_eq!(
+        failure.kind,
+        ElabErrorKind::DuplicateName(Symbol::from("uint"))
+    );
+    assert_eq!(failure.labels[0].1, "`uint` is a built-in type");
+
+    let generic = "module M<const u: uint>() -> (y: out bool) { y = true; }";
+    assert_eq!(
+        lower_error(generic),
+        ElabErrorKind::DuplicateName(Symbol::from("u"))
+    );
+
+    for item in [
+        "type int = s<8>;",
+        "fn Index() -> uint { 1 }",
+        "const str: uint = 1;",
+        "domain bool { clock: c, reset: none }",
+        "module s() -> (y: out bool) { y = true; }",
+    ] {
+        let source = format!("{item}\n#[top] module M() -> (y: out bool) {{ y = true; }}");
+        assert!(
+            matches!(lower_error(&source), ElabErrorKind::DuplicateName(_)),
+            "{item}"
+        );
+    }
+}

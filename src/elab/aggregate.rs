@@ -98,7 +98,8 @@ impl<'a> TypeItems<'a> {
             module: None,
             comb: None,
             scope: BODY,
-            matched: &[],
+            locals: &[],
+            block: None,
             ..names
         };
         let ty = match item {
@@ -688,14 +689,12 @@ impl<'a> Lowerer<'a, '_> {
         let outer = std::mem::replace(&mut self.current, entry.scope);
         self.destructured[index].state = PatternState::InProgress;
 
-        // Module-level names don't see the locals and `match` bindings around the read.
+        // Module-level names don't see the locals around the read.
         let comb = self.comb.take();
-        let matched = std::mem::take(&mut self.matched);
-        let arms = std::mem::take(&mut self.arm_bindings);
+        let locals = std::mem::take(&mut self.locals);
         let lowered = self.lower_destructured(pattern, ty, value);
         self.comb = comb;
-        self.matched = matched;
-        self.arm_bindings = arms;
+        self.locals = locals;
         self.current = outer;
 
         self.destructured[index].state = PatternState::Done(lowered?);

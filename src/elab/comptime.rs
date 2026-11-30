@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use num_bigint::{BigInt, Sign};
 
-use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, StmtKind, UnaryOperator};
+use crate::ast::{
+    self, BinaryOperator, ExprKind, GenericArg, PatternKind, StmtKind, UnaryOperator,
+};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -13,9 +15,13 @@ use super::aggregate::{TypeItems, pattern_names};
 use super::comb::{Comb, Local};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
+use super::function::{Functions, body_end, compile_time_return, not_assignable, order_arguments};
+use super::generate::{MAX_STEPS, loop_range};
 use super::generics::{ConstType, NO_PARAMS, Params, argument_name};
 use super::literal::comptime_bits;
+use super::matching::generate_chain;
 use super::types::{MAX_WIDTH, Ty, lower_type};
+use super::{BLOCK_STATEMENT_ATTRIBUTES, check_attributes, duplicate};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Comptime {
@@ -34,13 +40,64 @@ pub(super) enum Eval<'e> {
 
 /// Whether a `const` with a hardware type evaluates as hardware or as its comptime value.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     Hardware,
     CompileTime,
 }
 
-/// How deep constants may nest.
+/// How deep calls and constants may nest.
 pub(super) const MAX_DEPTH: usize = 256;
+
+/// Steps and call depth left for one module instance, its signature
+/// included, or for the file's constants.
+#[derive(Default)]
+pub(super) struct Budget {
+    steps: Cell<u64>,
+    depth: Cell<usize>,
+}
+
+impl Budget {
+    /// Counts one step at `span`.
+    pub(super) fn step(&self, span: Span, owner: &Symbol) -> ElabResult<()> {
+        let steps = self.steps.get() + 1;
+        self.steps.set(steps);
+        if steps <= MAX_STEPS {
+            return Ok(());
+        }
+        Err(error(
+            ElabErrorKind::ElaborationLimit(Limit::Steps(owner.clone())),
+            span,
+        ))
+    }
+
+    /// Enters a call at `span`.
+    pub(super) fn enter(&self, span: Span) -> ElabResult<()> {
+        let depth = self.depth.get();
+        if depth == MAX_DEPTH {
+            return Err(error(ElabErrorKind::ElaborationLimit(Limit::Depth), span));
+        }
+        self.depth.set(depth + 1);
+        Ok(())
+    }
+
+    pub(super) fn leave(&self) {
+        self.depth.set(self.depth.get() - 1);
+    }
+
+    pub(super) fn remaining(&self) -> u64 {
+        MAX_STEPS.saturating_sub(self.steps.get())
+    }
+
+    /// The steps taken so far.
+    pub(super) fn steps(&self) -> u64 {
+        self.steps.get()
+    }
+
+    /// Gives back the steps taken since `steps()` returned `steps`.
+    pub(super) fn restore(&self, steps: u64) {
+        self.steps.set(steps);
+    }
+}
 
 /// A `const` item's value. `ty` is its hardware type, if it has one.
 #[derive(Debug, Clone)]
@@ -60,8 +117,6 @@ pub(super) struct Constants<'a> {
     items: Vec<&'a ast::ConstItem>,
     indices: HashMap<Symbol, usize>,
     states: RefCell<HashMap<Symbol, State>>,
-    /// How many evaluations of these items are nested right now.
-    depth: Cell<usize>,
 }
 
 impl<'a> Constants<'a> {
@@ -106,20 +161,12 @@ impl<'a> Constants<'a> {
             None => {}
         }
 
-        let depth = self.depth.get();
-        if depth == MAX_DEPTH {
-            return Err(error(
-                ElabErrorKind::ElaborationLimit(Limit::Depth),
-                name.span,
-            ));
-        }
-
+        names.budget.enter(name.span)?;
         self.states
             .borrow_mut()
             .insert(name.value.clone(), State::Evaluating);
-        self.depth.set(depth + 1);
         let constant = evaluate_constant(item, names);
-        self.depth.set(depth);
+        names.budget.leave();
 
         let constant = constant?;
         self.states
@@ -130,22 +177,41 @@ impl<'a> Constants<'a> {
 }
 
 /// A `const` item's value, checked against its type.
-fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResult<Constant> {
-    let Some(ty) = &item.ty else {
-        let value = require(&item.value, names)?;
-        return Ok(Constant { value, ty: None });
-    };
+pub(super) fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResult<Constant> {
+    match &item.ty {
+        Some(ty) => {
+            let aggregate = "`const` items of array, tuple, struct and enum type";
+            typed_value(&item.name.value, ty, &item.value, aggregate, names)
+        }
+        None => Ok(Constant {
+            value: require(&item.value, names)?,
+            ty: None,
+        }),
+    }
+}
 
+/// `value`, checked against `ty`, the type `name` is declared with.
+/// `aggregate` is what an array, tuple, struct or enum `ty` reports as unsupported.
+fn typed_value(
+    name: &Symbol,
+    ty: &ast::Type,
+    value: &ast::Expr,
+    aggregate: &'static str,
+    names: Names,
+) -> ElabResult<Constant> {
     if let Some(kind) = ConstType::of(ty) {
-        let value = require(&item.value, names)?;
-        if !kind.admits(&value) {
+        let evaluated = require(value, names)?;
+        if !kind.admits(&evaluated) {
             let mismatch = ElabErrorKind::ComptimeTypeMismatch {
-                name: item.name.value.clone(),
+                name: name.clone(),
                 expected: kind.expected(),
             };
-            return Err(error(mismatch, item.value.span));
+            return Err(error(mismatch, value.span));
         }
-        return Ok(Constant { value, ty: None });
+        return Ok(Constant {
+            value: evaluated,
+            ty: None,
+        });
     }
 
     let lowered = lower_type(ty, names)?;
@@ -153,18 +219,61 @@ fn evaluate_constant(item: &ast::ConstItem, names: Names) -> ElabResult<Constant
         lowered,
         Ty::Array { .. } | Ty::Tuple { .. } | Ty::Struct { .. } | Ty::Enum { .. }
     ) {
-        return Err(unsupported(
-            "`const` items of array, tuple, struct and enum type",
-            ty.span,
-        ));
+        return Err(unsupported(aggregate, ty.span));
     }
 
-    let value = require(&item.value, names)?;
-    comptime_bits(&value, lowered, item.value.span)?;
+    let evaluated = require(value, names)?;
+    comptime_bits(&evaluated, lowered, value.span)?;
     Ok(Constant {
-        value,
+        value: evaluated,
         ty: Some(lowered),
     })
+}
+
+/// The `const` items of a block being entered. They may refer to each
+/// other in any order, and see the names visible at the block's start.
+pub(super) struct BlockConstants<'a> {
+    constants: Constants<'a>,
+    /// The names visible at the block's start.
+    names: Names<'a>,
+}
+
+impl<'a> BlockConstants<'a> {
+    /// The constants of `block`, entered with `names`, or `None` if it has
+    /// none. `DuplicateName` if two have the same name.
+    pub(super) fn new(block: &'a ast::Block, names: Names<'a>) -> ElabResult<Option<Self>> {
+        let is_constant = |statement: &ast::Stmt| matches!(statement.kind, StmtKind::Const(_));
+        if !block.statements.iter().any(is_constant) {
+            return Ok(None);
+        }
+
+        let mut constants = Constants::default();
+        for statement in &block.statements {
+            let StmtKind::Const(item) = &statement.kind else {
+                continue;
+            };
+            if let Some(first) = constants.get(&item.name.value) {
+                return Err(duplicate(&item.name.value, first.name.span, item.name.span));
+            }
+            constants.insert(item);
+        }
+        Ok(Some(Self { constants, names }))
+    }
+
+    /// The constants, in the order the block has them.
+    pub(super) fn items(&self) -> &[&'a ast::ConstItem] {
+        &self.constants.items
+    }
+
+    /// The value of constant `name` of the block.
+    pub(super) fn value(&self, name: &ast::Ident) -> ElabResult<Constant> {
+        let names = Names {
+            block: Some(self),
+            ..self.names
+        };
+        let constant = self.constants.force(name, names)?;
+        Ok(constant.expect("the block has the constant"))
+    }
 }
 
 /// A scope of a module body: the body itself, a taken branch, a taken `match` arm or an iteration.
@@ -299,44 +408,80 @@ pub(super) struct Names<'n> {
     pub(super) file: &'n Constants<'n>,
     /// The file's structs and type aliases.
     pub(super) types: &'n TypeItems<'n>,
-    /// `None` for file constants and generic parameter defaults.
+    /// The file's `fn` items.
+    pub(super) functions: &'n Functions<'n>,
+    /// `None` for file constants, generic parameter defaults and function bodies.
     pub(super) module: Option<&'n ModuleNames<'n>>,
     /// The scope of `module` that names are looked up from.
     pub(super) scope: ScopeId,
     /// The `comb` block being lowered, whose locals hide file constants.
     pub(super) comb: Option<&'n Comb>,
-    /// The names bound by the generate `match` arms being lowered, innermost last.
-    pub(super) matched: &'n [(Symbol, Comptime)],
+    /// The locals outside a `comb` block, innermost last: `match` bindings, a
+    /// function's parameters, and the `let`s of function bodies and value blocks.
+    pub(super) locals: &'n [(Symbol, Local)],
+    /// The constants of the block whose constant is being evaluated. Those
+    /// of the blocks around it are found through it.
+    pub(super) block: Option<&'n BlockConstants<'n>>,
+    /// The steps and call depth left.
+    pub(super) budget: &'n Budget,
+    /// Whose steps `budget` counts, as `Limit::Steps` names it.
+    pub(super) owner: &'n Symbol,
+}
+
+/// What `Names::find` finds.
+enum Found<'n> {
+    Local(Local),
+    Constant(&'n BlockConstants<'n>),
 }
 
 impl<'n> Names<'n> {
-    /// The value a generate `match` arm being lowered binds to `name`.
-    fn matched(&self, name: &Symbol) -> Option<&Comptime> {
-        self.matched
-            .iter()
-            .rev()
-            .find_map(|(bound, value)| (bound == name).then_some(value))
+    /// What `name` refers to among the locals and the constants of the
+    /// blocks being entered, innermost first.
+    fn find(&self, name: &Symbol) -> Option<Found<'n>> {
+        let mut end = self.locals.len();
+        let mut block = self.block;
+        loop {
+            // The locals bound since the block's start hide its constants.
+            let start = block.map_or(0, |block| block.names.locals.len()).min(end);
+            let local = self.locals[start..end]
+                .iter()
+                .rev()
+                .find(|(bound, _)| bound == name);
+            if let Some((_, local)) = local {
+                return Some(Found::Local(local.clone()));
+            }
+            let Some(constants) = block else {
+                break;
+            };
+            if constants.constants.contains(name) {
+                return Some(Found::Constant(constants));
+            }
+            end = start;
+            block = constants.names.block;
+        }
+        self.comb
+            .and_then(|comb| comb.local(name))
+            .map(Found::Local)
     }
 
     /// Whether `name` is a signal here, which hides file constants and domains.
     pub(super) fn is_signal(&self, name: &Symbol) -> bool {
-        if self.matched(name).is_some() {
-            return false;
-        }
-        if let Some(local) = self.comb.and_then(|comb| comb.local(name)) {
-            return !matches!(local, Local::Variable(_));
+        match self.find(name) {
+            Some(Found::Local(local)) => return !matches!(local, Local::Variable(_)),
+            Some(Found::Constant(_)) => return false,
+            None => {}
         }
         self.module
             .is_some_and(|module| module.is_signal(self.scope, name))
     }
 
-    /// Whether `name` is a generic parameter, a constant, a loop variable or a `match` binding here.
+    /// Whether `name` is a generic parameter, a constant, a loop variable,
+    /// a `match` binding or another compile-time local here.
     pub(super) fn is_comptime(&self, name: &Symbol) -> bool {
-        if self.matched(name).is_some() {
-            return true;
-        }
-        if let Some(local) = self.comb.and_then(|comb| comb.local(name)) {
-            return matches!(local, Local::Variable(_));
+        match self.find(name) {
+            Some(Found::Local(local)) => return matches!(local, Local::Variable(_)),
+            Some(Found::Constant(_)) => return true,
+            None => {}
         }
         !self.is_signal(name)
             && (self.params.contains(name)
@@ -351,19 +496,18 @@ impl<'n> Names<'n> {
     }
 
     /// The constant `name` stands for: a generic parameter's value, a `const`
-    /// item, a loop variable or a generate `match` binding.
+    /// item, a loop variable, a generate `match` binding or another compile-time local.
     pub(super) fn constant(self, name: &ast::Ident) -> ElabResult<Option<Constant>> {
         let variable = |value: Comptime| Constant { value, ty: None };
-        if let Some(value) = self.matched(&name.value) {
-            return Ok(Some(variable(value.clone())));
+        match self.find(&name.value) {
+            Some(Found::Local(Local::Variable(value))) => return Ok(Some(variable(value))),
+            Some(Found::Local(_)) => return Ok(None),
+            Some(Found::Constant(constants)) => return constants.value(name).map(Some),
+            None => {}
         }
 
         if self.is_signal(&name.value) {
             return Ok(None);
-        }
-
-        if let Some(Local::Variable(value)) = self.comb.and_then(|comb| comb.local(&name.value)) {
-            return Ok(Some(variable(value)));
         }
 
         if let Some(value) = self.params.value(&name.value) {
@@ -379,7 +523,8 @@ impl<'n> Names<'n> {
                 let names = Names {
                     comb: None,
                     scope,
-                    matched: &[],
+                    locals: &[],
+                    block: None,
                     ..self
                 };
                 if let Some(constant) = module.constants(scope).force(name, names)? {
@@ -392,7 +537,8 @@ impl<'n> Names<'n> {
             params: &NO_PARAMS,
             module: None,
             comb: None,
-            matched: &[],
+            locals: &[],
+            block: None,
             ..self
         };
         self.file.force(name, scope)
@@ -414,7 +560,18 @@ pub(super) fn evaluate<'e>(expr: &'e ast::Expr, names: Names) -> ElabResult<Eval
     eval(expr, names, Mode::Hardware)
 }
 
+/// `expr` in `mode`. An attempt that needs hardware gives back its steps,
+/// since lowering spends them again. One that fails keeps them.
 fn eval<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval<'e>> {
+    let steps = names.budget.steps();
+    let evaluated = attempt(expr, names, mode)?;
+    if let Eval::Runtime { .. } = evaluated {
+        names.budget.restore(steps);
+    }
+    Ok(evaluated)
+}
+
+fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval<'e>> {
     let runtime = Eval::Runtime { at: expr };
     let value = match &expr.kind {
         ExprKind::Int(literal) => Comptime::Int(BigInt::from(literal.value.clone())),
@@ -424,6 +581,10 @@ fn eval<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval<'e
             Some(tail) => return eval(tail, names, mode),
             None => return Ok(runtime),
         },
+        ExprKind::Block(_) | ExprKind::If { .. } | ExprKind::Match { .. } => {
+            return value_of(expr, names, mode);
+        }
+        ExprKind::Call { callee, arguments } => return call(expr, callee, arguments, names),
         ExprKind::Path(path) => {
             let Some(name) = path.as_single() else {
                 return Ok(runtime);
@@ -567,13 +728,480 @@ fn boolean(value: Comptime, operand: &ast::Expr) -> ElabResult<bool> {
     }
 }
 
-/// An `if` condition's value if it reads no hardware value. A typed constant is one.
-pub(super) fn comptime_condition(expr: &ast::Expr, names: Names) -> ElabResult<Option<bool>> {
-    match eval(expr, names, Mode::Hardware)? {
+/// A call to a compile-time function: its value. A call to any other function is `Runtime`.
+fn call<'e>(
+    expr: &'e ast::Expr,
+    callee: &ast::Expr,
+    arguments: &[ast::Argument],
+    names: Names,
+) -> ElabResult<Eval<'e>> {
+    let runtime = Eval::Runtime { at: expr };
+    let ExprKind::Path(path) = &callee.kind else {
+        return Ok(runtime);
+    };
+    let Some(name) = path.as_single() else {
+        return Ok(runtime);
+    };
+    let Some(function) = names.functions.get(&name.value) else {
+        return Ok(runtime);
+    };
+    if compile_time_return(function).is_none() {
+        return Ok(runtime);
+    }
+    call_function(function, arguments, expr.span, names).map(Eval::Value)
+}
+
+/// The value of the call at `span` to `function`, a compile-time function,
+/// with `arguments` evaluated with the caller's `names`. Its body runs at
+/// elaboration time, where everything must be compile-time.
+pub(super) fn call_function(
+    function: &ast::FunctionItem,
+    arguments: &[ast::Argument],
+    span: Span,
+    names: Names,
+) -> ElabResult<Comptime> {
+    let returns = compile_time_return(function).expect("only a compile-time function runs here");
+    let ordered = order_arguments(function, arguments, span)?;
+    let mut locals = Vec::new();
+    for (param, argument) in function.parameters.iter().zip(ordered) {
+        let value = require(&argument.value, names)?;
+        let kind =
+            ConstType::of(&param.ty).expect("a compile-time function's parameters are typed");
+        if !kind.admits(&value) {
+            let mismatch = ElabErrorKind::ComptimeTypeMismatch {
+                name: param.name.value.clone(),
+                expected: kind.expected(),
+            };
+            return Err(error(mismatch, argument.value.span));
+        }
+        locals.push((param.name.value.clone(), Local::Variable(value)));
+    }
+
+    // The body sees its parameters, its locals and the file's items.
+    names.budget.enter(span)?;
+    let mut runner = Runner {
+        names: Names {
+            params: &NO_PARAMS,
+            module: None,
+            comb: None,
+            scope: BODY,
+            locals: &[],
+            block: None,
+            ..names
+        },
+        mode: Mode::CompileTime,
+        in_function: true,
+        may_return: true,
+        locals,
+    };
+    let ran = runner.block_in_scope(&function.body);
+    names.budget.leave();
+
+    let name = &function.name.value;
+    let mismatch = |at| {
+        let returns = ElabErrorKind::ReturnMismatch {
+            function: name.clone(),
+            returns: true,
+        };
+        error(returns, at)
+    };
+    let (value, at) = match ran? {
+        Ran::End(Some(result)) => result,
+        Ran::Return(Some(value), at) => (value, at),
+        Ran::End(None) | Ran::Empty(_) => return Err(mismatch(body_end(&function.body))),
+        Ran::Return(None, at) => return Err(mismatch(at)),
+        Ran::Runtime(_) => unreachable!("a function body reports what isn't compile-time"),
+    };
+    if !returns.admits(&value) {
+        let mismatch = ElabErrorKind::ComptimeTypeMismatch {
+            name: name.clone(),
+            expected: returns.expected(),
+        };
+        return Err(error(mismatch, at));
+    }
+    Ok(value)
+}
+
+/// The value of a block, `if` or `match` expression outside any function body.
+fn value_of<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval<'e>> {
+    let mut runner = Runner {
+        names,
+        mode,
+        in_function: false,
+        may_return: false,
+        locals: names.locals.to_vec(),
+    };
+    Ok(match runner.tail(expr)? {
+        Ran::End(Some((value, _))) => Eval::Value(value),
+        // The hardware path reports a block without a tail.
+        Ran::End(None) if matches!(expr.kind, ExprKind::Block(_)) => Eval::Runtime { at: expr },
+        // A branch that ends without a value leaves the `if` or `match` without one.
+        Ran::End(None) => return Err(no_value(expr.span)),
+        Ran::Empty(at) => return Err(no_value(at)),
+        Ran::Runtime(at) => Eval::Runtime {
+            at: at.unwrap_or(expr),
+        },
+        Ran::Return(..) => unreachable!("`return` outside a function body is an error"),
+    })
+}
+
+/// `NotPackable` for the value of the expression at `span`, which has none.
+pub(super) fn no_value(span: Span) -> ElabError {
+    error(ElabErrorKind::NotPackable(Symbol::from("()")), span)
+}
+
+/// How running a block at compile time ends.
+enum Ran<'b> {
+    /// It ran to its end, with its tail's value and span if it has a tail with a value.
+    End(Option<(Comptime, Span)>),
+    /// It ended in an `if` without `else` whose condition is false, at this
+    /// span, so it has no value.
+    Empty(Span),
+    /// A `return` left the function, with its value and where that is.
+    Return(Option<Comptime>, Span),
+    /// It needs hardware, at the expression that does if a single one does.
+    Runtime(Option<&'b ast::Expr>),
+}
+
+/// Runs statements at compile time, for a function body or a value block.
+struct Runner<'n> {
+    /// The names the statements see, apart from `locals`.
+    names: Names<'n>,
+    mode: Mode,
+    /// Whether this is a compile-time function's body, where everything must
+    /// be compile-time.
+    in_function: bool,
+    /// Whether `return` leaves the function here: in its body and its
+    /// generate constructs, but not in a block nested in them.
+    may_return: bool,
+    /// Every local in scope, innermost last.
+    locals: Vec<(Symbol, Local)>,
+}
+
+impl Runner<'_> {
+    fn names(&self) -> Names<'_> {
+        Names {
+            locals: &self.locals,
+            ..self.names
+        }
+    }
+
+    fn step(&self, span: Span) -> ElabResult<()> {
+        self.names.budget.step(span, self.names.owner)
+    }
+
+    /// `Runtime` at `at`. In a compile-time function's body, it is the error
+    /// that `at` isn't compile-time.
+    fn runtime<'b>(&self, at: &'b ast::Expr) -> ElabResult<Ran<'b>> {
+        match self.in_function {
+            true => Err(not_comptime(at, self.names())),
+            false => Ok(Ran::Runtime(Some(at))),
+        }
+    }
+
+    /// Runs `block` in a scope of its own.
+    fn block<'b>(&mut self, block: &'b ast::Block) -> ElabResult<Ran<'b>> {
+        let depth = self.locals.len();
+        let ran = self.block_in_scope(block);
+        self.locals.truncate(depth);
+        ran
+    }
+
+    /// Runs `block`, nested in another block: not a generate construct, so
+    /// `return` doesn't leave the function from it.
+    fn nested<'b>(&mut self, block: &'b ast::Block) -> ElabResult<Ran<'b>> {
+        let may_return = std::mem::replace(&mut self.may_return, false);
+        let ran = self.block(block);
+        self.may_return = may_return;
+        ran
+    }
+
+    /// Runs `block`'s statements, then its tail.
+    fn block_in_scope<'b>(&mut self, block: &'b ast::Block) -> ElabResult<Ran<'b>> {
+        if let Some(ran) = self.constants(block)? {
+            return Ok(ran);
+        }
+        for statement in &block.statements {
+            match self.statement(statement)? {
+                Ran::End(_) => {}
+                ran => return Ok(ran),
+            }
+        }
+        let Some(tail) = &block.tail else {
+            return Ok(Ran::End(None));
+        };
+        self.step(tail.span)?;
+        self.tail(tail)
+    }
+
+    /// Binds `block`'s constants on entering it. In a hardware expression,
+    /// one with a hardware type is hardware, which makes the block `Runtime`.
+    fn constants<'b>(&mut self, block: &'b ast::Block) -> ElabResult<Option<Ran<'b>>> {
+        let mut bound = Vec::new();
+        {
+            let Some(constants) = BlockConstants::new(block, self.names())? else {
+                return Ok(None);
+            };
+            for item in constants.items() {
+                self.check_name(&item.name)?;
+                let constant = constants.value(&item.name)?;
+                if constant.ty.is_some() && self.mode == Mode::Hardware {
+                    return Ok(Some(Ran::Runtime(None)));
+                }
+                bound.push((item.name.value.clone(), Local::Variable(constant.value)));
+            }
+        }
+        self.locals.extend(bound);
+        Ok(None)
+    }
+
+    /// `expr` at the end of a block: a nested block runs, a generate `if` or
+    /// `match` runs the branch it takes, and anything else is the block's value.
+    fn tail<'b>(&mut self, expr: &'b ast::Expr) -> ElabResult<Ran<'b>> {
+        match &expr.kind {
+            ExprKind::Block(block) => self.nested(block),
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let taken = match eval(condition, self.names(), self.mode)? {
+                    Eval::Value(Comptime::Bool(taken)) => taken,
+                    Eval::Value(Comptime::Int(_)) => {
+                        return Err(error(ElabErrorKind::IntegerAsBool, condition.span));
+                    }
+                    Eval::Runtime { at } => return self.runtime(at),
+                };
+                match (taken, else_branch.as_deref()) {
+                    (true, _) => self.block(then_branch),
+                    (false, None) => Ok(Ran::Empty(expr.span)),
+                    (false, Some(otherwise)) => match &otherwise.kind {
+                        ExprKind::Block(block) => self.block(block),
+                        _ => self.tail(otherwise),
+                    },
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let value = match eval(scrutinee, self.names(), self.mode)? {
+                    Eval::Value(value) => value,
+                    Eval::Runtime { at } => return self.runtime(at),
+                };
+                let (alternatives, last) =
+                    generate_chain(value, arms, expr.span, self.names(), self.mode)?;
+                if let Some(alternative) = alternatives.first() {
+                    let guard = alternative.arm.guard.as_ref();
+                    return self.runtime(guard.expect("an alternative's guard reads hardware"));
+                }
+
+                let depth = self.locals.len();
+                if let Some((name, value)) = last.binding {
+                    self.check_name(name)?;
+                    self.locals
+                        .push((name.value.clone(), Local::Variable(value)));
+                }
+                let ran = match &last.arm.body.kind {
+                    ExprKind::Block(block) => self.block(block),
+                    _ => self.tail(&last.arm.body),
+                };
+                self.locals.truncate(depth);
+                ran
+            }
+            _ => match eval(expr, self.names(), self.mode)? {
+                Eval::Value(value) => Ok(Ran::End(Some((value, expr.span)))),
+                Eval::Runtime { at } => self.runtime(at),
+            },
+        }
+    }
+
+    fn statement<'b>(&mut self, statement: &'b ast::Stmt) -> ElabResult<Ran<'b>> {
+        self.step(statement.span)?;
+        check_attributes(&statement.attributes, &[], BLOCK_STATEMENT_ATTRIBUTES)?;
+
+        // A hardware statement is an error in a function, and left to the hardware path elsewhere.
+        let in_function = self.in_function;
+        let hardware = |failure| match in_function {
+            true => Err(failure),
+            false => Ok(Ran::Runtime(None)),
+        };
+        match &statement.kind {
+            // A block's constants are bound on entering it.
+            StmtKind::Empty | StmtKind::Const(_) => Ok(Ran::End(None)),
+            StmtKind::Let {
+                pattern,
+                ty,
+                value: Some(value),
+            } => self.bind(pattern, ty.as_ref(), value),
+            StmtKind::Let { value: None, .. } => hardware(unsupported(
+                "a let without a value in a function or value block",
+                statement.span,
+            )),
+            StmtKind::For {
+                pattern,
+                iterable,
+                body,
+            } => self.repeat(statement.span, pattern, iterable, body),
+            StmtKind::Return(value) => {
+                if !self.may_return {
+                    return Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span));
+                }
+                let Some(value) = value else {
+                    return Ok(Ran::Return(None, statement.span));
+                };
+                match eval(value, self.names(), self.mode)? {
+                    Eval::Value(result) => Ok(Ran::Return(Some(result), value.span)),
+                    Eval::Runtime { at } => self.runtime(at),
+                }
+            }
+            StmtKind::Expr(expr) => {
+                // A nested block's or generate construct's value, if it has one, is dropped.
+                let ran = match &expr.kind {
+                    ExprKind::Block(block) => self.nested(block)?,
+                    ExprKind::If { .. } | ExprKind::Match { .. } => self.tail(expr)?,
+                    ExprKind::Comb(_) => {
+                        let what = ElabErrorKind::NotInFunction("contain a `comb` block");
+                        return hardware(error(what, expr.span));
+                    }
+                    _ => match eval(expr, self.names(), self.mode)? {
+                        Eval::Value(_) => Ran::End(None),
+                        Eval::Runtime { at } => return self.runtime(at),
+                    },
+                };
+                Ok(match ran {
+                    Ran::End(_) | Ran::Empty(_) => Ran::End(None),
+                    ran => ran,
+                })
+            }
+            StmtKind::Reg { .. } => hardware(error(
+                ElabErrorKind::NotInFunction("declare a register"),
+                statement.span,
+            )),
+            StmtKind::Mem { .. } => hardware(error(
+                ElabErrorKind::NotInFunction("declare a memory"),
+                statement.span,
+            )),
+            StmtKind::Assign { target, .. } => hardware(not_assignable(target)),
+            StmtKind::Assertion { .. } => hardware(unsupported("assertions", statement.span)),
+            StmtKind::Connect { .. } | StmtKind::Stage => {
+                hardware(unsupported("this statement", statement.span))
+            }
+        }
+    }
+
+    /// `let pattern: ty = value;`. A name binds the value, `_` drops it.
+    fn bind<'b>(
+        &mut self,
+        pattern: &'b ast::Pattern,
+        ty: Option<&'b ast::Type>,
+        value: &'b ast::Expr,
+    ) -> ElabResult<Ran<'b>> {
+        // Only the hardware path destructures.
+        let in_function = self.in_function;
+        let destructuring = || match in_function {
+            true => Err(unsupported(
+                "destructuring in compile-time functions",
+                pattern.span,
+            )),
+            false => Ok(Ran::Runtime(None)),
+        };
+        let name = match &pattern.kind {
+            PatternKind::Wildcard => None,
+            PatternKind::Path(path) => match path.as_single() {
+                Some(name) => Some(name),
+                None => return destructuring(),
+            },
+            _ => return destructuring(),
+        };
+
+        let value = match ty {
+            None => match eval(value, self.names(), self.mode)? {
+                Eval::Value(value) => value,
+                Eval::Runtime { at } => return self.runtime(at),
+            },
+            // In a hardware expression, a typed `let` binds a hardware value.
+            Some(_) if self.mode == Mode::Hardware => return Ok(Ran::Runtime(None)),
+            Some(ty) => {
+                let held = name.map_or_else(|| Symbol::from("_"), |name| name.value.clone());
+                let aggregate = "`let`s of array, tuple, struct and enum type in compile-time code";
+                typed_value(&held, ty, value, aggregate, self.names())?.value
+            }
+        };
+        if let Some(name) = name {
+            self.check_name(name)?;
+            self.locals
+                .push((name.value.clone(), Local::Variable(value)));
+        }
+        Ok(Ran::End(None))
+    }
+
+    /// A `for` loop: its body once per value of the range, each with the loop variable in scope.
+    fn repeat<'b>(
+        &mut self,
+        span: Span,
+        pattern: &'b ast::Pattern,
+        iterable: &'b ast::Expr,
+        body: &'b ast::Block,
+    ) -> ElabResult<Ran<'b>> {
+        let (variable, mut value, end) = loop_range(pattern, iterable, self.names())?;
+        if let Some(variable) = variable {
+            self.check_name(variable)?;
+        }
+
+        // Every iteration takes a step, so a range longer than the steps left fails before running.
+        if &end - &value > BigInt::from(self.names.budget.remaining()) {
+            let limit = Limit::Steps(self.names.owner.clone());
+            return Err(error(ElabErrorKind::ElaborationLimit(limit), span));
+        }
+
+        while value < end {
+            self.step(span)?;
+            let depth = self.locals.len();
+            if let Some(variable) = variable {
+                let local = Local::Variable(Comptime::Int(value.clone()));
+                self.locals.push((variable.value.clone(), local));
+            }
+            let ran = self.block(body);
+            self.locals.truncate(depth);
+            match ran? {
+                Ran::End(_) | Ran::Empty(_) => {}
+                ran => return Ok(ran),
+            }
+            value += 1;
+        }
+        Ok(Ran::End(None))
+    }
+
+    /// `DuplicateName` if local `name` repeats a name of the module body.
+    /// It may shadow other locals.
+    fn check_name(&self, name: &ast::Ident) -> ElabResult<()> {
+        let names = self.names;
+        let Some(module) = names.module else {
+            return Ok(());
+        };
+        if module.is_signal(names.scope, &name.value)
+            || module.is_comptime(names.scope, &name.value)
+            || names.params.contains(&name.value)
+        {
+            return Err(error(
+                ElabErrorKind::DuplicateName(name.value.clone()),
+                name.span,
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A condition's value in `mode`, `None` if it reads a hardware value.
+pub(super) fn condition(expr: &ast::Expr, names: Names, mode: Mode) -> ElabResult<Option<bool>> {
+    match eval(expr, names, mode)? {
         Eval::Value(Comptime::Bool(taken)) => Ok(Some(taken)),
         Eval::Value(Comptime::Int(_)) => Err(error(ElabErrorKind::IntegerAsBool, expr.span)),
         Eval::Runtime { .. } => Ok(None),
     }
+}
+
+/// An `if` condition's value, or `None` if it reads a hardware value, such as a typed constant.
+pub(super) fn comptime_condition(expr: &ast::Expr, names: Names) -> ElabResult<Option<bool>> {
+    condition(expr, names, Mode::Hardware)
 }
 
 /// A label for the typed constant that makes `expr` a hardware value, if one does.
@@ -664,15 +1292,18 @@ fn construct(expr: &ast::Expr) -> &'static str {
     match &expr.kind {
         ExprKind::Binary { .. } => "`++` in compile-time expressions",
         ExprKind::Block(block) if block.tail.is_none() => "empty blocks as values",
-        ExprKind::Block(_) => "statements inside a compile-time block",
+        ExprKind::Block(_) => "hardware statements inside a compile-time block",
         ExprKind::Cast { .. } => "casts in compile-time expressions",
-        ExprKind::Call { .. } => "calls in compile-time expressions",
+        ExprKind::Call { .. } => {
+            "calls to functions that aren't compile-time in compile-time expressions"
+        }
         ExprKind::Generic { .. } => "generic arguments in compile-time expressions",
         ExprKind::Field { .. } => "fields in compile-time expressions",
         ExprKind::Index { .. } => "indexing in compile-time expressions",
         ExprKind::Slice { .. } => "bit ranges in compile-time expressions",
-        ExprKind::If { .. } => "`if` in compile-time expressions",
-        ExprKind::Match { .. } => "`match` in compile-time expressions",
+        ExprKind::If { .. } | ExprKind::Match { .. } => {
+            "hardware statements inside a compile-time block"
+        }
         ExprKind::Comb(_) => "`comb` blocks in compile-time expressions",
         ExprKind::String(_) => "strings in compile-time expressions",
         ExprKind::Dontcare => "`dontcare` in compile-time expressions",

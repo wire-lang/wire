@@ -5,6 +5,7 @@ mod comptime;
 mod domain;
 mod error;
 mod expr;
+mod function;
 mod generate;
 mod generics;
 mod instance;
@@ -27,11 +28,12 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
-use comb::{Comb, Target};
-use comptime::{BODY, Comptime, Constants, ModuleNames, Names, ScopeId};
+use comb::{Comb, Local, Target};
+use comptime::{BODY, Budget, Constants, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
 use error::{ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
+use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
 use literal::constant;
 use types::{Ty, Types, lower_type};
@@ -195,6 +197,8 @@ struct PendingInstance<'a> {
     variables: Vec<(Symbol, Var)>,
     /// The callee: `Inv` or `Inv::<_>`.
     site: Span,
+    /// The instance's budget, which already counts its generic defaults' steps.
+    budget: Budget,
 }
 
 /// State shared by the elaboration of every module.
@@ -205,6 +209,7 @@ struct Elaborator<'a> {
     domains: Domains,
     constants: Constants<'a>,
     types: TypeItems<'a>,
+    functions: Functions<'a>,
     modules: Vec<Module>,
     /// The ports of each module in `modules`.
     signatures: Vec<Signature>,
@@ -248,14 +253,16 @@ struct Lowerer<'a, 'd> {
     pending: Vec<PendingInstance<'a>>,
     /// The domain parameters of `pending`, as `Var(index)`.
     variables: Vec<Variable>,
-    /// The elaboration steps taken so far.
-    steps: u64,
+    /// The steps and call depth left, shared with the instance's signature.
+    budget: Budget,
     /// The innermost `for` being expanded or unrolled.
     loop_span: Option<Span>,
-    /// The names bound by the generate `match` arms being lowered, innermost last.
-    matched: Vec<(Symbol, Comptime)>,
-    /// The names bound by the hardware `match` arms being lowered, innermost last.
-    arm_bindings: Vec<(Symbol, Value)>,
+    /// The locals outside `comb` blocks, innermost last: the names `match`
+    /// arms bind, a function's parameters, and the `let`s of function bodies
+    /// and value blocks. Inside a `comb` block, locals are in its scopes.
+    locals: Vec<(Symbol, Local)>,
+    /// The function whose body is being lowered, which sees none of the module's names.
+    function: Option<Called>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -266,6 +273,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
         params: Params,
         written: Symbol,
         module: ModuleNames<'a>,
+        budget: Budget,
     ) -> Self {
         Self {
             elaborator,
@@ -290,10 +298,10 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             connections: Vec::new(),
             pending: Vec::new(),
             variables: Vec::new(),
-            steps: 0,
+            budget,
             loop_span: None,
-            matched: Vec::new(),
-            arm_bindings: Vec::new(),
+            locals: Vec::new(),
+            function: None,
         }
     }
 }
@@ -323,6 +331,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
             &[("test", "`#[test]` modules")],
         )?;
         let name = &module.signature.name;
+        check_built_in(name)?;
         if let Some(previous) = items.insert(name.value.clone(), module) {
             return Err(
                 error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
@@ -340,6 +349,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         let ast::ItemKind::Domain(domain) = &item.kind else {
             continue;
         };
+        check_built_in(&domain.name)?;
         if let Some(module) = items.get(&domain.name.value) {
             let module = module.signature.name.span;
             return Err(duplicate(&domain.name.value, module, domain.name.span));
@@ -368,7 +378,14 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
                 check_attributes(std::slice::from_ref(attribute), &[], &[])?;
             }
         }
-        check_item_name(name, &items, &domains, &constants, &types)?;
+        check_item_name(
+            name,
+            &items,
+            &domains,
+            &constants,
+            &types,
+            &Functions::default(),
+        )?;
         match &item.kind {
             ast::ItemKind::Struct(definition) => types.insert_struct(definition),
             ast::ItemKind::Enum(definition) => types.insert_enum(definition, &item.attributes)?,
@@ -377,24 +394,68 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         }
     }
 
+    let mut functions = Functions::default();
+    for item in &file.items {
+        let ast::ItemKind::Function(function) = &item.kind else {
+            continue;
+        };
+        check_attributes(&item.attributes, &[], &[])?;
+        check_item_name(
+            &function.name,
+            &items,
+            &domains,
+            &constants,
+            &types,
+            &functions,
+        )?;
+        check_parameters(function)?;
+        functions.insert(function);
+    }
+
     for item in &file.items {
         let ast::ItemKind::Const(constant) = &item.kind else {
             continue;
         };
         check_attributes(&item.attributes, &[], &[])?;
-        check_item_name(&constant.name, &items, &domains, &constants, &types)?;
+        check_item_name(
+            &constant.name,
+            &items,
+            &domains,
+            &constants,
+            &types,
+            &functions,
+        )?;
         constants.insert(constant);
     }
 
+    // The file's constants have a budget of their own. Running out of it
+    // names the top module.
+    let top = top_module(file);
+    let owner = match &top {
+        Ok(top) => top.signature.name.value.clone(),
+        Err(_) => file
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                ast::ItemKind::Module(module) => Some(module.signature.name.value.clone()),
+                _ => None,
+            })
+            .expect("compile rejects files without modules"),
+    };
+    let budget = Budget::default();
     let names = Names {
         params: &NO_PARAMS,
         domains: &domains,
         file: &constants,
         types: &types,
+        functions: &functions,
         module: None,
         scope: BODY,
         comb: None,
-        matched: &[],
+        locals: &[],
+        block: None,
+        budget: &budget,
+        owner: &owner,
     };
     constants.evaluate_all(names)?;
 
@@ -403,17 +464,25 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
             continue;
         };
         for generic in &module.signature.generics {
-            check_item_name(generic.name(), &items, &domains, &constants, &types)?;
+            check_item_name(
+                generic.name(),
+                &items,
+                &domains,
+                &constants,
+                &types,
+                &functions,
+            )?;
         }
     }
 
-    let top = top_module(file)?;
+    let top = top?;
     let mut elaborator = Elaborator {
         items,
         crossing,
         domains,
         constants,
         types,
+        functions,
         modules: Vec::new(),
         signatures: Vec::new(),
         written: Vec::new(),
@@ -468,7 +537,9 @@ fn check_item_name(
     domains: &Domains,
     constants: &Constants,
     types: &TypeItems,
+    functions: &Functions,
 ) -> ElabResult<()> {
+    check_built_in(name)?;
     let defined_at = if let Some(module) = items.get(&name.value) {
         Some(module.signature.name.span)
     } else if let Some(id) = domains.find(&name.value) {
@@ -476,6 +547,8 @@ fn check_item_name(
     } else if let Some(constant) = constants.get(&name.value) {
         Some(constant.name.span)
     } else if let Some(span) = types.span(&name.value) {
+        Some(span)
+    } else if let Some(span) = functions.span(&name.value) {
         Some(span)
     } else {
         return Ok(());
@@ -502,6 +575,28 @@ fn has_attribute(item: &ast::Item, name: &str) -> bool {
             .is_some_and(|path| path.value.as_str() == name)
     })
 }
+
+/// The built-in type names, which are names of every file.
+const BUILT_IN_TYPES: [&str; 7] = ["bool", "u", "s", "Index", "uint", "int", "str"];
+
+/// `DuplicateName` if item or generic parameter `name` is a built-in type's name.
+fn check_built_in(name: &ast::Ident) -> ElabResult<()> {
+    if !BUILT_IN_TYPES.contains(&name.value.as_str()) {
+        return Ok(());
+    }
+    Err(
+        error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
+            .with_label(name.span, format!("`{}` is a built-in type", name.value)),
+    )
+}
+
+/// The attributes a statement in a block may have, none of which blocks support yet.
+const BLOCK_STATEMENT_ATTRIBUTES: &[(&str, &str)] = &[
+    ("name", "`#[name]`"),
+    ("read", "memories"),
+    ("read_during_write", "memories"),
+    ("init_file", "memories"),
+];
 
 /// Rejects attributes that aren't defined where they are written.
 /// `implemented` take no arguments, and `pending` are defined but not
@@ -538,30 +633,45 @@ fn check_attributes(
 impl<'a> Elaborator<'a> {
     /// The top module, with every generic parameter at its default.
     fn instantiate_top(&mut self, item: &'a ast::ModuleItem) -> ElabResult<ModuleId> {
-        let params = self.bind(item, &[], self.signature_names(&NO_PARAMS), None)?;
-        self.elaborate_instance(item, params, None)
+        let budget = Budget::default();
+        let owner = item.signature.name.value.clone();
+        let caller = self.signature_names(&NO_PARAMS, &budget, &owner);
+        let params = self.bind(item, &[], caller, None, &budget)?;
+        self.elaborate_instance(item, params, budget, None)
     }
 
-    /// The names generic arguments and defaults see: `params`, and the file's constants and domains.
-    fn signature_names<'n>(&'n self, params: &'n Params) -> Names<'n> {
+    /// The names generic arguments and defaults see: `params`, and the file's
+    /// items. `budget` is the instance's, which counts steps for `owner`.
+    fn signature_names<'n>(
+        &'n self,
+        params: &'n Params,
+        budget: &'n Budget,
+        owner: &'n Symbol,
+    ) -> Names<'n> {
         Names {
             params,
             domains: &self.domains,
             file: &self.constants,
             types: &self.types,
+            functions: &self.functions,
             module: None,
             scope: BODY,
             comb: None,
-            matched: &[],
+            locals: &[],
+            block: None,
+            budget,
+            owner,
         }
     }
 
-    /// The instance of `item` with `params`, elaborated on first use. `site`
-    /// is where it is instantiated, or `None` for the top module.
+    /// The instance of `item` with `params`, elaborated on first use with
+    /// `budget`, which already counts its generic defaults' steps. `site` is
+    /// where it is instantiated, or `None` for the top module.
     fn elaborate_instance(
         &mut self,
         item: &'a ast::ModuleItem,
         params: Params,
+        budget: Budget,
         site: Option<Span>,
     ) -> ElabResult<ModuleId> {
         let key = (item.signature.name.value.clone(), params);
@@ -586,7 +696,7 @@ impl<'a> Elaborator<'a> {
         }
 
         self.active.push(key.clone());
-        let lowered = lower(self, item, key.1.clone());
+        let lowered = lower(self, item, key.1.clone(), budget);
         self.active.pop();
 
         let trace = |mut failure: ElabError| match site {
@@ -642,6 +752,7 @@ fn lower<'a>(
     elaborator: &mut Elaborator<'a>,
     item: &'a ast::ModuleItem,
     params: Params,
+    budget: Budget,
 ) -> ElabResult<(Module, Signature)> {
     let signature = &item.signature;
     let name = params.mangled(&signature.name.value, &elaborator.domains);
@@ -655,7 +766,9 @@ fn lower<'a>(
 
     let crossing = elaborator.crossing.contains(&signature.name.value);
     let module = ModuleNames::new(item);
-    let mut lowerer = Lowerer::new(elaborator, domain, crossing, params, written, module);
+    let mut lowerer = Lowerer::new(
+        elaborator, domain, crossing, params, written, module, budget,
+    );
     for generic in &signature.generics {
         lowerer.reserve(generic.name())?;
     }
@@ -875,16 +988,54 @@ impl<'a> Lowerer<'a, '_> {
         ConstId(self.constants.len() as u32 - 1)
     }
 
+    /// The compile-time names visible here. A function body sees its
+    /// parameters, its locals and the file's items, never the module's names.
     fn names(&self) -> Names<'_> {
+        let isolated = self.isolated();
         Names {
-            params: &self.params,
+            params: if isolated { &NO_PARAMS } else { &self.params },
             domains: &self.elaborator.domains,
             file: &self.elaborator.constants,
             types: &self.elaborator.types,
-            module: Some(&self.module),
-            scope: self.current,
+            functions: &self.elaborator.functions,
+            module: (!isolated).then_some(&self.module),
+            scope: if isolated { BODY } else { self.current },
             comb: self.comb.as_ref(),
-            matched: &self.matched,
+            locals: &self.locals,
+            block: None,
+            budget: &self.budget,
+            owner: &self.written,
+        }
+    }
+
+    /// Opens a scope for block-local names: a scope of the `comb` block being
+    /// lowered, else part of `locals`. Returns what `close_locals` needs.
+    fn open_locals(&mut self) -> usize {
+        match &mut self.comb {
+            Some(comb) => {
+                comb.scopes.push(HashMap::new());
+                comb.scopes.len()
+            }
+            None => self.locals.len(),
+        }
+    }
+
+    /// Closes the scope `open_locals` opened, which returned `mark`.
+    fn close_locals(&mut self, mark: usize) {
+        match &mut self.comb {
+            Some(comb) => comb.scopes.truncate(mark - 1),
+            None => self.locals.truncate(mark),
+        }
+    }
+
+    /// Binds `name` to `local` in the innermost scope of block-local names.
+    fn bind_local(&mut self, name: Symbol, local: Local) {
+        match &mut self.comb {
+            Some(comb) => {
+                let scope = comb.scopes.last_mut().expect("a block is open");
+                scope.insert(name, local);
+            }
+            None => self.locals.push((name, local)),
         }
     }
 
@@ -913,6 +1064,7 @@ impl<'a> Lowerer<'a, '_> {
                 &elaborator.domains,
                 &elaborator.constants,
                 &elaborator.types,
+                &elaborator.functions,
             )?;
         }
         Ok(())
@@ -944,7 +1096,11 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// What `name` is bound to in the current scope or one enclosing it.
+    /// A function body sees none of the module's names.
     fn binding(&self, name: &Symbol) -> Option<Binding> {
+        if self.isolated() {
+            return None;
+        }
         self.module
             .chain(self.current)
             .find_map(|scope| self.scopes[scope.0].bindings.get(name).copied())
@@ -967,6 +1123,9 @@ impl<'a> Lowerer<'a, '_> {
 
     /// The output or value-less `let` that `name` refers to.
     fn driven(&self, name: &Symbol) -> Option<Target> {
+        if self.isolated() {
+            return None;
+        }
         if let Some(Binding::Slot(index)) = self.binding(name) {
             return Some(Target::Let(index));
         }
@@ -1140,6 +1299,7 @@ impl<'a> Lowerer<'a, '_> {
             }
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             StmtKind::Expr(expr) => self.connect_expr(expr),
+            StmtKind::Return(_) => Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span)),
             _ => Err(unsupported("this statement", statement.span)),
         }
     }
@@ -1154,6 +1314,9 @@ impl<'a> Lowerer<'a, '_> {
         }
         match &expr.kind {
             ExprKind::Comb(block) => self.lower_comb(block, expr.span),
+            ExprKind::Call { callee, .. } if self.function_callee(callee).is_some() => {
+                self.lower_statement_expr(expr)
+            }
             ExprKind::If { .. } | ExprKind::Match { .. } => {
                 unreachable!("`if` and `match` statements are expanded before lowering")
             }
@@ -1193,17 +1356,19 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
+    /// The hardware value `name` refers to: a local of the `comb` block being
+    /// lowered, another local, or a name of the module.
     fn lookup(&mut self, name: &ast::Ident) -> ElabResult<Value> {
-        if let Some(&(_, value)) = self
-            .arm_bindings
-            .iter()
-            .rev()
-            .find(|(bound, _)| *bound == name.value)
-        {
-            return Ok(value);
-        }
         if let Some(value) = self.lookup_comb(name)? {
             return Ok(value);
+        }
+        let local = self
+            .locals
+            .iter()
+            .rev()
+            .find(|(bound, _)| *bound == name.value);
+        if let Some((_, Local::Value(value))) = local {
+            return Ok(*value);
         }
         match self.binding(&name.value) {
             Some(Binding::Value(value)) => Ok(value),
@@ -1259,14 +1424,12 @@ impl<'a> Lowerer<'a, '_> {
         self.lets[index].state = LetState::InProgress { wire };
         self.let_stack.push(index);
 
-        // Module-level names don't see the locals and `match` bindings around the read.
+        // Module-level names don't see the locals around the read.
         let comb = self.comb.take();
-        let matched = std::mem::take(&mut self.matched);
-        let arms = std::mem::take(&mut self.arm_bindings);
+        let locals = std::mem::take(&mut self.locals);
         let value = self.lower_expr(pending.value, wire.map(|wire| wire.ty));
         self.comb = comb;
-        self.matched = matched;
-        self.arm_bindings = arms;
+        self.locals = locals;
 
         self.let_stack.pop();
         let value = value?;
@@ -1427,6 +1590,7 @@ mod tests {
     mod comb;
     mod comptime;
     mod domain;
+    mod functions;
     mod generate;
     mod generics;
     mod index;

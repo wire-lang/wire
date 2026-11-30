@@ -658,3 +658,55 @@ fn argument_counts_read_correctly() {
         "`P` takes 2 generic arguments"
     );
 }
+
+/// Returns `n` after 6 000 000 steps, more than half of an instance's budget.
+const SPEND: &str = "fn spend(const n: uint) -> uint { for i in 0..6_000_000 {} n }";
+
+#[test]
+fn each_instance_spends_its_own_budget_on_its_ports() {
+    let source = format!(
+        "{SPEND}
+        module Wide<const N: uint>(a: in u<spend(N)>) -> (y: out u<N>) {{ y = a; }}
+        #[top]
+        module Top(a: in u<8>, b: in u<9>) -> (y: out u<8>, z: out u<9>) {{
+            y = Wide::<8>(a);
+            z = Wide::<9>(b);
+        }}"
+    );
+    assert_eq!(simulate(&source, &[5, 6]), vec![5, 6]);
+}
+
+#[test]
+fn each_instance_spends_its_own_budget_on_its_generic_defaults() {
+    let source = format!(
+        "{SPEND}
+        module Wide<const N: uint, const W: uint = spend(N)>(a: in u<W>) -> (y: out u<W>) {{ y = a; }}
+        #[top]
+        module Top(a: in u<8>, b: in u<9>) -> (y: out u<8>, z: out u<9>) {{
+            y = Wide::<8>(a);
+            z = Wide::<9>(b);
+        }}"
+    );
+    assert_eq!(simulate(&source, &[5, 6]), vec![5, 6]);
+}
+
+#[test]
+fn running_out_of_steps_names_the_instance_as_written() {
+    let spin = "fn spin(const n: uint) -> uint { for i in 0..20_000_000 {} n }";
+    for module in [
+        "module Wide<const N: uint>(a: in u<spin(N)>) -> (y: out bool) { y = true; }",
+        "module Wide<const N: uint, const W: uint = spin(N)>(a: in u<W>) -> (y: out bool) { y = true; }",
+    ] {
+        let source = format!(
+            "{spin}
+            {module}
+            #[top]
+            module Top(a: in u<8>) -> (y: out bool) {{ y = Wide::<8>(a); }}"
+        );
+        assert_eq!(
+            lower_error(&source),
+            ElabErrorKind::ElaborationLimit(Limit::Steps(Symbol::from("Wide::<8>"))),
+            "{module}"
+        );
+    }
+}

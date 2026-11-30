@@ -6,7 +6,7 @@ use crate::ir::{DomainId, InstanceId, NodeKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
-use super::comptime::{ModuleNames, Names};
+use super::comptime::{Budget, ModuleNames, Names};
 use super::domain::{Var, Variable};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
 use super::{Binding, InstanceSlot, Lowerer, PendingInstance, Value, module_ports, single_name};
@@ -65,9 +65,15 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> ElabResult<usize> {
         let item = self.elaborator.items[&callee.name.value];
-        let params =
-            self.elaborator
-                .bind(item, callee.arguments, self.names(), Some(callee.span))?;
+        // The instance's budget covers its generic defaults, its ports and its body.
+        let budget = Budget::default();
+        let params = self.elaborator.bind(
+            item,
+            callee.arguments,
+            self.names(),
+            Some(callee.span),
+            &budget,
+        )?;
         let index = self.instances.len();
 
         let mut variables: Vec<(Symbol, Var)> = Vec::new();
@@ -83,7 +89,7 @@ impl<'a> Lowerer<'a, '_> {
         let (module, module_name, signature) = if variables.is_empty() {
             let id = self
                 .elaborator
-                .elaborate_instance(item, params, Some(callee.span))?;
+                .elaborate_instance(item, params, budget, Some(callee.span))?;
             let module_name = self.elaborator.written[id.0 as usize].clone();
             let signature = self.elaborator.signatures[id.0 as usize].clone();
             (Some(id), module_name, signature)
@@ -94,14 +100,20 @@ impl<'a> Lowerer<'a, '_> {
             let constants = ModuleNames::new(item);
             let names = Names {
                 module: Some(&constants),
-                ..self.elaborator.signature_names(&params)
+                ..self
+                    .elaborator
+                    .signature_names(&params, &budget, &module_name)
             };
+            // Elaborating the instance computes its ports again, so these
+            // steps are given back.
+            let steps = budget.steps();
             let signature = module_ports(item, names, &variables).map_err(|failure| {
                 failure.with_label(
                     callee.span,
                     format!("in `{module_name}`, instantiated here"),
                 )
             })?;
+            budget.restore(steps);
 
             self.pending.push(PendingInstance {
                 index,
@@ -109,6 +121,7 @@ impl<'a> Lowerer<'a, '_> {
                 params,
                 variables,
                 site: callee.span,
+                budget,
             });
             (None, module_name, signature)
         };
@@ -154,9 +167,12 @@ impl<'a> Lowerer<'a, '_> {
                 params.infer(param, inferred[var.0 as usize]);
             }
 
-            let id =
-                self.elaborator
-                    .elaborate_instance(pending.item, params, Some(pending.site))?;
+            let id = self.elaborator.elaborate_instance(
+                pending.item,
+                params,
+                pending.budget,
+                Some(pending.site),
+            )?;
             let slot = &mut self.instances[pending.index];
             debug_assert_eq!(
                 self.elaborator.signatures[id.0 as usize],

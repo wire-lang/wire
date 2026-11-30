@@ -7,7 +7,7 @@ use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
 use super::aggregate::{Written, enum_path, needs_check, struct_inits, struct_type, variant_path};
-use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, require};
+use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, no_value, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
 use super::types::{Part, Ty, integer, lower_type, tuple_type, width_argument};
 use super::{Lowerer, Value, is_next, single_name};
@@ -101,10 +101,16 @@ impl<'a> Lowerer<'a, '_> {
         expr: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<Value> {
-        // Literals keep their written width, parentheses and blocks pass `expected` in, and paths are looked up below.
+        // Literals keep their written width. Parentheses, blocks, `if` and
+        // `match` pass `expected` in, and paths are looked up below.
         if !matches!(
             expr.kind,
-            ExprKind::Int(_) | ExprKind::Parenthesized(_) | ExprKind::Block(_) | ExprKind::Path(_)
+            ExprKind::Int(_)
+                | ExprKind::Parenthesized(_)
+                | ExprKind::Block(_)
+                | ExprKind::If { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::Path(_)
         ) && let Eval::Value(value) = evaluate(expr, self.names())?
         {
             return self.lower_comptime(&value, expected, expr.span);
@@ -152,8 +158,11 @@ impl<'a> Lowerer<'a, '_> {
             }
             ExprKind::Cast { value, ty } => self.lower_cast(expr.span, value, ty),
             ExprKind::Call { callee, arguments } => match self.module_callee(expr) {
-                Some(module) => self.lower_inline_instance(module, arguments, expr.span),
-                None => self.lower_call(expr.span, callee, arguments),
+                Some(module) => {
+                    self.check_instantiation(expr.span)?;
+                    self.lower_inline_instance(module, arguments, expr.span)
+                }
+                None => self.lower_call(expr.span, callee, arguments, expected),
             },
             ExprKind::Block(block) => self.lower_value_block(block, expected),
             ExprKind::If {
@@ -161,18 +170,19 @@ impl<'a> Lowerer<'a, '_> {
                 then_branch,
                 else_branch,
             } => {
+                // A compile-time condition elaborates only the taken branch.
+                // Without an `else`, a false one leaves the `if` without a value.
+                if let Some(taken) = comptime_condition(condition, self.names())? {
+                    return match (taken, else_branch) {
+                        (true, _) => self.lower_value_block(then_branch, expected),
+                        (false, Some(otherwise)) => self.lower_expr(otherwise, expected),
+                        (false, None) => Err(no_value(expr.span)),
+                    };
+                }
+
                 let Some(otherwise) = else_branch else {
                     return Err(unsupported("if without else as a value", expr.span));
                 };
-
-                // A compile-time condition elaborates only the taken branch.
-                if let Some(taken) = comptime_condition(condition, self.names())? {
-                    return if taken {
-                        self.lower_value_block(then_branch, expected)
-                    } else {
-                        self.lower_expr(otherwise, expected)
-                    };
-                }
 
                 let select = self.lower_expr(condition, Some(Ty::Bool))?;
                 self.expect_type(select, Ty::Bool, condition.span)?;
@@ -194,6 +204,7 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Field { value, field }
                 if self.is_instance(value) || self.module_callee(value).is_some() =>
             {
+                self.check_instantiation(value.span)?;
                 self.lower_instance_field(value, field, expr.span)
             }
             ExprKind::Field { value, field }
@@ -217,19 +228,6 @@ impl<'a> Lowerer<'a, '_> {
             }
             _ => Err(unsupported("this expression", expr.span)),
         }
-    }
-
-    fn lower_value_block(&mut self, block: &ast::Block, expected: Option<Ty>) -> ElabResult<Value> {
-        if let Some(statement) = block.statements.first() {
-            return Err(unsupported(
-                "statements inside a value block",
-                statement.span,
-            ));
-        }
-        let Some(tail) = &block.tail else {
-            return Err(unsupported("empty blocks as values", block.span));
-        };
-        self.lower_expr(tail, expected)
     }
 
     fn lower_binary(
@@ -509,6 +507,7 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
         callee: &ast::Expr,
         arguments: &[ast::Argument],
+        expected: Option<Ty>,
     ) -> ElabResult<Value> {
         let (target, generic_arguments): (&ast::Expr, &[GenericArg]) = match &callee.kind {
             ExprKind::Generic { target, arguments } => (target.as_ref(), arguments.as_slice()),
@@ -549,6 +548,11 @@ impl<'a> Lowerer<'a, '_> {
             && function.value.as_str() == "from_bits"
         {
             return self.lower_from_bits(ty, generic_arguments, arguments, span);
+        }
+
+        if let Some(function) = self.function_callee(target) {
+            let value = self.lower_function_call(function, callee, arguments, span, expected)?;
+            return value.ok_or_else(|| no_value(span));
         }
 
         if let ExprKind::Path(path) = &target.kind {

@@ -131,7 +131,7 @@ pub enum ElabErrorKind {
     MissingField { ty: Ty, field: Symbol },
     #[error("this pattern doesn't match `{ty}`")]
     PatternMismatch { ty: Ty },
-    #[error("`{0}` has no bits, so it is not a hardware type")]
+    #[error("`{0}` is not a hardware type")]
     NotPackable(Symbol),
     #[error("`{variant}` has the same tag as `{other}`")]
     DuplicateTag { variant: Symbol, other: Symbol },
@@ -143,6 +143,12 @@ pub enum ElabErrorKind {
     NonExhaustiveMatch { ty: Ty },
     #[error("expected {expected} bits, found {actual}")]
     WidthMismatch { expected: u32, actual: u32 },
+    #[error("a function cannot {0}")]
+    NotInFunction(&'static str),
+    #[error("`return` is only allowed in a function's body and its generate constructs")]
+    ReturnOutsideFunction,
+    #[error("`{function}` {}", if *.returns { "must return a value here" } else { "returns no value" })]
+    ReturnMismatch { function: Symbol, returns: bool },
 }
 
 /// How values of two domains meet.
@@ -164,7 +170,10 @@ pub enum Limit {
     Instantiation(Symbol),
     #[error("`{0}` depends on itself")]
     Constant(Symbol),
-    #[error("constants are nested more than {} deep", super::comptime::MAX_DEPTH)]
+    #[error(
+        "calls and constants nest more than {} deep",
+        super::comptime::MAX_DEPTH
+    )]
     Depth,
     #[error("elaborating `{0}` takes more than {max} steps", max = super::generate::MAX_STEPS)]
     Steps(Symbol),

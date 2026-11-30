@@ -1,0 +1,732 @@
+//! Functions: the file's `fn` items, calls to them, and running the
+//! statements of function bodies and value blocks.
+
+use std::collections::HashMap;
+
+use num_bigint::BigInt;
+
+use crate::ast::{self, ExprKind, GenericArg, StmtKind};
+use crate::lexer::Symbol;
+use crate::source::Span;
+
+use super::aggregate::pattern_names;
+use super::comb::Local;
+use super::comptime::{
+    BODY, BlockConstants, Comptime, Eval, call_function, comptime_condition, evaluate, require,
+};
+use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::generate::loop_range;
+use super::generics::{ConstType, NO_PARAMS};
+use super::matching::MatchKind;
+use super::types::{Ty, lower_type};
+use super::{BLOCK_STATEMENT_ATTRIBUTES, Lowerer, Value, check_attributes, duplicate, single_name};
+
+/// The file's `fn` items.
+#[derive(Default)]
+pub(super) struct Functions<'a> {
+    items: HashMap<Symbol, &'a ast::FunctionItem>,
+}
+
+impl<'a> Functions<'a> {
+    /// Adds `item`, unless the file has a function of that name. The caller reports the duplicate.
+    pub(super) fn insert(&mut self, item: &'a ast::FunctionItem) {
+        self.items.entry(item.name.value.clone()).or_insert(item);
+    }
+
+    pub(super) fn get(&self, name: &Symbol) -> Option<&'a ast::FunctionItem> {
+        self.items.get(name).copied()
+    }
+
+    /// Where function `name` is defined.
+    pub(super) fn span(&self, name: &Symbol) -> Option<Span> {
+        self.items.get(name).map(|item| item.name.span)
+    }
+}
+
+/// `DuplicateName` if two of `function`'s parameters have the same name.
+pub(super) fn check_parameters(function: &ast::FunctionItem) -> ElabResult<()> {
+    let mut seen: HashMap<&Symbol, Span> = HashMap::new();
+    for param in &function.parameters {
+        if let Some(first) = seen.insert(&param.name.value, param.name.span) {
+            return Err(duplicate(&param.name.value, first, param.name.span));
+        }
+    }
+    Ok(())
+}
+
+/// The return type of `function` if it is compile-time: every parameter is
+/// `const` with a compile-time type, and it returns a compile-time type.
+pub(super) fn compile_time_return(function: &ast::FunctionItem) -> Option<ConstType> {
+    if !function.generics.is_empty() {
+        return None;
+    }
+    let returns = ConstType::of(function.return_type.as_ref()?)?;
+    function
+        .parameters
+        .iter()
+        .all(|param| param.is_const && ConstType::of(&param.ty).is_some())
+        .then_some(returns)
+}
+
+/// The arguments of the call to `function` at `span`, in parameter order:
+/// all positional or all named, each parameter exactly once.
+pub(super) fn order_arguments<'e>(
+    function: &ast::FunctionItem,
+    arguments: &'e [ast::Argument],
+    span: Span,
+) -> ElabResult<Vec<&'e ast::Argument>> {
+    let parameters = &function.parameters;
+    let count = || {
+        let count = ElabErrorKind::ArgumentCount {
+            callee: function.name.value.clone(),
+            expected: parameters.len(),
+            found: arguments.len(),
+        };
+        error(count, span)
+    };
+
+    let Some(first) = arguments.first() else {
+        return match parameters.is_empty() {
+            true => Ok(Vec::new()),
+            false => Err(count()),
+        };
+    };
+    if let Some(mixed) = arguments
+        .iter()
+        .find(|argument| argument.name.is_some() != first.name.is_some())
+    {
+        return Err(error(ElabErrorKind::MixedArguments, mixed.span));
+    }
+    if first.name.is_none() {
+        return match arguments.len() == parameters.len() {
+            true => Ok(arguments.iter().collect()),
+            false => Err(count()),
+        };
+    }
+
+    let mut ordered: Vec<Option<&ast::Argument>> = vec![None; parameters.len()];
+    for argument in arguments {
+        let name = argument.name.as_ref().expect("every argument is named");
+        let Some(index) = parameters
+            .iter()
+            .position(|param| param.name.value == name.value)
+        else {
+            return Err(error(
+                ElabErrorKind::UnknownName(name.value.clone()),
+                name.span,
+            ));
+        };
+        if let Some(previous) = ordered[index].replace(argument) {
+            let first = previous.name.as_ref().expect("every argument is named");
+            return Err(duplicate(&name.value, first.span, name.span));
+        }
+    }
+    ordered.into_iter().collect::<Option<_>>().ok_or_else(count)
+}
+
+/// The closing brace of `body`, where a path through it ends.
+pub(super) fn body_end(body: &ast::Block) -> Span {
+    Span::new(
+        body.span.source,
+        body.span.end.saturating_sub(1),
+        body.span.end,
+    )
+}
+
+/// `NotAssignable` for assigning to `target` in a function or value block,
+/// where nothing can be assigned.
+pub(super) fn not_assignable(target: &ast::Expr) -> ElabError {
+    let mut root = target;
+    while let ExprKind::Field { value, .. }
+    | ExprKind::Index { value, .. }
+    | ExprKind::Slice { value, .. } = &root.kind
+    {
+        root = value;
+    }
+    let ExprKind::Path(path) = &root.kind else {
+        return unsupported("this assignment target", target.span);
+    };
+    match single_name(path) {
+        Ok(name) => error(
+            ElabErrorKind::NotAssignable(name.value.clone()),
+            target.span,
+        ),
+        Err(failure) => failure,
+    }
+}
+
+/// A call's callee without its generic arguments, and those arguments.
+fn split_callee(callee: &ast::Expr) -> (&ast::Expr, &[GenericArg]) {
+    match &callee.kind {
+        ExprKind::Generic { target, arguments } => (target, arguments),
+        _ => (callee, &[]),
+    }
+}
+
+/// The function whose body is being lowered.
+#[derive(Debug, Clone)]
+pub(super) struct Called {
+    name: Symbol,
+    /// Its return type, or `None` without `-> T`.
+    returns: Option<Ty>,
+}
+
+/// How running statements ends.
+pub(super) enum Flow {
+    /// Every statement ran.
+    Next,
+    /// A `return` left the function, with its value.
+    Return(Option<Value>),
+}
+
+impl<'a> Lowerer<'a, '_> {
+    /// The function `callee` names, without generic arguments or with them.
+    pub(super) fn function_callee(&self, callee: &ast::Expr) -> Option<&'a ast::FunctionItem> {
+        let ExprKind::Path(path) = &split_callee(callee).0.kind else {
+            return None;
+        };
+        self.elaborator.functions.get(&path.as_single()?.value)
+    }
+
+    /// Whether `expr` calls a function that returns nothing.
+    fn is_void_call(&self, expr: &ast::Expr) -> bool {
+        let ExprKind::Call { callee, .. } = &expr.kind else {
+            return false;
+        };
+        self.function_callee(callee)
+            .is_some_and(|function| function.return_type.is_none())
+    }
+
+    /// Whether a function body is being lowered, which sees none of the module's names.
+    pub(super) fn isolated(&self) -> bool {
+        self.function.is_some()
+    }
+
+    /// `NotInFunction` for instantiating a module at `span` inside a function.
+    pub(super) fn check_instantiation(&self, span: Span) -> ElabResult<()> {
+        match self.isolated() {
+            true => Err(error(
+                ElabErrorKind::NotInFunction("instantiate a module"),
+                span,
+            )),
+            false => Ok(()),
+        }
+    }
+
+    /// A call to `function`: its value, or `None` if it returns nothing. A
+    /// compile-time function runs at elaboration time and its value is a
+    /// constant of `expected`. Any other function's hardware is inlined.
+    pub(super) fn lower_function_call(
+        &mut self,
+        function: &'a ast::FunctionItem,
+        callee: &ast::Expr,
+        arguments: &[ast::Argument],
+        span: Span,
+        expected: Option<Ty>,
+    ) -> ElabResult<Option<Value>> {
+        let (_, generic_arguments) = split_callee(callee);
+        if !function.generics.is_empty() || !generic_arguments.is_empty() {
+            return Err(unsupported("generic functions", span));
+        }
+
+        if compile_time_return(function).is_some() {
+            let value = call_function(function, arguments, span, self.names())?;
+            return self.lower_comptime(&value, expected, span).map(Some);
+        }
+
+        let ordered = order_arguments(function, arguments, span)?;
+
+        let mut params = Vec::new();
+        for (param, argument) in function.parameters.iter().zip(ordered) {
+            let local = if param.is_const {
+                let Some(kind) = ConstType::of(&param.ty) else {
+                    return Err(unsupported(
+                        "`const` parameters of other types",
+                        param.ty.span,
+                    ));
+                };
+                let value = require(&argument.value, self.names())?;
+                if !kind.admits(&value) {
+                    let mismatch = ElabErrorKind::ComptimeTypeMismatch {
+                        name: param.name.value.clone(),
+                        expected: kind.expected(),
+                    };
+                    return Err(error(mismatch, argument.value.span));
+                }
+                Local::Variable(value)
+            } else {
+                let ty = lower_type(&param.ty, self.file_names())?;
+                let value = self.lower_expr(&argument.value, Some(ty))?;
+                self.expect_type(value, ty, argument.value.span)?;
+                Local::Value(value)
+            };
+            params.push((param.name.value.clone(), local));
+        }
+        let returns = match &function.return_type {
+            Some(ty) => Some(lower_type(ty, self.file_names())?),
+            None => None,
+        };
+
+        // The body sees its parameters, its locals and the file's items.
+        self.budget.enter(span)?;
+        let called = Called {
+            name: function.name.value.clone(),
+            returns,
+        };
+        let comb = self.comb.take();
+        let locals = std::mem::replace(&mut self.locals, params);
+        let current = std::mem::replace(&mut self.current, BODY);
+        let outer = self.function.replace(called);
+        let loop_span = self.loop_span.take();
+        let value = self.run_body(&function.body);
+        self.comb = comb;
+        self.locals = locals;
+        self.current = current;
+        self.function = outer;
+        self.loop_span = loop_span;
+        self.budget.leave();
+
+        let value = value?;
+        if returns.is_some() && value.is_none() {
+            let mismatch = ElabErrorKind::ReturnMismatch {
+                function: function.name.value.clone(),
+                returns: true,
+            };
+            return Err(error(mismatch, body_end(&function.body)));
+        }
+        Ok(value)
+    }
+
+    /// The names of the file alone, which a function's signature sees.
+    fn file_names(&self) -> super::comptime::Names<'_> {
+        super::comptime::Names {
+            params: &NO_PARAMS,
+            module: None,
+            comb: None,
+            scope: BODY,
+            locals: &[],
+            ..self.names()
+        }
+    }
+
+    /// Runs `block`, the body of the function being called or of a generate
+    /// construct at its end, in a local scope of its own: the function's value.
+    fn run_body(&mut self, block: &ast::Block) -> ElabResult<Option<Value>> {
+        let mark = self.open_locals();
+        let value = self.run_body_in_scope(block);
+        self.close_locals(mark);
+        value
+    }
+
+    fn run_body_in_scope(&mut self, block: &ast::Block) -> ElabResult<Option<Value>> {
+        if let Flow::Return(value) = self.run_statements(block, true)? {
+            return Ok(value);
+        }
+        let Some(tail) = &block.tail else {
+            return Ok(None);
+        };
+        self.step(tail.span)?;
+        self.run_tail(tail)
+    }
+
+    /// The end of a function body: a generate `if` or `match` runs the branch
+    /// it takes, anything else is the function's value. In a function that
+    /// returns nothing, a nested block runs, and a hardware `if` or `match`,
+    /// which would be a multiplexer of values, is an error.
+    fn run_tail(&mut self, tail: &ast::Expr) -> ElabResult<Option<Value>> {
+        let void = self
+            .function
+            .as_ref()
+            .is_some_and(|called| called.returns.is_none());
+        match &tail.kind {
+            ExprKind::Block(block) if void => {
+                self.run_branch(block, false)?;
+                return Ok(None);
+            }
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => match (comptime_condition(condition, self.names())?, else_branch) {
+                (Some(true), _) => return self.run_body(then_branch),
+                (Some(false), None) => return Ok(None),
+                (Some(false), Some(otherwise)) => {
+                    return match &otherwise.kind {
+                        ExprKind::Block(block) => self.run_body(block),
+                        _ => self.run_tail(otherwise),
+                    };
+                }
+                (None, Some(_)) if !void => {}
+                (None, _) => return Err(self.outside_comb(tail.span, condition)),
+            },
+            ExprKind::Match { scrutinee, arms } => {
+                match self.match_kind(scrutinee, arms, tail.span)? {
+                    MatchKind::Generate { alternatives, last } if alternatives.is_empty() => {
+                        if let Some((name, _)) = &last.binding {
+                            self.check_local_name(name)?;
+                        }
+                        let mark = self.open_locals();
+                        if let Some((name, value)) = last.binding {
+                            self.bind_local(name.value.clone(), Local::Variable(value));
+                        }
+                        let value = match &last.arm.body.kind {
+                            ExprKind::Block(block) => self.run_body_in_scope(block),
+                            _ => self.run_tail(&last.arm.body),
+                        };
+                        self.close_locals(mark);
+                        return value;
+                    }
+                    // In a function with a value, any other `match` is lowered as that value.
+                    _ if !void => {}
+                    MatchKind::Generate { alternatives, .. } => {
+                        let guard = alternatives[0].arm.guard.as_ref();
+                        let guard = guard.expect("an alternative's guard reads hardware");
+                        return Err(self.outside_comb(tail.span, guard));
+                    }
+                    MatchKind::Hardware => return Err(self.outside_comb(tail.span, scrutinee)),
+                }
+            }
+            _ => {}
+        }
+        self.returned(tail)
+    }
+
+    /// What `expr` gives the function being called, lowered with its return type expected.
+    fn returned(&mut self, expr: &ast::Expr) -> ElabResult<Option<Value>> {
+        let Called { name, returns } = self.function.clone().expect("only a function returns");
+        let mismatch = |returns| {
+            let mismatch = ElabErrorKind::ReturnMismatch {
+                function: name.clone(),
+                returns,
+            };
+            error(mismatch, expr.span)
+        };
+        match (returns, self.is_void_call(expr)) {
+            (None, true) => {
+                self.lower_statement_expr(expr)?;
+                Ok(None)
+            }
+            (None, false) => Err(mismatch(false)),
+            (Some(_), true) => Err(mismatch(true)),
+            (Some(ty), false) => {
+                let value = self.lower_expr(expr, Some(ty))?;
+                self.expect_type(value, ty, expr.span)?;
+                Ok(Some(value))
+            }
+        }
+    }
+
+    /// Runs `block`'s statements, but not its tail. `return` leaves the
+    /// function if `in_function`, and is an error elsewhere, as in a value block.
+    pub(super) fn run_statements(
+        &mut self,
+        block: &ast::Block,
+        in_function: bool,
+    ) -> ElabResult<Flow> {
+        self.bind_block_constants(block, false)?;
+        for statement in &block.statements {
+            self.step(statement.span)?;
+            check_attributes(&statement.attributes, &[], BLOCK_STATEMENT_ATTRIBUTES)?;
+            let flow = match &statement.kind {
+                // A block's constants are bound on entering it.
+                StmtKind::Empty | StmtKind::Const(_) => Flow::Next,
+                StmtKind::Let { pattern, ty, value } => {
+                    let Some(value) = value else {
+                        return Err(unsupported(
+                            "a let without a value in a function or value block",
+                            statement.span,
+                        ));
+                    };
+                    self.run_let(pattern, ty.as_ref(), value)?;
+                    Flow::Next
+                }
+                StmtKind::For {
+                    pattern,
+                    iterable,
+                    body,
+                } => self.run_for(statement.span, pattern, iterable, body, in_function)?,
+                StmtKind::Expr(expr) => self.run_expr_statement(expr, in_function)?,
+                StmtKind::Return(value) => {
+                    if !in_function {
+                        return Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span));
+                    }
+                    let value = match value {
+                        Some(value) => self.returned(value)?,
+                        None => {
+                            let called = self.function.as_ref().expect("in a function");
+                            if called.returns.is_some() {
+                                let mismatch = ElabErrorKind::ReturnMismatch {
+                                    function: called.name.clone(),
+                                    returns: true,
+                                };
+                                return Err(error(mismatch, statement.span));
+                            }
+                            None
+                        }
+                    };
+                    Flow::Return(value)
+                }
+                StmtKind::Reg { .. } => {
+                    return Err(self.hardware_statement("declare a register", statement.span));
+                }
+                StmtKind::Mem { .. } => {
+                    return Err(self.hardware_statement("declare a memory", statement.span));
+                }
+                StmtKind::Assign { target, .. } => return Err(not_assignable(target)),
+                StmtKind::Assertion { .. } => {
+                    return Err(unsupported("assertions", statement.span));
+                }
+                StmtKind::Connect { .. } | StmtKind::Stage => {
+                    return Err(unsupported("this statement", statement.span));
+                }
+            };
+            if let Flow::Return(value) = flow {
+                return Ok(Flow::Return(value));
+            }
+        }
+        Ok(Flow::Next)
+    }
+
+    /// `NotInFunction` for `what` at `span` inside a function. Value blocks
+    /// outside functions don't support it either.
+    fn hardware_statement(&self, what: &'static str, span: Span) -> ElabError {
+        match self.isolated() {
+            true => error(ElabErrorKind::NotInFunction(what), span),
+            false => unsupported(
+                "registers, memories and `comb` blocks in value blocks",
+                span,
+            ),
+        }
+    }
+
+    /// `let pattern: ty = value;`: a compile-time value binds that value,
+    /// else each name binds its part of the lowered value.
+    fn run_let(
+        &mut self,
+        pattern: &ast::Pattern,
+        ty: Option<&ast::Type>,
+        value: &ast::Expr,
+    ) -> ElabResult<()> {
+        let mut bound = Vec::new();
+        pattern_names(pattern, &mut bound);
+        for name in &bound {
+            self.check_local_name(name)?;
+        }
+
+        if ty.is_none()
+            && let ast::PatternKind::Path(path) = &pattern.kind
+            && let Some(name) = path.as_single()
+            && let Eval::Value(value) = evaluate(value, self.names())?
+        {
+            self.bind_local(name.value.clone(), Local::Variable(value));
+            return Ok(());
+        }
+
+        let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
+        let whole = self.lower_expr(value, ty)?;
+        if let Some(ty) = ty {
+            self.expect_type(whole, ty, value.span)?;
+        }
+        let checked = self.check_irrefutable(pattern, whole.ty)?;
+        for (name, lo, ty) in checked.bindings {
+            let part = self.slice(whole, lo, ty, name.span);
+            self.bind_local(name.value.clone(), Local::Value(part));
+        }
+        Ok(())
+    }
+
+    /// Binds `block`'s constants on entering it, in the scope just opened for
+    /// it. One with a hardware type is a constant node, but while `claiming` a
+    /// `comb` block's targets, it is only a name that isn't compile-time.
+    pub(super) fn bind_block_constants(
+        &mut self,
+        block: &ast::Block,
+        claiming: bool,
+    ) -> ElabResult<()> {
+        let evaluated = {
+            let Some(constants) = BlockConstants::new(block, self.names())? else {
+                return Ok(());
+            };
+            let mut evaluated = Vec::new();
+            for item in constants.items() {
+                self.check_local_name(&item.name)?;
+                let constant = constants.value(&item.name)?;
+                evaluated.push((item.name.value.clone(), item.value.span, constant));
+            }
+            evaluated
+        };
+
+        for (name, span, constant) in evaluated {
+            let local = match constant.ty {
+                None => Local::Variable(constant.value),
+                Some(_) if claiming => Local::Declared,
+                Some(ty) => Local::Value(self.lower_comptime(&constant.value, Some(ty), span)?),
+            };
+            self.bind_local(name, local);
+        }
+        Ok(())
+    }
+
+    /// A `for` loop: its body once per value of the range, each in its own
+    /// scope with the loop variable.
+    fn run_for(
+        &mut self,
+        span: Span,
+        pattern: &ast::Pattern,
+        iterable: &ast::Expr,
+        body: &ast::Block,
+        in_function: bool,
+    ) -> ElabResult<Flow> {
+        let (variable, mut value, end) = loop_range(pattern, iterable, self.names())?;
+        if let Some(variable) = variable {
+            self.check_local_name(variable)?;
+        }
+
+        // Every iteration takes a step, so a range longer than the steps left fails before running.
+        if &end - &value > BigInt::from(self.budget.remaining()) {
+            return Err(self.step_limit(span));
+        }
+
+        let outer = self.loop_span.replace(span);
+        let mut flow = Ok(Flow::Next);
+        while value < end {
+            if let Err(failure) = self.step(span) {
+                flow = Err(failure);
+                break;
+            }
+            let mark = self.open_locals();
+            if let Some(variable) = variable {
+                let local = Local::Variable(Comptime::Int(value.clone()));
+                self.bind_local(variable.value.clone(), local);
+            }
+            flow = self.run_branch_in_scope(body, in_function);
+            self.close_locals(mark);
+            if !matches!(flow, Ok(Flow::Next)) {
+                break;
+            }
+            value += 1;
+        }
+        self.loop_span = outer;
+        flow
+    }
+
+    /// An expression statement: a generate `if` or `match` runs the branch
+    /// it takes, and anything else is lowered and its value dropped.
+    fn run_expr_statement(&mut self, expr: &ast::Expr, in_function: bool) -> ElabResult<Flow> {
+        match &expr.kind {
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let Some(taken) = comptime_condition(condition, self.names())? else {
+                    return Err(self.outside_comb(expr.span, condition));
+                };
+                match (taken, else_branch.as_deref()) {
+                    (true, _) => self.run_branch(then_branch, in_function),
+                    (false, None) => Ok(Flow::Next),
+                    (false, Some(otherwise)) => match &otherwise.kind {
+                        ExprKind::Block(block) => self.run_branch(block, in_function),
+                        _ => self.run_expr_statement(otherwise, in_function),
+                    },
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                let (alternatives, last) = match self.match_kind(scrutinee, arms, expr.span)? {
+                    MatchKind::Generate { alternatives, last } => (alternatives, last),
+                    MatchKind::Hardware => return Err(self.outside_comb(expr.span, scrutinee)),
+                };
+                if let Some(alternative) = alternatives.first() {
+                    let guard = alternative.arm.guard.as_ref();
+                    let guard = guard.expect("an alternative's guard reads hardware");
+                    return Err(self.outside_comb(expr.span, guard));
+                }
+
+                if let Some((name, _)) = &last.binding {
+                    self.check_local_name(name)?;
+                }
+                let mark = self.open_locals();
+                if let Some((name, value)) = last.binding {
+                    self.bind_local(name.value.clone(), Local::Variable(value));
+                }
+                let flow = match &last.arm.body.kind {
+                    ExprKind::Block(block) => self.run_branch_in_scope(block, in_function),
+                    _ => self.run_expr_statement(&last.arm.body, in_function),
+                };
+                self.close_locals(mark);
+                flow
+            }
+            // A nested block isn't a generate construct, so `return` doesn't leave the function from it.
+            ExprKind::Block(block) => self.run_branch(block, false),
+            ExprKind::Comb(_) => Err(self.hardware_statement("contain a `comb` block", expr.span)),
+            _ => {
+                self.lower_statement_expr(expr)?;
+                Ok(Flow::Next)
+            }
+        }
+    }
+
+    /// Runs `block`, a generate construct's body or a nested block in
+    /// statement position, in a local scope of its own.
+    fn run_branch(&mut self, block: &ast::Block, in_function: bool) -> ElabResult<Flow> {
+        let mark = self.open_locals();
+        let flow = self.run_branch_in_scope(block, in_function);
+        self.close_locals(mark);
+        flow
+    }
+
+    /// `block`'s statements, then its tail as an expression statement.
+    fn run_branch_in_scope(&mut self, block: &ast::Block, in_function: bool) -> ElabResult<Flow> {
+        if let Flow::Return(value) = self.run_statements(block, in_function)? {
+            return Ok(Flow::Return(value));
+        }
+        let Some(tail) = &block.tail else {
+            return Ok(Flow::Next);
+        };
+        self.step(tail.span)?;
+        self.run_expr_statement(tail, in_function)
+    }
+
+    /// An expression used as a statement, such as a call to a function that
+    /// returns nothing: lowered for its checks, and its value dropped.
+    pub(super) fn lower_statement_expr(&mut self, expr: &ast::Expr) -> ElabResult<()> {
+        if let Eval::Value(_) = evaluate(expr, self.names())? {
+            return Ok(());
+        }
+        if let ExprKind::Call { callee, arguments } = &expr.kind
+            && let Some(function) = self.function_callee(callee)
+        {
+            self.lower_function_call(function, callee, arguments, expr.span, None)?;
+            return Ok(());
+        }
+        self.lower_expr(expr, None)?;
+        Ok(())
+    }
+
+    /// A block used as a value: its statements in a local scope of their
+    /// own, then its tail. The same at module level, in `comb` blocks and in functions.
+    pub(super) fn lower_value_block(
+        &mut self,
+        block: &ast::Block,
+        expected: Option<Ty>,
+    ) -> ElabResult<Value> {
+        let mark = self.open_locals();
+        let value = self.lower_value_block_in_scope(block, expected);
+        self.close_locals(mark);
+        value
+    }
+
+    fn lower_value_block_in_scope(
+        &mut self,
+        block: &ast::Block,
+        expected: Option<Ty>,
+    ) -> ElabResult<Value> {
+        // A `return` here is an error, so the statements always run to the end.
+        self.run_statements(block, false)?;
+        let Some(tail) = &block.tail else {
+            return Err(unsupported("empty blocks as values", block.span));
+        };
+        self.step(tail.span)?;
+        self.lower_expr(tail, expected)
+    }
+}

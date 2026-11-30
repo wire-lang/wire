@@ -19,7 +19,7 @@ use super::matching::MatchKind;
 use super::types::{Part, Ty};
 use super::{Lowerer, Scope, Value, check_attributes, single_name};
 
-/// How many steps elaborating one module instance may take.
+/// How many steps one module instance, its signature included, or the file's constants may take.
 pub(super) const MAX_STEPS: u64 = 10_000_000;
 
 /// A statement of the expanded module body.
@@ -219,7 +219,7 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// `HardwareControlOutsideComb` at `span`, labelling a typed constant that makes `operand` hardware.
-    fn outside_comb(&self, span: Span, operand: &ast::Expr) -> ElabError {
+    pub(super) fn outside_comb(&self, span: Span, operand: &ast::Expr) -> ElabError {
         let failure = error(ElabErrorKind::HardwareControlOutsideComb, span);
         match typed_constant_label(operand, self.names()) {
             Some((at, label)) => failure.with_label(at, label),
@@ -241,7 +241,7 @@ impl<'a> Lowerer<'a, '_> {
         let (variable, start, end) = loop_range(pattern, iterable, self.names())?;
 
         // Every iteration takes a step, so a range longer than the steps left fails before expanding.
-        if &end - &start > BigInt::from(MAX_STEPS.saturating_sub(self.steps)) {
+        if &end - &start > BigInt::from(self.budget.remaining()) {
             return Err(self.step_limit(span));
         }
 
@@ -288,12 +288,9 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// Counts one step. Past the limit, reports at the innermost `for`, else at `span`.
-    pub(super) fn step(&mut self, span: Span) -> ElabResult<()> {
-        self.steps += 1;
-        if self.steps <= MAX_STEPS {
-            return Ok(());
-        }
-        Err(self.step_limit(self.loop_span.unwrap_or(span)))
+    pub(super) fn step(&self, span: Span) -> ElabResult<()> {
+        self.budget
+            .step(self.loop_span.unwrap_or(span), &self.written)
     }
 
     pub(super) fn step_limit(&self, span: Span) -> ElabError {

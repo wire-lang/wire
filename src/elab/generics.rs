@@ -11,7 +11,7 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::Elaborator;
-use super::comptime::{Comptime, Names, require_argument, require_value};
+use super::comptime::{Budget, Comptime, Names, require_argument, require_value};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
 
@@ -145,15 +145,17 @@ pub(super) fn argument_span(argument: &GenericArg) -> Span {
 
 impl Elaborator<'_> {
     /// Binds `item`'s generic parameters to `arguments`, evaluated with the
-    /// caller's `names`. Missing trailing arguments take their defaults. A
-    /// domain parameter left out or given as `_` is `Bound::Inferred`.
-    /// `site` is where the instance is written, or `None` for the top module.
+    /// caller's `names`. Missing trailing arguments take their defaults,
+    /// which spend the instance's `budget`. A domain parameter left out or
+    /// given as `_` is `Bound::Inferred`. `site` is where the instance is
+    /// written, or `None` for the top module.
     pub(super) fn bind(
         &self,
         item: &ast::ModuleItem,
         arguments: &[GenericArg],
         caller: Names,
         site: Option<Span>,
+        budget: &Budget,
     ) -> ElabResult<Params> {
         let module = &item.signature.name.value;
         let generics = &item.signature.generics;
@@ -189,7 +191,9 @@ impl Elaborator<'_> {
                             const_value(name, ty, value, argument_span(argument))?
                         }
                         (None, Some(default)) => {
-                            let names = self.signature_names(&params);
+                            // Running out of steps here names the instance as written so far.
+                            let owner = params.written(module, &self.domains);
+                            let names = self.signature_names(&params, budget, &owner);
                             let value = require_value(default, names).map_err(trace)?;
                             const_value(name, ty, value, default.span).map_err(trace)?
                         }
