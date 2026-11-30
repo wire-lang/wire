@@ -5,6 +5,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, GenericArg, TypeKind};
 use crate::bits::Bits;
+use crate::ir::Limit;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -239,6 +240,58 @@ impl Ty {
         match self {
             Self::Enum { id, .. } => Some(Types::with(|types| types.enums[id.0 as usize].clone())),
             _ => None,
+        }
+    }
+
+    /// The parts of a value of this type at bit `lo` that not every bit
+    /// pattern is a value of: `Index` types whose bound is not a power of
+    /// two, and enums whose tags or payloads leave patterns out.
+    pub fn limits(self, lo: u32) -> Vec<Limit> {
+        match self {
+            Self::Index(bound) => {
+                let width = self.width();
+                if u64::from(bound) < 1 << width {
+                    vec![Limit::Index { lo, width, bound }]
+                } else {
+                    Vec::new()
+                }
+            }
+            Self::Array { .. } => {
+                let array = self.as_array().expect("an array type");
+                let width = array.element.width();
+                (0..array.length)
+                    .flat_map(|index| array.element.limits(lo + index * width))
+                    .collect()
+            }
+            Self::Tuple { .. } | Self::Struct { .. } => {
+                let parts = self.parts().expect("a tuple or struct");
+                parts
+                    .into_iter()
+                    .flat_map(|part| part.ty.limits(lo + part.lo))
+                    .collect()
+            }
+            Self::Enum { .. } => {
+                let definition = self.as_enum().expect("an enum type");
+                let variants: Vec<(Bits, Vec<Limit>)> = (0..definition.variants.len())
+                    .map(|index| {
+                        let parts = definition.parts(index).into_iter();
+                        let limits = parts.flat_map(|part| part.ty.limits(lo + part.lo));
+                        (definition.variants[index].tag.clone(), limits.collect())
+                    })
+                    .collect();
+                let every_tag = 1u64
+                    .checked_shl(definition.tag_width)
+                    .is_none_or(|count| variants.len() as u64 >= count);
+                if every_tag && variants.iter().all(|(_, limits)| limits.is_empty()) {
+                    return Vec::new();
+                }
+                vec![Limit::Enum {
+                    lo: lo + definition.payload_width(),
+                    width: definition.tag_width,
+                    variants,
+                }]
+            }
+            _ => Vec::new(),
         }
     }
 

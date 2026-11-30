@@ -11,10 +11,12 @@ mod generics;
 mod instance;
 mod literal;
 mod matching;
+mod memory;
 mod types;
 mod value;
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use num_bigint::BigInt;
 
@@ -22,8 +24,8 @@ use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
 use crate::elab::generics::{NO_PARAMS, Params, Partial, Unbound, check_no_domains};
 use crate::ir::{
-    self, ConstId, Design, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, Output,
-    Port,
+    self, ConstId, Design, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, Observed,
+    ObservedKind, Output, Port,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
@@ -38,6 +40,7 @@ use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
 use instance::{DeferredInstance, DeferredState};
 use literal::constant;
+use memory::MemorySlot;
 use types::{Ty, Types, lower_type};
 
 /// An output or a value-less `let`: its wire, and where it is driven.
@@ -97,6 +100,8 @@ enum Binding {
     Deferred(usize),
     /// A name bound by a destructuring `let`, in `Lowerer::destructured`.
     Part(usize),
+    /// A memory, in `Lowerer::memories`.
+    Memory(usize),
 }
 
 /// The names declared in one scope of the module body.
@@ -222,6 +227,8 @@ struct Elaborator<'a> {
     ids: HashMap<(Symbol, Params), ModuleId>,
     /// The instances being elaborated, outermost first.
     active: Vec<(Symbol, Params)>,
+    /// The directory paths in the source are relative to.
+    directory: &'a Path,
 }
 
 struct Lowerer<'a, 'd> {
@@ -249,6 +256,7 @@ struct Lowerer<'a, 'd> {
     destructured: Vec<Destructured<'a>>,
     comb: Option<Comb>,
     constants: Vec<Bits>,
+    memories: Vec<MemorySlot>,
     instances: Vec<InstanceSlot>,
     /// `let name = Module(...)` connections, lowered when the connect pass starts.
     connections: Vec<(usize, &'a [ast::Argument], Span, ScopeId)>,
@@ -270,6 +278,10 @@ struct Lowerer<'a, 'd> {
     locals: Vec<(Symbol, Local)>,
     /// The function whose body is being lowered, which sees none of the module's names.
     function: Option<Called>,
+    /// Where the code being lowered runs: each condition or arm test with
+    /// the value it must hold, outermost first.
+    path: Vec<(NodeId, bool)>,
+    observed: Vec<Observed>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -301,6 +313,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             destructured: Vec::new(),
             comb: None,
             constants: Vec::new(),
+            memories: Vec::new(),
             instances: Vec::new(),
             connections: Vec::new(),
             deferred: Vec::new(),
@@ -309,6 +322,8 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             variables: Vec::new(),
             budget,
             loop_span: None,
+            path: Vec::new(),
+            observed: Vec::new(),
             locals: Vec::new(),
             function: None,
         }
@@ -322,11 +337,12 @@ struct Value {
 }
 
 /// Elaborates the file's top module and every module it instantiates.
-pub fn lower_design(file: &ast::SourceFile) -> ElabResult<Design> {
-    Types::scope(|| elaborate(file).map_err(ElabError::rendered))
+/// Paths in `file` are relative to `directory`.
+pub fn lower_design(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
+    Types::scope(|| elaborate(file, directory).map_err(ElabError::rendered))
 }
 
-fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
+fn elaborate(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
     let mut items: HashMap<Symbol, &ast::ModuleItem> = HashMap::new();
     let mut crossing = HashSet::new();
 
@@ -513,6 +529,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         written: Vec::new(),
         ids: HashMap::new(),
         active: Vec::new(),
+        directory,
     };
     let top = elaborator.instantiate_top(top)?;
 
@@ -603,8 +620,24 @@ fn has_attribute(item: &ast::Item, name: &str) -> bool {
 /// The built-in type names, which are names of every file.
 const BUILT_IN_TYPES: [&str; 7] = ["bool", "u", "s", "Index", "uint", "int", "str"];
 
-/// `DuplicateName` if item or generic parameter `name` is a built-in type's name.
+/// Names no declaration may have: Verilator rejects them in Verilog.
+const RESERVED_WORDS: [&str; 2] = ["std", "this"];
+
+/// `ReservedName` if the declared `name` is `std` or `this`.
+fn check_reserved_word(name: &ast::Ident) -> ElabResult<()> {
+    match RESERVED_WORDS.contains(&name.value.as_str()) {
+        true => Err(error(
+            ElabErrorKind::ReservedName(name.value.clone()),
+            name.span,
+        )),
+        false => Ok(()),
+    }
+}
+
+/// `DuplicateName` if item or generic parameter `name` is a built-in
+/// type's name, and `ReservedName` if it is a reserved word.
 fn check_built_in(name: &ast::Ident) -> ElabResult<()> {
+    check_reserved_word(name)?;
     if !BUILT_IN_TYPES.contains(&name.value.as_str()) {
         return Ok(());
     }
@@ -628,12 +661,7 @@ fn check_reserved(name: &ast::Ident) -> ElabResult<()> {
 }
 
 /// The attributes a statement in a block may have, none of which blocks support yet.
-const BLOCK_STATEMENT_ATTRIBUTES: &[(&str, &str)] = &[
-    ("name", "`#[name]`"),
-    ("read", "memories"),
-    ("read_during_write", "memories"),
-    ("init_file", "memories"),
-];
+const BLOCK_STATEMENT_ATTRIBUTES: &[(&str, &str)] = &[("name", "`#[name]`")];
 
 /// Rejects attributes that aren't defined where they are written.
 /// `implemented` take no arguments, and `pending` are defined but not
@@ -665,6 +693,53 @@ fn check_attributes(
         }
     }
     Ok(())
+}
+
+/// The single argument of `attribute`, else `InvalidAttributeArguments`
+/// saying it takes `expected`.
+fn attribute_argument<'s>(
+    attribute: &'s ast::Attribute,
+    expected: &'static str,
+) -> ElabResult<&'s ast::Expr> {
+    match attribute.arguments.as_deref() {
+        Some(
+            [
+                ast::AttributeArgument {
+                    name: None,
+                    value: ast::AttributeValue::Expr(expr),
+                    ..
+                },
+            ],
+        ) => Ok(expr),
+        _ => Err(invalid_attribute_arguments(attribute, expected)),
+    }
+}
+
+/// The single name `attribute` takes, such as `sync` in `#[read(sync)]`,
+/// else `InvalidAttributeArguments` saying it takes `expected`.
+fn attribute_word<'s>(
+    attribute: &'s ast::Attribute,
+    expected: &'static str,
+) -> ElabResult<&'s ast::Ident> {
+    let argument = attribute_argument(attribute, expected)?;
+    match &argument.kind {
+        ExprKind::Path(path) if path.as_single().is_some() => {
+            Ok(path.as_single().expect("checked above"))
+        }
+        _ => Err(invalid_attribute_arguments(attribute, expected)),
+    }
+}
+
+fn invalid_attribute_arguments(attribute: &ast::Attribute, expected: &'static str) -> ElabError {
+    let name = attribute
+        .path
+        .as_single()
+        .expect("a checked attribute name");
+    let name = name.value.clone();
+    error(
+        ElabErrorKind::InvalidAttributeArguments { name, expected },
+        attribute.span,
+    )
 }
 
 impl<'a> Elaborator<'a> {
@@ -808,6 +883,7 @@ fn lower<'a>(
             width: ty.width(),
             signed: ty.is_signed(),
             domain: input.domain.known(),
+            limits: ty.limits(0),
         });
     }
 
@@ -890,7 +966,11 @@ fn lower<'a>(
         signal.drivers.check(&signal.name, ty, signal.span)?;
     }
 
-    let inferred = lowerer.unify_domains(&inputs, &outputs, &assignments, &elements)?;
+    let (inferred, node_domains) =
+        lowerer.unify_domains(&inputs, &outputs, &assignments, &elements)?;
+    for (node, domain) in lowerer.nodes.iter_mut().zip(node_domains) {
+        node.domain = domain;
+    }
     lowerer.elaborate_pending(&inferred)?;
 
     let instances: Vec<Instance> = std::mem::take(&mut lowerer.instances)
@@ -921,6 +1001,12 @@ fn lower<'a>(
         nodes: lowerer.nodes,
         order,
         constants: lowerer.constants,
+        memories: lowerer
+            .memories
+            .into_iter()
+            .map(|slot| slot.memory)
+            .collect(),
+        observed: lowerer.observed,
         instances,
         summary,
         domains,
@@ -996,9 +1082,33 @@ impl<'a> Lowerer<'a, '_> {
             width,
             span,
             name: None,
+            domain: None,
             iteration: Vec::new(),
         });
         id
+    }
+
+    /// Checks `node` for poison where the code being lowered runs.
+    fn observe(&mut self, node: NodeId, kind: ObservedKind, span: Span) {
+        self.observed.push(Observed {
+            node,
+            kind,
+            path: self.path.clone(),
+            span,
+        });
+    }
+
+    /// Runs `lower` where `condition` holds `value`.
+    fn on_path<T>(
+        &mut self,
+        condition: NodeId,
+        value: bool,
+        lower: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        self.path.push((condition, value));
+        let lowered = lower(self);
+        self.path.pop();
+        lowered
     }
 
     fn push_const(&mut self, bits: Bits, span: Span) -> NodeId {
@@ -1097,8 +1207,10 @@ impl<'a> Lowerer<'a, '_> {
         Ok(())
     }
 
-    /// Claims `name` in the current scope. It may not repeat a name of an enclosing or nested one.
+    /// Claims `name` in the current scope. It may not repeat a name of an
+    /// enclosing or nested one, nor be a reserved word.
     fn reserve(&mut self, name: &ast::Ident) -> ElabResult<()> {
+        check_reserved_word(name)?;
         let inner = self.scopes[self.current.0].inner.get(&name.value).copied();
         if let Some(previous) = self.definition(&name.value).or(inner) {
             return Err(duplicate(&name.value, previous, name.span));
@@ -1167,7 +1279,9 @@ impl<'a> Lowerer<'a, '_> {
         match target {
             Target::Output(index) => &self.outputs[index].signal,
             Target::Let(index) => &self.let_slots[index],
-            Target::Next(_) | Target::Local => unreachable!("not an output or a `let`"),
+            Target::Next(_) | Target::Local | Target::Write(..) => {
+                unreachable!("not an output or a `let`")
+            }
         }
     }
 
@@ -1175,21 +1289,17 @@ impl<'a> Lowerer<'a, '_> {
         match target {
             Target::Output(index) => &mut self.outputs[index].signal,
             Target::Let(index) => &mut self.let_slots[index],
-            Target::Next(_) | Target::Local => unreachable!("not an output or a `let`"),
+            Target::Next(_) | Target::Local | Target::Write(..) => {
+                unreachable!("not an output or a `let`")
+            }
         }
     }
 
     fn declare(&mut self, statement: &'a ast::Stmt) -> ElabResult<()> {
-        check_attributes(
-            &statement.attributes,
-            &[],
-            &[
-                ("name", "`#[name]`"),
-                ("read", "memories"),
-                ("read_during_write", "memories"),
-                ("init_file", "memories"),
-            ],
-        )?;
+        if let StmtKind::Mem { name, ty, init } = &statement.kind {
+            return self.declare_memory(statement, name, ty, init.as_ref());
+        }
+        check_attributes(&statement.attributes, &[], BLOCK_STATEMENT_ATTRIBUTES)?;
         match &statement.kind {
             StmtKind::Reg { name, ty, init } => self.declare_register(statement, name, ty, init),
             StmtKind::Let { pattern, ty, value } => {
@@ -1337,9 +1447,11 @@ impl<'a> Lowerer<'a, '_> {
 
     fn connect(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
         match &statement.kind {
-            StmtKind::Reg { .. } | StmtKind::Let { .. } | StmtKind::Const(_) | StmtKind::Empty => {
-                Ok(())
-            }
+            StmtKind::Reg { .. }
+            | StmtKind::Mem { .. }
+            | StmtKind::Let { .. }
+            | StmtKind::Const(_)
+            | StmtKind::Empty => Ok(()),
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             StmtKind::Expr(expr) => self.connect_expr(expr),
             StmtKind::Return(_) => Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span)),
@@ -1353,6 +1465,13 @@ impl<'a> Lowerer<'a, '_> {
             && let Some(module) = self.module_callee(expr)
         {
             self.instantiate_call(module, arguments, expr.span, None)?;
+            return Ok(());
+        }
+        if self.is_memory_write(expr) {
+            return self.lower_memory_write(expr);
+        }
+        if self.is_memory_read(expr) {
+            self.lower_expr(expr, None)?;
             return Ok(());
         }
         match &expr.kind {
@@ -1429,6 +1548,7 @@ impl<'a> Lowerer<'a, '_> {
                 self.instance_value(index, name.span)
             }
             Some(Binding::Part(index)) => self.force_part(index, &name.value),
+            Some(Binding::Memory(index)) => Err(self.memory_value(index, name.span)),
         }
     }
 
@@ -1476,9 +1596,11 @@ impl<'a> Lowerer<'a, '_> {
         // Module-level names don't see the locals around the read.
         let comb = self.comb.take();
         let locals = std::mem::take(&mut self.locals);
+        let path = std::mem::take(&mut self.path);
         let value = self.lower_expr(pending.value, wire.map(|wire| wire.ty));
         self.comb = comb;
         self.locals = locals;
+        self.path = path;
 
         self.let_stack.pop();
         let value = value?;
@@ -1525,7 +1647,9 @@ impl<'a> Lowerer<'a, '_> {
                 first
             }
             Target::Next(register) => self.assigned_next.insert(register, span),
-            Target::Local => unreachable!("block-local lets have no driver to claim"),
+            Target::Local | Target::Write(..) => {
+                unreachable!("block-local lets and write ports have no driver to claim")
+            }
         };
 
         match first {
@@ -1648,6 +1772,7 @@ mod tests {
     mod instance;
     mod lets;
     mod matching;
+    mod memory;
     mod methods;
     mod module;
     mod poison;

@@ -7,7 +7,7 @@ use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::ast::{self, PatternKind};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, NodeId, NodeKind};
+use crate::ir::{BinaryOp, NodeId, NodeKind, ObservedKind};
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
@@ -644,9 +644,10 @@ impl<'a> Lowerer<'a, '_> {
         Ok(values)
     }
 
-    /// What selects `arm` among the arms left: its pattern's condition and its
-    /// guard, with the arm's bindings in scope. `None` if it takes every value
-    /// that reaches it, as the `last` arm does without a guard.
+    /// What selects `arm` among the arms left: its pattern's condition and,
+    /// where that holds, its guard, with the arm's bindings in scope. `None`
+    /// if it takes every value that reaches it, as the `last` arm does
+    /// without a guard. The pattern's condition and the guard are observed.
     fn arm_test(
         &mut self,
         arm: &ast::MatchArm,
@@ -660,17 +661,30 @@ impl<'a> Lowerer<'a, '_> {
         } else {
             self.condition(&checked.pat, scrutinee, span)
         };
+        if let Some(test) = test {
+            self.observe(test, ObservedKind::Test, span);
+        }
         let Some(guard) = &arm.guard else {
             return Ok(test);
         };
-        let guard = self.lower_guard(guard)?;
-        Ok(self.all(test, Some(guard), span))
+        let Some(test) = test else {
+            return self.lower_guard(guard).map(Some);
+        };
+        let guard = self.on_path(test, true, |this| this.lower_guard(guard))?;
+        let unmatched = self.push_const(Bits::from_bool(false), span);
+        let select = NodeKind::Mux {
+            select: test,
+            then: guard,
+            otherwise: unmatched,
+        };
+        Ok(Some(self.push(select, 1, span)))
     }
 
-    /// A guard that reads hardware, as a `bool`.
+    /// A guard that reads hardware, as an observed `bool`.
     fn lower_guard(&mut self, guard: &ast::Expr) -> ElabResult<NodeId> {
         let lowered = self.lower_expr(guard, Some(Ty::Bool))?;
         self.expect_type(lowered, Ty::Bool, guard.span)?;
+        self.observe(lowered.node, ObservedKind::Guard, guard.span);
         Ok(lowered.node)
     }
 
@@ -692,6 +706,10 @@ impl<'a> Lowerer<'a, '_> {
         let (value, checked) = self.check_match(scrutinee, arms, span)?;
         let mut ty: Option<Ty> = None;
         let mut lowered = Vec::new();
+        // Each arm runs where no earlier arm matched. Those after one that
+        // takes every value never run, so nothing in them is observed.
+        let depth = self.path.len();
+        let mut reached = None;
         for (index, (arm, checked)) in arms.iter().zip(&checked).enumerate() {
             let bindings = self.arm_values(checked, value)?;
             let mark = self.open_locals();
@@ -707,12 +725,22 @@ impl<'a> Lowerer<'a, '_> {
             );
             self.close_locals(mark);
 
-            let (test, body) = arm_value?;
+            let (test, body) = arm_value.inspect_err(|_| self.path.truncate(depth))?;
+            match test {
+                Some(test) => self.path.push((test, false)),
+                None => {
+                    reached.get_or_insert(self.observed.len());
+                }
+            }
             if let Some(ty) = ty {
                 self.expect_type(body, ty, arm.body.span)?;
             }
             ty.get_or_insert(body.ty);
             lowered.push((test, body));
+        }
+        self.path.truncate(depth);
+        if let Some(reached) = reached {
+            self.observed.truncate(reached);
         }
 
         // An arm that takes every value reaching it ends the chain.
@@ -756,6 +784,7 @@ impl<'a> Lowerer<'a, '_> {
     ) -> ElabResult<Value> {
         let mut ty: Option<Ty> = None;
         let mut lowered = Vec::new();
+        let depth = self.path.len();
         for (index, chained) in alternatives.iter().chain([last]).enumerate() {
             // The last arm's guard, if it has one, was true at elaboration.
             let guard = chained
@@ -773,7 +802,10 @@ impl<'a> Lowerer<'a, '_> {
             let arm_value = self.lower_chain_arm(guard, &chained.arm.body, ty.or(expected));
             self.close_locals(mark);
 
-            let (guard, body) = arm_value?;
+            let (guard, body) = arm_value.inspect_err(|_| self.path.truncate(depth))?;
+            if let Some(guard) = guard {
+                self.path.push((guard, false));
+            }
             if let Some(ty) = ty {
                 self.expect_type(body, ty, chained.arm.body.span)?;
             }
@@ -781,6 +813,7 @@ impl<'a> Lowerer<'a, '_> {
             lowered.push((guard, body));
         }
 
+        self.path.truncate(depth);
         let (_, last_value) = lowered.pop().expect("the chain ends at an arm");
         let mut result = last_value.node;
         for (guard, body) in lowered.into_iter().rev() {
@@ -806,7 +839,10 @@ impl<'a> Lowerer<'a, '_> {
         expected: Option<Ty>,
     ) -> ElabResult<(Option<NodeId>, Value)> {
         let guard = guard.map(|guard| self.lower_guard(guard)).transpose()?;
-        let body = self.lower_expr(body, expected)?;
+        let body = match guard {
+            Some(guard) => self.on_path(guard, true, |this| this.lower_expr(body, expected))?,
+            None => self.lower_expr(body, expected)?,
+        };
         Ok((guard, body))
     }
 
@@ -820,7 +856,10 @@ impl<'a> Lowerer<'a, '_> {
         expected: Option<Ty>,
     ) -> ElabResult<(Option<NodeId>, Value)> {
         let test = self.arm_test(arm, checked, scrutinee, last)?;
-        let body = self.lower_expr(&arm.body, expected)?;
+        let body = match test {
+            Some(test) => self.on_path(test, true, |this| this.lower_expr(&arm.body, expected))?,
+            None => self.lower_expr(&arm.body, expected)?,
+        };
         Ok((test, body))
     }
 
@@ -866,10 +905,14 @@ impl<'a> Lowerer<'a, '_> {
         let select = self.lower_guard(guard.expect("an alternative's guard reads hardware"))?;
 
         let before = self.comb().env.clone();
-        self.lower_comb_control(&chained.arm.body)?;
+        self.on_path(select, true, |this| {
+            this.lower_comb_control(&chained.arm.body)
+        })?;
         self.comb().scopes.pop();
         let then_env = std::mem::replace(&mut self.comb().env, before);
-        self.lower_comb_chain(rest, last, span)?;
+        self.on_path(select, false, |this| {
+            this.lower_comb_chain(rest, last, span)
+        })?;
         let else_env = std::mem::take(&mut self.comb().env);
 
         let merged = self.merge(select, &then_env, &else_env, span);
@@ -902,11 +945,16 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> ElabResult<()> {
         let Some((&(arm, checked), rest)) = arms.split_first() else {
-            // Every value matched an earlier arm, so every target counts as assigned here.
+            // Every value matched an earlier arm, so every target counts as
+            // assigned here. No write port runs on this path.
             let slots = self.comb().slot_types();
             let env = slots
                 .into_iter()
-                .map(|ty| Some(self.push(NodeKind::Poison, ty.width(), span)))
+                .enumerate()
+                .map(|(slot, ty)| match self.comb().write_part(slot) {
+                    Some(_) => None,
+                    None => Some(self.push(NodeKind::Poison, ty.width(), span)),
+                })
                 .collect();
             self.comb().env = env;
             return Ok(());
@@ -921,19 +969,29 @@ impl<'a> Lowerer<'a, '_> {
         let select = self.arm_test(arm, checked, scrutinee, rest.is_empty())?;
 
         let before = self.comb().env.clone();
-        self.lower_comb_control(&arm.body)?;
+        match select {
+            Some(select) => {
+                self.on_path(select, true, |this| this.lower_comb_control(&arm.body))?
+            }
+            None => self.lower_comb_control(&arm.body)?,
+        }
         self.comb().scopes.pop();
         let then_env = std::mem::replace(&mut self.comb().env, before);
 
         let Some(select) = select else {
-            // The arms after one that takes every value are checked, but never reached.
+            // The arms after one that takes every value are checked, but
+            // never run, so nothing in them is observed.
             if !rest.is_empty() {
+                let reached = self.observed.len();
                 self.lower_comb_arms(rest, scrutinee, span)?;
+                self.observed.truncate(reached);
             }
             self.comb().env = then_env;
             return Ok(());
         };
-        self.lower_comb_arms(rest, scrutinee, span)?;
+        self.on_path(select, false, |this| {
+            this.lower_comb_arms(rest, scrutinee, span)
+        })?;
         let else_env = std::mem::take(&mut self.comb().env);
 
         let merged = self.merge(select, &then_env, &else_env, span);

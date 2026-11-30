@@ -1,8 +1,11 @@
 use crate::bits::Bits;
+use std::collections::HashMap;
+
 use crate::ir::{
-    BinaryOp, Design, Domain, DomainId, Init, Module, NodeId, NodeKind, ReduceOp, Reset, ResetKind,
-    ResetPolarity, ShiftKind,
+    BinaryOp, Design, Domain, DomainId, Init, Memory, Module, NodeId, NodeKind, ObservedKind,
+    ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind,
 };
+use crate::source::Span;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SimError {
@@ -18,6 +21,51 @@ pub enum SimError {
         width: u32,
         actual: u32,
     },
+    #[error("{value} is not a value of the type of `{port}`")]
+    OutOfRange { port: String, value: String },
+    #[error("{what} is poison at {time} ps, in cycle {cycle} of `{domain}`")]
+    PoisonObserved {
+        what: Observation,
+        span: Span,
+        time: u64,
+        domain: String,
+        cycle: u64,
+    },
+}
+
+/// What held poison where the simulator observes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Observation {
+    Condition,
+    Test,
+    Guard,
+    ReadAddress,
+    WriteEnable,
+    WriteAddress,
+}
+
+impl std::fmt::Display for Observation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Condition => "the condition",
+            Self::Test => "the test of this `match` arm",
+            Self::Guard => "the guard",
+            Self::ReadAddress => "the read address",
+            Self::WriteEnable => "the write enable",
+            Self::WriteAddress => "the write address",
+        })
+    }
+}
+
+impl From<ObservedKind> for Observation {
+    fn from(kind: ObservedKind) -> Self {
+        match kind {
+            ObservedKind::Condition => Self::Condition,
+            ObservedKind::Test => Self::Test,
+            ObservedKind::Guard => Self::Guard,
+            ObservedKind::ReadAddress => Self::ReadAddress,
+        }
+    }
 }
 
 /// A simulated value and its poison mask. Poisoned bits are 0 in `bits`.
@@ -90,6 +138,8 @@ pub struct Simulator {
     /// Whether each domain's reset is asserted, by id.
     resets: Vec<bool>,
     values: Vec<Value>,
+    /// The words of each memory, by id.
+    memories: Vec<Vec<Value>>,
     /// Whether `values` hold the combinational values of the current inputs
     /// and state.
     settled: bool,
@@ -97,6 +147,8 @@ pub struct Simulator {
     time: u64,
     /// The time of the next active edge of each domain in use.
     next_edges: Vec<(DomainId, u64)>,
+    /// The edges committed in each domain, by id.
+    cycles: Vec<u64>,
 }
 
 impl Simulator {
@@ -118,15 +170,31 @@ impl Simulator {
 
         let next_edges = module.domains.iter().map(|&id| (id, 0)).collect();
 
+        // Contents apply in every domain. Words without contents start as poison.
+        let memories = module
+            .memories
+            .iter()
+            .map(|memory| {
+                (0..memory.depth as usize)
+                    .map(|word| match memory.init.get(word) {
+                        Some(bits) => Value::defined(bits.clone()),
+                        None => Value::poison(memory.width),
+                    })
+                    .collect()
+            })
+            .collect();
+
         let mut simulator = Self {
             module,
             domains: design.domains.clone(),
             inputs,
             resets: vec![false; design.domains.len()],
             values,
+            memories,
             settled: false,
             time: 0,
             next_edges,
+            cycles: vec![0; design.domains.len()],
         };
 
         simulator.power_on();
@@ -134,16 +202,23 @@ impl Simulator {
     }
 
     /// Registers with a reset value start at it in an `init: defined`
-    /// domain. Every other register starts as poison.
+    /// domain. Every other register, and every sync read, starts as poison.
     fn power_on(&mut self) {
         for (index, node) in self.module.nodes.iter().enumerate() {
-            if let NodeKind::Reg { domain, init, .. } = node.kind {
-                self.values[index] = match init {
-                    Some(init) if self.domains[domain.0 as usize].init == Init::Defined => {
-                        Value::defined(self.module.constant(init).clone())
-                    }
-                    _ => Value::poison(node.width),
-                };
+            match node.kind {
+                NodeKind::Reg { domain, init, .. } => {
+                    self.values[index] = match init {
+                        Some(init) if self.domains[domain.0 as usize].init == Init::Defined => {
+                            Value::defined(self.module.constant(init).clone())
+                        }
+                        _ => Value::poison(node.width),
+                    };
+                }
+                NodeKind::MemRead {
+                    kind: ReadKind::Sync(_),
+                    ..
+                } => self.values[index] = Value::poison(node.width),
+                _ => {}
             }
         }
     }
@@ -156,7 +231,14 @@ impl Simulator {
             .iter()
             .position(|input| input.name.as_str() == port)
         {
-            expect_width(port, self.module.inputs[index].width, &value)?;
+            let input = &self.module.inputs[index];
+            expect_width(port, input.width, &value)?;
+            if !input.limits.iter().all(|limit| limit.holds(&value)) {
+                return Err(SimError::OutOfRange {
+                    port: port.to_string(),
+                    value: value.to_biguint().to_string(),
+                });
+            }
             self.inputs[index] = value;
         } else if let Some((domain, polarity)) = self.reset_port(port) {
             expect_width(port, 1, &value)?;
@@ -200,35 +282,38 @@ impl Simulator {
     }
 
     /// Advances to `domain`'s next active edge, committing every domain's
-    /// edges up to and including that time.
+    /// edges up to and including that time. Stops at the first poison observed.
     /// Panics if `domain` is not in use.
-    pub fn step(&mut self, domain: DomainId) {
+    pub fn step(&mut self, domain: DomainId) -> Result<(), SimError> {
         assert!(
             self.module.domains.contains(&domain),
             "domain `{}` is not in use",
             self.domains[domain.0 as usize].name
         );
 
-        while !self.advance().contains(&domain) {}
+        while !self.advance()?.contains(&domain) {}
+        Ok(())
     }
 
     /// Advances time by `ps`, committing every edge before the new time.
+    /// Stops at the first poison observed.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn run_for(&mut self, ps: u64) {
+    pub fn run_for(&mut self, ps: u64) -> Result<(), SimError> {
         let end = self.time + ps;
 
         while self.next_edge().is_some_and(|(time, _)| time < end) {
-            self.advance();
+            self.advance()?;
         }
 
         self.time = end;
+        Ok(())
     }
 
     /// Asserts `domain`'s reset, steps `domain` `cycles` times, then
-    /// releases it.
+    /// releases it. Stops at the first poison observed.
     /// Panics if `domain` has no reset.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub fn reset(&mut self, domain: DomainId, cycles: u64) {
+    pub fn reset(&mut self, domain: DomainId, cycles: u64) -> Result<(), SimError> {
         assert!(
             self.domains[domain.0 as usize].reset.is_some(),
             "domain `{}` has no reset",
@@ -239,34 +324,106 @@ impl Simulator {
         self.settled = false;
 
         for _ in 0..cycles {
-            self.step(domain);
+            self.step(domain)?;
         }
 
         self.resets[domain.0 as usize] = false;
         self.settled = false;
+        Ok(())
     }
 
-    /// Moves to the next active edge and commits every domain with an edge
-    /// then. Returns those domains.
-    fn advance(&mut self) -> Vec<DomainId> {
+    /// Moves to the next active edge, checks the observed values and commits
+    /// every domain with an edge then. Returns those domains.
+    fn advance(&mut self) -> Result<Vec<DomainId>, SimError> {
         let (time, edges) = self.next_edge().expect("the top uses a domain");
 
         self.time = time;
+        self.settle();
+        self.observe(&edges)?;
         self.commit(&edges);
 
         for (domain, next) in &mut self.next_edges {
             if *next == time {
                 *next += self.domains[domain.0 as usize].period_ps;
+                self.cycles[domain.0 as usize] += 1;
             }
         }
-        edges
+        Ok(edges)
+    }
+
+    /// Checks the observed values and write ports of the domains in `edges`
+    /// whose reset is released. A value without a domain is checked if any
+    /// of them is, and counts as in the first.
+    fn observe(&self, edges: &[DomainId]) -> Result<(), SimError> {
+        let checked: Vec<DomainId> = edges
+            .iter()
+            .copied()
+            .filter(|&domain| self.asserted_reset(domain).is_none())
+            .collect();
+        let Some(&first) = checked.first() else {
+            return Ok(());
+        };
+
+        for observed in &self.module.observed {
+            let domain = self.module.node(observed.node).domain.unwrap_or(first);
+            if !checked.contains(&domain) || !self.runs(&observed.path) {
+                continue;
+            }
+            if !self.get(observed.node).is_defined() {
+                return Err(self.observed(observed.kind.into(), observed.span, domain));
+            }
+        }
+
+        for memory in &self.module.memories {
+            if !checked.contains(&memory.domain) {
+                continue;
+            }
+            for port in &memory.writes {
+                let enable = self.get(port.enable);
+                let what = if !enable.is_defined() {
+                    Observation::WriteEnable
+                } else if enable.bits.bit(0) && !self.get(port.address).is_defined() {
+                    Observation::WriteAddress
+                } else {
+                    continue;
+                };
+                return Err(self.observed(what, port.span, memory.domain));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every node of `path` holds its value.
+    fn runs(&self, path: &[(NodeId, bool)]) -> bool {
+        path.iter().all(|&(node, value)| {
+            let held = self.get(node);
+            held.is_defined() && held.bits.bit(0) == value
+        })
+    }
+
+    fn observed(&self, what: Observation, span: Span, domain: DomainId) -> SimError {
+        SimError::PoisonObserved {
+            what,
+            span,
+            time: self.time,
+            domain: self.domains[domain.0 as usize].name.to_string(),
+            cycle: self.cycles[domain.0 as usize],
+        }
     }
 
     /// Loads every register of `edges` with its next value, or with its reset
-    /// value, if it has one, while its domain's reset is asserted. All next
-    /// values are computed before any register changes.
+    /// value, if it has one, while its domain's reset is asserted. Samples the
+    /// sync reads and performs the writes of the memories of `edges`. All new
+    /// values are computed before any register or memory changes.
     fn commit(&mut self, edges: &[DomainId]) {
         self.settle();
+
+        let written: Vec<Option<Written>> = self
+            .module
+            .memories
+            .iter()
+            .map(|memory| edges.contains(&memory.domain).then(|| self.written(memory)))
+            .collect();
 
         let next: Vec<(usize, Value)> = self
             .module
@@ -282,6 +439,21 @@ impl Simulator {
                     };
                     Some((index, value))
                 }
+                NodeKind::MemRead {
+                    memory,
+                    address,
+                    kind: ReadKind::Sync(policy),
+                } => {
+                    let written = written[memory.0 as usize].as_ref()?;
+                    let contents = &self.memories[memory.0 as usize];
+                    let depth = contents.len();
+                    let value = match (word(self.get(address), depth), policy) {
+                        (None, _) => Value::poison(node.width),
+                        (Some(word), ReadDuringWrite::New) => written.word(contents, word),
+                        (Some(word), ReadDuringWrite::Old) => contents[word].clone(),
+                    };
+                    Some((index, value))
+                }
                 _ => None,
             })
             .collect();
@@ -289,7 +461,47 @@ impl Simulator {
         for (index, value) in next {
             self.values[index] = value;
         }
+        for (memory, written) in written.into_iter().enumerate() {
+            let Some(written) = written else {
+                continue;
+            };
+            let contents = &mut self.memories[memory];
+            if written.everything {
+                contents.fill(Value::poison(self.module.memories[memory].width));
+                continue;
+            }
+            for (word, value) in written.words {
+                contents[word] = value;
+            }
+        }
         self.settled = false;
+    }
+
+    /// What `memory`'s write ports write at this edge. A word written by two
+    /// ports, or by one whose enable is poison, becomes poison. A poisoned
+    /// address with an enable that is not a defined 0 poisons every word.
+    fn written(&self, memory: &Memory) -> Written {
+        let mut written = Written {
+            everything: false,
+            words: HashMap::new(),
+        };
+        for port in &memory.writes {
+            let enable = self.get(port.enable);
+            if enable.is_defined() && !enable.bits.bit(0) {
+                continue;
+            }
+            let Some(address) = word(self.get(port.address), memory.depth as usize) else {
+                written.everything = true;
+                continue;
+            };
+            let data = if enable.is_defined() && !written.words.contains_key(&address) {
+                self.get(port.data).clone()
+            } else {
+                Value::poison(memory.width)
+            };
+            written.words.insert(address, data);
+        }
+        written
     }
 
     /// Computes every combinational node. Registers whose async reset is
@@ -368,7 +580,17 @@ impl Simulator {
                         self.get(otherwise).clone()
                     }
                 }
-                NodeKind::Reg { .. } => continue,
+                NodeKind::Reg { .. }
+                | NodeKind::MemRead {
+                    kind: ReadKind::Sync(_),
+                    ..
+                } => continue,
+                NodeKind::MemRead {
+                    memory, address, ..
+                } => match word(self.get(address), self.memories[memory.0 as usize].len()) {
+                    Some(word) => self.memories[memory.0 as usize][word].clone(),
+                    None => Value::poison(node.width),
+                },
                 NodeKind::InstanceOutput { .. } => {
                     unreachable!("a flattened design has no instances")
                 }
@@ -420,6 +642,36 @@ impl Simulator {
     fn get(&self, id: NodeId) -> &Value {
         &self.values[id.0 as usize]
     }
+}
+
+/// The writes of one memory at one edge.
+struct Written {
+    /// Whether every word becomes poison.
+    everything: bool,
+    /// The new value of each word written.
+    words: HashMap<usize, Value>,
+}
+
+impl Written {
+    /// Word `word` of `contents` after these writes.
+    fn word(&self, contents: &[Value], word: usize) -> Value {
+        match self.words.get(&word) {
+            _ if self.everything => Value::poison(contents[word].width()),
+            Some(value) => value.clone(),
+            None => contents[word].clone(),
+        }
+    }
+}
+
+/// The word an address selects in a memory `depth` words deep, or `None`
+/// if any of its bits is poison. An address of type `Index<N>` set from
+/// outside may be `depth` or more, and is poison too.
+fn word(address: &Value, depth: usize) -> Option<usize> {
+    if !address.is_defined() {
+        return None;
+    }
+    let word = address.bits.to_u32()? as usize;
+    (word < depth).then_some(word)
 }
 
 fn expect_width(port: &str, width: u32, value: &Bits) -> Result<(), SimError> {
@@ -496,7 +748,7 @@ pub(crate) mod tests {
         let outputs = names.iter().map(|name| peek_u64(simulator, name)).collect();
 
         if let Some(&domain) = simulator.module.domains.first() {
-            simulator.step(domain);
+            simulator.step(domain).unwrap();
         }
         outputs
     }
@@ -605,8 +857,8 @@ pub(crate) mod tests {
         let design = counter("rst sync high");
         let domain = design.top().domains[0];
         let mut simulator = Simulator::new(&design);
-        simulator.step(domain);
-        simulator.step(domain);
+        simulator.step(domain).unwrap();
+        simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 7);
 
         simulator.set("rst", Bits::from_bool(true)).unwrap();
@@ -615,11 +867,11 @@ pub(crate) mod tests {
             7,
             "a sync reset waits for the edge"
         );
-        simulator.step(domain);
+        simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 5);
 
         simulator.set("rst", Bits::from_bool(false)).unwrap();
-        simulator.step(domain);
+        simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 6);
     }
 
@@ -628,17 +880,17 @@ pub(crate) mod tests {
         let design = counter("rst_n async low");
         let domain = design.top().domains[0];
         let mut simulator = Simulator::new(&design);
-        simulator.step(domain);
+        simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 6);
 
         simulator.set("rst_n", Bits::from_bool(false)).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 5);
-        simulator.step(domain);
+        simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 5);
 
         simulator.set("rst_n", Bits::from_bool(true)).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 5);
-        simulator.step(domain);
+        simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 6);
     }
 
@@ -647,11 +899,11 @@ pub(crate) mod tests {
         let design = counter("rst sync high");
         let domain = design.top().domains[0];
         let mut simulator = Simulator::new(&design);
-        simulator.step(domain);
-        simulator.step(domain);
-        simulator.reset(domain, 2);
+        simulator.step(domain).unwrap();
+        simulator.step(domain).unwrap();
+        simulator.reset(domain, 2).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 5);
-        simulator.step(domain);
+        simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 6);
     }
 
@@ -677,16 +929,16 @@ pub(crate) mod tests {
         assert_eq!(simulator.next_edge(), Some((0, vec![sys, fast])));
 
         // Sys edges at 0 and 10 000. Fast at 0, 4 000, ..., 16 000.
-        simulator.run_for(20_000);
+        simulator.run_for(20_000).unwrap();
         assert_eq!(peek_u64(&mut simulator, "slow"), 2);
         assert_eq!(peek_u64(&mut simulator, "fast"), 5);
         assert_eq!(simulator.next_edge(), Some((20_000, vec![sys, fast])));
 
-        simulator.step(sys);
+        simulator.step(sys).unwrap();
         assert_eq!(peek_u64(&mut simulator, "slow"), 3);
         assert_eq!(peek_u64(&mut simulator, "fast"), 6);
 
-        simulator.step(fast);
+        simulator.step(fast).unwrap();
         assert_eq!(peek_u64(&mut simulator, "slow"), 3);
         assert_eq!(peek_u64(&mut simulator, "fast"), 7);
         assert_eq!(simulator.next_edge(), Some((28_000, vec![fast])));
@@ -750,7 +1002,7 @@ pub(crate) mod tests {
 
         simulator.set("rst", Bits::from_bool(true)).unwrap();
         simulator.set("d", Bits::from_u64(7, 8)).unwrap();
-        simulator.step(DomainId(0));
+        simulator.step(DomainId(0)).unwrap();
         assert_eq!(peek_u64(&mut simulator, "q"), 7, "it ignores reset");
     }
 
@@ -766,10 +1018,10 @@ pub(crate) mod tests {
         let mut simulator = Simulator::new(&design);
         assert_eq!(simulator.peek("q").unwrap(), Value::poison(4));
 
-        simulator.step(cold);
+        simulator.step(cold).unwrap();
         assert_eq!(simulator.peek("q").unwrap(), Value::poison(4));
 
-        simulator.reset(cold, 1);
+        simulator.reset(cold, 1).unwrap();
         assert_eq!(peek_u64(&mut simulator, "q"), 5);
     }
 
@@ -798,7 +1050,7 @@ pub(crate) mod tests {
         assert_eq!(simulator.peek("loose").unwrap(), Value::poison(4));
 
         simulator.set("d", Bits::from_u64(3, 4)).unwrap();
-        simulator.step(hot);
+        simulator.step(hot).unwrap();
         assert_eq!(peek_u64(&mut simulator, "kept"), 5);
         assert_eq!(peek_u64(&mut simulator, "loose"), 3);
     }

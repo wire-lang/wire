@@ -1,19 +1,21 @@
 use std::collections::HashMap;
 
 use crate::ast::{self, ExprKind, StmtKind};
-use crate::ir::{NodeId, NodeKind};
+use crate::bits::Bits;
+use crate::ir::{NodeId, NodeKind, ObservedKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::aggregate::pattern_names;
 use super::comptime::{Comptime, Eval, comptime_condition, evaluate};
-use super::error::{ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_range;
 use super::generate::loop_range;
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
 use super::{
-    BLOCK_STATEMENT_ATTRIBUTES, Binding, Lowerer, Value, check_attributes, is_next, single_name,
+    BLOCK_STATEMENT_ATTRIBUTES, Binding, Lowerer, Value, check_attributes, check_reserved_word,
+    is_next, single_name,
 };
 
 /// Something a `comb` block assigns.
@@ -24,6 +26,27 @@ pub(super) enum Target {
     Let(usize),
     Next(NodeId),
     Local,
+    /// Part of write port `.0` of the block.
+    Write(usize, WritePart),
+}
+
+/// The values a write port takes on the paths through a `comb` block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WritePart {
+    /// Whether the path writes: 0 on paths that don't run the write.
+    Enable,
+    /// On paths that don't write, the address and data are those of a path that does.
+    Address,
+    Data,
+}
+
+/// A write port of a `comb` block.
+#[derive(Debug, Clone, Copy)]
+struct CombWrite {
+    memory: usize,
+    span: Span,
+    /// The slots of its enable, address and data.
+    slots: [usize; 3],
 }
 
 #[derive(Debug, Clone)]
@@ -49,6 +72,7 @@ type Locals = HashMap<Symbol, Local>;
 
 pub(super) struct Comb {
     slots: Vec<Slot>,
+    writes: Vec<CombWrite>,
     /// Each slot's value on the path being lowered, by index.
     pub(super) env: Vec<Option<NodeId>>,
     pub(super) scopes: Vec<HashMap<Symbol, Local>>,
@@ -58,6 +82,14 @@ impl Comb {
     /// The type of each slot, by index.
     pub(super) fn slot_types(&self) -> Vec<Ty> {
         self.slots.iter().map(|slot| slot.ty).collect()
+    }
+
+    /// The part of a write port that `slot` holds, if it holds one.
+    pub(super) fn write_part(&self, slot: usize) -> Option<WritePart> {
+        match self.slots[slot].target {
+            Target::Write(_, part) => Some(part),
+            _ => None,
+        }
     }
 
     fn slot(&self, target: Target) -> Option<usize> {
@@ -342,6 +374,7 @@ impl<'a> Lowerer<'a, '_> {
         // The claim pass needs scopes to tell the block's locals from constants.
         self.comb = Some(Comb {
             slots: Vec::new(),
+            writes: Vec::new(),
             env: Vec::new(),
             scopes: Vec::new(),
         });
@@ -359,6 +392,7 @@ impl<'a> Lowerer<'a, '_> {
             .collect();
         self.comb = Some(Comb {
             slots,
+            writes: Vec::new(),
             env,
             scopes: Vec::new(),
         });
@@ -389,7 +423,44 @@ impl<'a> Lowerer<'a, '_> {
                 _ => {}
             }
         }
+
+        for write in &comb.writes {
+            let [enable, address, data] = write
+                .slots
+                .map(|slot| comb.env[slot].expect("a write port keeps its values"));
+            self.add_write(write.memory, address, data, enable, write.span);
+        }
         Ok(())
+    }
+
+    /// A write port inside a `comb` block. It writes on the paths that run it.
+    pub(super) fn comb_write(&mut self, memory: usize, address: NodeId, data: NodeId, span: Span) {
+        let enable = self.push_const(Bits::from_bool(true), span);
+        let address_ty = Ty::U(self.nodes[address.0 as usize].width);
+        let data_ty = Ty::U(self.nodes[data.0 as usize].width);
+
+        let comb = self.comb();
+        let port = comb.writes.len();
+        let parts = [
+            (WritePart::Enable, Ty::Bool, enable),
+            (WritePart::Address, address_ty, address),
+            (WritePart::Data, data_ty, data),
+        ];
+        let slots = parts.map(|(part, ty, node)| {
+            let slot = comb.slots.len();
+            comb.slots.push(Slot {
+                target: Target::Write(port, part),
+                name: Symbol::from("write"),
+                ty,
+            });
+            comb.set(slot, node);
+            slot
+        });
+        comb.writes.push(CombWrite {
+            memory,
+            span,
+            slots,
+        });
     }
 
     fn lower_comb_block(&mut self, block: &ast::Block) -> ElabResult<()> {
@@ -432,6 +503,9 @@ impl<'a> Lowerer<'a, '_> {
                 lowerer.lower_comb_scope(body, scope)
             }),
             StmtKind::Return(_) => Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span)),
+            StmtKind::Reg { .. } => Err(not_in_comb("declare a register", statement.span)),
+            StmtKind::Mem { .. } => Err(not_in_comb("declare a memory", statement.span)),
+            StmtKind::Connect { .. } => Err(not_in_comb("connect with `<>`", statement.span)),
             _ => Err(unsupported(
                 "this statement in a `comb` block",
                 statement.span,
@@ -463,9 +537,11 @@ impl<'a> Lowerer<'a, '_> {
         Ok(())
     }
 
-    /// `DuplicateName` if a block-local `name` repeats a name of the module
-    /// body. A function body doesn't see those names, so its locals may.
+    /// `ReservedName` if a block-local `name` is a reserved word, and
+    /// `DuplicateName` if it repeats a name of the module body. A function
+    /// body doesn't see those names, so its locals may.
     pub(super) fn check_local_name(&self, name: &ast::Ident) -> ElabResult<()> {
+        check_reserved_word(name)?;
         if self.isolated() {
             return Ok(());
         }
@@ -495,6 +571,12 @@ impl<'a> Lowerer<'a, '_> {
             {
                 self.lower_statement_expr(expr)
             }
+            ExprKind::Call { .. } if self.is_memory_write(expr) => self.lower_memory_write(expr),
+            ExprKind::Call { .. } if self.is_memory_read(expr) => {
+                self.lower_expr(expr, None)?;
+                Ok(())
+            }
+            ExprKind::Comb(_) => Err(not_in_comb("contain a `comb` block", expr.span)),
             _ => Err(unsupported("this statement in a `comb` block", expr.span)),
         }
     }
@@ -695,12 +777,15 @@ impl<'a> Lowerer<'a, '_> {
 
         let select = self.lower_expr(condition, Some(Ty::Bool))?;
         self.expect_type(select, Ty::Bool, condition.span)?;
+        self.observe(select.node, ObservedKind::Condition, condition.span);
 
         let before = self.comb().env.clone();
-        self.lower_comb_block(then_branch)?;
+        self.on_path(select.node, true, |this| this.lower_comb_block(then_branch))?;
         let then_env = std::mem::replace(&mut self.comb().env, before);
         if let Some(otherwise) = else_branch {
-            self.lower_comb_control(otherwise)?;
+            self.on_path(select.node, false, |this| {
+                this.lower_comb_control(otherwise)
+            })?;
         }
         let else_env = std::mem::take(&mut self.comb().env);
 
@@ -710,7 +795,9 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// Joins the two paths of an `if`. A target with different values gets a
-    /// mux. A target unassigned on either path stays unassigned.
+    /// mux. A target unassigned on either path stays unassigned, except that
+    /// a write port's enable is 0 on a path that doesn't run it, and its
+    /// address and data come from the path that does.
     pub(super) fn merge(
         &mut self,
         select: NodeId,
@@ -721,8 +808,20 @@ impl<'a> Lowerer<'a, '_> {
         let length = then.len().max(otherwise.len());
         let mut merged = Vec::with_capacity(length);
         for slot in 0..length {
-            let then = then.get(slot).copied().flatten();
-            let otherwise = otherwise.get(slot).copied().flatten();
+            let mut then = then.get(slot).copied().flatten();
+            let mut otherwise = otherwise.get(slot).copied().flatten();
+            match self.comb().write_part(slot) {
+                Some(WritePart::Enable) if then.is_none() != otherwise.is_none() => {
+                    let zero = Some(self.push_const(Bits::from_bool(false), span));
+                    then = then.or(zero);
+                    otherwise = otherwise.or(zero);
+                }
+                Some(WritePart::Address | WritePart::Data) => {
+                    then = then.or(otherwise);
+                    otherwise = otherwise.or(then);
+                }
+                _ => {}
+            }
             merged.push(then.zip(otherwise).map(|(then, otherwise)| {
                 if then == otherwise {
                     then
@@ -742,4 +841,8 @@ impl<'a> Lowerer<'a, '_> {
         }
         merged
     }
+}
+
+fn not_in_comb(what: &'static str, span: Span) -> ElabError {
+    error(ElabErrorKind::NotInComb(what), span)
 }

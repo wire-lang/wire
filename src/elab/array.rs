@@ -146,24 +146,34 @@ impl<'a> Lowerer<'a, '_> {
             Some(array) => (array.length, array.element),
             None => (bit_width(value, span)?, Ty::Bool),
         };
+        let position = self.position(count, value.ty, index)?;
+        Ok((element, position))
+    }
 
+    /// Checks an index into `count` elements or bits of a value of type `ty`.
+    pub(super) fn position(
+        &mut self,
+        count: u32,
+        ty: Ty,
+        index: &ast::Expr,
+    ) -> ElabResult<Position> {
         if let Eval::Value(Comptime::Int(position)) = evaluate(index, self.names())?
             && let Ok(position) = i128::try_from(&position)
         {
             if !(0..i128::from(count)).contains(&position) {
-                let kind = match value.ty {
+                let kind = match ty {
                     Ty::Array { .. } => ElabErrorKind::IndexOutOfRange {
                         index: position,
-                        of: Symbol::from(value.ty.to_string().as_str()),
+                        of: Symbol::from(ty.to_string().as_str()),
                     },
                     _ => ElabErrorKind::BitOutOfRange {
                         index: position,
-                        ty: value.ty,
+                        ty,
                     },
                 };
                 return Err(error(kind, index.span));
             }
-            return Ok((element, Position::Fixed(position as u32)));
+            return Ok(Position::Fixed(position as u32));
         }
 
         let index_span = index.span;
@@ -176,14 +186,14 @@ impl<'a> Lowerer<'a, '_> {
         if !in_range {
             return Err(error(
                 ElabErrorKind::InvalidIndexType {
-                    ty: value.ty,
+                    ty,
                     width: count,
                     index: index.ty,
                 },
                 index_span,
             ));
         }
-        Ok((element, Position::Dynamic(index)))
+        Ok(Position::Dynamic(index))
     }
 
     /// `index * factor`, wide enough that it cannot overflow.

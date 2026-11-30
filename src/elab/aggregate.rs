@@ -18,7 +18,7 @@ use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::types::{
     Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, lower_type, named_type,
 };
-use super::{Lowerer, Value, check_attributes, duplicate};
+use super::{Lowerer, Value, attribute_word, check_attributes, check_reserved_word, duplicate};
 
 /// The file's structs, enums and type aliases. Each instance is lowered on first use.
 #[derive(Default)]
@@ -303,6 +303,7 @@ fn lower_struct(item: &ast::StructItem, naming: Naming, names: Names) -> ElabRes
     let mut seen: HashMap<&Symbol, Span> = HashMap::new();
     for field in &item.fields {
         check_attributes(&field.attributes, &[], &[])?;
+        check_reserved_word(&field.name)?;
         if let Some(first) = seen.insert(&field.name.value, field.name.span) {
             return Err(duplicate(&field.name.value, first, field.name.span));
         }
@@ -354,6 +355,7 @@ fn lower_enum(
     let mut payloads = Vec::new();
     for variant in &item.variants {
         check_attributes(&variant.attributes, &[], &[])?;
+        check_reserved_word(&variant.name)?;
         if let Some(first) = seen.insert(&variant.name.value, variant.name.span) {
             return Err(duplicate(&variant.name.value, first, variant.name.span));
         }
@@ -486,6 +488,7 @@ fn lower_payload(fields: &VariantFields, names: Names) -> ElabResult<(Form, Payl
             let mut payload = Vec::new();
             for field in fields {
                 check_attributes(&field.attributes, &[], &[])?;
+                check_reserved_word(&field.name)?;
                 if let Some(first) = seen.insert(&field.name.value, field.name.span) {
                     return Err(duplicate(&field.name.value, first, field.name.span));
                 }
@@ -530,27 +533,7 @@ fn encoding(item: &ast::EnumItem, attributes: &[ast::Attribute]) -> ElabResult<O
             return Err(duplicate(&name.value, first, attribute.span));
         }
 
-        let chosen = match attribute.arguments.as_deref() {
-            Some(
-                [
-                    ast::AttributeArgument {
-                        name: None,
-                        value:
-                            ast::AttributeValue::Expr(ast::Expr {
-                                kind: ExprKind::Path(path),
-                                ..
-                            }),
-                        ..
-                    },
-                ],
-            ) if path.as_single().is_some() => path.as_single().expect("checked above"),
-            _ => {
-                return Err(unsupported(
-                    "`#[encoding]` without exactly one encoding name",
-                    attribute.span,
-                ));
-            }
-        };
+        let chosen = attribute_word(attribute, "`one_hot` or `gray`")?;
         let encoding = match chosen.value.as_str() {
             "one_hot" => Encoding::OneHot,
             "gray" => Encoding::Gray,
@@ -1200,9 +1183,11 @@ impl<'a> Lowerer<'a, '_> {
         // Module-level names don't see the locals around the read.
         let comb = self.comb.take();
         let locals = std::mem::take(&mut self.locals);
+        let path = std::mem::take(&mut self.path);
         let lowered = self.lower_destructured(pattern, ty, value);
         self.comb = comb;
         self.locals = locals;
+        self.path = path;
         self.current = outer;
 
         self.destructured[index].state = PatternState::Done(lowered?);

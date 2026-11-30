@@ -8,7 +8,7 @@ use crate::source::{Span, Spanned};
 
 use super::comptime::{Budget, ModuleNames, Names, ScopeId};
 use super::domain::{Var, Variable};
-use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{ElabError, ElabErrorKind, ElabResult, Valueless, error, unsupported};
 use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
 use super::types::Ty;
 use super::{Binding, InstanceSlot, Lowerer, PendingInstance, Value, module_ports, single_name};
@@ -421,7 +421,9 @@ impl<'a> Lowerer<'a, '_> {
             outputs => Err(error(
                 ElabErrorKind::NotAValue {
                     name: self.instance_name(index),
-                    outputs: outputs.len(),
+                    what: Valueless::Instance {
+                        outputs: outputs.len(),
+                    },
                 },
                 span,
             )),

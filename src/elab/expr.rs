@@ -2,7 +2,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, UnaryOperator};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, NodeId, NodeKind, ReduceOp, ShiftKind};
+use crate::ir::{BinaryOp, NodeId, NodeKind, ObservedKind, ReduceOp, ShiftKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
@@ -216,9 +216,14 @@ impl<'a> Lowerer<'a, '_> {
 
                 let select = self.lower_expr(condition, Some(Ty::Bool))?;
                 self.expect_type(select, Ty::Bool, condition.span)?;
+                self.observe(select.node, ObservedKind::Condition, condition.span);
 
-                let then = self.lower_value_block(then_branch, expected)?;
-                let otherwise = self.lower_expr(otherwise, Some(then.ty))?;
+                let then = self.on_path(select.node, true, |this| {
+                    this.lower_value_block(then_branch, expected)
+                })?;
+                let otherwise = self.on_path(select.node, false, |this| {
+                    this.lower_expr(otherwise, Some(then.ty))
+                })?;
                 self.expect_type(otherwise, then.ty, expr.span)?;
 
                 Ok(self.push_value(
@@ -610,7 +615,15 @@ impl<'a> Lowerer<'a, '_> {
         let expected = match method.as_str() {
             "trunc" | "to_index" | "bits" | "any" | "all" | "parity" | "reverse" => 0,
             "sat_add" | "sat_sub" | "sat_mul" => 1,
-            "read" | "write" => return Err(unsupported("memories", span)),
+            "read" | "write" => {
+                return self.lower_memory_method(
+                    receiver,
+                    (method, field.span),
+                    generic_arguments,
+                    arguments,
+                    span,
+                );
+            }
             _ => {
                 return Err(error(
                     ElabErrorKind::UnknownName(method.clone()),

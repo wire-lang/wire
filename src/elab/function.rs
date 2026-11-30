@@ -21,7 +21,10 @@ use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
 use super::value::{Function, Signature, convert, declared_type};
-use super::{BLOCK_STATEMENT_ATTRIBUTES, Lowerer, Value, check_attributes, duplicate, single_name};
+use super::{
+    BLOCK_STATEMENT_ATTRIBUTES, Lowerer, Value, check_attributes, check_reserved_word, duplicate,
+    single_name,
+};
 
 /// The file's `fn` items.
 #[derive(Default)]
@@ -49,6 +52,7 @@ impl<'a> Functions<'a> {
 pub(super) fn check_parameters(function: &ast::FunctionItem) -> ElabResult<()> {
     let mut seen: HashMap<&Symbol, Span> = HashMap::new();
     for param in &function.parameters {
+        check_reserved_word(&param.name)?;
         if let Some(first) = seen.insert(&param.name.value, param.name.span) {
             return Err(duplicate(&param.name.value, first, param.name.span));
         }
@@ -554,6 +558,12 @@ impl<'a> Lowerer<'a, '_> {
                     iterable,
                     body,
                 } => self.run_for(statement.span, pattern, iterable, body, in_function)?,
+                StmtKind::Expr(expr) if self.is_memory_write(expr) => {
+                    return Err(error(
+                        ElabErrorKind::NotInValueBlock("write a memory"),
+                        expr.span,
+                    ));
+                }
                 StmtKind::Expr(expr) => self.run_expr_statement(expr, in_function)?,
                 StmtKind::Return(value) => {
                     if !in_function {
@@ -596,15 +606,11 @@ impl<'a> Lowerer<'a, '_> {
         Ok(Flow::Next)
     }
 
-    /// `NotInFunction` for `what` at `span` inside a function. Value blocks
-    /// outside functions don't support it either.
+    /// `NotInFunction` for `what` at `span` inside a function, else `NotInValueBlock`.
     fn hardware_statement(&self, what: &'static str, span: Span) -> ElabError {
         match self.isolated() {
             true => error(ElabErrorKind::NotInFunction(what), span),
-            false => unsupported(
-                "registers, memories and `comb` blocks in value blocks",
-                span,
-            ),
+            false => error(ElabErrorKind::NotInValueBlock(what), span),
         }
     }
 

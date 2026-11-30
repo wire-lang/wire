@@ -165,3 +165,106 @@ fn built_in_type_names_are_names_of_every_file() {
         );
     }
 }
+
+#[test]
+fn std_and_this_are_reserved() {
+    for (source, name) in [
+        ("module this() -> (y: out bool) { y = true; }", "this"),
+        (
+            "domain std { clock: clk, reset: rst sync high } module M() -> (y: out bool) { y = true; }",
+            "std",
+        ),
+        (
+            "domain D { clock: this, reset: rst sync high } module M() -> (y: out bool) { y = true; }",
+            "this",
+        ),
+        (
+            "domain D { clock: clk, reset: std sync high } module M() -> (y: out bool) { y = true; }",
+            "std",
+        ),
+        (
+            "const this: uint = 1; module M() -> (y: out bool) { y = true; }",
+            "this",
+        ),
+        (
+            "struct std { a: bool } module M() -> (y: out bool) { y = true; }",
+            "std",
+        ),
+        (
+            "struct S { this: bool } module M(p: in S) -> (y: out bool) { y = true; }",
+            "this",
+        ),
+        (
+            "enum E { std, B } module M(e: in E) -> (y: out bool) { y = true; }",
+            "std",
+        ),
+        (
+            "enum E { A { this: bool } } module M(e: in E) -> (y: out bool) { y = true; }",
+            "this",
+        ),
+        (
+            "fn std() -> bool { true } module M() -> (y: out bool) { y = true; }",
+            "std",
+        ),
+        (
+            "fn f(this: bool) -> bool { this } module M() -> (y: out bool) { y = f(true); }",
+            "this",
+        ),
+        (
+            "fn f() -> bool { let std = true; std } module M() -> (y: out bool) { y = f(); }",
+            "std",
+        ),
+        (
+            "module M<const this: uint>() -> (y: out bool) { y = true; }",
+            "this",
+        ),
+        (
+            "module M(std: in bool) -> (y: out bool) { y = std; }",
+            "std",
+        ),
+        ("module M() -> (this: out bool) { this = true; }", "this"),
+        (
+            "module M() -> (y: out bool) { reg this: bool = false; this.next = this; y = this; }",
+            "this",
+        ),
+        (
+            "module M() -> (y: out bool) { mem std: [bool; 2]; y = std.read(0); }",
+            "std",
+        ),
+        (
+            "module M() -> (y: out bool) { let this = true; y = this; }",
+            "this",
+        ),
+        (
+            "module M() -> (y: out bool) { comb { let std = true; y = std; } }",
+            "std",
+        ),
+        (
+            "module M() -> (y: out bool) { y = { let this = true; this }; }",
+            "this",
+        ),
+        (
+            "module M(a: in u<2>) -> (y: out bool) { y = match a { std => std == 0 }; }",
+            "std",
+        ),
+        (
+            "module M() -> (y: out [bool; 2]) { for this in 0..2 { y[this] = true; } }",
+            "this",
+        ),
+        (
+            "module M() -> (y: out bool) { comb { for std in 0..1 { y = true; } } }",
+            "std",
+        ),
+    ] {
+        let result = lower_source(source).map(|_| ()).map_err(|error| error.kind);
+        assert_eq!(
+            result,
+            Err(ElabErrorKind::ReservedName(Symbol::from(name))),
+            "{source}"
+        );
+    }
+    assert_eq!(
+        ElabErrorKind::ReservedName(Symbol::from("this")).to_string(),
+        "`this` is reserved: Verilator rejects it as a name"
+    );
+}

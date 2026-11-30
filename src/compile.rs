@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crate::ast::ItemKind;
 use crate::elab::{ElabError, lower_design};
 use crate::ir::Design;
@@ -21,11 +23,22 @@ pub enum CompileError {
 const STACK_SIZE: usize = 64 << 20;
 
 /// Lexes, parses and elaborates `source`'s top module and its instances.
+/// Paths in `source` are relative to the working directory.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compile(source_id: SourceId, source: &str) -> Result<Design, CompileError> {
+    compile_in(source_id, source, Path::new(""))
+}
+
+/// `compile` for a source in `directory`, which its paths are relative to.
+pub fn compile_in(
+    source_id: SourceId,
+    source: &str,
+    directory: &Path,
+) -> Result<Design, CompileError> {
     std::thread::scope(|scope| {
         let compiling = std::thread::Builder::new()
             .stack_size(STACK_SIZE)
-            .spawn_scoped(scope, || compile_here(source_id, source))
+            .spawn_scoped(scope, || compile_here(source_id, source, directory))
             .expect("the compiler thread starts");
         compiling
             .join()
@@ -33,7 +46,11 @@ pub fn compile(source_id: SourceId, source: &str) -> Result<Design, CompileError
     })
 }
 
-fn compile_here(source_id: SourceId, source: &str) -> Result<Design, CompileError> {
+fn compile_here(
+    source_id: SourceId,
+    source: &str,
+    directory: &Path,
+) -> Result<Design, CompileError> {
     let tokens = lex(source_id, source)?;
     let file = parse_source_file(source_id, tokens)?;
     if !file
@@ -43,5 +60,5 @@ fn compile_here(source_id: SourceId, source: &str) -> Result<Design, CompileErro
     {
         return Err(CompileError::NoModule(source_id));
     }
-    Ok(lower_design(&file)?)
+    Ok(lower_design(&file, directory)?)
 }

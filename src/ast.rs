@@ -353,6 +353,7 @@ pub enum StmtKind {
     Mem {
         name: Ident,
         ty: Type,
+        init: Option<Expr>,
     },
     Const(ConstItem),
     Assign {

@@ -35,6 +35,12 @@ pub enum ElabErrorKind {
     UnknownName(Symbol),
     #[error("`#[{0}]` takes no arguments")]
     UnexpectedArguments(Symbol),
+    /// The attribute, and the arguments it takes.
+    #[error("`#[{name}]` takes {expected}")]
+    InvalidAttributeArguments {
+        name: Symbol,
+        expected: &'static str,
+    },
     #[error("`{callee}` takes {}, found {found}", counted(.expected, "argument"))]
     ArgumentCount {
         callee: Symbol,
@@ -67,7 +73,7 @@ pub enum ElabErrorKind {
     UnsizedValue,
     #[error("`{0}` is defined more than once")]
     DuplicateName(Symbol),
-    #[error("`{0}` contains `__` or ends in `_`, which generated Verilog names reserve")]
+    #[error("{}", reserved(.0))]
     ReservedName(Symbol),
     #[error("combinational loop through {} nodes", path.len())]
     CombinationalLoop { path: Vec<Span> },
@@ -126,8 +132,8 @@ pub enum ElabErrorKind {
     TooManyArguments { module: Symbol, inputs: usize },
     #[error("arguments must be all named or all positional")]
     MixedArguments,
-    #[error("{}", not_a_value(.name, .outputs))]
-    NotAValue { name: Symbol, outputs: usize },
+    #[error("{}", not_a_value(.name, .what))]
+    NotAValue { name: Symbol, what: Valueless },
     #[error("more than one module could be the top; mark one `#[top]`")]
     AmbiguousTop,
     #[error("{0}")]
@@ -154,10 +160,43 @@ pub enum ElabErrorKind {
     WidthMismatch { expected: u32, actual: u32 },
     #[error("a function cannot {0}")]
     NotInFunction(&'static str),
+    #[error("a value block cannot {0}")]
+    NotInValueBlock(&'static str),
+    #[error("a `comb` block cannot {0}")]
+    NotInComb(&'static str),
     #[error("`return` is only allowed in a function's body and its generate constructs")]
     ReturnOutsideFunction,
     #[error("`{function}` {}", if *.returns { "must return a value here" } else { "returns no value" })]
     ReturnMismatch { function: Symbol, returns: bool },
+    #[error("a memory's type must be an array `[T; N]`, found {0}")]
+    InvalidMemoryType(Ty),
+    #[error("{0}")]
+    InvalidInitFile(Box<InitFileProblem>),
+}
+
+/// Something named that has no value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Valueless {
+    /// An instance with this many outputs, other than one.
+    Instance {
+        outputs: usize,
+    },
+    Memory,
+    /// A memory's `write`.
+    Write,
+}
+
+/// Why a memory's contents can't be read from its `#[init_file]`.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum InitFileProblem {
+    #[error("cannot read `{path}`: {reason}")]
+    Unreadable { path: String, reason: String },
+    #[error("line {line} of `{path}` is not a hex word")]
+    Malformed { path: String, line: usize },
+    #[error("`{path}` has more than {depth} words")]
+    TooManyWords { path: String, depth: u32 },
+    #[error("contents are given both by `=` and by `#[init_file]`")]
+    Twice,
 }
 
 /// How values of two domains meet.
@@ -270,12 +309,18 @@ pub(super) fn count_of(count: usize, noun: &str) -> String {
     counted(&count, noun)
 }
 
-fn not_a_value(name: &Symbol, outputs: &usize) -> String {
-    match outputs {
-        0 => format!(
+fn not_a_value(name: &Symbol, what: &Valueless) -> String {
+    match what {
+        Valueless::Instance { outputs: 0 } => format!(
             "`{name}` has no outputs; it can only be instantiated as a statement or with `let`"
         ),
-        _ => format!("`{name}` has {outputs} outputs; read one as `{name}.<output>`"),
+        Valueless::Instance { outputs } => {
+            format!("`{name}` has {outputs} outputs; read one as `{name}.<output>`")
+        }
+        Valueless::Memory => {
+            format!("`{name}` is a memory; read it with `{name}.read(address)`")
+        }
+        Valueless::Write => format!("`{name}.write` has no value"),
     }
 }
 
@@ -295,5 +340,15 @@ fn index_hint(ty: Ty) -> String {
     match ty {
         Ty::Index(_) => format!("; convert it with `as u<{}>` first", ty.width()),
         _ => String::new(),
+    }
+}
+
+/// Why `name` is reserved.
+fn reserved(name: &Symbol) -> String {
+    match name.as_str() {
+        "std" | "this" => format!("`{name}` is reserved: Verilator rejects it as a name"),
+        _ => {
+            format!("`{name}` contains `__` or ends in `_`, which generated Verilog names reserve")
+        }
     }
 }

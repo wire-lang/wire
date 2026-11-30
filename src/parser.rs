@@ -1026,9 +1026,14 @@ impl Parser {
         let name = self.expect_ident()?;
         self.expect(TokenKind::Colon)?;
         let ty = self.parse_type()?;
+        let init = if self.eat(TokenKind::Equal).is_some() {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
         self.expect(TokenKind::Semicolon)?;
 
-        Ok(StmtKind::Mem { name, ty })
+        Ok(StmtKind::Mem { name, ty, init })
     }
 
     fn parse_for(&mut self) -> ParseResult<StmtKind> {
@@ -2213,7 +2218,7 @@ mod tests {
         let file = parse(
             "module M(a: in bool) -> (y: out bool) @Sys {
                 #[read(sync)]
-                mem m: [u<8>; 4];
+                mem m: [u<8>; 4] = [1, 2, 3, 4];
                 reg r: u<4> = 0;
                 let t: u<4>;
                 y = a;
@@ -2228,7 +2233,7 @@ mod tests {
         let kinds: Vec<&StmtKind> = body.statements.iter().map(|stmt| &stmt.kind).collect();
 
         assert_eq!(body.statements[0].attributes.len(), 1);
-        assert!(matches!(kinds[0], StmtKind::Mem { .. }));
+        assert!(matches!(kinds[0], StmtKind::Mem { init: Some(_), .. }));
         assert!(matches!(kinds[1], StmtKind::Reg { init: Some(_), .. }));
         assert!(matches!(kinds[2], StmtKind::Let { value: None, .. }));
         assert!(matches!(kinds[3], StmtKind::Assign { .. }));

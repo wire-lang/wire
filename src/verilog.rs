@@ -4,9 +4,10 @@ use std::fmt::Write;
 
 use num_bigint::{BigInt, Sign};
 
+use crate::bits::Bits;
 use crate::ir::{
-    BinaryOp, Design, Domain, DomainId, Edge, Init, Module, NodeId, NodeKind, ReduceOp, Reset,
-    ResetKind, ResetPolarity, ShiftKind,
+    BinaryOp, Design, Domain, DomainId, Edge, Init, Memory, Module, NodeId, NodeKind,
+    ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind,
 };
 use crate::lexer::Symbol;
 
@@ -38,10 +39,27 @@ fn emit_module(design: &Design, module: &Module) -> String {
         }
     }
 
-    let (names, instance_names) = node_names(module, &mut taken);
+    let (names, instance_names, memory_names) = node_names(module, &mut taken);
     let name = |id: NodeId| names[id.0 as usize].as_str();
     let read = read_nodes(module);
     let unused = unused_bits(module);
+
+    // The register holding the address of each sync read with `new`.
+    let mut registered: HashMap<NodeId, String> = HashMap::new();
+    for (index, node) in module.nodes.iter().enumerate() {
+        if let NodeKind::MemRead {
+            memory,
+            kind: ReadKind::Sync(ReadDuringWrite::New),
+            ..
+        } = node.kind
+            && declared(module.memory(memory))
+        {
+            registered.insert(
+                NodeId(index as u32),
+                fresh(&mut taken, format!("_t{index}_address")),
+            );
+        }
+    }
 
     let mut signed_outputs: HashMap<NodeId, String> = HashMap::new();
     for instance in &module.instances {
@@ -71,16 +89,16 @@ fn emit_module(design: &Design, module: &Module) -> String {
             .any(|instance| design.module(instance.module).domains.contains(&id))
     };
 
-    let mut ports = Vec::new();
+    // Each port's declaration, whether nothing reads it, and its name.
+    let mut ports: Vec<(String, bool, &Symbol)> = Vec::new();
 
     for &id in &module.domains {
         let domain = design.domain(id);
-        ports.push((format!("input wire {}", ident(&domain.clock)), false));
+        let clock = format!("input wire {}", ident(&domain.clock));
+        ports.push((clock, false, &domain.clock));
         if let Some(reset) = &domain.reset {
-            ports.push((
-                format!("input wire {}", ident(&reset.name)),
-                !reset_read(id),
-            ));
+            let declaration = format!("input wire {}", ident(&reset.name));
+            ports.push((declaration, !reset_read(id), &reset.name));
         }
     }
 
@@ -91,7 +109,7 @@ fn emit_module(design: &Design, module: &Module) -> String {
             range(port.width),
             ident(&port.name)
         );
-        ports.push((declaration, unread));
+        ports.push((declaration, unread, &port.name));
     }
 
     for output in &module.outputs {
@@ -101,20 +119,78 @@ fn emit_module(design: &Design, module: &Module) -> String {
             range(output.width),
             ident(&output.name)
         );
-        ports.push((declaration, false));
+        ports.push((declaration, false, &output.name));
     }
 
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
-    for (index, (port, unread)) in ports.iter().enumerate() {
+    for (index, (port, unread, name)) in ports.iter().enumerate() {
         // An escaped name's terminating space is redundant before a line break.
         let line = if index + 1 == ports.len() {
             port.trim_end().to_string()
         } else {
             format!("{port},")
         };
+        // Verilator reserves these names in the C++ model of a top module.
+        let reserved = VERILATOR_RESERVED.binary_search(&name.as_str()).is_ok();
+        if reserved {
+            writeln!(out, "    /* verilator lint_off SYMRSVDWORD */").unwrap();
+        }
         declare(&mut out, *unread, &line);
+        if reserved {
+            writeln!(out, "    /* verilator lint_on SYMRSVDWORD */").unwrap();
+        }
     }
     writeln!(out, ");").unwrap();
+
+    for (index, memory) in module.memories.iter().enumerate() {
+        if !declared(memory) {
+            continue;
+        }
+        let memory_name = memory_names[index].as_str();
+        let reads = module.nodes.iter().any(
+            |node| matches!(node.kind, NodeKind::MemRead { memory, .. } if memory.0 as usize == index),
+        );
+        let declaration = format!(
+            "reg {}{memory_name} [0:{}];",
+            range(memory.width),
+            memory.depth - 1
+        );
+        declare(&mut out, !reads, &declaration);
+        if !memory.init.is_empty() {
+            writeln!(out, "    initial begin").unwrap();
+            for (word, bits) in memory.init.iter().enumerate() {
+                writeln!(
+                    out,
+                    "        {memory_name}[{word}] = {};",
+                    constant_literal(bits)
+                )
+                .unwrap();
+            }
+            writeln!(out, "    end").unwrap();
+        }
+    }
+
+    for (index, node) in module.nodes.iter().enumerate() {
+        let id = NodeId(index as u32);
+        if let NodeKind::MemRead {
+            memory,
+            address,
+            kind: ReadKind::Sync(policy),
+        } = node.kind
+            && declared(module.memory(memory))
+        {
+            match policy {
+                ReadDuringWrite::Old => {
+                    let declaration = format!("reg {}{};", range(node.width), name(id).trim_end());
+                    declare(&mut out, unused[index], &declaration);
+                }
+                ReadDuringWrite::New => {
+                    let width = module.node(address).width;
+                    writeln!(out, "    reg {}{};", range(width), registered[&id]).unwrap();
+                }
+            }
+        }
+    }
 
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Reg { domain, init, .. } = node.kind {
@@ -146,9 +222,25 @@ fn emit_module(design: &Design, module: &Module) -> String {
                 format!("$unsigned({})", ident(&module.inputs[port].name))
             }
             NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
-            NodeKind::Const(constant) => {
-                format!("{}'d{}", node.width, module.constant(constant).to_biguint())
+            NodeKind::MemRead { memory, .. } if !declared(module.memory(memory)) => {
+                format!("{{{}{{1'bx}}}}", node.width)
             }
+            NodeKind::MemRead {
+                kind: ReadKind::Sync(ReadDuringWrite::Old),
+                ..
+            } => continue,
+            NodeKind::MemRead {
+                memory, address, ..
+            } => {
+                let address = registered.get(&id).map_or(name(address), String::as_str);
+                // An escaped name keeps its terminating space before `[`.
+                format!(
+                    "{}[{}]",
+                    memory_names[memory.0 as usize],
+                    address.trim_end()
+                )
+            }
+            NodeKind::Const(constant) => constant_literal(module.constant(constant)),
             NodeKind::Poison => format!("{{{}{{1'bx}}}}", node.width),
             NodeKind::Not(operand) => format!("~{}", name(operand)),
             NodeKind::Extend { value, signed } => {
@@ -312,6 +404,50 @@ fn emit_module(design: &Design, module: &Module) -> String {
         }
     }
 
+    // Per memory, one `always` block for its write ports and sync reads.
+    for (index, memory) in module.memories.iter().enumerate() {
+        if !declared(memory) {
+            continue;
+        }
+        let memory_name = memory_names[index].as_str();
+        let mut lines = Vec::new();
+        for port in &memory.writes {
+            let write = format!(
+                "{memory_name}[{}] <= {};",
+                name(port.address).trim_end(),
+                name(port.data)
+            );
+            lines.push(format!("if ({}) {write}", name(port.enable).trim_end()));
+        }
+        for (id, node) in module.nodes.iter().enumerate() {
+            let id = NodeId(id as u32);
+            match node.kind {
+                NodeKind::MemRead {
+                    memory,
+                    address,
+                    kind: ReadKind::Sync(policy),
+                } if memory.0 as usize == index => lines.push(match policy {
+                    ReadDuringWrite::Old => format!(
+                        "{} <= {memory_name}[{}];",
+                        name(id).trim_end(),
+                        name(address).trim_end()
+                    ),
+                    ReadDuringWrite::New => format!("{} <= {};", registered[&id], name(address)),
+                }),
+                _ => {}
+            }
+        }
+        if lines.is_empty() {
+            continue;
+        }
+        let domain = design.domain(memory.domain);
+        writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
+        for line in &lines {
+            writeln!(out, "        {line}").unwrap();
+        }
+        writeln!(out, "    end").unwrap();
+    }
+
     for (index, instance) in module.instances.iter().enumerate() {
         let submodule = design.module(instance.module);
         let mut connections = Vec::new();
@@ -380,12 +516,18 @@ fn emit_module(design: &Design, module: &Module) -> String {
     out
 }
 
-/// Verilog names of nodes and instances: written names first, then loop-suffixed ones, then numbered duplicates.
-fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec<String>) {
+/// Verilog names of nodes, instances and memories: written names first,
+/// then loop-suffixed ones, then numbered duplicates.
+fn node_names(
+    module: &Module,
+    taken: &mut HashSet<String>,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut names: Vec<Option<String>> = vec![None; module.nodes.len()];
     let mut instances: Vec<Option<String>> = vec![None; module.instances.len()];
+    let mut memories: Vec<Option<String>> = vec![None; module.memories.len()];
     let mut duplicates = Vec::new();
     let mut duplicate_instances = Vec::new();
+    let mut duplicate_memories = Vec::new();
 
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Input(port) = node.kind
@@ -403,6 +545,16 @@ fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec
         .instances
         .iter()
         .map(|instance| (&instance.name, instance.iteration.as_slice()));
+    let memory_names: Vec<Option<Symbol>> = module
+        .memories
+        .iter()
+        .map(|memory| Some(memory.name.clone()))
+        .collect();
+    let stored = module
+        .memories
+        .iter()
+        .zip(&memory_names)
+        .map(|(memory, name)| (name, memory.iteration.as_slice()));
     for suffixed in [false, true] {
         claim_names(nodes.clone(), suffixed, &mut names, &mut duplicates, taken);
         claim_names(
@@ -410,6 +562,13 @@ fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec
             suffixed,
             &mut instances,
             &mut duplicate_instances,
+            taken,
+        );
+        claim_names(
+            stored.clone(),
+            suffixed,
+            &mut memories,
+            &mut duplicate_memories,
             taken,
         );
     }
@@ -424,6 +583,11 @@ fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec
         instances[index] = Some(ident(&unique).into_owned());
     }
 
+    for (index, source) in duplicate_memories {
+        let unique = Symbol::from(fresh(taken, source).as_str());
+        memories[index] = Some(ident(&unique).into_owned());
+    }
+
     let names = names
         .into_iter()
         .enumerate()
@@ -434,7 +598,11 @@ fn node_names(module: &Module, taken: &mut HashSet<String>) -> (Vec<String>, Vec
         .enumerate()
         .map(|(index, name)| name.unwrap_or_else(|| fresh(taken, format!("_i{index}"))))
         .collect();
-    (names, instances)
+    let memories = memories
+        .into_iter()
+        .map(|name| name.expect("every memory has a source name"))
+        .collect();
+    (names, instances, memories)
 }
 
 /// Claims the names of the entries inside loops if `suffixed`, else outside them. A taken name goes to `duplicates`.
@@ -472,16 +640,60 @@ fn loop_suffix(iteration: &[BigInt]) -> String {
         .collect()
 }
 
-/// Which nodes are read: by a node, a register, an output or an instance.
+/// Whether a memory is declared: one without write ports or contents holds
+/// only poison, so its reads are `x`.
+fn declared(memory: &Memory) -> bool {
+    !memory.writes.is_empty() || !memory.init.is_empty()
+}
+
+/// `W'dV`.
+fn constant_literal(bits: &Bits) -> String {
+    format!("{}'d{}", bits.width(), bits.to_biguint())
+}
+
+/// The nodes a module reads at clock edges: registers' next values, the
+/// addresses of reads from declared memories, and write-port operands.
+fn edge_operands(module: &Module) -> Vec<NodeId> {
+    let mut operands = Vec::new();
+    for node in &module.nodes {
+        match node.kind {
+            NodeKind::Reg { next, .. } => operands.push(next),
+            NodeKind::MemRead {
+                memory,
+                address,
+                kind: ReadKind::Sync(_),
+            } if declared(module.memory(memory)) => operands.push(address),
+            _ => {}
+        }
+    }
+    for memory in &module.memories {
+        for port in &memory.writes {
+            operands.extend([port.address, port.data, port.enable]);
+        }
+    }
+    operands
+}
+
+/// The combinational operands Verilog reads: a read from a memory that
+/// isn't declared reads no address.
+fn verilog_operands(module: &Module, kind: NodeKind) -> impl Iterator<Item = NodeId> {
+    let reads = match kind {
+        NodeKind::MemRead { memory, .. } => declared(module.memory(memory)),
+        _ => true,
+    };
+    kind.operands().filter(move |_| reads)
+}
+
+/// Which nodes are read: by a node, a register, a memory, an output or an instance.
 fn read_nodes(module: &Module) -> Vec<bool> {
     let mut read = vec![false; module.nodes.len()];
     for node in &module.nodes {
-        for operand in node.kind.operands() {
+        for operand in verilog_operands(module, node.kind) {
             read[operand.0 as usize] = true;
         }
-        if let NodeKind::Reg { next, .. } = node.kind {
-            read[next.0 as usize] = true;
-        }
+    }
+    for operand in edge_operands(module) {
+        read[operand.0 as usize] = true;
     }
     for output in &module.outputs {
         read[output.driver.0 as usize] = true;
@@ -504,13 +716,15 @@ fn unused_bits(module: &Module) -> Vec<bool> {
             NodeKind::Slice { value, lo } => {
                 ranges[value.0 as usize].push((lo, lo + node.width));
             }
-            NodeKind::Reg { next, .. } => whole[next.0 as usize] = true,
             kind => {
-                for operand in kind.operands() {
+                for operand in verilog_operands(module, kind) {
                     whole[operand.0 as usize] = true;
                 }
             }
         }
+    }
+    for operand in edge_operands(module) {
+        whole[operand.0 as usize] = true;
     }
     for output in &module.outputs {
         whole[output.driver.0 as usize] = true;
@@ -608,6 +822,26 @@ pub fn ident(name: &Symbol) -> Cow<'_, str> {
         Cow::Borrowed(name)
     }
 }
+
+/// Sorted list of the C++ and SystemC words Verilator reports as `SYMRSVDWORD`
+/// when a top module's port has one as its name.
+#[rustfmt::skip]
+const VERILATOR_RESERVED: &[&str] = &[
+    "alignas", "alignof", "and", "and_eq", "asm", "atomic_cancel", "atomic_commit",
+    "atomic_noexcept", "auto", "bit_vector", "bitand", "bitor", "bool", "break", "case", "catch",
+    "cdecl", "char", "char16_t", "char32_t", "class", "compl", "complex", "concept", "const",
+    "const_cast", "const_iterator", "constexpr", "continue", "decltype", "default", "delete", "do",
+    "double", "dynamic_cast", "else", "enum", "explicit", "export", "extern", "false", "far",
+    "float", "for", "friend", "goto", "huge", "if", "import", "inline", "int", "interrupt", "long",
+    "module", "mutable", "namespace", "near", "new", "noexcept", "not", "not_eq", "nullptr",
+    "operator", "or", "or_eq", "override", "pascal", "private", "protected", "public", "queue",
+    "reference", "register", "requires", "restrict", "return", "sc_clock", "sc_in", "sc_inout",
+    "sc_out", "sc_signal", "sensitive", "sensitive_neg", "sensitive_pos", "short", "signed",
+    "sizeof", "stack", "static", "static_assert", "static_cast", "struct", "switch", "synchronized",
+    "template", "thread_local", "throw", "transaction_safe", "transaction_safe_dynamic", "true",
+    "try", "type_info", "typedef", "typeid", "typename", "uint8_t", "union", "unsigned", "using",
+    "virtual", "void", "volatile", "wchar_t", "while", "xor", "xor_eq",
+];
 
 /// Sorted list of reserved keywords (IEEE 1800-2017, a superset of IEEE 1364-2005).
 #[rustfmt::skip]
@@ -877,6 +1111,11 @@ mod tests {
                 "double space in {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn verilator_reserved_list_is_sorted() {
+        assert!(VERILATOR_RESERVED.is_sorted());
     }
 
     #[test]
@@ -1231,5 +1470,58 @@ mod tests {
             "module M(s: in bool, d: in u<8>) -> (y: out u<8>) { y = if s { d } else { dontcare }; }",
         );
         assert!(out.contains(" = {8{1'bx}};"), "{out}");
+    }
+
+    #[test]
+    fn memories_use_the_inference_templates() {
+        let out = verilog(
+            "module M(we: in bool, a: in u<2>, d: in u<4>) -> (old: out u<4>, fresh: out u<4>, now: out u<4>, blank: out u<4>) {
+                mem table: [u<4>; 4] = [1, 2, 3, 4];
+                #[read_during_write(new)]
+                mem ram: [u<4>; 4];
+                #[read(async)]
+                mem sink: [u<4>; 2];
+                #[read(async)]
+                mem empty: [u<4>; 4];
+                comb { if we { table.write(a, d); ram.write(a, d); } }
+                sink.write(0, d);
+                old = table.read(a);
+                fresh = ram.read(a);
+                now = table.read(a);
+                blank = empty.read(a);
+            }",
+        );
+        assert!(
+            out.contains(
+                "    reg [3:0] \\table  [0:3];\n    initial begin\n        \\table [0] = 4'd1;"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("    reg [3:0] ram [0:3];\n"), "{out}");
+        assert!(waived(&out, "reg [3:0] sink [0:1];"), "{out}");
+        assert!(
+            !out.contains("empty"),
+            "a memory nothing writes holds only x: {out}"
+        );
+        assert!(out.contains(" = {4{1'bx}};"), "{out}");
+
+        let table_block = out
+            .split("    always @(posedge clk) begin\n")
+            .find(|block| block.contains("\\table [a] <= d;"))
+            .expect("table has an always block");
+        assert!(table_block.starts_with("        if (_t"), "{table_block}");
+        assert!(table_block.contains(" <= \\table [a];"), "{table_block}");
+
+        let address = out
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("reg [1:0] ")
+                    .filter(|name| name.ends_with("_address;"))
+            })
+            .expect("the `new` read registers its address")
+            .trim_end_matches(';');
+        assert!(out.contains(&format!(" = ram[{address}];")), "{out}");
+        assert!(out.contains(&format!("{address} <= a;")), "{out}");
     }
 }

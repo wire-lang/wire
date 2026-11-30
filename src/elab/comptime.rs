@@ -12,6 +12,7 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::aggregate::{TypeItems, pattern_names};
+use super::check_reserved_word;
 use super::comb::{Comb, Local};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
@@ -1445,9 +1446,10 @@ impl Runner<'_> {
         Ok(Ran::End(None))
     }
 
-    /// `DuplicateName` if local `name` repeats a name of the module body.
-    /// It may shadow other locals.
+    /// `ReservedName` if local `name` is a reserved word, and `DuplicateName`
+    /// if it repeats a name of the module body. It may shadow other locals.
     fn check_name(&self, name: &ast::Ident) -> ElabResult<()> {
+        check_reserved_word(name)?;
         let names = self.names;
         let Some(module) = names.module else {
             return Ok(());

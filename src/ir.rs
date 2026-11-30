@@ -16,6 +16,9 @@ pub struct ModuleId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InstanceId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MemoryId(pub u32);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DomainId(pub u32);
 
@@ -50,6 +53,8 @@ impl Design {
             nodes: Vec::new(),
             order: Vec::new(),
             constants: Vec::new(),
+            memories: Vec::new(),
+            observed: Vec::new(),
             instances: Vec::new(),
             summary: top.summary.clone(),
             domains: top.domains.clone(),
@@ -75,7 +80,35 @@ impl Design {
         let base = flat.nodes.len() as u32;
         let constants = flat.constants.len() as u32;
         flat.constants.extend(module.constants.iter().cloned());
+        let memories = flat.memories.len() as u32;
         let at = |id: NodeId| NodeId(base + id.0);
+
+        flat.memories.extend(module.memories.iter().map(|memory| {
+            Memory {
+                writes: memory
+                    .writes
+                    .iter()
+                    .map(|port| WritePort {
+                        address: at(port.address),
+                        data: at(port.data),
+                        enable: at(port.enable),
+                        span: port.span,
+                    })
+                    .collect(),
+                ..memory.clone()
+            }
+        }));
+        flat.observed.extend(module.observed.iter().map(|observed| {
+            Observed {
+                node: at(observed.node),
+                path: observed
+                    .path
+                    .iter()
+                    .map(|&(node, value)| (at(node), value))
+                    .collect(),
+                ..observed.clone()
+            }
+        }));
 
         for node in &module.nodes {
             let kind = match node.kind {
@@ -90,6 +123,15 @@ impl Design {
                     domain,
                     init: init.map(|init| ConstId(constants + init.0)),
                     next: at(next),
+                },
+                NodeKind::MemRead {
+                    memory,
+                    address,
+                    kind,
+                } => NodeKind::MemRead {
+                    memory: MemoryId(memories + memory.0),
+                    address: at(address),
+                    kind,
                 },
                 kind => kind.map_operands(at),
             };
@@ -140,6 +182,9 @@ pub struct Module {
     pub nodes: Vec<Node>,
     pub order: Vec<NodeId>,
     pub constants: Vec<Bits>,
+    pub memories: Vec<Memory>,
+    /// The values the simulator checks for poison, besides write ports.
+    pub observed: Vec<Observed>,
     pub instances: Vec<Instance>,
     /// For each output, the inputs it reads combinationally, ascending.
     pub summary: Vec<Vec<usize>>,
@@ -156,6 +201,83 @@ impl Module {
     pub fn constant(&self, id: ConstId) -> &Bits {
         &self.constants[id.0 as usize]
     }
+
+    pub fn memory(&self, id: MemoryId) -> &Memory {
+        &self.memories[id.0 as usize]
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Memory {
+    pub name: Symbol,
+    pub domain: DomainId,
+    /// The width of a word.
+    pub width: u32,
+    pub depth: u32,
+    /// The contents of the first words. The words after them start as poison.
+    pub init: Vec<Bits>,
+    pub writes: Vec<WritePort>,
+    pub span: Span,
+    /// The values of the enclosing `for` loops, outermost first.
+    pub iteration: Vec<BigInt>,
+}
+
+impl Memory {
+    /// The width of an address: enough bits for every word, at least 1.
+    pub fn address_width(&self) -> u32 {
+        address_width(self.depth)
+    }
+}
+
+/// The address width of a memory `depth` words deep.
+pub fn address_width(depth: u32) -> u32 {
+    (u32::BITS - (depth - 1).leading_zeros()).max(1)
+}
+
+/// A write port. Its operands are read only at the clock edge.
+#[derive(Debug, Clone, Copy)]
+pub struct WritePort {
+    pub address: NodeId,
+    pub data: NodeId,
+    pub enable: NodeId,
+    pub span: Span,
+}
+
+/// A value that must not hold poison where it runs.
+#[derive(Debug, Clone)]
+pub struct Observed {
+    pub node: NodeId,
+    pub kind: ObservedKind,
+    /// Where it runs: each node must hold the given value.
+    pub path: Vec<(NodeId, bool)>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedKind {
+    /// The condition of an `if`.
+    Condition,
+    /// Whether the pattern of a `match` arm matches.
+    Test,
+    /// A `match` guard.
+    Guard,
+    /// The address of a memory read.
+    ReadAddress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadKind {
+    /// Combinational.
+    Async,
+    /// Samples the address at the edge and holds the word until the next one.
+    Sync(ReadDuringWrite),
+}
+
+/// What a sync read of an address written at the same edge returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadDuringWrite {
+    Old,
+    New,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +287,45 @@ pub struct Port {
     pub signed: bool,
     /// The domain of its values.
     pub domain: DomainId,
+    /// The parts of its type that not every bit pattern is a value of.
+    pub limits: Vec<Limit>,
+}
+
+/// A part of a value whose bits must hold one of the part type's values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Limit {
+    /// An `Index<bound>` at bits `lo .. lo + width`.
+    Index { lo: u32, width: u32, bound: u32 },
+    /// An enum whose tag is at bits `lo .. lo + width`: each variant's tag,
+    /// with the limits of its payload.
+    Enum {
+        lo: u32,
+        width: u32,
+        variants: Vec<(Bits, Vec<Limit>)>,
+    },
+}
+
+impl Limit {
+    /// Whether `value` keeps this limit.
+    pub fn holds(&self, value: &Bits) -> bool {
+        match self {
+            Self::Index { lo, width, bound } => value
+                .slice(*lo, *width)
+                .to_u32()
+                .is_some_and(|index| index < *bound),
+            Self::Enum {
+                lo,
+                width,
+                variants,
+            } => {
+                let tag = value.slice(*lo, *width);
+                variants
+                    .iter()
+                    .find(|(variant, _)| *variant == tag)
+                    .is_some_and(|(_, limits)| limits.iter().all(|limit| limit.holds(value)))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -226,6 +387,8 @@ pub struct Node {
     pub span: Span,
     /// The source name of a register or `let`, or `None` for temporaries.
     pub name: Option<Symbol>,
+    /// The domain of its value, or `None` for a value built only from constants.
+    pub domain: Option<DomainId>,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,
 }
@@ -291,6 +454,12 @@ pub enum NodeKind {
         instance: InstanceId,
         port: usize,
     },
+    /// A read port. A sync read's address is read only at the clock edge.
+    MemRead {
+        memory: MemoryId,
+        address: NodeId,
+        kind: ReadKind,
+    },
 }
 
 impl NodeKind {
@@ -300,7 +469,16 @@ impl NodeKind {
             | NodeKind::Const(_)
             | NodeKind::Poison
             | NodeKind::Reg { .. }
-            | NodeKind::InstanceOutput { .. } => [None, None, None],
+            | NodeKind::InstanceOutput { .. }
+            | NodeKind::MemRead {
+                kind: ReadKind::Sync(_),
+                ..
+            } => [None, None, None],
+            NodeKind::MemRead {
+                address,
+                kind: ReadKind::Async,
+                ..
+            } => [Some(address), None, None],
             NodeKind::Not(operand)
             | NodeKind::Reduce(_, operand)
             | NodeKind::Reverse(operand)
@@ -369,6 +547,15 @@ impl NodeKind {
                 domain,
                 init,
                 next: f(next),
+            },
+            Self::MemRead {
+                memory,
+                address,
+                kind,
+            } => Self::MemRead {
+                memory,
+                address: f(address),
+                kind,
             },
         }
     }

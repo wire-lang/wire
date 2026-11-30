@@ -3,16 +3,16 @@ use std::collections::HashMap;
 use crate::ast::{self, DomainFieldKind, ExprKind};
 use crate::elab::generics::Params;
 use crate::ir::{
-    Domain, DomainId, Edge, Init, Instance, NodeId, NodeKind, Output, Port, Reset, ResetKind,
-    ResetPolarity,
+    Domain, DomainId, Edge, Init, Instance, NodeId, NodeKind, Output, Port, ReadKind, Reset,
+    ResetKind, ResetPolarity,
 };
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::{Span, Spanned};
 
-use super::Lowerer;
 use super::error::{DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported};
 use super::generics::uninferred;
 use super::types::{Ty, lower_type};
+use super::{Lowerer, check_reserved_word};
 
 /// The default domain `Sys`, built in until `std::Sys` exists. It is always
 /// the first domain.
@@ -269,6 +269,11 @@ fn lower_domain(item: &ast::DomainItem) -> ElabResult<Domain> {
             .with_label(first, "first set here"));
         }
 
+        if let DomainFieldKind::Clock { signal } | DomainFieldKind::Reset { signal, .. } =
+            &field.kind
+        {
+            check_reserved_word(signal)?;
+        }
         match &field.kind {
             DomainFieldKind::Clock { signal } => clock = Some(signal),
             DomainFieldKind::Reset {
@@ -403,13 +408,16 @@ impl Lowerer<'_, '_> {
         }
     }
 
-    /// The domains of this module's registers and of its `instances`'
-    /// modules, ascending.
+    /// The domains of this module's registers, of its clocked memories and
+    /// of its `instances`' modules, ascending.
     pub(super) fn domains_in_use(&self, instances: &[Instance]) -> Vec<DomainId> {
         let registers = self.nodes.iter().filter_map(|node| match node.kind {
             NodeKind::Reg { domain, .. } => Some(domain),
             _ => None,
         });
+        let memories = self
+            .clocked_memories()
+            .map(|index| self.memories[index].memory.domain);
 
         let instances = instances.iter().flat_map(|instance| {
             self.elaborator.modules[instance.module.0 as usize]
@@ -418,23 +426,44 @@ impl Lowerer<'_, '_> {
                 .copied()
         });
 
-        let mut domains: Vec<DomainId> = registers.chain(instances).collect();
+        let mut domains: Vec<DomainId> = registers.chain(memories).chain(instances).collect();
 
         domains.sort_unstable();
         domains.dedup();
         domains
     }
 
-    /// What puts `domain` in use: its first register, else the first
-    /// instance that uses it.
+    /// The memories with a write port, or with contents and a sync read port.
+    fn clocked_memories(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.memories.len()).filter(|&index| {
+            let memory = &self.memories[index].memory;
+            !memory.writes.is_empty()
+                || !memory.init.is_empty()
+                    && self.nodes.iter().any(|node| {
+                        matches!(
+                            node.kind,
+                            NodeKind::MemRead { memory, kind: ReadKind::Sync(_), .. }
+                                if memory.0 as usize == index
+                        )
+                    })
+        })
+    }
+
+    /// What puts `domain` in use: its first register, else its first
+    /// clocked memory, else the first instance that uses it.
     fn domain_use(&self, domain: DomainId, instances: &[Instance]) -> Span {
         let register = self.nodes.iter().find(
             |node| matches!(node.kind, NodeKind::Reg { domain: other, .. } if other == domain),
         );
+        let memory = self
+            .clocked_memories()
+            .map(|index| &self.memories[index].memory)
+            .find(|memory| memory.domain == domain);
 
-        match register {
-            Some(register) => register.span,
-            None => {
+        match (register, memory) {
+            (Some(register), _) => register.span,
+            (None, Some(memory)) => memory.span,
+            (None, None) => {
                 instances
                     .iter()
                     .find(|instance| {
@@ -504,14 +533,14 @@ impl Lowerer<'_, '_> {
     /// register's `.next` may come from any domain. `assignments[i]` is
     /// where output `i` is assigned, and `elements[i]` its element wires
     /// with their assignments if it is driven element by element. Returns
-    /// each variable's domain.
+    /// each variable's domain and each node's.
     pub(super) fn unify_domains(
         &self,
         inputs: &[Port],
         outputs: &[Output],
         assignments: &[Span],
         elements: &[Vec<(NodeId, Span)>],
-    ) -> ElabResult<Vec<DomainId>> {
+    ) -> ElabResult<(Vec<DomainId>, Vec<Option<DomainId>>)> {
         let mut unifier = Unifier::new(self.variables.len());
         let mut terms = vec![None; self.nodes.len()];
         let mut visiting = vec![false; self.nodes.len()];
@@ -545,6 +574,26 @@ impl Lowerer<'_, '_> {
             }
         }
 
+        // A memory's ports are in its domain, even in a `#[crossing]` module.
+        // A mismatch is reported at the call.
+        let reads = self.nodes.iter().filter_map(|node| match node.kind {
+            NodeKind::MemRead {
+                memory, address, ..
+            } => Some((memory.0 as usize, address, node.span)),
+            _ => None,
+        });
+        let writes = self.memories.iter().enumerate().flat_map(|(memory, slot)| {
+            slot.memory.writes.iter().flat_map(move |port| {
+                [port.address, port.data, port.enable].map(|node| (memory, node, port.span))
+            })
+        });
+        for (memory, operand, at) in reads.chain(writes) {
+            let memory = &self.memories[memory].memory;
+            let declared = Term::Domain(memory.domain);
+            let subject = (memory.span, |_: &mut Unifier| memory.name.to_string());
+            self.drive(&mut unifier, term(operand), declared, at, subject)?;
+        }
+
         for (output, &at) in outputs.iter().zip(assignments) {
             let port = self.nodes[output.driver.0 as usize].span;
             let declared = Term::Domain(output.domain);
@@ -562,7 +611,8 @@ impl Lowerer<'_, '_> {
             }
         }
 
-        self.variables
+        let variables = self
+            .variables
             .iter()
             .enumerate()
             .map(|(index, variable)| {
@@ -570,7 +620,12 @@ impl Lowerer<'_, '_> {
                     .resolve(Term::Var(Var(index as u32)))
                     .ok_or_else(|| uninferred(&variable.param, variable.site))
             })
-            .collect()
+            .collect::<ElabResult<_>>()?;
+        let nodes = terms
+            .iter()
+            .map(|term| unifier.resolve(term.expect("every node is visited")))
+            .collect();
+        Ok((variables, nodes))
     }
 
     /// The term of `root`, computed after its operands'. A loop counts as no domain, and scheduling reports it.
@@ -618,6 +673,9 @@ impl Lowerer<'_, '_> {
         let kind = match node.kind {
             NodeKind::Input(port) => return Ok(Term::Domain(inputs[port].domain)),
             NodeKind::Reg { domain, .. } => return Ok(Term::Domain(domain)),
+            NodeKind::MemRead { memory, .. } => {
+                return Ok(Term::Domain(self.memories[memory.0 as usize].memory.domain));
+            }
             NodeKind::InstanceOutput { instance, port } => {
                 return Ok(self.instances[instance.0 as usize].signature.outputs[port].domain);
             }

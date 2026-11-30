@@ -132,3 +132,35 @@ fn rejects_operations_that_could_leave_an_index_range() {
     let error = lower_error("module M(i: in Index<1>) -> (y: out bool) { y = false; }");
     assert_eq!(error, ElabErrorKind::InvalidIndexBound(1));
 }
+
+#[test]
+fn inputs_reject_values_outside_their_type() {
+    let source = "enum E { A(Index<3>), B, C }
+        struct P { e: E, i: Index<5>, w: Index<4> }
+        module M(p: in P, a: in [Index<6>; 2]) -> (y: out bool) { y = true; }";
+    let design = lower_source(source).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
+
+    // `P` from the top: the tag of `e` (2 bits), its payload (2 bits), `i` (3 bits), `w` (2 bits).
+    let p = |tag: u64, payload: u64, i: u64, w: u64| {
+        Bits::from_u64(tag << 7 | payload << 5 | i << 2 | w, 9)
+    };
+    for (value, ok) in [
+        (p(0, 2, 4, 3), true),
+        (p(0, 3, 0, 0), false),
+        (p(1, 3, 0, 0), true),
+        (p(3, 0, 0, 0), false),
+        (p(2, 0, 5, 0), false),
+    ] {
+        let set = simulator.set("p", value.clone());
+        assert_eq!(set.is_ok(), ok, "{value:?}");
+    }
+    assert!(simulator.set("a", Bits::from_u64(5 << 3 | 5, 6)).is_ok());
+    assert_eq!(
+        simulator.set("a", Bits::from_u64(6 << 3, 6)),
+        Err(crate::sim::SimError::OutOfRange {
+            port: "a".to_string(),
+            value: "48".to_string(),
+        })
+    );
+}

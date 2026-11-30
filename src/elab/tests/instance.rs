@@ -1,4 +1,5 @@
 use super::*;
+use crate::elab::error::Valueless;
 
 const COUNTER: &str = "module Counter(en: in bool) -> (count: out u<4>) {
     reg c: u<4> = 0;
@@ -114,7 +115,7 @@ fn rejects_bad_connections_and_reads() {
             "let pair = Pair(p); y = pair;",
             ElabErrorKind::NotAValue {
                 name: Symbol::from("pair"),
-                outputs: 2,
+                what: Valueless::Instance { outputs: 2 },
             },
         ),
         (

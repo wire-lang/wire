@@ -193,6 +193,7 @@ mod tests {
 
     use super::*;
     use crate::compile::compile;
+    use crate::ir::Limit;
     use crate::sim::Simulator;
     use crate::source::SourceId;
     use crate::verilog::emit_verilog;
@@ -211,6 +212,21 @@ mod tests {
 
         /// Random `width`-bit values, half of them edge values: uniform
         /// random values almost never hit 0, all ones or the sign bit.
+        /// `value` with each part that `limits` covers replaced by a random value of its type.
+        fn within(&mut self, limits: &[Limit], value: Bits) -> Bits {
+            limits.iter().fold(value, |value, limit| match limit {
+                Limit::Index { lo, width, bound } => {
+                    let index = self.next() % u64::from(*bound);
+                    splice(&value, *lo, &Bits::from_u64(index, *width))
+                }
+                Limit::Enum { lo, variants, .. } => {
+                    let (tag, limits) = &variants[(self.next() % variants.len() as u64) as usize];
+                    let value = splice(&value, *lo, tag);
+                    self.within(limits, value)
+                }
+            })
+        }
+
         fn bits(&mut self, width: u32) -> Bits {
             match self.next() % 8 {
                 0 => Bits::zero(width),
@@ -225,6 +241,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `value` with the bits from `lo` replaced by `part`.
+    fn splice(value: &Bits, lo: u32, part: &Bits) -> Bits {
+        let width = value.width();
+        let mask = Bits::zero(part.width()).not().extend(width, false).shl(lo);
+        let part = part.extend(width, false).shl(lo);
+        value.and(&mask.not()).or(&part)
     }
 
     /// A fresh directory per run, so parallel tests don't share files.
@@ -312,8 +336,14 @@ mod tests {
 
         let events: Vec<Event> = (0..events)
             .map(|_| {
-                let inputs: Vec<Bits> =
-                    top.inputs.iter().map(|port| rng.bits(port.width)).collect();
+                let inputs: Vec<Bits> = top
+                    .inputs
+                    .iter()
+                    .map(|port| {
+                        let value = rng.bits(port.width);
+                        rng.within(&port.limits, value)
+                    })
+                    .collect();
                 for (port, value) in top.inputs.iter().zip(&inputs) {
                     simulator.set(port.name.as_str(), value.clone()).unwrap();
                 }
@@ -341,7 +371,7 @@ mod tests {
                     .collect();
                 let edges = match simulator.next_edge() {
                     Some((_, edges)) => {
-                        simulator.step(edges[0]);
+                        simulator.step(edges[0]).unwrap();
                         edges
                     }
                     None => Vec::new(),
@@ -1024,7 +1054,8 @@ mod tests {
                 left = match state { State::Run(n) => n, _ => 0 };
 
                 op = Op::from_bits(code);
-                result = match op {
+                let valid: Op = if code == 3 { Op::Add } else { Op::from_bits(code) };
+                result = match valid {
                     Op::Add => a +% b,
                     Op::Sub => a -% b,
                     Op::Shl => a << 1,
@@ -1141,6 +1172,126 @@ mod tests {
                 c = (code(NAMES.0) * 4 + code(NAMES.1)) as u<4>;
             }",
             500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn ports_named_after_cpp_words_match_verilator() {
+        differential(
+            "domain D { clock: int, reset: delete sync high }
+
+            module Words(new: in u<8>, sc_in: in u<8>, unread: in bool) -> (class: out u<8>, auto: out u<8>) @D {
+                reg operator: u<8> = 0;
+                operator.next = new +% sc_in;
+                class = operator;
+                auto = new;
+            }",
+            100,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn limited_inputs_match_verilator() {
+        differential(
+            "enum E { A(Index<3>), B, C }
+            struct P { e: E, i: Index<5> }
+            const T: [u<4>; 3] = [7, 8, 9];
+
+            module Limited(p: in P, a: in [u<4>; 5], j: in Index<6>) -> (
+                tag: out u<2>, low: out u<4>, pick: out u<4>, next: out Index<6>
+            ) {
+                tag = match p.e { E::A(_) => 0, E::B => 1, E::C => 2 };
+                low = match p.e { E::A(n) => T[n], _ => 0 };
+                pick = a[p.i];
+                next = j +% 1;
+            }",
+            300,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn memories_match_verilator() {
+        differential(
+            "struct Px { hi: u<3>, lo: u<5> }
+            const TABLE: [u<8>; 6] = [3, 1, 4, 1, 5, 9];
+
+            module Bank(we: in bool, a: in Index<6>, d: in u<8>) -> (q: out u<8>) {
+                mem m: [u<8>; 6] = TABLE;
+                comb { if we { m.write(a, d); } }
+                q = m.read(a);
+            }
+
+            #[top]
+            module Memories(
+                we: in bool, wa: in u<3>, wd: in u<8>, ra: in u<3>, i: in Index<6>, sel: in u<2>,
+            ) -> (
+                old: out u<8>, latest: out u<8>, comb_read: out u<8>, rom: out u<8>,
+                one: out u<8>, px: out u<8>, banked: out u<8>, blank: out u<8>,
+            ) {
+                mem plain: [u<8>; 8] = [0; 8];
+                #[read_during_write(new)]
+                mem fresh: [u<8>; 8];
+                #[read(async)]
+                mem live: [u<8>; 8];
+                #[read(async)]
+                mem table: [u<8>; 6] = TABLE;
+                mem single: [u<8>; 1];
+                #[read(async)]
+                mem pixels: [Px; 4] = [Px { hi: 1, lo: 2 }, Px { hi: 3, lo: 4 }, Px { hi: 5, lo: 6 }, Px { hi: 7, lo: 8 }];
+                #[read(async)]
+                mem empty: [u<8>; 4];
+
+                plain.write(wa, wd);
+                comb {
+                    if we {
+                        fresh.write(wa, wd);
+                        live.write(wa, wd +% 1);
+                    } else {
+                        match sel {
+                            0 => { fresh.write(ra, wd); }
+                            1 => {}
+                            _ => { fresh.write(wa, 7); live.write(wa, 9); }
+                        }
+                    }
+                    // A second port that conflicts with the first on some edges.
+                    if sel == 3 { plain.write(ra, 1); }
+                }
+                single.write(0, wd);
+                comb { for k in 0..2 { if sel == k { pixels.write(k, Px::from_bits(wd)); } } }
+
+                old = plain.read(ra);
+                latest = fresh.read(ra);
+                comb_read = live.read(ra);
+                rom = table.read(i);
+                one = single.read(0);
+                px = pixels.read(sel).bits();
+                banked = Bank(we, i, wd);
+                blank = empty.read(sel);
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn memories_in_other_domains_match_verilator() {
+        differential(
+            "domain Fast { clock: fclk, reset: frst async low, edge: falling, period_ps: 4_000 }
+
+            module M(we: in bool @Fast, wa: in u<2> @Fast, wd: in u<4> @Fast, ra: in u<2> @Fast)
+                -> (q: out u<4> @Fast, r: out u<4> @Fast)
+            {
+                mem m: [u<4>; 4] @Fast = [1, 2, 3, 4];
+                #[read(async)]
+                mem n: [u<4>; 4] @Fast;
+                comb { if we { m.write(wa, wd); n.write(wa, wd); } }
+                q = m.read(ra);
+                r = n.read(ra);
+            }",
+            300,
         );
     }
 }

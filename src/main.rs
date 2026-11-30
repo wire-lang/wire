@@ -25,10 +25,10 @@ use bpaf::Bpaf;
 use num_bigint::BigInt;
 
 use crate::bits::Bits;
-use crate::compile::compile;
+use crate::compile::compile_in;
 use crate::diagnostics::Diagnostic;
 use crate::ir::{Design, Port};
-use crate::sim::Value;
+use crate::sim::{SimError, Value};
 use crate::source::SourceMap;
 
 /// Compile and simulate wire designs
@@ -105,23 +105,33 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<(), Box<dyn Error>> {
     match command {
-        Command::Verilog { out, file } => emit(&load(&file)?, out.as_deref()),
-        Command::Sim { cycles, set, file } => simulate(&load(&file)?, cycles, &set),
+        Command::Verilog { out, file } => emit(&load(&file)?.0, out.as_deref()),
+        Command::Sim { cycles, set, file } => {
+            let (design, sources) = load(&file)?;
+            simulate(&design, cycles, &set).map_err(|error| match error {
+                Failure::Sim(SimError::PoisonObserved { span, .. }) => {
+                    let diagnostic = Diagnostic::new("PoisonObserved", error.to_string(), span);
+                    Rendered(diagnostic.render(&sources)).into()
+                }
+                error => error.into(),
+            })
+        }
     }
 }
 
-/// Reads and compiles the design in `path`.
-fn load(path: &Path) -> Result<Design, Box<dyn Error>> {
+/// Reads and compiles the design in `path`, and returns it with its sources.
+fn load(path: &Path) -> Result<(Design, SourceMap), Box<dyn Error>> {
     let text = fs::read_to_string(path)
         .map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
 
     let mut sources = SourceMap::default();
     let source_id = sources.add(path.display().to_string(), text);
 
-    let design = compile(source_id, &sources.file(source_id).text)
+    let directory = path.parent().unwrap_or(Path::new(""));
+    let design = compile_in(source_id, &sources.file(source_id).text, directory)
         .map_err(|error| Rendered(Diagnostic::from(error).render(&sources)))?;
 
-    Ok(design)
+    Ok((design, sources))
 }
 
 /// Prints every module, or writes each to `out/Name.v`.
@@ -143,7 +153,17 @@ fn emit(design: &Design, out: Option<&Path>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Box<dyn Error>> {
+/// Why `simulate` stopped early: an error of the simulator, which may need
+/// the sources to render, or any other.
+#[derive(Debug, thiserror::Error)]
+enum Failure {
+    #[error(transparent)]
+    Sim(#[from] SimError),
+    #[error("{0}")]
+    Other(String),
+}
+
+fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Failure> {
     let module = design.top();
     let mut simulator = sim::Simulator::new(design);
 
@@ -153,7 +173,9 @@ fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Bo
                 Ok(0) => false,
                 Ok(1) => true,
                 _ => {
-                    return Err(format!("`{value}` is not a level for `{name}`; use 0 or 1").into());
+                    return Err(Failure::Other(format!(
+                        "`{value}` is not a level for `{name}`; use 0 or 1"
+                    )));
                 }
             };
             simulator.set(name, Bits::from_bool(level))?;
@@ -164,7 +186,7 @@ fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Bo
             .inputs
             .iter()
             .find(|port| port.name.as_str() == name)
-            .ok_or_else(|| format!("no input named `{name}`"))?;
+            .ok_or_else(|| Failure::Other(format!("no input named `{name}`")))?;
 
         let (bits, fits) = input_bits(port, value);
 
@@ -204,7 +226,7 @@ fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Bo
             .map(|&id| design.domain(id).name.as_str())
             .collect();
         println!("{time:>9} ps [{}]: {values}", ticking.join(", "));
-        simulator.step(domains[0]);
+        simulator.step(domains[0])?;
     }
 
     Ok(())
@@ -261,6 +283,7 @@ mod tests {
             width,
             signed,
             domain: DomainId(0),
+            limits: Vec::new(),
         }
     }
 
