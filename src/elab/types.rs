@@ -69,7 +69,7 @@ pub struct Origin {
 pub struct Struct {
     /// `Pair<u<8>>`
     pub name: Symbol,
-    /// `Pair_u8`
+    /// `4Pair_u8`
     pub mangled: Symbol,
     pub origin: Origin,
     pub fields: Vec<(Symbol, Ty)>,
@@ -80,7 +80,7 @@ pub struct Struct {
 pub struct Enum {
     /// `Maybe<u<8>>`
     pub name: Symbol,
-    /// `Maybe_u8`
+    /// `5Maybe_u8`
     pub mangled: Symbol,
     pub origin: Origin,
     pub tag_width: u32,
@@ -282,7 +282,7 @@ impl Ty {
         Some((origin.item, origin.params))
     }
 
-    /// The type's name in a Verilog name: `u8`, `idx10`, `a4_u8`, `t2_u8_bool`, `Pair_u8`.
+    /// The type's name in a Verilog name: `u8`, `idx10`, `a4_u8`, `t2_u8_bool`, `4Pair_u8`.
     pub fn mangled(self) -> String {
         match self {
             Self::Bool => "bool".to_owned(),

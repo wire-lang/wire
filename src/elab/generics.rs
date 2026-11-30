@@ -151,9 +151,9 @@ impl Params {
         Symbol::from(mangled.as_str())
     }
 
-    /// `Name_8_u4`, a struct or enum's name in a Verilog name.
+    /// `4Name_8_u4`, a struct or enum's name in a Verilog name.
     pub(super) fn type_mangled(&self, name: &Symbol, domains: &Domains) -> Symbol {
-        let mut mangled = name.to_string();
+        let mut mangled = format!("{}{name}", name.as_str().len());
         for (_, bound) in &self.0 {
             write!(mangled, "_{}", bound.mangled(domains, "n")).unwrap();
         }

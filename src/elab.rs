@@ -218,8 +218,6 @@ struct Elaborator<'a> {
     signatures: Vec<Signature>,
     /// Each module in `modules` as messages name it: `Delay::<8>`.
     written: Vec<Symbol>,
-    /// Where each module in `modules` is defined.
-    spans: Vec<Span>,
     ids: HashMap<(Symbol, Params), ModuleId>,
     /// The instances being elaborated, outermost first.
     active: Vec<(Symbol, Params)>,
@@ -342,6 +340,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         )?;
         let name = &module.signature.name;
         check_built_in(name)?;
+        check_reserved(name)?;
         if let Some(previous) = items.insert(name.value.clone(), module) {
             return Err(
                 error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
@@ -360,6 +359,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
             continue;
         };
         check_built_in(&domain.name)?;
+        check_reserved(&domain.name)?;
         if let Some(module) = items.get(&domain.name.value) {
             let module = module.signature.name.span;
             return Err(duplicate(&domain.name.value, module, domain.name.span));
@@ -485,6 +485,7 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         for generic in generics {
             let name = generic.name();
             check_item_name(name, &items, &domains, &constants, &types, &functions)?;
+            check_reserved(name)?;
             if let Some(first) = seen.insert(&name.value, name.span) {
                 return Err(duplicate(&name.value, first, name.span));
             }
@@ -509,7 +510,6 @@ fn elaborate(file: &ast::SourceFile) -> ElabResult<Design> {
         modules: Vec::new(),
         signatures: Vec::new(),
         written: Vec::new(),
-        spans: Vec::new(),
         ids: HashMap::new(),
         active: Vec::new(),
     };
@@ -611,6 +611,19 @@ fn check_built_in(name: &ast::Ident) -> ElabResult<()> {
         error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
             .with_label(name.span, format!("`{}` is a built-in type", name.value)),
     )
+}
+
+/// `ReservedName` for a module, domain or generic parameter name that
+/// contains `__` or ends in `_`, the forms generated Verilog names use.
+fn check_reserved(name: &ast::Ident) -> ElabResult<()> {
+    let text = name.value.as_str();
+    match text.contains("__") || text.ends_with('_') {
+        true => Err(error(
+            ElabErrorKind::ReservedName(name.value.clone()),
+            name.span,
+        )),
+        false => Ok(()),
+    }
 }
 
 /// The attributes a statement in a block may have, none of which blocks support yet.
@@ -734,42 +747,18 @@ impl<'a> Elaborator<'a> {
             }
             None => failure,
         };
-        let span = item.signature.name.span;
-
         let (module, signature) = lowered.map_err(trace)?;
-        self.check_verilog_name(&module, &written, span)
-            .map_err(trace)?;
+        debug_assert!(
+            self.modules.iter().all(|other| other.name != module.name),
+            "Verilog names are distinct by construction"
+        );
 
         let id = ModuleId(self.modules.len() as u32);
         self.modules.push(module);
         self.signatures.push(signature);
         self.written.push(written);
-        self.spans.push(span);
         self.ids.insert(key, id);
         Ok(id)
-    }
-
-    /// Rejects `module` if another module in the output has its Verilog name.
-    fn check_verilog_name(&self, module: &Module, written: &Symbol, span: Span) -> ElabResult<()> {
-        match self
-            .modules
-            .iter()
-            .position(|other| other.name == module.name)
-        {
-            Some(other) => Err(error(ElabErrorKind::DuplicateName(written.clone()), span)
-                .with_label(
-                    span,
-                    format!(
-                        "`{written}` gets the same Verilog name as `{}`",
-                        self.written[other]
-                    ),
-                )
-                .with_label(
-                    self.spans[other],
-                    format!("`{}` has the same Verilog name", self.written[other]),
-                )),
-            None => Ok(()),
-        }
     }
 }
 

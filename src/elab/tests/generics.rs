@@ -187,20 +187,48 @@ fn rejects_clashing_names() {
         lower_error("module M<const a: uint = 1>(a: in bool) -> (y: out bool) { y = a; }"),
         ElabErrorKind::DuplicateName(Symbol::from("a"))
     );
+}
 
-    let source = format!(
-        "{DELAY}
-        module Delay__W_8(d: in u<8>) -> (q: out u<8>) {{ q = d; }}
-        #[top]
-        module Top(a: in u<8>) -> (x: out u<8>, y: out u<8>) {{
-            x = Delay::<8>(a);
-            y = Delay__W_8(a);
-        }}"
-    );
+#[test]
+fn names_that_verilog_names_reserve() {
+    let top = "#[top] module Top(a: in bool) -> (y: out bool) { y = a; }";
+    for (source, name) in [
+        (
+            "module Delay__W_8(d: in u<8>) -> (q: out u<8>) { q = d; }",
+            "Delay__W_8",
+        ),
+        (
+            "module Delay_(d: in u<8>) -> (q: out u<8>) { q = d; }",
+            "Delay_",
+        ),
+        ("domain Fast__1 { clock: fclk }", "Fast__1"),
+        ("domain Fast_ { clock: fclk }", "Fast_"),
+        (
+            "module M<const W__2: uint>(d: in u<W__2>) -> (q: out u<W__2>) { q = d; }",
+            "W__2",
+        ),
+        ("struct S<T_> { x: T_ }", "T_"),
+        ("fn f<const N_: uint>() -> uint { N_ }", "N_"),
+    ] {
+        let source = format!("{source} {top}");
+        assert_eq!(
+            lower_error(&source),
+            ElabErrorKind::ReservedName(Symbol::from(name)),
+            "{source}"
+        );
+        let span = lower_source(&source).unwrap_err().span;
+        assert_eq!(&source[span.start as usize..span.end as usize], name);
+    }
     assert_eq!(
-        lower_error(&source),
-        ElabErrorKind::DuplicateName(Symbol::from("Delay__W_8"))
+        ElabErrorKind::ReservedName(Symbol::from("A__B")).to_string(),
+        "`A__B` contains `__` or ends in `_`, which generated Verilog names reserve"
     );
+
+    // Single underscores, and a leading one, are fine anywhere else in a name.
+    let allowed = "domain Fast_clk { clock: fclk }
+        module Delay_line<const _W: uint, const MAX_W: uint = 1>(d: in u<_W>) -> (q: out u<_W>) { q = d; }
+        #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay_line::<8>(a); }";
+    assert!(lower_source(allowed).is_ok());
 }
 
 #[test]
@@ -403,27 +431,6 @@ fn errors_in_the_signature_carry_the_trace() {
         module T(a: in u<8>) -> (y: out u<8>) {{ y = Delay::<8, 4>(a); }}"
     );
     assert_labels(&extra, &[]);
-
-    let clash = format!(
-        "{DELAY}
-        module Delay__W_8(d: in u<8>) -> (q: out u<8>) {{ q = d; }}
-        #[top]
-        module Top(a: in u<8>) -> (x: out u<8>, y: out u<8>) {{
-            x = Delay__W_8(a);
-            y = Delay::<8>(a);
-        }}"
-    );
-    assert_labels(
-        &clash,
-        &[
-            (
-                "Delay",
-                "`Delay::<8>` gets the same Verilog name as `Delay__W_8`",
-            ),
-            ("Delay__W_8", "`Delay__W_8` has the same Verilog name"),
-            ("Delay::<8>", "in `Delay::<8>`, instantiated here"),
-        ],
-    );
 }
 
 #[test]

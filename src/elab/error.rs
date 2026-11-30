@@ -68,6 +68,8 @@ pub enum ElabErrorKind {
     UnsizedValue,
     #[error("`{0}` is defined more than once")]
     DuplicateName(Symbol),
+    #[error("`{0}` contains `__` or ends in `_`, which generated Verilog names reserve")]
+    ReservedName(Symbol),
     #[error("combinational loop through {} nodes", path.len())]
     CombinationalLoop { path: Vec<Span> },
     #[error("cannot take bits of {0}")]

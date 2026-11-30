@@ -411,26 +411,37 @@ fn verilog_names_of_type_arguments() {
         [
             "Hold__T_idx10",
             "Hold__T_s8",
-            "Hold__T_Tag_n2",
+            "Hold__T_3Tag_n2",
             "Hold__T_a2_u4",
             "Hold__T_t2_u8_bool",
-            "Hold__T_Pair_u8_u8",
+            "Hold__T_4Pair_u8_u8",
             "Top"
         ]
     );
 
-    let clash = program(
-        "struct Pair_u8_u8 { x: u<8>, y: u<8> }",
+    // A struct whose name spells another instance's arguments gets a name of its own.
+    let lookalike = program(
+        "struct Pair_u8_u8 { x: u<8>, y: u<8> }
+        struct u8 { x: u<8> }",
         "y: out bool",
         "let p: Pair<u<8>> = Pair { hi: a, lo: b };
         let q: Pair_u8_u8 = Pair_u8_u8 { x: a, y: b };
+        let w: u8 = u8 { x: a };
         let h1 = Hold(p);
         let h2 = Hold(q);
+        let h3 = Hold(a);
+        let h4 = Hold(w);
         y = en;",
     );
     assert_eq!(
-        lower_error(&clash),
-        ElabErrorKind::DuplicateName(Symbol::from("Hold::<Pair_u8_u8>"))
+        names(&lower_source(&lookalike).unwrap()),
+        [
+            "Hold__T_4Pair_u8_u8",
+            "Hold__T_10Pair_u8_u8",
+            "Hold__T_u8",
+            "Hold__T_2u8",
+            "Top"
+        ]
     );
 }
 
