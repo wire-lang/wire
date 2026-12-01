@@ -1369,6 +1369,23 @@ mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn assertions_on_an_async_reset_match_verilator() {
+        differential(
+            "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }
+            #[top]
+            module M(a: in u<4> @Hot) -> (y: out u<4> @Hot) @Hot {
+                reg c: u<4> = 0;
+                c.next = c +% a;
+                assert (c ^ c) == 0, \"holds\";
+                cover c == 3;
+                y = c;
+            }",
+            64,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn interfaces_match_verilator() {
         differential(
             "interface Stream<T> { valid: out bool, ready: in bool, data: out T }

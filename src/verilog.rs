@@ -858,6 +858,14 @@ fn emit_assertions<'n>(
         }
 
         let domain = design.domain(id);
+        // The block reads an async reset synchronously.
+        let waived = domain
+            .reset
+            .as_ref()
+            .is_some_and(|reset| reset.kind == ResetKind::Async);
+        if waived {
+            writeln!(out, "    /* verilator lint_off SYNCASYNCNET */").unwrap();
+        }
         writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
         let indent = match &domain.reset {
             Some(reset) => {
@@ -873,6 +881,9 @@ fn emit_assertions<'n>(
             writeln!(out, "        end").unwrap();
         }
         writeln!(out, "    end").unwrap();
+        if waived {
+            writeln!(out, "    /* verilator lint_on SYNCASYNCNET */").unwrap();
+        }
     }
     writeln!(out, "`endif").unwrap();
 }
@@ -1805,6 +1816,7 @@ mod tests {
         let block = "`ifndef SYNTHESIS
     reg _cover0;
     initial _cover0 = 1'b0;
+    /* verilator lint_off SYNCASYNCNET */
     always @(posedge c) begin
         if (!(!r_n)) begin
             if (!_t3) $error(\"not one\");
@@ -1815,6 +1827,7 @@ mod tests {
             end
         end
     end
+    /* verilator lint_on SYNCASYNCNET */
 `endif
 ";
         assert!(out.contains(block), "{out}");
@@ -1822,6 +1835,19 @@ mod tests {
             out.starts_with("module M (\n    input wire c,\n    input wire r_n,"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn only_an_async_reset_waives_syncasyncnet() {
+        let out = verilog(
+            "domain D { clock: c, reset: r sync high }
+            module M(a: in bool @D) -> (y: out bool @D) @D { y = a; assert a; }",
+        );
+        assert!(
+            out.contains("    always @(posedge c) begin\n        if (!(r)) begin"),
+            "{out}"
+        );
+        assert!(!out.contains("SYNCASYNCNET"), "{out}");
     }
 
     #[test]
