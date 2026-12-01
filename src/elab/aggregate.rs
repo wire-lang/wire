@@ -1381,7 +1381,13 @@ impl<'a> Lowerer<'a, '_> {
         ty: Option<&ast::Type>,
         value: &ast::Expr,
     ) -> ElabResult<HashMap<Symbol, Value>> {
-        let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
+        let (ty, domain) = match ty {
+            Some(ty) => {
+                let (ty, domain) = self.let_type(ty)?;
+                (Some(ty), domain)
+            }
+            None => (None, None),
+        };
         let whole = self.lower_expr(value, ty)?;
         if let Some(ty) = ty {
             self.expect_type(whole, ty, value.span)?;
@@ -1392,7 +1398,10 @@ impl<'a> Lowerer<'a, '_> {
         let mut values = HashMap::new();
         for (name, lo, ty) in checked.bindings {
             let part = self.slice(whole, lo, ty, name.span);
-            let wire = self.push_value(NodeKind::Wire { driver: part.node }, ty, name.span);
+            let wire = match domain {
+                Some(domain) => self.pinned_wire(part, domain, name, value.span),
+                None => self.push_value(NodeKind::Wire { driver: part.node }, ty, name.span),
+            };
             self.name_node(wire.node, &name.value);
             values.insert(name.value.clone(), wire);
         }

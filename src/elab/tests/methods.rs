@@ -233,3 +233,31 @@ fn method_calls_check_their_arguments() {
         assert_eq!(lower_error(&source), expected, "{source}");
     }
 }
+
+#[test]
+fn trunc_and_to_index_infer_from_the_expected_type() {
+    let trunc = "module M(a: in u<8>) -> (y: out u<4>, z: out u<3>) {
+        y = a.trunc();
+        let t: u<3> = a.trunc();
+        z = t;
+    }";
+    assert_eq!(simulate(trunc, &[0xAD]), [0xD, 0x5]);
+
+    let to_index = "module M(a: in u<4>) -> (y: out u<4>) {
+        let table: [u<4>; 5] = [1, 2, 3, 4, 5];
+        let i: Index<5> = a.to_index();
+        y = table[i];
+    }";
+    assert_eq!(simulate(to_index, &[3]), [4]);
+
+    let uninferred = "module M(a: in u<8>) -> (y: out u<4>) { y = a.trunc() as u<4>; }";
+    assert_eq!(
+        lower_error(uninferred),
+        ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred(Symbol::from("M")))
+    );
+    let uninferred = "module M(a: in u<8>) -> (y: out bool) { y = a.to_index() == 0; }";
+    assert_eq!(
+        lower_error(uninferred),
+        ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred(Symbol::from("N")))
+    );
+}

@@ -341,29 +341,13 @@ fn generate_conditions_and_ranges_are_compile_time() {
     let range = module("for i in 0..a {} y = a;");
     assert_eq!(
         lower_error(&range),
-        ElabErrorKind::UnknownName(Symbol::from("a"))
+        ElabErrorKind::NotComptime(Symbol::from("`a`"))
     );
-    assert_eq!(
-        labels(&range),
-        [("a", "`a` is a signal, not a compile-time value".to_string())]
-    );
+    assert_eq!(labels(&range), [("a", "`a` is a signal".to_string())]);
 
     assert_eq!(
         lower_error(&module("if 1 { y = a; }")),
         ElabErrorKind::IntegerAsBool
-    );
-}
-
-#[test]
-fn rejects_other_patterns_and_iterables() {
-    let module = |body: &str| format!("module M(a: in bool) -> (y: out bool) {{ {body} y = a; }}");
-    assert_eq!(
-        lower_error(&module("for (x, y) in 0..2 {}")),
-        ElabErrorKind::Unsupported("this `for` pattern")
-    );
-    assert_eq!(
-        lower_error(&module("for i in 5 {}")),
-        ElabErrorKind::Unsupported("iterating over anything but a range")
     );
 }
 
@@ -392,7 +376,7 @@ fn errors_in_iterations_keep_the_instantiation_trace() {
         module Top(a: in u<4>) -> (y: out bool) { y = Bad::<3>(a); }";
     assert!(matches!(
         lower_error(source),
-        ElabErrorKind::BitOutOfRange { index: 4, .. }
+        ElabErrorKind::IndexOutOfRange { index: 4, .. }
     ));
     assert_eq!(
         labels(source),
@@ -592,4 +576,22 @@ fn assigning_part_of_an_input_register_or_let_is_not_assignable() {
             source.find(body).unwrap() + body.find(&format!("{name}[")).unwrap()
         );
     }
+}
+
+#[test]
+fn a_generate_arm_body_can_be_an_expression() {
+    let source = "module M<const K: uint>(a: in u<4>) -> (y: out u<4>) {
+            match K { 0 => if K == 0 { y = a; }, _ => { y = 0; } }
+        }
+        #[top]
+        module T(a: in u<4>) -> (y: out u<4>) { y = M::<0>(a); }";
+    assert_eq!(simulate(source, &[6]), [6]);
+
+    let unused = "module M<const K: uint>(a: in u<4>) -> (y: out u<4>) {
+            match K { 0 => a, _ => {} }
+            y = a;
+        }
+        #[top]
+        module T(a: in u<4>) -> (y: out u<4>) { y = M::<0>(a); }";
+    assert_eq!(lower_error(unused), ElabErrorKind::UnusedValue);
 }

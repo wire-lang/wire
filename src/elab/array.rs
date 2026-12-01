@@ -161,15 +161,9 @@ impl<'a> Lowerer<'a, '_> {
             && let Ok(position) = i128::try_from(&position)
         {
             if !(0..i128::from(count)).contains(&position) {
-                let kind = match ty {
-                    Ty::Array { .. } => ElabErrorKind::IndexOutOfRange {
-                        index: position,
-                        of: Symbol::from(ty.to_string().as_str()),
-                    },
-                    _ => ElabErrorKind::BitOutOfRange {
-                        index: position,
-                        ty,
-                    },
+                let kind = ElabErrorKind::IndexOutOfRange {
+                    index: position,
+                    of: Symbol::from(ty.to_string().as_str()),
                 };
                 return Err(error(kind, index.span));
             }

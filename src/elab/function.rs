@@ -13,9 +13,9 @@ use super::aggregate::pattern_names;
 use super::comb::Local;
 use super::comptime::{
     self, BODY, BlockConstants, Comptime, Eval, Names, call_function, comptime_condition, evaluate,
-    is_compile_time, typed_argument,
+    is_compile_time, no_value, typed_argument,
 };
-use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
+use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error};
 use super::generate::loop_range;
 use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::matching::MatchKind;
@@ -178,6 +178,24 @@ pub(super) fn body_end(body: &ast::Block) -> Span {
     )
 }
 
+/// `UnusedValue` unless `expr` can be an expression statement: a call of
+/// a function, module or pipeline, a memory `read` or `write`, or a
+/// block-like expression, whose tails are checked as statements in turn.
+pub(super) fn check_expression_statement(expr: &ast::Expr) -> ElabResult<()> {
+    match &expr.kind {
+        ExprKind::Block(_) | ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Comb(_) => {
+            Ok(())
+        }
+        ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Field { field, .. } if !matches!(&field.value, ast::FieldName::Named(name) if matches!(name.as_str(), "read" | "write")) => {
+                Err(error(ElabErrorKind::UnusedValue, expr.span))
+            }
+            _ => Ok(()),
+        },
+        _ => Err(error(ElabErrorKind::UnusedValue, expr.span)),
+    }
+}
+
 /// `NotAssignable` for assigning to `target` in a function or value block,
 /// where nothing can be assigned.
 pub(super) fn not_assignable(target: &ast::Expr) -> ElabError {
@@ -189,7 +207,7 @@ pub(super) fn not_assignable(target: &ast::Expr) -> ElabError {
         root = value;
     }
     let ExprKind::Path(path) = &root.kind else {
-        return unsupported("this assignment target", target.span);
+        unreachable!("an assignment target is a path with projections");
     };
     match single_name(path) {
         Ok(name) => error(
@@ -579,23 +597,17 @@ impl<'a> Lowerer<'a, '_> {
                 StmtKind::Empty | StmtKind::Const(_) => Flow::Next,
                 StmtKind::Let { pattern, ty, value } => {
                     let Some(value) = value else {
-                        if self.in_pipeline() {
-                            let what = "declare a `let` without a value";
-                            return Err(error(ElabErrorKind::NotInPipeline(what), statement.span));
-                        }
-                        return Err(unsupported(
-                            "a let without a value in a function or value block",
-                            statement.span,
-                        ));
+                        let what = "declare a `let` without a value";
+                        return Err(self.hardware_statement(what, statement.span));
                     };
                     self.run_let(pattern, ty.as_ref(), value, in_body)?;
                     Flow::Next
                 }
                 StmtKind::For {
-                    pattern,
-                    iterable,
+                    variable,
+                    range,
                     body,
-                } => self.run_for(statement.span, pattern, iterable, body, in_body)?,
+                } => self.run_for(statement.span, variable, range, body, in_body)?,
                 StmtKind::Expr(expr) if self.is_memory_write(expr) => {
                     return Err(error(
                         ElabErrorKind::NotInValueBlock("write a memory"),
@@ -693,7 +705,13 @@ impl<'a> Lowerer<'a, '_> {
             return Ok(());
         }
 
-        let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
+        let (ty, domain) = match ty {
+            Some(ty) => {
+                let (ty, domain) = self.let_type(ty)?;
+                (Some(ty), domain)
+            }
+            None => (None, None),
+        };
         let whole = self.lower_expr(value, ty)?;
         if let Some(ty) = ty {
             self.expect_type(whole, ty, value.span)?;
@@ -702,6 +720,9 @@ impl<'a> Lowerer<'a, '_> {
         let named = in_body && self.in_pipeline();
         for (name, lo, ty) in checked.bindings {
             let mut part = self.slice(whole, lo, ty, name.span);
+            if let Some(domain) = domain {
+                part = self.pinned_wire(part, domain, name, value.span);
+            }
             if named {
                 part = self.name_in_pipeline(part, &name.value, name.span);
             }
@@ -747,12 +768,12 @@ impl<'a> Lowerer<'a, '_> {
     fn run_for(
         &mut self,
         span: Span,
-        pattern: &ast::Pattern,
-        iterable: &ast::Expr,
+        variable: &Option<ast::Ident>,
+        range: &ast::LoopRange,
         body: &ast::Block,
         in_body: bool,
     ) -> ElabResult<Flow> {
-        let (variable, mut value, end) = loop_range(pattern, iterable, self.names())?;
+        let (variable, mut value, end) = loop_range(variable, range, self.names())?;
         if let Some(variable) = variable {
             self.check_local_name(variable)?;
         }
@@ -842,6 +863,7 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Block(block) => self.run_branch(block, false),
             ExprKind::Comb(_) => Err(self.hardware_statement("contain a `comb` block", expr.span)),
             _ => {
+                check_expression_statement(expr)?;
                 self.lower_statement_expr(expr)?;
                 Ok(Flow::Next)
             }
@@ -850,7 +872,7 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Runs `block`, a generate construct's body or a nested block in
     /// statement position, in a local scope of its own.
-    fn run_branch(&mut self, block: &ast::Block, in_body: bool) -> ElabResult<Flow> {
+    pub(super) fn run_branch(&mut self, block: &ast::Block, in_body: bool) -> ElabResult<Flow> {
         let mark = self.open_locals();
         let flow = self.run_branch_in_scope(block, in_body);
         self.close_locals(mark);
@@ -906,7 +928,9 @@ impl<'a> Lowerer<'a, '_> {
         // A `return` here is an error, so the statements always run to the end.
         self.run_statements(block, false)?;
         let Some(tail) = &block.tail else {
-            return Err(unsupported("empty blocks as values", block.span));
+            return Err(
+                no_value(block.span).with_label(block.span, "a block without a tail has no value")
+            );
         };
         self.step(tail.span)?;
         self.lower_expr(tail, expected)

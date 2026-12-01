@@ -150,7 +150,7 @@ pub(super) fn lower_extern<'a>(
     for generic in &signature.generics {
         lowerer.reserve(generic.name())?;
     }
-    lowerer.declare_constants(&item.body)?;
+    lowerer.declare_constants(&item.body.statements)?;
     let ports = module_ports(item, lowerer.names(), &[], None, true)?;
 
     // Each port's external name, with the span that gives it.

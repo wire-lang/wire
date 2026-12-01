@@ -146,11 +146,11 @@ fn argument_errors() {
     let scale = program("", "y = scale(a, a);");
     assert_eq!(
         lower_error(&scale),
-        ElabErrorKind::UnknownName(Symbol::from("a"))
+        ElabErrorKind::NotComptime(Symbol::from("`a`"))
     );
     assert_eq!(
         lower_source(&scale).unwrap_err().labels[0].1,
-        "`a` is a signal, not a compile-time value"
+        "`a` is a signal"
     );
 
     let uint = program("fn f(n: uint) -> u<8> { 0 }", "y = f(3);");
@@ -297,7 +297,7 @@ fn compile_time_functions_run_only_at_elaboration_time() {
     let signal = program(CLOG2, "y = clog2(a);");
     assert_eq!(
         lower_error(&signal),
-        ElabErrorKind::UnknownName(Symbol::from("a"))
+        ElabErrorKind::NotComptime(Symbol::from("`a`"))
     );
     assert_eq!(error_text(&signal), "a");
 
@@ -307,9 +307,7 @@ fn compile_time_functions_run_only_at_elaboration_time() {
     );
     assert_eq!(
         lower_error(&hardware),
-        ElabErrorKind::Unsupported(
-            "calls to functions that aren't compile-time in compile-time expressions"
-        )
+        ElabErrorKind::NotComptime(Symbol::from("this call"))
     );
     assert_eq!(error_text(&hardware), "max(n, n)");
 

@@ -147,6 +147,7 @@ fn rejects_invalid_arrays_and_element_access() {
     let message = |body: &str| lower_source(&module(body)).unwrap_err().to_string();
 
     let messages = [
+        ("y = 0;", "an integer cannot be a `[u<4>; 3]`"),
         ("e = a[3];", "index 3 is out of range for [u<4>; 3]"),
         (
             "e = a[i];",
@@ -170,7 +171,6 @@ fn rejects_invalid_arrays_and_element_access() {
     }
 
     let kinds = [
-        ("y = 0;", ElabErrorKind::IntegerAsArray),
         (
             "y = [n, true, n];",
             ElabErrorKind::TypeMismatch {
@@ -188,7 +188,7 @@ fn rejects_invalid_arrays_and_element_access() {
         ),
         (
             "e[0] = true;",
-            ElabErrorKind::Unsupported("assigning part of a signal outside a `comb` block"),
+            ElabErrorKind::NotAssignable(Symbol::from("e[0]")),
         ),
     ];
     for (body, expected) in kinds {

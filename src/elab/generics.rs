@@ -779,7 +779,8 @@ impl<'g> Partial<'g> {
                     ..
                 } => {
                     let ty = match self.interfaces {
-                        true => lower_port_type(default, names),
+                        true => lower_port_type(default, names)
+                            .and_then(|ty| no_domain_parameters(&name.value, ty, default.span)),
                         false => lower_type(default, names),
                     };
                     Bound::Type(ty.map_err(trace)?)
@@ -813,8 +814,21 @@ fn type_argument(
         return Err(wrong_kind(param, "a type", span));
     }
     match interfaces {
-        true => lower_port_type(ty, caller),
+        true => no_domain_parameters(param, lower_port_type(ty, caller)?, span),
         false => lower_type(ty, caller),
+    }
+}
+
+/// `ty`, unless it is an interface with domain parameters: a type argument
+/// can't carry domain arguments, as they are not part of the type.
+fn no_domain_parameters(param: &Symbol, ty: Ty, span: Span) -> ElabResult<Ty> {
+    match ty.as_interface() {
+        Some((definition, _)) if definition.domain_params > 0 => Err(wrong_kind(
+            param,
+            "an interface without domain parameters",
+            span,
+        )),
+        _ => Ok(ty),
     }
 }
 

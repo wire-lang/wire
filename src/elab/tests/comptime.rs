@@ -94,7 +94,13 @@ fn evaluation_errors() {
         ("1 +% 2", ElabErrorKind::UnsizedValue),
         ("true + 1", ElabErrorKind::NotInteger(Ty::Bool)),
         ("1 && true", ElabErrorKind::IntegerAsBool),
-        ("1 << -1", ElabErrorKind::NegativeShiftAmount),
+        (
+            "1 << -1",
+            ElabErrorKind::ShiftOutOfRange {
+                amount: BigInt::from(-1),
+                ty: None,
+            },
+        ),
         (
             "1 << 100000",
             ElabErrorKind::Unsupported("shift amounts above 65536"),
@@ -290,14 +296,14 @@ fn typed_constants() {
 
 #[test]
 fn compile_time_positions_reject_signals() {
-    let signal = [("a", "`a` is a signal, not a compile-time value".to_string())];
+    let signal = [("a", "`a` is a signal".to_string())];
     for source in [
         "module M(a: in u<8>) -> (y: out u<a>) { y = a; }",
         "module M(a: in u<8>) -> (y: out u<8>) { const X: uint = a; y = a; }",
     ] {
         assert_eq!(
             lower_error(source),
-            ElabErrorKind::UnknownName(Symbol::from("a")),
+            ElabErrorKind::NotComptime(Symbol::from("`a`")),
             "{source}"
         );
         assert_eq!(labels(source), signal, "{source}");
@@ -498,7 +504,7 @@ fn typed_constants_in_conditions_are_hardware() {
     assert!(
         matches!(
             lower_error(&mux),
-            ElabErrorKind::BitOutOfRange { index: 9, .. }
+            ElabErrorKind::IndexOutOfRange { index: 9, .. }
         ),
         "{mux}"
     );
@@ -545,5 +551,13 @@ fn errors_in_defaults_carry_the_trace() {
     assert_eq!(
         labels(source),
         [("D", "in `D`, instantiated here".to_string())]
+    );
+}
+
+#[test]
+fn dontcare_is_not_compile_time() {
+    assert_eq!(
+        lower_error("module M(a: in u<4>) -> (y: out u<dontcare>) { y = a; }"),
+        ElabErrorKind::NotComptime(Symbol::from("`dontcare`"))
     );
 }

@@ -330,7 +330,10 @@ fn interface_domains() {
         module Top(x: Wrap<Cross<Sys>>) -> () {}";
     assert_eq!(
         lower_error(source),
-        ElabErrorKind::Unsupported("an interface with domain parameters as a type argument")
+        ElabErrorKind::InvalidGenericArgument(GenericProblem::WrongKind {
+            parameter: Symbol::from("T"),
+            expected: "an interface without domain parameters",
+        })
     );
 }
 

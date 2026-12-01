@@ -12,6 +12,7 @@ use super::aggregate::{
 };
 use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, no_value, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
+use super::generics::{argument_span, uninferred};
 use super::types::{
     Part, Ty, array_type, integer, lower_type, named_type, tuple_type, width_argument,
 };
@@ -70,8 +71,8 @@ fn matching_integers(left: Value, right: Value, span: Span) -> ElabResult<(bool,
 pub(super) fn bit_width(value: Value, span: Span) -> ElabResult<u32> {
     match value.ty {
         Ty::U(width) | Ty::S(width) => Ok(width),
-        Ty::Bool => Err(error(ElabErrorKind::NotBits(Ty::Bool), span)),
-        Ty::Index(_)
+        Ty::Bool
+        | Ty::Index(_)
         | Ty::Array { .. }
         | Ty::Tuple { .. }
         | Ty::Struct { .. }
@@ -239,7 +240,8 @@ impl<'a> Lowerer<'a, '_> {
                 }
 
                 let Some(otherwise) = else_branch else {
-                    return Err(unsupported("if without else as a value", expr.span));
+                    return Err(no_value(expr.span)
+                        .with_label(expr.span, "an `if` without `else` has no value"));
                 };
 
                 let select = self.lower_expr(condition, Some(Ty::Bool))?;
@@ -291,7 +293,17 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Match { scrutinee, arms } => {
                 self.lower_match_expr(scrutinee, arms, expected, expr.span)
             }
-            _ => Err(unsupported("this expression", expr.span)),
+            ExprKind::Comb(_) if self.comb.is_some() => Err(error(
+                ElabErrorKind::NotInComb("contain a `comb` block"),
+                expr.span,
+            )),
+            ExprKind::Comb(_) => {
+                Err(no_value(expr.span).with_label(expr.span, "a `comb` block has no value"))
+            }
+            ExprKind::Generic { target, .. } => self.lower_expr(target, expected),
+            ExprKind::Bool(_) | ExprKind::String(_) => {
+                unreachable!("compile-time values are lowered above")
+            }
         }
     }
 
@@ -334,6 +346,7 @@ impl<'a> Lowerer<'a, '_> {
                 | Op::WrappingMultiply
         );
         let operand_expected = if shares_type { expected } else { None };
+        let spans = [left.span, right.span];
         let (left, right) = self.lower_operands(left, right, operand_expected)?;
 
         match operator {
@@ -348,9 +361,13 @@ impl<'a> Lowerer<'a, '_> {
                 Ok(self.push_value(NodeKind::Binary(op, left.node, right.node), left.ty, span))
             }
             Op::And | Op::Or => {
-                for operand in [left, right] {
+                for (operand, operand_span) in [left, right].into_iter().zip(spans) {
                     if operand.ty != Ty::Bool {
-                        return Err(error(ElabErrorKind::NotBool(operand.ty), span));
+                        let kind = ElabErrorKind::TypeMismatch {
+                            expected: Ty::Bool,
+                            actual: operand.ty,
+                        };
+                        return Err(error(kind, operand_span));
                     }
                 }
                 let op = if operator == Op::And {
@@ -401,8 +418,22 @@ impl<'a> Lowerer<'a, '_> {
             Op::Divide | Op::Remainder => {
                 self.lower_division(operator == Op::Divide, left, right, span)
             }
-            _ => Err(unsupported("this operator", span)),
+            Op::Concat | Op::ShiftLeft | Op::ShiftRight => {
+                unreachable!("lowered before the operands")
+            }
         }
+    }
+
+    /// Whether `name` names something here: a signal, a local, a
+    /// parameter, a constant, a domain or an item.
+    fn is_defined(&self, name: &ast::Ident) -> ElabResult<bool> {
+        let names = self.names();
+        Ok(self.binding(&name.value).is_some()
+            || names.is_signal(&name.value)
+            || names.is_comptime(&name.value)
+            || names.is_domain(&name.value)
+            || names.params.contains(&name.value)
+            || names.item(name)?.is_some())
     }
 
     /// `a / b` or `a % b`, computed at a common width and sliced to the result's type.
@@ -622,6 +653,7 @@ impl<'a> Lowerer<'a, '_> {
 
         if let ExprKind::Path(path) = &target.kind {
             return Err(match path.as_single() {
+                Some(name) if self.is_defined(name)? => not_callable(Some(name), target.span),
                 Some(name) => error(ElabErrorKind::UnknownName(name.value.clone()), name.span),
                 None => not_a_value_path(path, self.names()),
             });
@@ -632,14 +664,14 @@ impl<'a> Lowerer<'a, '_> {
             field,
         } = &target.kind
         else {
-            return Err(unsupported("calls", span));
+            return Err(not_callable(None, target.span));
         };
 
         let ast::FieldName::Named(method) = &field.value else {
-            return Err(unsupported("calls", span));
+            return Err(not_callable(None, target.span));
         };
 
-        let expected = match method.as_str() {
+        let count = match method.as_str() {
             "trunc" | "to_index" | "bits" | "any" | "all" | "parity" | "reverse" => 0,
             "sat_add" | "sat_sub" | "sat_mul" => 1,
             "read" | "write" => {
@@ -665,11 +697,11 @@ impl<'a> Lowerer<'a, '_> {
                 name.span,
             ));
         }
-        if arguments.len() != expected {
+        if arguments.len() != count {
             return Err(error(
                 ElabErrorKind::ArgumentCount {
                     callee: method.clone(),
-                    expected,
+                    expected: count,
                     found: arguments.len(),
                 },
                 span,
@@ -677,8 +709,23 @@ impl<'a> Lowerer<'a, '_> {
         }
 
         match method.as_str() {
-            "trunc" => self.lower_trunc(span, receiver, generic_arguments),
-            "to_index" => self.lower_to_index(span, receiver, generic_arguments),
+            "trunc" => {
+                let width = expected.and_then(|ty| match ty {
+                    Ty::U(width) | Ty::S(width) => Some(width),
+                    _ => None,
+                });
+                let width = self.method_argument("trunc", "M", generic_arguments, width, span)?;
+                self.lower_trunc(span, receiver, width)
+            }
+            "to_index" => {
+                let bound = expected.and_then(|ty| match ty {
+                    Ty::Index(bound) => Some(bound),
+                    _ => None,
+                });
+                let bound =
+                    self.method_argument("to_index", "N", generic_arguments, bound, span)?;
+                self.lower_to_index(span, receiver, bound)
+            }
             _ if !generic_arguments.is_empty() => Err(error(
                 ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
                     module: method.clone(),
@@ -693,17 +740,32 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    fn lower_trunc(
-        &mut self,
-        span: Span,
-        receiver: &ast::Expr,
+    /// The one generic argument of built-in method `method`, whose
+    /// parameter is `parameter`: written, else `inferred` from the expected type.
+    fn method_argument(
+        &self,
+        method: &str,
+        parameter: &str,
         generic_arguments: &[GenericArg],
-    ) -> ElabResult<Value> {
-        let [argument] = generic_arguments else {
-            return Err(unsupported("`trunc` without exactly one width", span));
-        };
-        let width = width_argument(argument, self.names(), "trunc")?;
+        inferred: Option<u32>,
+        span: Span,
+    ) -> ElabResult<u32> {
+        match (generic_arguments, inferred) {
+            ([argument], _) => width_argument(argument, self.names(), method),
+            ([], Some(inferred)) => Ok(inferred),
+            ([], None) => Err(uninferred(&Symbol::from(parameter), span)),
+            ([_, extra, ..], _) => {
+                let problem = GenericProblem::TooMany {
+                    module: Symbol::from(method),
+                    count: 1,
+                };
+                let kind = ElabErrorKind::InvalidGenericArgument(problem);
+                Err(error(kind, argument_span(extra)))
+            }
+        }
+    }
 
+    fn lower_trunc(&mut self, span: Span, receiver: &ast::Expr, width: u32) -> ElabResult<Value> {
         let receiver = self.lower_expr(receiver, None)?;
         let invalid = || {
             error(
@@ -847,12 +909,8 @@ impl<'a> Lowerer<'a, '_> {
         &mut self,
         span: Span,
         receiver: &ast::Expr,
-        generic_arguments: &[GenericArg],
+        bound: u32,
     ) -> ElabResult<Value> {
-        let [argument] = generic_arguments else {
-            return Err(unsupported("`to_index` without exactly one bound", span));
-        };
-        let bound = width_argument(argument, self.names(), "to_index")?;
         if bound < 2 {
             return Err(error(ElabErrorKind::InvalidIndexBound(bound), span));
         }
@@ -1031,20 +1089,16 @@ impl<'a> Lowerer<'a, '_> {
 
         let amount = match evaluate(amount_expr, self.names())? {
             Eval::Value(Comptime::Int(amount)) => {
-                if amount.sign() == Sign::Minus {
-                    return Err(error(ElabErrorKind::NegativeShiftAmount, amount_expr.span));
-                }
-                let amount = u64::try_from(&amount)
-                    .map_err(|_| unsupported("this shift amount", amount_expr.span))?;
-                if amount >= u64::from(width) {
-                    return Err(error(
-                        ElabErrorKind::ShiftOutOfRange {
-                            amount,
-                            ty: value.ty,
-                        },
-                        amount_expr.span,
-                    ));
-                }
+                let Some(amount) = u64::try_from(&amount)
+                    .ok()
+                    .filter(|amount| *amount < u64::from(width))
+                else {
+                    let kind = ElabErrorKind::ShiftOutOfRange {
+                        amount,
+                        ty: Some(value.ty),
+                    };
+                    return Err(error(kind, amount_expr.span));
+                };
                 let bits = (64 - amount.leading_zeros()).max(1);
                 self.push_const(Bits::from_u64(amount, bits), amount_expr.span)
             }
@@ -1385,4 +1439,13 @@ impl<'a> Lowerer<'a, '_> {
             span,
         )
     }
+}
+
+/// `NotCallable` for calling `target`, at `span`, which is neither a
+/// function, a module, a pipeline nor a method.
+fn not_callable(name: Option<&ast::Ident>, span: Span) -> ElabError {
+    error(
+        ElabErrorKind::NotCallable(name.map(|name| name.value.clone())),
+        span,
+    )
 }

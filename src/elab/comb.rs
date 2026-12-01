@@ -2,18 +2,19 @@ use std::collections::HashMap;
 
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
-use crate::ir::{NodeId, NodeKind, ObservedKind};
+use crate::ir::{DomainId, NodeId, NodeKind, ObservedKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::aggregate::pattern_names;
 use super::comptime::{Comptime, Eval, comptime_condition, evaluate};
-use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::expr::bit_range;
+use super::function::check_expression_statement;
 use super::generate::loop_range;
 use super::interface::Member;
 use super::matching::MatchKind;
-use super::types::{Ty, lower_type};
+use super::types::Ty;
 use super::{
     BLOCK_STATEMENT_ATTRIBUTES, Binding, Lowerer, Value, check_attributes, check_reserved_word,
     is_next, single_name,
@@ -55,6 +56,8 @@ struct Slot {
     target: Target,
     name: Symbol,
     ty: Ty,
+    /// For a local `let` annotated `T @ D`: `D`, and the local's name.
+    domain: Option<(DomainId, ast::Ident)>,
 }
 
 #[derive(Debug, Clone)]
@@ -187,7 +190,7 @@ impl<'a> Lowerer<'a, '_> {
     /// The slot of `register.next` in the current block, if the block assigns it.
     fn next_slot(&mut self, register: &ast::Expr) -> ElabResult<Option<usize>> {
         let ExprKind::Path(path) = &register.kind else {
-            return Err(unsupported("this register expression", register.span));
+            unreachable!("a register is a path");
         };
         let name = single_name(path)?;
         if self.names().is_comptime(&name.value) {
@@ -206,26 +209,28 @@ impl<'a> Lowerer<'a, '_> {
         Ok(self.comb().slot(Target::Next(value.node)))
     }
 
+    /// `register.next`: in the `comb` block that assigns it, its value on
+    /// this path. Anywhere else, its final next value.
     pub(super) fn lower_next_read(
         &mut self,
         register: &ast::Expr,
         span: Span,
     ) -> ElabResult<Value> {
-        if self.comb.is_none() {
-            return Err(unsupported("reading `.next` outside a `comb` block", span));
+        if self.comb.is_some()
+            && let Some(slot) = self.next_slot(register)?
+        {
+            let comb = self.comb();
+            let node = comb.env[slot].expect("a `.next` always has a value");
+            return Ok(Value {
+                node,
+                ty: comb.slots[slot].ty,
+            });
         }
-        let Some(slot) = self.next_slot(register)? else {
-            return Err(unsupported(
-                "reading the `.next` of a register this block doesn't assign",
-                span,
-            ));
+        let ExprKind::Path(path) = &register.kind else {
+            unreachable!("a register is a path");
         };
-        let comb = self.comb();
-        let node = comb.env[slot].expect("a `.next` always has a value");
-        Ok(Value {
-            node,
-            ty: comb.slots[slot].ty,
-        })
+        let register = self.lookup(single_name(path)?)?;
+        Ok(self.next_wire(register, span))
     }
 
     /// Claims every output, value-less `let` and `.next` assigned anywhere in `block`.
@@ -249,12 +254,12 @@ impl<'a> Lowerer<'a, '_> {
                 StmtKind::Assign { target, .. } => self.claim_target(target, slots)?,
                 StmtKind::Expr(expr) => self.claim_nested_targets(expr, slots)?,
                 StmtKind::For {
-                    pattern,
-                    iterable,
+                    variable,
+                    range,
                     body,
                 } => {
                     let outer = self.loop_span.replace(statement.span);
-                    self.comb_loop(pattern, iterable, &mut |lowerer, scope| {
+                    self.comb_loop(variable, range, &mut |lowerer, scope| {
                         lowerer.step(statement.span)?;
                         lowerer.claim_scope(body, scope, slots)
                     })?;
@@ -368,7 +373,12 @@ impl<'a> Lowerer<'a, '_> {
                 };
                 self.claim_driver(target, &written, root.span)?;
                 let ty = self.signal(target).wire.ty;
-                slots.push(Slot { target, name, ty });
+                slots.push(Slot {
+                    target,
+                    name,
+                    ty,
+                    domain: None,
+                });
             }
             return Ok(());
         }
@@ -413,6 +423,7 @@ impl<'a> Lowerer<'a, '_> {
             target,
             name: name.value.clone(),
             ty,
+            domain: None,
         });
         Ok(())
     }
@@ -500,6 +511,7 @@ impl<'a> Lowerer<'a, '_> {
                 target: Target::Write(port, part),
                 name: Symbol::from("write"),
                 ty,
+                domain: None,
             });
             comb.set(slot, node);
             slot
@@ -540,14 +552,14 @@ impl<'a> Lowerer<'a, '_> {
             StmtKind::Empty | StmtKind::Const(_) => Ok(()),
             StmtKind::Assign { target, value } => self.lower_comb_assign(target, value),
             StmtKind::Let { pattern, ty, value } => {
-                self.lower_comb_let(statement, pattern, ty.as_ref(), value.as_ref())
+                self.lower_comb_let(pattern, ty.as_ref(), value.as_ref())
             }
             StmtKind::Expr(expr) => self.lower_comb_control(expr),
             StmtKind::For {
-                pattern,
-                iterable,
+                variable,
+                range,
                 body,
-            } => self.comb_loop(pattern, iterable, &mut |lowerer, scope| {
+            } => self.comb_loop(variable, range, &mut |lowerer, scope| {
                 lowerer.lower_comb_scope(body, scope)
             }),
             StmtKind::Return(_) => Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span)),
@@ -566,11 +578,11 @@ impl<'a> Lowerer<'a, '_> {
     /// Runs `iteration` once per loop value, in order, each with a scope holding the variable.
     fn comb_loop(
         &mut self,
-        pattern: &ast::Pattern,
-        iterable: &ast::Expr,
+        variable: &Option<ast::Ident>,
+        range: &ast::LoopRange,
         iteration: &mut dyn FnMut(&mut Self, Locals) -> ElabResult<()>,
     ) -> ElabResult<()> {
-        let (variable, mut value, end) = loop_range(pattern, iterable, self.names())?;
+        let (variable, mut value, end) = loop_range(variable, range, self.names())?;
         if let Some(variable) = variable {
             self.check_local_name(variable)?;
         }
@@ -627,7 +639,10 @@ impl<'a> Lowerer<'a, '_> {
                 Ok(())
             }
             ExprKind::Comb(_) => Err(not_in_comb("contain a `comb` block", expr.span)),
-            _ => Err(unsupported("this statement in a `comb` block", expr.span)),
+            _ => {
+                check_expression_statement(expr)?;
+                self.lower_statement_expr(expr)
+            }
         }
     }
 
@@ -652,7 +667,7 @@ impl<'a> Lowerer<'a, '_> {
             if std::ptr::eq(root, target) {
                 let ty = self.comb().slots[slot].ty;
                 let value = produce(self, ty)?;
-                self.comb().set(slot, value.node);
+                self.set_slot(slot, value, target.span);
                 return Ok(());
             }
         } else {
@@ -692,11 +707,21 @@ impl<'a> Lowerer<'a, '_> {
                 let slot = self.comb_target(target)?;
                 let ty = self.comb().slots[slot].ty;
                 let value = produce(self, ty)?;
-                self.comb().set(slot, value.node);
+                self.set_slot(slot, value, target.span);
                 return Ok(());
             }
         };
         self.store(base, &mut |_, _| Ok(whole))
+    }
+
+    /// Sets `slot` to `value`, assigned at `at`. A local annotated `T @ D`
+    /// holds it on a wire in `D`.
+    fn set_slot(&mut self, slot: usize, value: Value, at: Span) {
+        let value = match self.comb().slots[slot].domain.clone() {
+            Some((domain, name)) => self.pinned_wire(value, domain, &name, at),
+            None => value,
+        };
+        self.comb().set(slot, value.node);
     }
 
     /// The slot an assignment inside a `comb` block writes.
@@ -730,13 +755,12 @@ impl<'a> Lowerer<'a, '_> {
                 .next_slot(register)?
                 .expect("every `.next` assigned in a block is claimed by it")),
             ExprKind::Field { .. } => Err(self.field_assignment_error(target)),
-            _ => Err(unsupported("this assignment target", target.span)),
+            _ => unreachable!("indexes and slices are stored through their base"),
         }
     }
 
     fn lower_comb_let(
         &mut self,
-        statement: &ast::Stmt,
         pattern: &ast::Pattern,
         ty: Option<&ast::Type>,
         value: Option<&ast::Expr>,
@@ -760,12 +784,21 @@ impl<'a> Lowerer<'a, '_> {
             return Ok(());
         }
 
-        let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
+        let (ty, domain) = match ty {
+            Some(ty) => {
+                let (ty, domain) = self.let_type(ty)?;
+                (Some(ty), domain)
+            }
+            None => (None, None),
+        };
         let local = match (ty, value) {
             (_, Some(value)) => {
-                let lowered = self.lower_expr(value, ty)?;
+                let mut lowered = self.lower_expr(value, ty)?;
                 if let Some(ty) = ty {
                     self.expect_type(lowered, ty, value.span)?;
+                }
+                if let Some(domain) = domain {
+                    lowered = self.pinned_wire(lowered, domain, name, value.span);
                 }
                 Local::Value(lowered)
             }
@@ -775,15 +808,11 @@ impl<'a> Lowerer<'a, '_> {
                     target: Target::Local,
                     name: name.value.clone(),
                     ty,
+                    domain: domain.map(|domain| (domain, name.clone())),
                 });
                 Local::Slot(comb.slots.len() - 1)
             }
-            (None, None) => {
-                return Err(unsupported(
-                    "a let without a type or a value",
-                    statement.span,
-                ));
-            }
+            (None, None) => unreachable!("the parser requires a type or a value"),
         };
         self.comb()
             .scopes
@@ -800,7 +829,13 @@ impl<'a> Lowerer<'a, '_> {
         ty: Option<&ast::Type>,
         value: &ast::Expr,
     ) -> ElabResult<()> {
-        let ty = ty.map(|ty| lower_type(ty, self.names())).transpose()?;
+        let (ty, domain) = match ty {
+            Some(ty) => {
+                let (ty, domain) = self.let_type(ty)?;
+                (Some(ty), domain)
+            }
+            None => (None, None),
+        };
         let whole = self.lower_expr(value, ty)?;
         if let Some(ty) = ty {
             self.expect_type(whole, ty, value.span)?;
@@ -809,7 +844,10 @@ impl<'a> Lowerer<'a, '_> {
         let checked = self.check_irrefutable(pattern, whole.ty)?;
         for (name, lo, ty) in checked.bindings {
             self.check_local_name(name)?;
-            let part = self.slice(whole, lo, ty, name.span);
+            let mut part = self.slice(whole, lo, ty, name.span);
+            if let Some(domain) = domain {
+                part = self.pinned_wire(part, domain, name, value.span);
+            }
             self.comb()
                 .scopes
                 .last_mut()

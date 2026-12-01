@@ -14,7 +14,7 @@ use crate::source::Span;
 use super::aggregate::named_path;
 use super::comb::Local;
 use super::comptime::{Budget, Comptime, Eval, Mode, Names, condition, evaluate};
-use super::error::{ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::types::{Form, Part, Ty};
 use super::value;
 use super::{Lowerer, Value, duplicate};
@@ -301,12 +301,12 @@ impl<'a> Lowerer<'a, '_> {
                     };
                     pats.push(self.check_at(alternative, ty, lo, &mut inner)?);
                     if let Some((name, _, _)) = inner.names.first() {
-                        return Err(unsupported("bindings in `|` patterns", name.span));
+                        return Err(binding_in_alternative(name));
                     }
                 }
                 Ok(Pat::Or(pats))
             }
-            PatternKind::String(_) => Err(unsupported("string patterns", pattern.span)),
+            PatternKind::String(_) => Err(mismatch()),
         }
     }
 
@@ -1299,7 +1299,7 @@ fn matches_value<'p>(
                 let mut inner = Vec::new();
                 matches |= matches_value(alternative, value, ty, names, site, &mut inner)?;
                 if let Some((name, _)) = inner.first() {
-                    return Err(unsupported("bindings in `|` patterns", name.span));
+                    return Err(binding_in_alternative(name));
                 }
             }
             Ok(matches)
@@ -1831,4 +1831,11 @@ fn range_cubes(mut lo: BigUint, hi: &BigUint, width: u32, cubes: &mut Vec<Cube>)
         cubes.push(Cube::new(lo.clone(), &full ^ (&block - 1u8)));
         lo += block;
     }
+}
+
+/// `UnknownName` for a name an alternative of `|` would bind: it names no
+/// constant or variant, and alternatives bind no names.
+fn binding_in_alternative(name: &ast::Ident) -> ElabError {
+    error(ElabErrorKind::UnknownName(name.value.clone()), name.span)
+        .with_label(name.span, "alternatives of `|` bind no names")
 }

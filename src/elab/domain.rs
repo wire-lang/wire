@@ -1,21 +1,24 @@
 use std::collections::HashMap;
 
+use num_bigint::Sign;
+
 use crate::ast::{self, DomainFieldKind, ExprKind};
 use crate::ir::{
     Clocking, Domain, DomainId, Edge, Init, Instance, InstanceId, NodeId, NodeKind, Output, Port,
     ReadKind, Reset, ResetKind, ResetPolarity, Signal, Source,
 };
-use crate::lexer::{IntLiteral, Symbol};
+use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
-use super::comptime::Names;
+use super::comptime::{Names, require};
 use super::error::{
     ClockClash, DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported,
 };
 use super::extern_module::clocking_name;
 use super::generics::uninferred;
 use super::types::{Ty, lower_type};
-use super::{Lowerer, check_reserved_word};
+use super::value::Comptime;
+use super::{Lowerer, Value, check_reserved_word};
 
 /// The default domain `Sys`, built in until `std::Sys` exists. It is always
 /// the first domain.
@@ -151,14 +154,6 @@ impl Unifier {
 /// The clock period of a domain that doesn't set `period_ps`.
 const DEFAULT_PERIOD_PS: u64 = 10_000;
 
-fn literal_u64(literal: &IntLiteral) -> Option<u64> {
-    match literal.value.to_u64_digits().as_slice() {
-        [] => Some(0),
-        [value] => Some(*value),
-        _ => None,
-    }
-}
-
 /// The program's domains, `Sys` first, by item key.
 pub(super) struct Domains {
     pub(super) list: Vec<Domain>,
@@ -200,6 +195,12 @@ impl Domains {
         self.ids.get(key).copied()
     }
 
+    /// Sets the period of the domain item `key`.
+    pub(super) fn set_period(&mut self, key: &Symbol, period_ps: u64) {
+        let id = self.ids[key];
+        self.list[id.0 as usize].period_ps = period_ps;
+    }
+
     /// Where domain `id` is defined, or `None` for `Sys`.
     pub(super) fn span(&self, id: DomainId) -> Option<Span> {
         self.spans[id.0 as usize]
@@ -222,7 +223,7 @@ fn lower_domain(item: &ast::DomainItem) -> ElabResult<Domain> {
     let mut reset: Option<(Reset, Span)> = None;
     let mut edge = Edge::Rising;
     let mut init = Init::Defined;
-    let mut period_ps = DEFAULT_PERIOD_PS;
+    let period_ps = DEFAULT_PERIOD_PS;
 
     for field in &item.fields {
         let setting = match &field.kind {
@@ -277,19 +278,8 @@ fn lower_domain(item: &ast::DomainItem) -> ElabResult<Domain> {
                         _ => return Err(invalid(name, "`defined` or `unknown`", value.span)),
                     };
                 }
-                "period_ps" => {
-                    let ExprKind::Int(literal) = &value.kind else {
-                        return Err(unsupported(
-                            "periods other than integer literals",
-                            value.span,
-                        ));
-                    };
-                    period_ps = match literal_u64(literal) {
-                        Some(0) => return Err(invalid(name, "greater than 0", value.span)),
-                        Some(period) => period,
-                        None => return Err(unsupported("periods of 2^64 ps or more", value.span)),
-                    };
-                }
+                // Set by `set_period` once constants can be evaluated.
+                "period_ps" => (),
                 _ => unreachable!("unknown settings are rejected above"),
             },
         }
@@ -357,6 +347,25 @@ fn lower_reset(
 }
 
 /// The name a setting is set to, such as `rising` in `edge: rising`.
+/// The `period_ps` a domain item sets, if it sets one: a comptime `uint`
+/// greater than 0.
+pub(super) fn period(item: &ast::DomainItem, names: Names) -> ElabResult<Option<u64>> {
+    let Some((name, value)) = item.fields.iter().find_map(|field| match &field.kind {
+        DomainFieldKind::Property { name, value } if name.value.as_str() == "period_ps" => {
+            Some((name, value))
+        }
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    match require(value, names)? {
+        Comptime::Int(period) if period.sign() == Sign::Plus => u64::try_from(&period)
+            .map(Some)
+            .map_err(|_| unsupported("periods of 2^64 ps or more", value.span)),
+        _ => Err(invalid(name, "a `uint` greater than 0", value.span)),
+    }
+}
+
 fn setting_value(value: &ast::Expr) -> Option<&str> {
     match &value.kind {
         ExprKind::Path(path) => path.as_single().map(|name| name.value.as_str()),
@@ -374,7 +383,54 @@ fn invalid(setting: &ast::Ident, expected: &'static str, span: Span) -> ElabErro
     )
 }
 
+/// A `let` annotated `T @ D`, whose wire is in `D`.
+pub(super) struct Pin {
+    domain: DomainId,
+    name: Symbol,
+    declared: Span,
+    /// Where its value is given, or `None` for a value-less `let`, whose
+    /// first driver gives it.
+    at: Option<Span>,
+}
+
+impl Pin {
+    pub(super) fn new(domain: DomainId, name: &ast::Ident, at: Option<Span>) -> Self {
+        Self {
+            domain,
+            name: name.value.clone(),
+            declared: name.span,
+            at,
+        }
+    }
+}
+
 impl Lowerer<'_, '_> {
+    /// The type of a `let`, and the domain `@ D` pins it to.
+    pub(super) fn let_type(&self, ty: &ast::Type) -> ElabResult<(Ty, Option<DomainId>)> {
+        match &ty.kind {
+            ast::TypeKind::Domain { .. } => {
+                let (ty, domain) = self.domain_type(ty)?;
+                Ok((ty, Some(domain)))
+            }
+            _ => Ok((lower_type(ty, self.names())?, None)),
+        }
+    }
+
+    /// A wire carrying `value` in `domain`, for a local `let` named `name`
+    /// annotated `T @ D` whose value is given at `at`.
+    pub(super) fn pinned_wire(
+        &mut self,
+        value: Value,
+        domain: DomainId,
+        name: &ast::Ident,
+        at: Span,
+    ) -> Value {
+        let wire = self.push_value(NodeKind::Wire { driver: value.node }, value.ty, name.span);
+        self.pins
+            .insert(wire.node, Pin::new(domain, name, Some(at)));
+        wire
+    }
+
     /// `T @ D` as `T` and `D`, with the module's default domain if there is no `@`.
     pub(super) fn domain_type(&self, ty: &ast::Type) -> ElabResult<(Ty, DomainId)> {
         match &ty.kind {
@@ -769,7 +825,22 @@ impl Lowerer<'_, '_> {
                 return Err(self.with_inferences(mismatch, unifier, [shared, term]));
             }
         }
-        Ok(first.map_or(Term::None, |(_, term)| term))
+        let term = first.map_or(Term::None, |(_, term)| term);
+
+        let Some(pin) = self.pins.get(&NodeId(index as u32)) else {
+            return Ok(term);
+        };
+        let at = pin.at.unwrap_or_else(|| {
+            let slot = self
+                .let_slots
+                .iter()
+                .find(|slot| slot.wire.node.0 as usize == index);
+            slot.and_then(|slot| slot.drivers.first())
+                .unwrap_or(pin.declared)
+        });
+        let subject = (pin.declared, |_: &mut Unifier| format!("`{}`", pin.name));
+        self.drive(unifier, term, Term::Domain(pin.domain), at, subject)?;
+        Ok(Term::Domain(pin.domain))
     }
 
     /// `ctr` for a named instance, else its module with the domains `unifier` knows so far.

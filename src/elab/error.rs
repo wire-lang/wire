@@ -63,8 +63,6 @@ pub enum ElabErrorKind {
     ComptimeTypeMismatch(Box<ComptimeMismatch>),
     #[error("expected an integer, found {}{}", .0, .index_hint(*.0))]
     NotInteger(Ty),
-    #[error("logical operators need bool operands, found {0}")]
-    NotBool(Ty),
     #[error("cannot cast {} to {}", distinct(*.from, *.to)[0], distinct(*.from, *.to)[1])]
     InvalidCast { from: Ty, to: Ty },
     #[error("cannot truncate {from} to {width} bits")]
@@ -83,10 +81,6 @@ pub enum ElabErrorKind {
     ReservedName(Symbol),
     #[error("combinational loop through {} nodes", path.len())]
     CombinationalLoop { path: Vec<Span> },
-    #[error("cannot take bits of {0}")]
-    NotBits(Ty),
-    #[error("bit {index} is out of range for {ty}")]
-    BitOutOfRange { index: i128, ty: Ty },
     #[error("bit range [{high}:{low}] is invalid for {ty}")]
     InvalidBitRange { high: i128, low: i128, ty: Ty },
     #[error("an index into {ty} must be Index<{width}> or u<M> with 2^M <= {width}, found {index}")]
@@ -95,10 +89,9 @@ pub enum ElabErrorKind {
     NotConcatenable(Ty),
     #[error("shift amounts must be unsigned, found {0}")]
     InvalidShiftAmount(Ty),
-    #[error("shift amounts cannot be negative")]
-    NegativeShiftAmount,
-    #[error("a shift by {amount} is not less than the width of {ty}")]
-    ShiftOutOfRange { amount: u64, ty: Ty },
+    /// The shift amount, and the shifted type if it has a width.
+    #[error("{}", shift_out_of_range(.amount, *.ty))]
+    ShiftOutOfRange { amount: BigInt, ty: Option<Ty> },
     #[error("Index<{0}> needs at least two values")]
     InvalidIndexBound(u32),
     #[error("`{0}` is not assigned on every path through its `comb` block")]
@@ -107,8 +100,6 @@ pub enum ElabErrorKind {
     ReadBeforeAssignment(Symbol),
     #[error("`if` and `match` statements are only allowed inside `comb` blocks")]
     HardwareControlOutsideComb,
-    #[error("an integer literal cannot be an array, write `[value; N]`")]
-    IntegerAsArray,
     #[error("an array needs at least one element")]
     EmptyArray,
     #[error("index {index} is out of range for {of}")]
@@ -134,8 +125,18 @@ pub enum ElabErrorKind {
     UnknownInput { module: Symbol, port: Symbol },
     #[error("`{module}` has no output `{port}`")]
     UnknownOutput { module: Symbol, port: Symbol },
-    #[error("too many arguments: `{module}` has {}", counted(.inputs, "input"))]
-    TooManyArguments { module: Symbol, inputs: usize },
+    /// The callee as written, if it is a name.
+    #[error("{} cannot be called", .0.as_ref().map_or("this value".to_string(), |name| format!("`{name}`")))]
+    NotCallable(Option<Symbol>),
+    /// What is not compile-time: "`a`", "`dontcare`", "this call".
+    #[error("{0} is not a compile-time value")]
+    NotComptime(Symbol),
+    #[error("this value is unused; only calls and expressions without a value can be statements")]
+    UnusedValue,
+    #[error(
+        "a domain can only be given on the type of a port, register, memory, `let`, interface field or pipeline parameter"
+    )]
+    UnexpectedDomain,
     #[error("arguments must be all named or all positional")]
     MixedArguments,
     #[error("{}", not_a_value(.name, .what))]
@@ -206,6 +207,15 @@ pub enum ElabErrorKind {
     MultipleClockSources(ClockClash),
     #[error("{0}")]
     IncompatibleSimModel(Box<ModelProblem>),
+}
+
+fn shift_out_of_range(amount: &BigInt, ty: Option<Ty>) -> String {
+    match ty {
+        Some(ty) if amount.sign() != num_bigint::Sign::Minus => {
+            format!("a shift by {amount} is not less than the width of {ty}")
+        }
+        _ => format!("shift amounts cannot be negative, found {amount}"),
+    }
 }
 
 /// Why an `inout` direction or connection is invalid.

@@ -11,9 +11,7 @@ use super::aggregate::Naming;
 use super::comb::Target;
 use super::comptime::Names;
 use super::domain::Term;
-use super::error::{
-    DirectionProblem, ElabErrorKind, ElabResult, GenericProblem, error, unsupported,
-};
+use super::error::{DirectionProblem, ElabErrorKind, ElabResult, GenericProblem, error};
 use super::generics::{argument_name, argument_span, wrong_kind};
 use super::types::{DomainRef, Interface, InterfaceField, Ty, lower_port_type};
 use super::{Lowerer, SignaturePort, Value, check_reserved_word, duplicate};
@@ -180,10 +178,7 @@ pub(super) fn port_type<D>(
         _ => None,
     };
     let Some((generics, arguments)) = generics else {
-        return Err(unsupported(
-            "an interface with domain parameters as a type argument",
-            ty.span,
-        ));
+        unreachable!("a type argument is never an interface with domain parameters");
     };
 
     let mut domains = Vec::new();

@@ -62,9 +62,9 @@ fn rejects_invalid_bit_access_concatenation_and_shifts() {
     let cases = [
         (
             "b = word[8]; y = 0;",
-            ElabErrorKind::BitOutOfRange {
+            ElabErrorKind::IndexOutOfRange {
                 index: 8,
-                ty: Ty::U(8),
+                of: Symbol::from("u<8>"),
             },
         ),
         (
@@ -83,7 +83,7 @@ fn rejects_invalid_bit_access_concatenation_and_shifts() {
                 index: Ty::U(3),
             },
         ),
-        ("b = flag[0]; y = 0;", ElabErrorKind::NotBits(Ty::Bool)),
+        ("b = flag[0]; y = 0;", ElabErrorKind::NotInteger(Ty::Bool)),
         (
             "y = word[2:5] as u<16>; b = false;",
             ElabErrorKind::InvalidBitRange {
@@ -102,13 +102,16 @@ fn rejects_invalid_bit_access_concatenation_and_shifts() {
         ),
         (
             "y = (word << -1) as u<16>; b = false;",
-            ElabErrorKind::NegativeShiftAmount,
+            ElabErrorKind::ShiftOutOfRange {
+                amount: BigInt::from(-1),
+                ty: Some(Ty::U(8)),
+            },
         ),
         (
             "y = (word >> 8) as u<16>; b = false;",
             ElabErrorKind::ShiftOutOfRange {
-                amount: 8,
-                ty: Ty::U(8),
+                amount: BigInt::from(8),
+                ty: Some(Ty::U(8)),
             },
         ),
     ];

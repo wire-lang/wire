@@ -356,7 +356,7 @@ fn aggregate_reset_values() {
     assert_eq!(simulate(&elements, &[0]), [4]);
 
     let scalar = lower_error(&reset("reg r: u<4> = a;", "u<4>"));
-    assert_eq!(scalar, ElabErrorKind::UnknownName(Symbol::from("a")));
+    assert_eq!(scalar, ElabErrorKind::NotComptime(Symbol::from("`a`")));
     assert_eq!(
         lower_error(&reset("reg r: P = P { x: a, y: true };", "P")),
         scalar

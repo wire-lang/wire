@@ -7,6 +7,7 @@ mod ir;
 mod lexer;
 mod parser;
 mod resolve;
+mod schedule;
 mod sim;
 mod source;
 mod spool;

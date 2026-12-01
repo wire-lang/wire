@@ -109,11 +109,21 @@ fn unknown_domains() {
 }
 
 #[test]
-fn domains_only_on_ports_and_registers() {
-    assert!(matches!(
-        lower_error("module M(a: in bool) -> (y: out bool) { let b: bool @Sys = a; y = b; }"),
-        ElabErrorKind::Unsupported(_)
-    ));
+fn domains_only_on_declared_types() {
+    let pinned = "module M(a: in bool) -> (y: out bool) { let b: bool @Sys = a; y = b; }";
+    assert_eq!(simulate(pinned, &[1]), [1]);
+
+    for source in [
+        "struct P { x: bool @Sys } module M(p: in P) -> (y: out bool) { y = p.x; }",
+        "const C: bool @Sys = true; module M() -> (y: out bool) { y = C; }",
+        "module M(a: in [bool @Sys; 2]) -> (y: out bool) { y = a[0]; }",
+    ] {
+        assert_eq!(
+            lower_error(source),
+            ElabErrorKind::UnexpectedDomain,
+            "{source}"
+        );
+    }
 }
 
 #[test]
@@ -257,4 +267,73 @@ fn crossing_modules_only_cross_at_registers() {
         lower_error(&format!("{OTHER} {output}")),
         mismatch("Sys", "Other")
     );
+}
+
+#[test]
+fn a_period_is_a_compile_time_expression() {
+    let source = "const P: uint = 2_500;
+        domain F { clock: fclk, reset: none, period_ps: P * 2 }
+        module M(a: in bool) -> (y: out bool) @F { y = a; }";
+    let design = lower_source(source).unwrap();
+    assert_eq!(design.domains[1].period_ps, 5_000);
+
+    let negative = "domain F { clock: fclk, reset: none, period_ps: 1 - 2 }
+        module M(a: in bool) -> (y: out bool) @F { y = a; }";
+    assert!(matches!(
+        lower_error(negative),
+        ElabErrorKind::InvalidDomainSetting { .. }
+    ));
+}
+
+#[test]
+fn a_let_with_a_domain_is_in_that_domain() {
+    let source = |body: &str| {
+        format!("{OTHER} module M(a: in bool, b: in bool @Other) -> (y: out bool) {{ {body} }}")
+    };
+    assert_eq!(
+        lower_error(&source("let v: bool @Other = a; y = a;")),
+        mismatch("Other", "Sys")
+    );
+    let error = lower_source(&source("let v: bool @Other = a; y = a;")).unwrap_err();
+    assert_eq!(error.labels[0].1, "`v` is in domain `Other`");
+
+    assert_eq!(
+        lower_error(&source("let v: bool @Other = b; y = v;")),
+        mismatch("Sys", "Other")
+    );
+    assert_eq!(
+        lower_error(&source("let v: bool @Other; v = a; y = a;")),
+        mismatch("Other", "Sys")
+    );
+    assert_eq!(
+        lower_error(&source("comb { let v: bool @Other = a; y = a; }")),
+        mismatch("Other", "Sys")
+    );
+    assert_eq!(
+        lower_error(&source("let (v, w): (bool, bool) @Other = (a, a); y = a;")),
+        mismatch("Other", "Sys")
+    );
+}
+
+#[test]
+fn a_let_in_a_compile_time_function_has_no_domain() {
+    let source = |ty: &str| {
+        format!(
+            "fn f(const n: uint) -> uint {{ let m: {ty} = n; m }}
+            module M() -> (y: out u<4>) {{ y = f(2); }}"
+        )
+    };
+    for ty in ["uint @Sys", "u<4> @Sys"] {
+        let source = source(ty);
+        let error = lower_source(&source).unwrap_err();
+        assert_eq!(error.kind, ElabErrorKind::UnexpectedDomain, "{ty}");
+        assert_eq!(
+            &source[error.span.start as usize..error.span.end as usize],
+            ty
+        );
+    }
+
+    let hardware = "fn f(x: u<4>) -> u<4> { let m: u<4> @Sys = x; m }
+        module M(a: in u<4>) -> (y: out u<4>) { y = f(a); }";
+    assert_eq!(simulate(hardware, &[3]), [3]);
 }

@@ -12,7 +12,6 @@ use super::comptime::{Budget, ModuleNames, Names, ScopeId};
 use super::domain::{Var, Variable};
 use super::error::{
     DirectionProblem, ElabError, ElabErrorKind, ElabResult, TestProblem, Valueless, error,
-    unsupported,
 };
 use super::extern_module::clock_type;
 use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
@@ -404,9 +403,10 @@ impl<'a> Lowerer<'a, '_> {
                 None if position < ports.len() => position,
                 None => {
                     return Err(error(
-                        ElabErrorKind::TooManyArguments {
-                            module: module_name,
-                            inputs: ports.len(),
+                        ElabErrorKind::ArgumentCount {
+                            callee: module_name,
+                            expected: ports.len(),
+                            found: arguments.len(),
                         },
                         argument.span,
                     ));
@@ -580,17 +580,26 @@ impl<'a> Lowerer<'a, '_> {
                 partial
             }
         };
-        let (callee, name, arguments, span) =
-            (entry.callee, entry.name, entry.arguments, entry.span);
+        let (callee, name, arguments, span, annotation) = (
+            entry.callee,
+            entry.name,
+            entry.arguments,
+            entry.span,
+            entry.annotation,
+        );
         let outer = std::mem::replace(&mut self.current, entry.scope);
 
         // Module-level names don't see the locals around the read.
         let comb = self.comb.take();
         let locals = std::mem::take(&mut self.locals);
         let connected = self.with_inferred(|lowerer| {
+            let expected = annotation.map(|(ty, _)| ty);
             let instance =
-                lowerer.create_with(callee, partial, Some(name), span, arguments, None)?;
+                lowerer.create_with(callee, partial, Some(name), span, arguments, expected)?;
             lowerer.deferred[index].state = DeferredState::Done(instance);
+            if let Some(annotation) = annotation {
+                lowerer.check_annotation(instance, annotation, name, span)?;
+            }
             lowerer.connect_instance(instance, arguments, span)?;
             Ok(instance)
         });
@@ -635,6 +644,23 @@ impl<'a> Lowerer<'a, '_> {
                 ))
             }
         }
+    }
+
+    /// Checks the single output of `instance`, which `let name: T = ...;`
+    /// binds at `span`, against the annotation `T` and its domain.
+    pub(super) fn check_annotation(
+        &mut self,
+        instance: usize,
+        (ty, domain): (Ty, Option<DomainId>),
+        name: &ast::Ident,
+        span: Span,
+    ) -> ElabResult<()> {
+        let output = self.instance_value(instance, span)?;
+        self.expect_type(output, ty, span)?;
+        if let Some(domain) = domain {
+            self.pinned_wire(output, domain, name, span);
+        }
+        Ok(())
     }
 
     /// An instance read as a value at `span`: its output, if it has exactly one.
@@ -684,25 +710,33 @@ impl<'a> Lowerer<'a, '_> {
         field: &Spanned<ast::FieldName>,
         span: Span,
     ) -> ElabResult<Value> {
+        let not_instance = "the caller checks for an instance or a module call";
         let index = match &base.kind {
             ExprKind::Path(path) => {
                 let binding = self.binding(&single_name(path)?.value);
-                match self.instance_binding(binding)? {
-                    Some(index) => index,
-                    None => return Err(unsupported("fields of this value", span)),
-                }
+                self.instance_binding(binding)?.expect(not_instance)
             }
-            ExprKind::Call { arguments, .. } => match self.module_callee(base) {
-                Some(callee) => self.instantiate_call(callee, arguments, base.span, None)?,
-                None => return Err(unsupported("fields of this value", span)),
-            },
-            _ => return Err(unsupported("fields of this value", span)),
+            ExprKind::Call { arguments, .. } => {
+                let callee = self.module_callee(base).expect(not_instance);
+                self.instantiate_call(callee, arguments, base.span, None)?
+            }
+            _ => unreachable!("{not_instance}"),
         };
 
-        let ast::FieldName::Named(port) = &field.value else {
-            return Err(unsupported("tuple fields", field.span));
-        };
         let instance = &self.instances[index];
+        let port = match &field.value {
+            ast::FieldName::Named(port) => port.clone(),
+            ast::FieldName::Index(index) => {
+                return Err(error(
+                    ElabErrorKind::UnknownOutput {
+                        module: instance.module_name.clone(),
+                        port: Symbol::from(index.to_string().as_str()),
+                    },
+                    field.span,
+                ));
+            }
+        };
+        let port = &port;
         let inout = |declared: &&DeclaredPort| matches!(declared.shape, Shape::Inout { .. });
         match instance
             .signature
@@ -722,19 +756,34 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// The error for assigning to a field other than a register's `next`.
-    /// Instance outputs can't be assigned, and other fields aren't supported yet.
+    /// `NotAssignable` for assigning to a field of an instance, or to a
+    /// field other than a register's `next` in a `comb` block.
     pub(super) fn field_assignment_error(&self, target: &ast::Expr) -> ElabError {
-        if let ExprKind::Field { value, field } = &target.kind
-            && let ExprKind::Path(path) = &value.kind
-            && let Some(name) = path.as_single()
-            && let Some(Binding::Instance(_) | Binding::Deferred(_)) = self.binding(&name.value)
-            && let ast::FieldName::Named(port) = &field.value
+        let mut root = target;
+        while let ExprKind::Field { value, .. }
+        | ExprKind::Index { value, .. }
+        | ExprKind::Slice { value, .. } = &root.kind
         {
-            let signal = Symbol::from(format!("{}.{port}", name.value).as_str());
-            return error(ElabErrorKind::NotAssignable(signal), target.span);
+            root = value;
         }
-        unsupported("assigning to fields", target.span)
+        let ExprKind::Path(path) = &root.kind else {
+            unreachable!("an assignment target is a path with projections");
+        };
+        if let Some(name) = path.as_single()
+            && !matches!(
+                self.binding(&name.value),
+                Some(Binding::Instance(_) | Binding::Deferred(_))
+            )
+        {
+            return self.assignment_error(name);
+        }
+        match self.written_target(target) {
+            Ok(written) => error(
+                ElabErrorKind::NotAssignable(Symbol::from(written.as_str())),
+                target.span,
+            ),
+            Err(failure) => failure,
+        }
     }
 }
 
@@ -786,6 +835,8 @@ pub(super) struct DeferredInstance<'a> {
     pub(super) scope: ScopeId,
     /// The first parameter to infer, which a dependency on its own outputs leaves undetermined.
     pub(super) open: Symbol,
+    /// The type, and the domain, that the `let` gives its single output.
+    pub(super) annotation: Option<(Ty, Option<DomainId>)>,
     pub(super) state: DeferredState<'a>,
 }
 

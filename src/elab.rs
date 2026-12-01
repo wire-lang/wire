@@ -32,6 +32,7 @@ use crate::ir::{
 };
 use crate::lexer::Symbol;
 use crate::resolve::{FileId, ItemId, Program, Resolver};
+use crate::schedule;
 use crate::source::Span;
 use crate::spool::TopRequest;
 
@@ -343,6 +344,14 @@ struct Lowerer<'a, 'd> {
     outputs: Vec<OutputSlot>,
     /// The value-less `let`s, and the instance inputs that interface fields drive.
     let_slots: Vec<Signal>,
+    /// The wires of `let`s annotated `T @ D`, which are in `D`.
+    pins: HashMap<NodeId, domain::Pin>,
+    /// For each register whose `.next` is read outside the block that
+    /// assigns it, a wire carrying its final next value.
+    next_wires: HashMap<NodeId, Value>,
+    /// For each register whose `.next` is driven one part at a time, each
+    /// part's wire and where it is driven.
+    next_parts: HashMap<NodeId, Vec<(NodeId, Option<Span>)>>,
     /// The module's interface ports.
     interfaces: Vec<InterfaceValue>,
     /// The module's `inout` ports: each one's type, and where it is connected.
@@ -414,6 +423,9 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             current: BODY,
             outputs: Vec::new(),
             let_slots: Vec::new(),
+            pins: HashMap::new(),
+            next_wires: HashMap::new(),
+            next_parts: HashMap::new(),
             interfaces: Vec::new(),
             inouts: Vec::new(),
             element_targets: HashSet::new(),
@@ -712,6 +724,20 @@ fn elaborate(
     };
     constants.evaluate_all(names)?;
 
+    let mut periods = Vec::new();
+    for declared in &declared {
+        let ast::ItemKind::Domain(domain) = &declared.item.kind else {
+            continue;
+        };
+        let names = Names {
+            file: declared.file,
+            ..names
+        };
+        if let Some(period) = domain::period(domain, names)? {
+            periods.push((declared.key, period));
+        }
+    }
+
     for declared in &declared {
         let item = declared.item;
         let generics = match &item.kind {
@@ -787,6 +813,9 @@ fn elaborate(
         cycles: 0,
         reset_cycles: 0,
     });
+    for (key, period) in periods {
+        domains.set_period(key, period);
+    }
     let mut elaborator = Elaborator {
         items,
         pipelines: pipeline_items,
@@ -1375,7 +1404,7 @@ fn lower<'a>(
     for generic in &signature.generics {
         lowerer.reserve(generic.name())?;
     }
-    lowerer.declare_constants(&item.body)?;
+    lowerer.declare_constants(&item.body.statements)?;
 
     let pipeline = lowerer.elaborator.pipelines.get(key).copied();
     let ports = module_ports(item, lowerer.names(), &[], pipeline, false)?;
@@ -1566,9 +1595,10 @@ fn lower<'a>(
 
     let (needs, sources, sourced) = lowerer.clockings(&instances, &flattened_names)?;
 
-    let dependencies = ir::dependencies(&lowerer.nodes, &instances, &lowerer.elaborator.modules);
+    let dependencies =
+        schedule::dependencies(&lowerer.nodes, &instances, &lowerer.elaborator.modules);
 
-    let order = ir::schedule(&dependencies).map_err(|cycle| {
+    let order = schedule::schedule(&dependencies).map_err(|cycle| {
         loop_error(
             cycle
                 .iter()
@@ -1577,7 +1607,7 @@ fn lower<'a>(
         )
     })?;
 
-    let summary = ir::summarize(&lowerer.nodes, &dependencies, &outputs);
+    let summary = schedule::summarize(&lowerer.nodes, &dependencies, &outputs);
 
     let inouts = ports
         .inouts
@@ -1961,8 +1991,8 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// Claims the current scope's `const` names. Each is evaluated on entering the scope.
-    fn declare_constants(&mut self, block: &ast::Block) -> ElabResult<()> {
-        for statement in &block.statements {
+    fn declare_constants(&mut self, statements: &[ast::Stmt]) -> ElabResult<()> {
+        for statement in statements {
             let StmtKind::Const(constant) = &statement.kind else {
                 continue;
             };
@@ -2079,15 +2109,14 @@ impl<'a> Lowerer<'a, '_> {
                 };
 
                 let Some(value) = value else {
-                    return self.declare_valueless(statement, name, ty.as_ref());
+                    return self.declare_valueless(name, ty.as_ref());
                 };
 
                 if let ExprKind::Call { arguments, .. } = &value.kind
                     && let Some(module) = self.module_callee(value)
                 {
-                    if let Some(ty) = ty {
-                        return Err(unsupported("a type annotation on an instance", ty.span));
-                    }
+                    // An annotation is the type of the single output.
+                    let annotation = ty.as_ref().map(|ty| self.let_type(ty)).transpose()?;
                     let partial = self.explicit_arguments(module)?;
                     if self.infers_from_inputs(module, &partial) {
                         let open = partial.first_open().expect("an open parameter");
@@ -2099,12 +2128,23 @@ impl<'a> Lowerer<'a, '_> {
                             span: value.span,
                             scope: self.current,
                             open,
+                            annotation,
                             state: DeferredState::Pending(partial),
                         });
                         return self.define(name, Binding::Deferred(index));
                     }
-                    let instance =
-                        self.create_with(module, partial, Some(name), value.span, arguments, None)?;
+                    let expected = annotation.map(|(ty, _)| ty);
+                    let instance = self.create_with(
+                        module,
+                        partial,
+                        Some(name),
+                        value.span,
+                        arguments,
+                        expected,
+                    )?;
+                    if let Some(annotation) = annotation {
+                        self.check_annotation(instance, annotation, name, value.span)?;
+                    }
                     let connection = (instance, arguments.as_slice(), value.span, self.current);
                     self.connections.push(connection);
                     return self.define(name, Binding::Instance(instance));
@@ -2150,24 +2190,20 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// `let name: T;`: a placeholder wire, split per part if driven one part at a time.
-    fn declare_valueless(
-        &mut self,
-        statement: &ast::Stmt,
-        name: &ast::Ident,
-        ty: Option<&ast::Type>,
-    ) -> ElabResult<()> {
+    fn declare_valueless(&mut self, name: &ast::Ident, ty: Option<&ast::Type>) -> ElabResult<()> {
         let Some(ty) = ty else {
-            return Err(unsupported(
-                "a let without a type or a value",
-                statement.span,
-            ));
+            unreachable!("the parser requires a type or a value");
         };
         let index = self.let_slots.len();
         self.define(name, Binding::Slot(index))?;
 
-        let ty = lower_type(ty, self.names())?;
+        let (ty, domain) = self.let_type(ty)?;
         let wire = self.push_placeholder_wire(ty, name.span);
         self.name_node(wire.node, &name.value);
+        if let Some(domain) = domain {
+            self.pins
+                .insert(wire.node, domain::Pin::new(domain, name, None));
+        }
 
         self.let_slots.push(Signal {
             name: name.value.clone(),
@@ -2227,7 +2263,7 @@ impl<'a> Lowerer<'a, '_> {
                 message,
             } => self.lower_assertion(*kind, condition, message.as_ref()),
             StmtKind::Stage => Err(error(ElabErrorKind::StageOutsidePipeline, statement.span)),
-            _ => Err(unsupported("this statement", statement.span)),
+            StmtKind::For { .. } => unreachable!("`for` statements are expanded before lowering"),
         }
     }
 
@@ -2256,7 +2292,14 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::If { .. } | ExprKind::Match { .. } => {
                 unreachable!("`if` and `match` statements are expanded before lowering")
             }
-            _ => Err(unsupported("this statement", expr.span)),
+            ExprKind::Block(block) => {
+                self.run_branch(block, false)?;
+                Ok(())
+            }
+            _ => {
+                function::check_expression_statement(expr)?;
+                self.lower_statement_expr(expr)
+            }
         }
     }
 
@@ -2276,6 +2319,22 @@ impl<'a> Lowerer<'a, '_> {
             unreachable!("only registers have a next value");
         };
         *slot = next;
+        if let Some(wire) = self.next_wires.get(&register) {
+            self.nodes[wire.node.0 as usize].kind = NodeKind::Wire { driver: next };
+        }
+    }
+
+    /// The wire carrying `register`'s final next value, read at `span`.
+    fn next_wire(&mut self, register: Value, span: Span) -> Value {
+        if let Some(&wire) = self.next_wires.get(&register.node) {
+            return wire;
+        }
+        let NodeKind::Reg { next, .. } = self.nodes[register.node.0 as usize].kind else {
+            unreachable!("only registers have a next value");
+        };
+        let wire = self.push_value(NodeKind::Wire { driver: next }, register.ty, span);
+        self.next_wires.insert(register.node, wire);
+        wire
     }
 
     fn expect_type(&self, value: Value, expected: Ty, span: Span) -> ElabResult<()> {
@@ -2359,12 +2418,15 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Lowers pending let `index`, whose scope `force_let` has entered.
     fn lower_let(&mut self, index: usize, pending: PendingLet<'a>) -> ElabResult<Value> {
-        let wire = match pending.ty {
+        let (wire, domain) = match pending.ty {
             Some(ty) => {
-                let ty = lower_type(ty, self.names())?;
-                Some(self.push_placeholder_wire(ty, pending.name.span))
+                let (ty, domain) = self.let_type(ty)?;
+                (
+                    Some(self.push_placeholder_wire(ty, pending.name.span)),
+                    domain,
+                )
             }
-            None => None,
+            None => (None, None),
         };
         self.lets[index].state = LetState::InProgress { wire };
         self.let_stack.push(index);
@@ -2395,6 +2457,10 @@ impl<'a> Lowerer<'a, '_> {
         };
 
         self.name_node(wire.node, &pending.name.value);
+        if let Some(domain) = domain {
+            let pin = domain::Pin::new(domain, pending.name, Some(pending.value.span));
+            self.pins.insert(wire.node, pin);
+        }
         self.lets[index].state = LetState::Done(wire);
         Ok(wire)
     }
@@ -2474,7 +2540,11 @@ impl<'a> Lowerer<'a, '_> {
                 self.check_nested_part(target)?;
 
                 let ExprKind::Path(path) = &base.kind else {
-                    return Err(unsupported("this assignment target", target.span));
+                    if let Some(register) = self.next_register(base) {
+                        let projection = Projection::Field(field);
+                        return self.lower_next_part_assign(target, register, projection, value);
+                    }
+                    return Err(self.part_assignment_error(target));
                 };
                 if self.is_instance(base) {
                     return Err(self.field_assignment_error(target));
@@ -2485,10 +2555,8 @@ impl<'a> Lowerer<'a, '_> {
                     // Signals with parts are split, so this one's type has no such field.
                     if let Some(driven) = self.driven(&name.value) {
                         self.part(self.signal(driven).wire.ty, field)?;
-                        return Err(unsupported("this assignment target", target.span));
                     }
-                    // Assigning part of a signal that can't be assigned is the same error as assigning all of it.
-                    return Err(self.assignment_error(name));
+                    return Err(self.part_assignment_error(target));
                 }
                 let register = self.lookup(name)?;
 
@@ -2505,6 +2573,12 @@ impl<'a> Lowerer<'a, '_> {
                 {
                     let projection = Projection::Index(index);
                     return self.lower_element_assign(driven, name, projection, value, target.span);
+                }
+                if let ExprKind::Index { value: base, index } = &target.kind
+                    && let Some(register) = self.next_register(base)
+                {
+                    let projection = Projection::Index(index);
+                    return self.lower_next_part_assign(target, register, projection, value);
                 }
                 self.check_nested_part(target)?;
 
@@ -2531,12 +2605,50 @@ impl<'a> Lowerer<'a, '_> {
                 {
                     return Err(self.assignment_error(name));
                 }
-                Err(unsupported(
-                    "assigning part of a signal outside a `comb` block",
-                    target.span,
-                ))
+                Err(self.part_assignment_error(target))
             }
-            _ => Err(unsupported("this assignment target", target.span)),
+            _ => unreachable!("an assignment target is a path with projections"),
+        }
+    }
+
+    /// The register `expr` reads the next value of, if it is `register.next`.
+    fn next_register<'e>(&self, expr: &'e ast::Expr) -> Option<&'e ast::Ident> {
+        let ExprKind::Field { value, field } = &expr.kind else {
+            return None;
+        };
+        let ExprKind::Path(path) = &value.kind else {
+            return None;
+        };
+        (is_next(&field.value) && self.is_register(value))
+            .then(|| path.as_single())
+            .flatten()
+    }
+
+    /// `NotAssignable` for assigning `target`, a part outside a `comb`
+    /// block that can't be driven on its own: a bit or slice of an
+    /// integer, or a part of a part. A part of something that can't be
+    /// assigned at all is the same error as assigning all of it.
+    fn part_assignment_error(&self, target: &ast::Expr) -> ElabError {
+        let mut root = target;
+        while self.next_register(root).is_none()
+            && let ExprKind::Field { value, .. }
+            | ExprKind::Index { value, .. }
+            | ExprKind::Slice { value, .. } = &root.kind
+        {
+            root = value;
+        }
+        if let ExprKind::Path(path) = &root.kind
+            && let Some(name) = path.as_single()
+            && self.driven(&name.value).is_none()
+        {
+            return self.assignment_error(name);
+        }
+        match self.written_target(target) {
+            Ok(written) => error(
+                ElabErrorKind::NotAssignable(Symbol::from(written.as_str())),
+                target.span,
+            ),
+            Err(failure) => failure,
         }
     }
 }
@@ -2565,10 +2677,12 @@ mod tests {
     mod memory;
     mod methods;
     mod module;
+    mod next_values;
     mod packages;
     mod pipelines;
     mod poison;
     mod signed;
+    mod statements;
     mod type_parameters;
     mod wide;
 

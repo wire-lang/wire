@@ -100,9 +100,10 @@ fn rejects_bad_connections_and_reads() {
         ),
         (
             "y = Add(p, q, p);",
-            ElabErrorKind::TooManyArguments {
-                module: Symbol::from("Add"),
-                inputs: 2,
+            ElabErrorKind::ArgumentCount {
+                callee: Symbol::from("Add"),
+                expected: 2,
+                found: 3,
             },
         ),
         (
@@ -140,6 +141,20 @@ fn rejects_bad_connections_and_reads() {
         (
             "y = Missing(p);",
             ElabErrorKind::UnknownName(Symbol::from("Missing")),
+        ),
+        (
+            "let pair = Pair(p); y = pair.0;",
+            ElabErrorKind::UnknownOutput {
+                module: Symbol::from("Pair"),
+                port: Symbol::from("0"),
+            },
+        ),
+        (
+            "let sum: u<4> = Add(p, q); y = p;",
+            ElabErrorKind::TypeMismatch {
+                expected: Ty::U(4),
+                actual: Ty::U(5),
+            },
         ),
     ];
 
@@ -305,7 +320,7 @@ fn input_counts_read_correctly() {
         module T(p: in u<8>, q: in u<8>) -> (y: out u<8>) { y = Inc(p, q); }";
     assert_eq!(
         lower_error(one).to_string(),
-        "too many arguments: `Inc` has 1 input"
+        "`Inc` takes 1 argument, found 2"
     );
 
     let two = "module Add(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a +% b; }
@@ -313,6 +328,19 @@ fn input_counts_read_correctly() {
         module T(p: in u<8>) -> (y: out u<8>) { y = Add(p, p, p); }";
     assert_eq!(
         lower_error(two).to_string(),
-        "too many arguments: `Add` has 2 inputs"
+        "`Add` takes 2 arguments, found 3"
     );
+}
+
+#[test]
+fn a_typed_instance_let_infers_from_its_type() {
+    let source = "module Pass<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+        #[top]
+        module Top(p: in u<4>) -> (y: out u<4>) { let s: u<4> = Pass(p); y = s; }";
+    assert_eq!(simulate(source, &[3]), [3]);
+
+    let late = "module Pass<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+        #[top]
+        module Top(p: in u<4>) -> (y: out u<4>) { y = s; let s: u<4> = Pass(p); }";
+    assert_eq!(simulate(late, &[5]), [5]);
 }

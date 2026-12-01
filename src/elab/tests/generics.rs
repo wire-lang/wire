@@ -462,7 +462,7 @@ fn messages_never_show_verilog_names() {
         ("y = a; z = Inv::<Board>(b);", "DomainMismatch"),
         ("y = a; z = Inv(b);", "DomainMismatch"),
         ("y = Delay::<8>(x: a); z = false;", "UnknownInput"),
-        ("y = Delay::<8>(a, a); z = false;", "TooManyArguments"),
+        ("y = Delay::<8>(a, a); z = false;", "ArgumentCount"),
         ("y = Delay::<8>(); z = false;", "UndrivenSignal"),
     ] {
         let error = lower_source(&source(body)).unwrap_err();

@@ -279,7 +279,7 @@ fn guards_and_or_patterns() {
 
     assert_eq!(
         lower_error("module M(a: in u<4>) -> (y: out u<2>) { y = match a { 0 | n => 1 }; }"),
-        ElabErrorKind::Unsupported("bindings in `|` patterns")
+        ElabErrorKind::UnknownName(Symbol::from("n"))
     );
 }
 
@@ -691,4 +691,19 @@ fn names_in_patterns_and_constants() {
             panic!("{constant}: {failure:?}");
         }
     }
+}
+
+#[test]
+fn alternatives_bind_no_names_and_strings_match_no_hardware() {
+    let source = "module M(a: in u<4>) -> (y: out u<2>) { y = match a { 0 | n => 1 }; }";
+    let error = lower_source(source).unwrap_err();
+    assert_eq!(error.kind, ElabErrorKind::UnknownName(Symbol::from("n")));
+    assert_eq!(error.labels[0].1, "alternatives of `|` bind no names");
+
+    assert!(matches!(
+        lower_error(
+            "module M(a: in u<4>) -> (y: out bool) { y = match a { \"x\" => true, _ => false }; }"
+        ),
+        ElabErrorKind::PatternMismatch { .. }
+    ));
 }

@@ -357,8 +357,9 @@ pub enum StmtKind {
         right: Expr,
     },
     For {
-        pattern: Pattern,
-        iterable: Expr,
+        /// `None` for `_`.
+        variable: Option<Ident>,
+        range: LoopRange,
         body: Block,
     },
     Stage,
@@ -370,6 +371,14 @@ pub enum StmtKind {
     Return(Option<Expr>),
     /// An expression statement. Block-like expressions need no semicolon.
     Expr(Expr),
+}
+
+/// The range of a `for` loop: `start..end` or `start..=end`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopRange {
+    pub start: Expr,
+    pub end: Expr,
+    pub inclusive: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -418,11 +427,6 @@ pub enum ExprKind {
     Cast {
         value: Box<Expr>,
         ty: Type,
-    },
-    Range {
-        start: Box<Expr>,
-        end: Box<Expr>,
-        inclusive: bool,
     },
     Call {
         callee: Box<Expr>,
@@ -525,6 +529,18 @@ impl BinaryOperator {
                 | Self::WrappingMultiply
                 | Self::Divide
                 | Self::Remainder
+        )
+    }
+
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Equal
+                | Self::NotEqual
+                | Self::Less
+                | Self::LessEqual
+                | Self::Greater
+                | Self::GreaterEqual
         )
     }
 }

@@ -3,7 +3,7 @@
 
 use num_bigint::BigInt;
 
-use crate::ast::{self, ExprKind, PatternKind, StmtKind};
+use crate::ast::{self, ExprKind, StmtKind};
 use crate::ir::{NodeId, NodeKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
@@ -58,38 +58,17 @@ pub(super) fn part_name(name: &Symbol, ty: Ty, index: usize) -> Symbol {
 
 /// A `for` loop's variable, `None` for `_`, and its range with the end excluded.
 pub(super) fn loop_range<'e>(
-    pattern: &'e ast::Pattern,
-    iterable: &ast::Expr,
+    variable: &'e Option<ast::Ident>,
+    range: &ast::LoopRange,
     names: Names,
 ) -> ElabResult<(Option<&'e ast::Ident>, BigInt, BigInt)> {
-    let variable = match &pattern.kind {
-        PatternKind::Wildcard => None,
-        PatternKind::Path(path) => match path.as_single() {
-            Some(name) => Some(name),
-            None => return Err(unsupported("this `for` pattern", pattern.span)),
-        },
-        _ => return Err(unsupported("this `for` pattern", pattern.span)),
-    };
-
-    let ExprKind::Range {
-        start,
-        end,
-        inclusive,
-    } = &iterable.kind
-    else {
-        return Err(unsupported(
-            "iterating over anything but a range",
-            iterable.span,
-        ));
-    };
-
     let bound = |expr: &ast::Expr| integer(require(expr, names)?, expr);
-    let start = bound(start)?;
-    let mut end = bound(end)?;
-    if *inclusive {
+    let start = bound(&range.start)?;
+    let mut end = bound(&range.end)?;
+    if range.inclusive {
         end += 1;
     }
-    Ok((variable, start, end))
+    Ok((variable.as_ref(), start, end))
 }
 
 impl<'a> Lowerer<'a, '_> {
@@ -111,12 +90,12 @@ impl<'a> Lowerer<'a, '_> {
             self.step(statement.span)?;
             match &statement.kind {
                 StmtKind::For {
-                    pattern,
-                    iterable,
+                    variable,
+                    range,
                     body,
                 } => {
                     check_attributes(&statement.attributes, &[], &[])?;
-                    self.expand_for(statement.span, pattern, iterable, body, scope, expanded)?;
+                    self.expand_for(statement.span, variable, range, body, scope, expanded)?;
                 }
                 StmtKind::Expr(expr) if matches!(expr.kind, ExprKind::If { .. }) => {
                     check_attributes(&statement.attributes, &[], &[])?;
@@ -177,7 +156,7 @@ impl<'a> Lowerer<'a, '_> {
                 _ => unreachable!("an `else` is a block or another `if`"),
             },
         };
-        let inner = self.open_scope(scope, None, Vec::new(), branch)?;
+        let inner = self.open_scope(scope, None, Vec::new(), &branch.statements)?;
         self.expand_block(branch, inner, expanded)
     }
 
@@ -205,14 +184,22 @@ impl<'a> Lowerer<'a, '_> {
             return Err(self.outside_comb(expr.span, guard));
         }
 
-        let ExprKind::Block(body) = &last.arm.body.kind else {
-            return Err(unsupported(
-                "`match` arms that aren't blocks outside `comb` blocks",
-                last.arm.body.span,
-            ));
+        // An arm whose body is an expression is that expression as a statement.
+        let body = &last.arm.body;
+        let ExprKind::Block(block) = &body.kind else {
+            let inner = self.open_scope(scope, None, last.bindings, &[])?;
+            match body.kind {
+                ExprKind::If { .. } => self.expand_if(body, inner, expanded)?,
+                ExprKind::Match { .. } => self.expand_match(body, inner, expanded)?,
+                _ => expanded.push(Expanded {
+                    statement: Statement::Tail(body),
+                    scope: inner,
+                }),
+            }
+            return Ok(());
         };
-        let inner = self.open_scope(scope, None, last.bindings, body)?;
-        self.expand_block(body, inner, expanded)
+        let inner = self.open_scope(scope, None, last.bindings, &block.statements)?;
+        self.expand_block(block, inner, expanded)
     }
 
     /// `HardwareControlOutsideComb` at `span`, labelling a typed constant that makes `operand` hardware.
@@ -228,14 +215,14 @@ impl<'a> Lowerer<'a, '_> {
     fn expand_for(
         &mut self,
         span: Span,
-        pattern: &'a ast::Pattern,
-        iterable: &ast::Expr,
+        variable: &'a Option<ast::Ident>,
+        range: &ast::LoopRange,
         body: &'a ast::Block,
         scope: ScopeId,
         expanded: &mut Vec<Expanded<'a>>,
     ) -> ElabResult<()> {
         self.current = scope;
-        let (variable, start, end) = loop_range(pattern, iterable, self.names())?;
+        let (variable, start, end) = loop_range(variable, range, self.names())?;
 
         // Every iteration takes a step, so a range longer than the steps left fails before expanding.
         if &end - &start > BigInt::from(self.budget.remaining()) {
@@ -246,8 +233,12 @@ impl<'a> Lowerer<'a, '_> {
         let mut value = start;
         while value < end {
             self.step(span)?;
-            let inner =
-                self.open_scope(scope, Some((variable, value.clone())), Vec::new(), body)?;
+            let inner = self.open_scope(
+                scope,
+                Some((variable, value.clone())),
+                Vec::new(),
+                &body.statements,
+            )?;
             self.expand_block(body, inner, expanded)?;
             value += 1;
         }
@@ -262,13 +253,13 @@ impl<'a> Lowerer<'a, '_> {
         parent: ScopeId,
         iteration: Option<(Option<&ast::Ident>, BigInt)>,
         bindings: Vec<(&ast::Ident, Comptime)>,
-        block: &'a ast::Block,
+        statements: &'a [ast::Stmt],
     ) -> ElabResult<ScopeId> {
         let variable = iteration.as_ref().and_then(|(variable, _)| *variable);
         let iteration =
             iteration.map(|(variable, value)| (variable.map(|name| name.value.clone()), value));
 
-        self.current = self.module.open(Some(parent), iteration, block);
+        self.current = self.module.open(Some(parent), iteration, statements);
         self.scopes.push(Scope::default());
 
         if let Some(variable) = variable {
@@ -278,7 +269,7 @@ impl<'a> Lowerer<'a, '_> {
             self.reserve(name)?;
             self.module.bind(self.current, name.value.clone(), value);
         }
-        self.declare_constants(block)?;
+        self.declare_constants(statements)?;
         self.module
             .constants(self.current)
             .evaluate_all(self.names())?;
@@ -337,16 +328,7 @@ impl<'a> Lowerer<'a, '_> {
             .into_iter()
             .map(|part| self.push_placeholder_wire(part, span))
             .collect();
-        // Array element 0 is lowest, but the first part of a tuple or struct is highest.
-        let value = if ty.as_array().is_some() {
-            elements[1..]
-                .iter()
-                .fold(elements[0], |low, &high| self.concat(high, low, span))
-        } else {
-            elements[1..]
-                .iter()
-                .fold(elements[0], |high, &low| self.concat(high, low, span))
-        };
+        let value = self.join_parts(ty, &elements, span);
         self.nodes[wire.node.0 as usize].kind = NodeKind::Wire { driver: value.node };
 
         let elements = elements
@@ -354,6 +336,110 @@ impl<'a> Lowerer<'a, '_> {
             .map(|element| (element.node, None))
             .collect();
         self.signal_mut(target).drivers.elements = Some(elements);
+    }
+
+    /// A value of `ty` made of its parts, in the order `Ty::parts` or the
+    /// array's indices give them.
+    fn join_parts(&mut self, ty: Ty, parts: &[Value], span: Span) -> Value {
+        // Array element 0 is lowest, but the first part of a tuple or struct is highest.
+        if ty.as_array().is_some() {
+            parts[1..]
+                .iter()
+                .fold(parts[0], |low, &high| self.concat(high, low, span))
+        } else {
+            parts[1..]
+                .iter()
+                .fold(parts[0], |high, &low| self.concat(high, low, span))
+        }
+    }
+
+    /// `register.next[index] = value;`, `register.next.0 = value;` or
+    /// `register.next.x = value;` outside a `comb` block, which drive the
+    /// register's next value one part at a time. A part nothing drives holds.
+    pub(super) fn lower_next_part_assign(
+        &mut self,
+        target: &ast::Expr,
+        name: &ast::Ident,
+        projection: Projection,
+        value: &ast::Expr,
+    ) -> ElabResult<()> {
+        let register = self.lookup(name)?;
+        let ty = register.ty;
+        let parts: Vec<(Ty, u32)> = match (ty.as_array(), ty.parts()) {
+            (Some(array), _) => (0..array.length)
+                .map(|index| (array.element, index * array.element.width()))
+                .collect(),
+            (None, Some(parts)) => parts.iter().map(|part| (part.ty, part.lo)).collect(),
+            (None, None) => {
+                let written = Symbol::from(self.written_target(target)?.as_str());
+                return Err(error(ElabErrorKind::NotAssignable(written), target.span));
+            }
+        };
+        let index = match projection {
+            Projection::Index(index) => {
+                let Some(array) = ty.as_array() else {
+                    return Err(error(ElabErrorKind::NotInteger(ty), target.span));
+                };
+                let position = self.fixed_index(index)?;
+                match usize::try_from(&position) {
+                    Ok(position) if position < array.length as usize => position,
+                    _ => {
+                        let index_value = i128::try_from(&position).unwrap_or(i128::MAX);
+                        return Err(error(
+                            ElabErrorKind::IndexOutOfRange {
+                                index: index_value,
+                                of: Symbol::from(ty.to_string().as_str()),
+                            },
+                            index.span,
+                        ));
+                    }
+                }
+            }
+            Projection::Field(field) => self.indexed_part(ty, field)?.0,
+        };
+        let span = target.span;
+
+        if !self.next_parts.contains_key(&register.node) {
+            if let Some(&first) = self.assigned_next.get(&register.node) {
+                let next = Symbol::from(format!("{}.next", name.value).as_str());
+                return Err(error(ElabErrorKind::MultipleDrivers(next), span)
+                    .with_label(first, "first driven here"));
+            }
+            let holds: Vec<Value> = parts
+                .iter()
+                .map(|&(part, lo)| {
+                    let held = self.slice(register, lo, part, name.span);
+                    self.push_value(NodeKind::Wire { driver: held.node }, part, name.span)
+                })
+                .collect();
+            let whole = self.join_parts(ty, &holds, name.span);
+            self.set_next(register.node, whole.node);
+            self.assigned_next.insert(register.node, span);
+            let wires = holds.iter().map(|wire| (wire.node, None)).collect();
+            self.next_parts.insert(register.node, wires);
+        }
+
+        let parts = self
+            .next_parts
+            .get_mut(&register.node)
+            .expect("its parts were just made");
+        let (wire, driven) = &mut parts[index];
+        let wire = *wire;
+        if let Some(first) = driven.replace(span) {
+            let next = Symbol::from(format!("{}.next", name.value).as_str());
+            let part = part_name(&next, ty, index);
+            return Err(error(ElabErrorKind::MultipleDrivers(part), span)
+                .with_label(first, "first driven here"));
+        }
+
+        let part_ty = parts_type(ty, index);
+        let driver = self.lower_expr(value, Some(part_ty))?;
+        self.expect_type(driver, part_ty, value.span)?;
+        self.nodes[wire.0 as usize].kind = NodeKind::Wire {
+            driver: driver.node,
+        };
+        self.nodes[wire.0 as usize].span = span;
+        Ok(())
     }
 
     /// The output or value-less `let` that `base` names, if it is driven one part at a time.
@@ -507,7 +593,7 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// `target` as messages name it: `q.inner.x`, `taps[2].x`.
-    fn written_target(&self, target: &ast::Expr) -> ElabResult<String> {
+    pub(super) fn written_target(&self, target: &ast::Expr) -> ElabResult<String> {
         Ok(match &target.kind {
             ExprKind::Path(path) => single_name(path)?.value.to_string(),
             ExprKind::Field { value, field } => match &field.value {
@@ -558,5 +644,14 @@ impl<'a> Lowerer<'a, '_> {
         let wire = *wire;
         self.nodes[wire.0 as usize].span = span;
         Ok(wire)
+    }
+}
+
+/// The type of part `index` of `ty`, an array, tuple or struct.
+fn parts_type(ty: Ty, index: usize) -> Ty {
+    match (ty.as_array(), ty.parts()) {
+        (Some(array), _) => array.element,
+        (None, Some(parts)) => parts[index].ty,
+        (None, None) => unreachable!("only arrays, tuples and structs have parts"),
     }
 }

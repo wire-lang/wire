@@ -11,7 +11,7 @@ use crate::source::Span;
 
 use super::array::array_length;
 use super::comptime::{Comptime, Names, require_argument};
-use super::error::{ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
 use super::generics::{Params, argument_span, wrong_kind};
 
 pub const MAX_WIDTH: u32 = 1 << 16;
@@ -621,7 +621,7 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             return tuple_type(elements, ty.span);
         }
         TypeKind::Domain { .. } => {
-            return Err(unsupported("`@` outside port and register types", ty.span));
+            return Err(error(ElabErrorKind::UnexpectedDomain, ty.span));
         }
         TypeKind::Function { .. } => {
             let written = super::value::declared_type(ty, names)?.to_string();
@@ -667,10 +667,18 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             }
             Ok(Ty::Index(bound))
         }
-        ("bool" | "u" | "s" | "Index", _) => Err(unsupported(
-            "types other than bool, u<N>, s<N>, Index<N> and arrays",
-            ty.span,
-        )),
+        ("bool" | "u" | "s" | "Index", arguments) => {
+            let count = usize::from(name.value.as_str() != "bool");
+            let problem = match arguments.get(count) {
+                Some(_) => GenericProblem::TooMany {
+                    module: name.value.clone(),
+                    count,
+                },
+                None => GenericProblem::Missing(name.value.clone()),
+            };
+            let span = arguments.get(count).map_or(ty.span, argument_span);
+            Err(error(ElabErrorKind::InvalidGenericArgument(problem), span))
+        }
         _ => match named_type(name, arguments, ty.span, names)? {
             Some(ty) => Ok(ty),
             None => Err(super::aggregate::unknown_path(path, names)),

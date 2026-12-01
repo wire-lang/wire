@@ -1576,6 +1576,47 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn next_values_and_typed_instances_match_verilator() {
+        differential(
+            "domain Half { clock: clk_half, reset: rst_half sync high, period_ps: 2 * 10_000 }
+
+            module Pass<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+
+            module Slow(a: in bool) -> (y: out bool) @Half {
+                reg r: bool = false;
+                r.next = a;
+                y = r;
+            }
+
+            #[top]
+            module Top(a: in u<4>, en: in bool, b: in bool @Half) -> (
+                now: out u<4>,
+                soon: out u<4>,
+                pair: out [u<4>; 2],
+                passed: out u<4>,
+                slow: out bool @Half,
+            ) {
+                reg c: u<4> = 0;
+                comb { if en { c.next = c +% a; } }
+                now = c;
+                soon = c.next;
+
+                reg p: [u<4>; 2] = [1, 2];
+                p.next[1] = c.next;
+                pair = p;
+
+                let wide: u<4> = Pass(a);
+                passed = wide;
+
+                let held: bool @Half = !b;
+                slow = Slow(held);
+            }",
+            64,
+        );
+    }
+
     /// Runs `verilator --lint-only -Wall` on `files` in a scratch directory.
     fn lint(files: &[(String, String)]) -> Result<(), String> {
         let directory = scratch_directory();

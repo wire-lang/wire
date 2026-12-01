@@ -35,6 +35,8 @@ pub enum ParseErrorKind {
     ExpectedPattern { actual: Option<TokenKind> },
     #[error("expected a field name or tuple index, found {}", found(.actual))]
     ExpectedField { actual: Option<TokenKind> },
+    #[error("comparisons cannot be chained; use `&&` or parentheses")]
+    ChainedComparison,
     #[error("invalid assignment target")]
     InvalidAssignmentTarget,
     #[error("range patterns need integer literals on both ends")]
@@ -987,12 +989,14 @@ impl Parser {
         })
     }
 
+    /// A path, or fields, indexes and slices of an assignment target. `.next`
+    /// is a field here.
     fn check_assignment_target(&self, target: &Expr) -> ParseResult<()> {
-        match target.kind {
-            ExprKind::Path(_)
-            | ExprKind::Field { .. }
-            | ExprKind::Index { .. }
-            | ExprKind::Slice { .. } => Ok(()),
+        match &target.kind {
+            ExprKind::Path(_) => Ok(()),
+            ExprKind::Field { value, .. }
+            | ExprKind::Index { value, .. }
+            | ExprKind::Slice { value, .. } => self.check_assignment_target(value),
             _ => Err(self.error_at(ParseErrorKind::InvalidAssignmentTarget, target.span)),
         }
     }
@@ -1006,8 +1010,8 @@ impl Parser {
             None
         };
         let single = matches!(&pattern.kind, PatternKind::Path(path) if path.as_single().is_some());
-        let value = if !single {
-            // A destructuring `let` needs a value.
+        // A destructuring `let`, and one without a type, needs a value.
+        let value = if !single || ty.is_none() {
             self.expect(TokenKind::Equal)?;
             Some(self.parse_expr()?)
         } else if self.eat(TokenKind::Equal).is_some() {
@@ -1052,14 +1056,26 @@ impl Parser {
 
     fn parse_for(&mut self) -> ParseResult<StmtKind> {
         self.expect(TokenKind::For)?;
-        let pattern = self.parse_pattern()?;
+        let variable = match self.eat(TokenKind::Underscore) {
+            Some(_) => None,
+            None => Some(self.expect_ident()?),
+        };
         self.expect_keyword("in")?;
-        let iterable = self.parse_expr_with(Restrictions::CONDITION)?;
+        let start = self.parse_expr_with(Restrictions::CONDITION)?;
+        let inclusive = self.eat(TokenKind::DotDotEqual).is_some();
+        if !inclusive {
+            self.expect(TokenKind::DotDot)?;
+        }
+        let end = self.parse_expr_with(Restrictions::CONDITION)?;
         let body = self.parse_block()?;
 
         Ok(StmtKind::For {
-            pattern,
-            iterable,
+            variable,
+            range: LoopRange {
+                start,
+                end,
+                inclusive,
+            },
             body,
         })
     }
@@ -1092,30 +1108,7 @@ impl Parser {
     }
 
     fn parse_expr_with(&mut self, restrictions: Restrictions) -> ParseResult<Expr> {
-        let start = self.parse_binary(0, restrictions)?;
-
-        if restrictions.const_argument {
-            return Ok(start);
-        }
-
-        let inclusive = match self.kind() {
-            Some(TokenKind::DotDot) => false,
-            Some(TokenKind::DotDotEqual) => true,
-            _ => return Ok(start),
-        };
-        self.advance();
-
-        let end = self.parse_binary(0, restrictions)?;
-        let span = start.span.join(&end.span);
-
-        Ok(Expr::new(
-            ExprKind::Range {
-                start: Box::new(start),
-                end: Box::new(end),
-                inclusive,
-            },
-            span,
-        ))
+        self.parse_binary(0, restrictions)
     }
 
     fn parse_binary(&mut self, minimum: u8, restrictions: Restrictions) -> ParseResult<Expr> {
@@ -1154,6 +1147,11 @@ impl Parser {
 
             let right = self.parse_binary(power + 1, restrictions)?;
             let span = left.span.join(&right.span);
+            let chained =
+                matches!(&left.kind, ExprKind::Binary { operator, .. } if operator.is_comparison());
+            if operator.is_comparison() && chained {
+                return Err(self.error_at(ParseErrorKind::ChainedComparison, span));
+            }
             left = Expr::new(
                 ExprKind::Binary {
                     left: Box::new(left),
@@ -2396,6 +2394,96 @@ mod tests {
             parse_error("modul M() {}").kind,
             ParseErrorKind::ExpectedItem {
                 actual: Some(TokenKind::Ident)
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_chained_comparisons() {
+        let source = "fn f() { let y = a == b == c; }";
+        let chained = parse_error(source);
+        assert_eq!(chained.kind, ParseErrorKind::ChainedComparison);
+        assert_eq!(
+            &source[chained.span.start as usize..chained.span.end as usize],
+            "a == b == c"
+        );
+        assert_eq!(
+            parse_error("fn f() { let y = a < b >= c; }").kind,
+            ParseErrorKind::ChainedComparison
+        );
+
+        // Parentheses and logical operators separate comparisons.
+        parse("fn f() { let y = (a == b) == c; let z = a < b && b < c; }");
+    }
+
+    #[test]
+    fn checks_nested_assignment_targets() {
+        let source = "fn f() { f()[0] = 1; }";
+        let target = parse_error(source);
+        assert_eq!(target.kind, ParseErrorKind::InvalidAssignmentTarget);
+        assert_eq!(
+            &source[target.span.start as usize..target.span.end as usize],
+            "f()"
+        );
+        assert_eq!(
+            parse_error("fn f() { (a + b).x = 1; }").kind,
+            ParseErrorKind::InvalidAssignmentTarget
+        );
+        parse("fn f() { r.next[2].x[3:0] = 1; }");
+    }
+
+    #[test]
+    fn a_let_needs_a_type_or_a_value() {
+        assert_eq!(
+            parse_error("fn f() { let x; }").kind,
+            ParseErrorKind::ExpectedToken {
+                expected: TokenKind::Equal,
+                actual: Some(TokenKind::Semicolon)
+            }
+        );
+        parse("fn f() { let x: u<4>; let y = 1; let z: u<4> = 2; }");
+    }
+
+    #[test]
+    fn for_takes_a_name_and_a_range() {
+        let file = parse("fn f() { for i in 0..=N - 1 {} for _ in A..B {} }");
+        let body = function_body(&file, 0);
+        let StmtKind::For {
+            variable: Some(variable),
+            range,
+            ..
+        } = &body.statements[0].kind
+        else {
+            panic!("expected a for loop with a variable");
+        };
+        assert_eq!(variable.value, Symbol::from("i"));
+        assert!(range.inclusive);
+        assert!(matches!(range.end.kind, ExprKind::Binary { .. }));
+        assert!(matches!(
+            body.statements[1].kind,
+            StmtKind::For { variable: None, .. }
+        ));
+
+        assert!(matches!(
+            parse_error("fn f() { for (a, b) in 0..2 {} }").kind,
+            ParseErrorKind::ExpectedToken {
+                expected: TokenKind::Ident,
+                ..
+            }
+        ));
+        assert_eq!(
+            parse_error("fn f() { for i in 5 {} }").kind,
+            ParseErrorKind::ExpectedToken {
+                expected: TokenKind::DotDot,
+                actual: Some(TokenKind::LeftBrace)
+            }
+        );
+        // A range is not an expression.
+        assert_eq!(
+            parse_error("const R = 0..3;").kind,
+            ParseErrorKind::ExpectedToken {
+                expected: TokenKind::Semicolon,
+                actual: Some(TokenKind::DotDot)
             }
         );
     }

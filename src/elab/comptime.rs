@@ -18,7 +18,8 @@ use super::comb::{Comb, Local};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
 use super::function::{
-    Functions, body_end, call_label, not_assignable, order_arguments, split_callee,
+    Functions, body_end, call_label, check_expression_statement, not_assignable, order_arguments,
+    split_callee,
 };
 use super::generate::{MAX_STEPS, loop_range};
 use super::generics::{NO_PARAMS, Params, Partial, Unbound, argument_name};
@@ -329,7 +330,7 @@ pub(super) struct ModuleNames<'a> {
 impl<'a> ModuleNames<'a> {
     pub(super) fn new(item: &'a ast::ModuleItem) -> Self {
         let mut names = Self { scopes: Vec::new() };
-        names.open(None, None, &item.body);
+        names.open(None, None, &item.body.statements);
 
         let ports = item.signature.inputs.iter().chain(&item.signature.outputs);
         names.scopes[BODY.0]
@@ -343,12 +344,12 @@ impl<'a> ModuleNames<'a> {
         &mut self,
         parent: Option<ScopeId>,
         iteration: Option<(Option<Symbol>, BigInt)>,
-        block: &'a ast::Block,
+        statements: &'a [ast::Stmt],
     ) -> ScopeId {
         let mut constants = Constants::default();
         let mut signals = HashSet::new();
 
-        for statement in &block.statements {
+        for statement in statements {
             match &statement.kind {
                 StmtKind::Const(constant) => {
                     constants.insert(constant);
@@ -1010,7 +1011,11 @@ fn arithmetic(
         Op::Remainder => Int(a % b),
 
         Op::ShiftLeft | Op::ShiftRight if b.sign() == Sign::Minus => {
-            return Err(error(ElabErrorKind::NegativeShiftAmount, right.span));
+            let kind = ElabErrorKind::ShiftOutOfRange {
+                amount: b,
+                ty: None,
+            };
+            return Err(error(kind, right.span));
         }
         Op::ShiftLeft => match u32::try_from(&b) {
             Ok(amount) if amount <= MAX_WIDTH => Int(a << amount),
@@ -1053,7 +1058,13 @@ pub(super) fn boolean(value: Comptime, operand: &ast::Expr) -> ElabResult<bool> 
     match value {
         Comptime::Bool(value) => Ok(value),
         Comptime::Int(_) => Err(error(ElabErrorKind::IntegerAsBool, operand.span)),
-        Comptime::Constant { ty, .. } => Err(error(ElabErrorKind::NotBool(ty), operand.span)),
+        Comptime::Constant { ty, .. } => Err(error(
+            ElabErrorKind::TypeMismatch {
+                expected: Ty::Bool,
+                actual: ty,
+            },
+            operand.span,
+        )),
         value => Err(mismatch(
             None,
             Symbol::from("a `bool`"),
@@ -1506,15 +1517,15 @@ impl Runner<'_> {
                 ty,
                 value: Some(value),
             } => self.bind(pattern, ty.as_ref(), value),
-            StmtKind::Let { value: None, .. } => hardware(unsupported(
-                "a let without a value in a function or value block",
+            StmtKind::Let { value: None, .. } => hardware(error(
+                ElabErrorKind::NotInFunction("declare a `let` without a value"),
                 statement.span,
             )),
             StmtKind::For {
-                pattern,
-                iterable,
+                variable,
+                range,
                 body,
-            } => self.repeat(statement.span, pattern, iterable, body),
+            } => self.repeat(statement.span, variable, range, body),
             StmtKind::Return(value) => {
                 if !self.may_return {
                     return Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span));
@@ -1536,10 +1547,13 @@ impl Runner<'_> {
                         let what = ElabErrorKind::NotInFunction("contain a `comb` block");
                         return hardware(error(what, expr.span));
                     }
-                    _ => match eval(expr, self.names(), self.mode)? {
-                        Eval::Value(_) => Ran::End(None),
-                        Eval::Runtime { at } => return self.runtime(at),
-                    },
+                    _ => {
+                        check_expression_statement(expr)?;
+                        match eval(expr, self.names(), self.mode)? {
+                            Eval::Value(_) => Ran::End(None),
+                            Eval::Runtime { at } => return self.runtime(at),
+                        }
+                    }
                 };
                 Ok(match ran {
                     Ran::End(_) | Ran::Empty(_) => Ran::End(None),
@@ -1631,11 +1645,11 @@ impl Runner<'_> {
     fn repeat<'b>(
         &mut self,
         span: Span,
-        pattern: &'b ast::Pattern,
-        iterable: &'b ast::Expr,
+        variable: &'b Option<ast::Ident>,
+        range: &'b ast::LoopRange,
         body: &'b ast::Block,
     ) -> ElabResult<Ran<'b>> {
-        let (variable, mut value, end) = loop_range(pattern, iterable, self.names())?;
+        let (variable, mut value, end) = loop_range(variable, range, self.names())?;
         if let Some(variable) = variable {
             self.check_name(variable)?;
         }
@@ -1771,54 +1785,65 @@ pub(super) fn require_argument(
     }
 }
 
-/// The error for requiring `expr`, which isn't compile-time.
+/// The error for `expr`, which needs hardware, in a compile-time position.
 fn not_comptime(expr: &ast::Expr, names: Names) -> ElabError {
-    let ExprKind::Path(path) = &expr.kind else {
-        return unsupported(construct(expr), expr.span);
+    let what = match &expr.kind {
+        ExprKind::Path(path) => {
+            return match path.as_single() {
+                Some(name) => name_error(name, names),
+                None => super::aggregate::not_a_value_path(path, names),
+            };
+        }
+        // An operator that takes only hardware values, with compile-time operands.
+        ExprKind::Cast { value, .. } | ExprKind::Slice { value, .. } => {
+            return operand_mismatch(value, "a hardware value", names);
+        }
+        ExprKind::Index { value, .. } => return operand_mismatch(value, "an array", names),
+        ExprKind::Binary { left, .. } => {
+            return operand_mismatch(left, "an array or a string", names);
+        }
+        ExprKind::Tuple(_) => return no_value(expr.span),
+        ExprKind::Block(block) if block.tail.is_none() => {
+            return no_value(expr.span)
+                .with_label(expr.span, "a block without a tail has no value");
+        }
+        ExprKind::Dontcare => "`dontcare`",
+        ExprKind::Comb(_) => "a `comb` block",
+        ExprKind::Call { .. } => "this call",
+        ExprKind::Block(_) => "this block",
+        ExprKind::If { .. } => "this `if`",
+        ExprKind::Match { .. } => "this `match`",
+        ExprKind::Struct { .. } => "this struct literal",
+        _ => "this expression",
     };
-    match path.as_single() {
-        Some(name) => name_error(name, names),
-        None => super::aggregate::not_a_value_path(path, names),
+    error(ElabErrorKind::NotComptime(Symbol::from(what)), expr.span)
+}
+
+/// `ComptimeTypeMismatch` for `operand` of an operator that takes
+/// `expected`, or the error that `operand` needs hardware.
+fn operand_mismatch(operand: &ast::Expr, expected: &str, names: Names) -> ElabError {
+    match eval(operand, names, Mode::CompileTime) {
+        Ok(Eval::Value(value)) => {
+            mismatch(None, Symbol::from(expected), describe(&value), operand.span)
+        }
+        Ok(Eval::Runtime { at }) => not_comptime(at, names),
+        Err(failure) => failure,
     }
 }
 
-/// `UnknownName`, labelled if `name` is a signal or a domain.
+/// `NotComptime` for a signal, else `UnknownName`, labelled if `name` is a domain.
 fn name_error(name: &ast::Ident, names: Names) -> ElabError {
-    let unknown = error(ElabErrorKind::UnknownName(name.value.clone()), name.span);
-    let what = if names.is_signal(&name.value) {
-        "a signal, not a compile-time value"
-    } else if names.is_domain(&name.value) {
-        "a domain, not a value"
-    } else {
-        return unknown;
-    };
-    unknown.with_label(name.span, format!("`{}` is {what}", name.value))
-}
-
-/// What `expr` is, as an unsupported compile-time construct.
-fn construct(expr: &ast::Expr) -> &'static str {
-    match &expr.kind {
-        ExprKind::Binary { .. } => "`++` in compile-time expressions",
-        ExprKind::Block(block) if block.tail.is_none() => "empty blocks as values",
-        ExprKind::Block(_) => "hardware statements inside a compile-time block",
-        ExprKind::Cast { .. } => "casts in compile-time expressions",
-        ExprKind::Call { .. } => {
-            "calls to functions that aren't compile-time in compile-time expressions"
-        }
-        ExprKind::Generic { .. } => "generic arguments in compile-time expressions",
-        ExprKind::Field { .. } => "fields in compile-time expressions",
-        ExprKind::Index { .. } => "indexing in compile-time expressions",
-        ExprKind::Slice { .. } => "bit ranges in compile-time expressions",
-        ExprKind::If { .. } | ExprKind::Match { .. } => {
-            "hardware statements inside a compile-time block"
-        }
-        ExprKind::Comb(_) => "`comb` blocks in compile-time expressions",
-        ExprKind::String(_) => "strings in compile-time expressions",
-        ExprKind::Dontcare => "`dontcare` in compile-time expressions",
-        ExprKind::Range { .. } => "ranges in compile-time expressions",
-        ExprKind::Tuple(_) => "tuples in compile-time expressions",
-        ExprKind::Array(_) | ExprKind::ArrayRepeat { .. } => "arrays in compile-time expressions",
-        ExprKind::Struct { .. } => "struct literals in compile-time expressions",
-        _ => "this compile-time expression",
+    if names.is_signal(&name.value) {
+        let what = Symbol::from(format!("`{}`", name.value).as_str());
+        return error(ElabErrorKind::NotComptime(what), name.span)
+            .with_label(name.span, format!("`{}` is a signal", name.value));
     }
+    let unknown = error(ElabErrorKind::UnknownName(name.value.clone()), name.span);
+    if names.is_domain(&name.value) {
+        return unknown.with_label(
+            name.span,
+            format!("`{}` is a domain, not a value", name.value),
+        );
+    }
+    unknown
 }

@@ -376,7 +376,10 @@ pub(super) fn to_bits(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Bits> 
             span,
         )),
         (Comptime::Int(_), Ty::Bool) => Err(error(ElabErrorKind::IntegerAsBool, span)),
-        (Comptime::Int(_), Ty::Array { .. }) => Err(error(ElabErrorKind::IntegerAsArray, span)),
+        (Comptime::Int(_), Ty::Array { .. }) => {
+            Err(error(ElabErrorKind::IntegerAsAggregate(ty), span)
+                .with_label(span, "write `[value; N]` for an array of copies"))
+        }
         (Comptime::Int(_), Ty::Tuple { .. } | Ty::Struct { .. } | Ty::Enum { .. }) => {
             Err(error(ElabErrorKind::IntegerAsAggregate(ty), span))
         }

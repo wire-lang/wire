@@ -627,3 +627,26 @@ fn compile_time_generic_functions() {
         .collect();
     assert_eq!(widths, [6, 8]);
 }
+
+#[test]
+fn built_in_types_count_their_arguments() {
+    let module = |ty: &str| format!("module M(a: in {ty}) -> (y: out bool) {{ y = false; }}");
+    for (ty, name, count) in [
+        ("u<4, 5>", "u", 1),
+        ("s<4, 5>", "s", 1),
+        ("bool<4>", "bool", 0),
+    ] {
+        assert_eq!(
+            lower_error(&module(ty)),
+            invalid(GenericProblem::TooMany {
+                module: Symbol::from(name),
+                count,
+            }),
+            "{ty}"
+        );
+    }
+    assert_eq!(
+        lower_error(&module("Index<1>")),
+        ElabErrorKind::InvalidIndexBound(1)
+    );
+}
