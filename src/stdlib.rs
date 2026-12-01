@@ -16,11 +16,16 @@ struct StdFile {
     text: &'static str,
 }
 
-const FILES: [StdFile; 4] = [
+const FILES: [StdFile; 8] = [
     StdFile {
         package: &[],
-        name: "std.wire",
-        text: include_str!("../std/std.wire"),
+        name: "root.wire",
+        text: include_str!("../std/root.wire"),
+    },
+    StdFile {
+        package: &["prelude"],
+        name: "prelude.wire",
+        text: include_str!("../std/prelude.wire"),
     },
     StdFile {
         package: &["math"],
@@ -31,6 +36,21 @@ const FILES: [StdFile; 4] = [
         package: &["reduce"],
         name: "reduce.wire",
         text: include_str!("../std/reduce.wire"),
+    },
+    StdFile {
+        package: &["fsm"],
+        name: "fsm.wire",
+        text: include_str!("../std/fsm.wire"),
+    },
+    StdFile {
+        package: &["stream"],
+        name: "stream.wire",
+        text: include_str!("../std/stream.wire"),
+    },
+    StdFile {
+        package: &["cdc"],
+        name: "cdc.wire",
+        text: include_str!("../std/cdc.wire"),
     },
     StdFile {
         package: &["test"],
@@ -87,7 +107,7 @@ mod tests {
         let mut sources = SourceMap::default();
         let spool = spool::load(&directory, &mut sources).expect("the test spool loads");
         let tests = source_tests(&spool_sources(&spool, &sources), "").expect("the tests parse");
-        assert!(tests.len() >= 19, "found {} tests", tests.len());
+        assert!(tests.len() >= 37, "found {} tests", tests.len());
 
         let mut failed = Vec::new();
         for test in tests {
@@ -115,6 +135,44 @@ mod tests {
     #[ignore = "needs Verilator 5"]
     fn behaviour_tests_pass_in_verilator() {
         run_behaviour_tests(true);
+    }
+
+    /// The diagnostics of running the single test in `source`, rendered.
+    fn failures(source: &str) -> Vec<(String, String)> {
+        let mut sources = SourceMap::default();
+        let id = sources.add("t.wire", source.to_owned());
+        let mut tests = compile_tests(id, source, Path::new(""), "").unwrap();
+        let (design, settings) = tests.remove(0).result.unwrap();
+        run_test(&design, settings, false)
+            .into_iter()
+            .map(|failure| match failure {
+                Failure::Diagnostic(diagnostic) => {
+                    (diagnostic.code.to_string(), diagnostic.render(&sources))
+                }
+                Failure::Verilator(output) => ("Verilator".to_owned(), output),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_gray_count_that_jumps_fails() {
+        let source = "domain F { clock: fclk, period_ps: 5_000 }
+            #[test(cycles = 6)]
+            module t() {
+                reg n: u<4> = 0;
+                n.next = n +% 2;
+                let y: u<4> @F = std::cdc::GrayCount(n);
+            }";
+        let failures = failures(source);
+        let [(code, rendered)] = failures.as_slice() else {
+            panic!("one failure: {failures:?}");
+        };
+        assert_eq!(code, "AssertionFailed");
+        assert!(rendered.starts_with("<std>/cdc.wire:"), "{rendered}");
+        assert!(
+            rendered.contains("the count changes by more than one between edges"),
+            "{rendered}"
+        );
     }
 
     #[test]

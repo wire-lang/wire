@@ -1,0 +1,88 @@
+/// A ready/valid stream. A word transfers at each edge where `valid` and
+/// `ready` are both true.
+pub interface Stream<T> {
+    valid: out bool,
+    ready: in bool,
+    data: out T,
+}
+
+/// A first-in first-out buffer of up to `DEPTH` words. Every output comes
+/// from a register or the memory, so no combinational path connects `src`
+/// and `dst`.
+pub module Fifo<T, const DEPTH: uint, domain D>(src: in Stream<T>) -> (dst: out Stream<T>) @D {
+    assert DEPTH >= 1, "a `Fifo` holds at least one word";
+    if DEPTH == 1 {
+        reg full: bool = false;
+        reg word: T;
+        src.ready = !full;
+        dst.valid = full;
+        dst.data = word;
+        comb {
+            if full {
+                if dst.ready {
+                    full.next = false;
+                }
+            } else if src.valid {
+                full.next = true;
+                word.next = src.data;
+            }
+        }
+    } else if DEPTH > 1 {
+        #[read(async)]
+        mem words: [T; DEPTH];
+        reg head: Index<DEPTH> = 0;
+        reg tail: Index<DEPTH> = 0;
+        reg count: u<clog2(DEPTH + 1)> = 0;
+        let push = src.valid && count != DEPTH;
+        let pop = dst.ready && count != 0;
+        src.ready = count != DEPTH;
+        dst.valid = count != 0;
+        dst.data = words.read(head);
+        comb {
+            if push {
+                words.write(tail, src.data);
+                tail.next = tail +% 1;
+            }
+            if pop {
+                head.next = head +% 1;
+            }
+            if push && !pop {
+                count.next = count +% 1;
+            } else if pop && !push {
+                count.next = count -% 1;
+            }
+        }
+    }
+}
+
+/// A registered stage of up to two words. It passes a word at every edge
+/// where `dst` takes one, and every output comes from a register, so no
+/// combinational path connects `src` and `dst`.
+pub module Skid<T, domain D>(src: in Stream<T>) -> (dst: out Stream<T>) @D {
+    // `out` is offered on `dst`. `spare` holds the word accepted while `dst` stalled.
+    reg out_full: bool = false;
+    reg out_word: T;
+    reg spare_full: bool = false;
+    reg spare_word: T;
+    src.ready = !spare_full;
+    dst.valid = out_full;
+    dst.data = out_word;
+    comb {
+        let accept = src.valid && !spare_full;
+        if !out_full || dst.ready {
+            if spare_full {
+                out_full.next = true;
+                out_word.next = spare_word;
+                spare_full.next = false;
+            } else {
+                out_full.next = accept;
+                if accept {
+                    out_word.next = src.data;
+                }
+            }
+        } else if accept {
+            spare_full.next = true;
+            spare_word.next = src.data;
+        }
+    }
+}

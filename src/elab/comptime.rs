@@ -11,7 +11,7 @@ use crate::ast::{
 use crate::lexer::Symbol;
 use crate::source::Span;
 
-use super::aggregate::{TypeItems, pattern_names};
+use super::aggregate::{TypeItems, enum_path, pattern_names};
 use super::assertion::static_failure;
 use super::check_reserved_word;
 use super::comb::{Comb, Local};
@@ -1768,6 +1768,12 @@ pub(super) fn require_argument(
                 {
                     if let Some(constant) = names.path_constant(path)? {
                         return Ok(Some(constant.value));
+                    }
+                    if let Some((named, variant)) = enum_path(path, names.types, names)?
+                        && named.has_unit_variant(&variant.value)
+                    {
+                        let expr = ast::Expr::new(ExprKind::Path(path.clone()), ty.span);
+                        return require(&expr, names).map(Some);
                     }
                     return path_function_value(path, &[], names);
                 }

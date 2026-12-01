@@ -1,0 +1,89 @@
+use std::stream::Stream;
+
+/// `x` passed through two registers in `D`: `y` is `x` as sampled two edges
+/// of `D` earlier.
+#[crossing]
+pub module Sync2<domain S, domain D>(x: in bool @S) -> (y: out bool) @D {
+    reg first: bool = false;
+    reg second: bool = false;
+    first.next = x;
+    second.next = first;
+    y = second;
+}
+
+/// True for one edge of `D` after each edge of `S` where `x` is true. Two
+/// pulses with no edge of `D` between them cancel out.
+#[crossing]
+pub module PulseSync<domain S, domain D>(x: in bool @S) -> (y: out bool) @D {
+    reg toggle: bool @S = false;
+    toggle.next = toggle ^ x;
+    let seen = Sync2::<S, D>(toggle);
+    reg last: bool = false;
+    last.next = seen;
+    y = seen ^ last;
+}
+
+/// The value of a counter in `S`, crossed into `D` in Gray code. `x`
+/// changes by at most one, modulo `2^W`, between edges of `S`, so `y` is
+/// always a value `x` held.
+#[crossing]
+pub module GrayCount<const W: uint, domain S, domain D>(x: in u<W> @S) -> (y: out u<W>) @D {
+    assert stable(x) || x == past(x) +% 1 || x == past(x) -% 1,
+        "the count changes by more than one between edges";
+    reg code: u<W> @S = 0;
+    reg first: u<W> = 0;
+    reg second: u<W> = 0;
+    code.next = gray(x);
+    first.next = code;
+    second.next = first;
+    comb {
+        y = second;
+        for i in 0..W {
+            y[i] = (second >> i).parity();
+        }
+    }
+}
+
+/// The Gray code of `x`: consecutive values differ in one bit.
+fn gray<const W: uint>(x: u<W>) -> u<W> {
+    if W == 1 {
+        return x;
+    }
+    x ^ (x >> 1)
+}
+
+/// A stream from `W` to `R` that holds up to `DEPTH` words. The write
+/// count crosses into `R` and the read count into `W` through `GrayCount`,
+/// so `src.ready` and `dst.valid` lag the other side by a few edges.
+#[crossing]
+pub module AsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: in Stream<T> @W) -> (
+    dst: out Stream<T> @R,
+) {
+    const SIZED: bool = DEPTH >= 2 && pow2(clog2(DEPTH)) == DEPTH;
+    assert SIZED, "an `AsyncFifo` holds a power of two words, at least 2";
+    if SIZED {
+        const A: uint = clog2(DEPTH);
+
+        reg written: u<A + 1> @W = 0;
+        reg words: [T; DEPTH] @W;
+        let read_in_w = GrayCount::<A + 1, R, W>(read);
+        let full = written -% read_in_w == DEPTH;
+        src.ready = !full;
+        comb {
+            if src.valid && !full {
+                words.next[written.trunc::<A>()] = src.data;
+                written.next = written +% 1;
+            }
+        }
+
+        reg read: u<A + 1> @R = 0;
+        let written_in_r = GrayCount::<A + 1, W, R>(written);
+        dst.valid = read != written_in_r;
+        let next_read = if dst.valid && dst.ready { read +% 1 } else { read };
+        read.next = next_read;
+        // The word at the next read position, chosen in `R` among words in `W`.
+        reg head: T @R;
+        head.next = words[next_read.trunc::<A>()];
+        dst.data = head;
+    }
+}

@@ -269,6 +269,106 @@ fn crossing_modules_only_cross_at_registers() {
     );
 }
 
+/// The text under the span of the error lowering `source` gives.
+fn error_text(source: &str) -> String {
+    let span = lower_source(source).expect_err("source should fail").span;
+    source[span.start as usize..span.end as usize].to_owned()
+}
+
+fn operands(left: &str, right: &str) -> ElabErrorKind {
+    ElabErrorKind::DomainMismatch(DomainClash::Operands(
+        Symbol::from(left),
+        Symbol::from(right),
+    ))
+}
+
+/// A crossing module whose register in `Other` loads `next`, with `d` in
+/// `Sys` and `take` and `at` in `Other`.
+fn crossing(next: &str) -> String {
+    format!(
+        "{OTHER} #[crossing]
+        module M(d: in [u<4>; 4], take: in bool @Other, at: in u<2> @Other, slow: in bool)
+            -> (y: out u<4> @Other) {{
+            reg r: u<4> @Other = 0;
+            {next}
+            y = r;
+        }}"
+    )
+}
+
+#[test]
+fn a_crossing_register_chooses_by_its_own_domain() {
+    for next in [
+        "r.next = if take { d[0] } else { r };",
+        "r.next = match at { 0 => d[1], 1 => r, _ => 7 };",
+        "comb { if take { r.next = d[2]; } }",
+        "r.next = d[at];",
+        "let chosen = if take { d[at] } else { r }; r.next = chosen;",
+        "r.next = if take { if at == 1 { d[0] } else { d[1] } } else { r };",
+    ] {
+        lower_source(&crossing(next)).unwrap_or_else(|error| panic!("{next}: {error:?}"));
+    }
+}
+
+#[test]
+fn a_choice_by_another_domain_does_not_cross() {
+    let source = crossing("r.next = if slow { d[0] } else { r };");
+    assert_eq!(lower_error(&source), operands("Other", "Sys"));
+    assert_eq!(error_text(&source), "if slow { d[0] } else { r }");
+    let error = lower_source(&source).unwrap_err();
+    assert_eq!(error.labels[0].1, "this chooses in domain `Sys`");
+    assert_eq!(error.labels[1].1, "the register is in domain `Other`");
+
+    let index = crossing("r.next = d[(slow as u<2>)];");
+    assert_eq!(lower_error(&index), operands("Other", "Sys"));
+}
+
+#[test]
+fn a_let_declared_in_a_domain_is_no_choice() {
+    let pinned = crossing("let v: u<4> @Other = d[0]; r.next = v;");
+    assert_eq!(lower_error(&pinned), mismatch("Other", "Sys"));
+    assert_eq!(error_text(&pinned), "d[0]");
+
+    let chosen = crossing("let v: u<4> @Other = if take { d[0] } else { r }; r.next = v;");
+    assert_eq!(lower_error(&chosen), operands("Other", "Sys"));
+
+    lower_source(&crossing("let v: u<4> @Sys = d[0]; r.next = v;")).unwrap();
+}
+
+#[test]
+fn a_choice_that_crosses_is_used_only_as_next() {
+    let source = format!(
+        "{OTHER} #[crossing]
+        module M(d: in u<4>, take: in bool @Other) -> (y: out u<4> @Other, z: out u<4> @Other) {{
+            reg r: u<4> @Other = 0;
+            let chosen = if take {{ d }} else {{ r }};
+            r.next = chosen;
+            y = r;
+            z = chosen;
+        }}"
+    );
+    assert!(matches!(
+        lower_error(&source),
+        ElabErrorKind::DomainMismatch(DomainClash::Operands(..))
+    ));
+    assert_eq!(error_text(&source), "if take { d } else { r }");
+
+    let operation = crossing("r.next = if take { d[0] } else { r } +% 1;");
+    assert!(matches!(
+        lower_error(&operation),
+        ElabErrorKind::DomainMismatch(DomainClash::Operands(..))
+    ));
+}
+
+#[test]
+fn only_crossing_modules_choose_across_domains() {
+    let plain = crossing("r.next = if take { d[0] } else { r };").replacen("#[crossing]", "", 1);
+    assert!(matches!(
+        lower_error(&plain),
+        ElabErrorKind::DomainMismatch(..)
+    ));
+}
+
 #[test]
 fn a_period_is_a_compile_time_expression() {
     let source = "const P: uint = 2_500;

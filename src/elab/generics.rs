@@ -13,6 +13,7 @@ use crate::source::Span;
 use super::comptime::{BODY, Comptime, Names, require_argument, require_value};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error};
+use super::function::resolve_function;
 use super::types::{Ty, lower_port_type, lower_type};
 use super::value::{self, ConstType, Declared, Function, admit, declared_type, to_constant};
 use crate::resolve::{Resolved, Resolver, Target};
@@ -374,7 +375,37 @@ impl<'g> Partial<'g> {
             };
             partial.slots[index] = Some(bound);
         }
+        partial.infer_from_explicit(caller)?;
         Ok(partial)
+    }
+
+    /// Binds the unbound parameters in the declared types of the const
+    /// parameters given explicitly, from the types of their values. A
+    /// generic function value with unbound arguments binds nothing.
+    fn infer_from_explicit(&mut self, caller: Names) -> ElabResult<()> {
+        for index in 0..self.generics.len() {
+            let GenericParamKind::Const { ty, .. } = &self.generics[index].kind else {
+                continue;
+            };
+            let (Some(Bound::Value(value)), Some(span)) =
+                (&self.slots[index], self.unchecked[index])
+            else {
+                continue;
+            };
+            let value = value.clone();
+            match &value {
+                Comptime::Function(function) => {
+                    if function.arguments.iter().any(Option::is_none) {
+                        continue;
+                    }
+                    let (_, signature) = resolve_function(function, None, span, caller)?;
+                    let actual = Declared::Comptime(ConstType::Function(signature));
+                    self.infer_declared(ty, &actual, span, caller.resolver)?;
+                }
+                _ => self.infer_comptime(ty, &value, None, span, caller.resolver)?,
+            }
+        }
+        Ok(())
     }
 
     /// The generic arguments of function value `function`. Generic arguments
@@ -405,6 +436,11 @@ impl<'g> Partial<'g> {
             unchecked: vec![None; generics.len()],
             interfaces: false,
         })
+    }
+
+    /// The item's key.
+    pub(super) fn key(&self) -> &Symbol {
+        &self.key
     }
 
     /// The arguments bound so far, in parameter order.
@@ -611,8 +647,25 @@ impl<'g> Partial<'g> {
         span: Span,
         resolver: &Resolver,
     ) -> ElabResult<()> {
+        if let Declared::Comptime(comptime) = expected
+            && let Some(ty) = comptime.as_hardware()
+        {
+            return self.infer(declared, ty, span, resolver);
+        }
         match (&declared.kind, expected) {
             (_, Declared::Hardware(ty)) => self.infer(declared, *ty, span, resolver),
+            (
+                TypeKind::Function { params, returns },
+                Declared::Comptime(ConstType::Function(signature)),
+            ) if params.len() == signature.params.len() => {
+                for (param, actual) in params.iter().zip(&signature.params) {
+                    self.infer_declared(param, actual, span, resolver)?;
+                }
+                if let (Some(returns), Some(actual)) = (returns, &signature.returns) {
+                    self.infer_declared(returns, actual, span, resolver)?;
+                }
+                Ok(())
+            }
             (
                 TypeKind::Array { element, length },
                 Declared::Comptime(ConstType::Array(inner, n)),

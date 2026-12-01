@@ -368,15 +368,20 @@ impl<'a> Lowerer<'a, '_> {
                 _ => None,
             },
         };
-        output.is_some_and(|output| self.declares_interface(&output.ty))
+        output.is_some_and(|output| self.declares_interface(&output.ty, callee.key))
     }
 
-    /// Whether `ty` is written as an interface type, flipped or not.
-    pub(super) fn declares_interface(&self, ty: &ast::Type) -> bool {
+    /// Whether `ty`, written in the file of item `key`, is an interface
+    /// type, flipped or not.
+    pub(super) fn declares_interface(&self, ty: &ast::Type, key: &Symbol) -> bool {
         match &ty.kind {
             TypeKind::Flip(_) => true,
-            TypeKind::Domain { ty, .. } => self.declares_interface(ty),
-            TypeKind::Path { path, .. } => self.names().interface_generics(path).is_some(),
+            TypeKind::Domain { ty, .. } => self.declares_interface(ty, key),
+            TypeKind::Path { path, .. } => self
+                .names()
+                .in_file_of(key)
+                .interface_generics(path)
+                .is_some(),
             _ => false,
         }
     }

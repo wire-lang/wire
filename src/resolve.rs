@@ -67,28 +67,9 @@ impl ItemInfo {
 /// The name only `std::Sys` may have.
 const DEFAULT_DOMAIN: &str = "Sys";
 
-/// The names every file imports, each with the path of its package below `std`.
-const PRELUDE: [(&str, &[&str]); 10] = [
-    ("Sys", &[]),
-    ("delay", &[]),
-    ("past", &[]),
-    ("rose", &[]),
-    ("fell", &[]),
-    ("stable", &[]),
-    ("clog2", &["math"]),
-    ("max", &["math"]),
-    ("min", &["math"]),
-    ("pow2", &["math"]),
-];
-
 /// The packages of `std` that are defined but not built yet, each with
 /// how messages name it.
-const UNBUILT: [(&str, &str); 4] = [
-    ("fsm", "the standard library package `std::fsm`"),
-    ("stream", "the standard library package `std::stream`"),
-    ("cdc", "the standard library package `std::cdc`"),
-    ("reset", "the standard library package `std::reset`"),
-];
+const UNBUILT: [(&str, &str); 1] = [("reset", "the standard library package `std::reset`")];
 
 const ROOT: PackageId = PackageId(0);
 const STD: PackageId = PackageId(1);
@@ -791,14 +772,8 @@ impl Resolver {
             return Lookup::Found(Target::Package(child));
         }
 
-        let Some((_, path)) = PRELUDE.iter().find(|(entry, _)| *entry == name.as_str()) else {
-            return Lookup::Missing;
-        };
-        let mut from = STD;
-        for segment in *path {
-            from = self.packages[from.0 as usize].children[&Symbol::from(*segment)];
-        }
-        self.member(from, name, package, &mut HashSet::new())
+        let prelude = self.packages[STD.0 as usize].children[&Symbol::from("prelude")];
+        self.member(prelude, name, package, &mut HashSet::new())
     }
 
     /// Whether `package` is `std` or one of its packages.

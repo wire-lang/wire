@@ -453,3 +453,69 @@ fn growing_values_count_against_the_budget() {
         ElabErrorKind::ElaborationLimit(Limit::Steps(_))
     ));
 }
+
+#[test]
+fn a_written_bool_is_the_bool_a_type_parameter_stands_for() {
+    let source = "enum Light { Red, Green }
+        fn step(light: Light, go: bool) -> Light { if go { Light::Green } else { light } }
+        fn pair(a: bool, b: (bool, bool)) -> [bool; 2] { [a, b.0] }
+        module Hold<S, I, const f: fn(S, I) -> S>(x: in I, s: in S) -> (y: out S) { y = f(s, x); }
+        module Pairs<A, B, R, const f: fn(A, B) -> R>(a: in A, b: in B) -> (y: out R) { y = f(a, b); }
+        #[top]
+        module M(go: in bool, b: in (bool, bool)) -> (y: out Light, z: out [bool; 2]) {
+            y = Hold::<Light, bool, step>(go, Light::Red);
+            z = Pairs::<bool, (bool, bool), [bool; 2], pair>(go, b);
+        }";
+    assert_eq!(simulate(source, &[1, 0b10]), [1, 0b11]);
+}
+
+#[test]
+fn a_variant_is_a_generic_argument() {
+    let source = "enum Light { Red, Green }
+        module Hold<const L: Light>() -> (y: out Light) { y = L; }
+        #[top]
+        module M() -> (y: out Light, z: out Light) {
+            y = Hold::<Light::Green>();
+            z = Hold::<{Light::Red}>();
+        }";
+    assert_eq!(simulate(source, &[]), [1, 0]);
+
+    let payload = "enum Maybe { Some(u<4>), None }
+        module Hold<const m: Maybe>() -> (y: out Maybe) { y = m; }
+        #[top]
+        module M() -> (y: out Maybe) { y = Hold::<Maybe::Some>(); }";
+    assert_eq!(message(payload), "`m` expects a compile-time value");
+    assert_eq!(error_text(payload), "Maybe::Some");
+}
+
+#[test]
+fn explicit_const_arguments_bind_the_types_they_are_declared_with() {
+    let source = "enum Light { Red, Green }
+        fn step(light: Light, go: bool) -> (Light, u<4>) { (if go { Light::Green } else { light }, 9) }
+        module Machine<S, I, O, const f: fn(S, I) -> (S, O), const init: S>(x: in I) -> (y: out O) {
+            reg s: S = init;
+            let (next, out) = f(s, x);
+            s.next = next;
+            y = out;
+        }
+        module Start<S, const init: S>() -> (y: out S) { y = init; }
+        #[top]
+        module M(go: in bool) -> (y: out u<4>, z: out Light) {
+            y = Machine::<_, _, _, step, Light::Red>(go);
+            z = Start::<_, Light::Green>();
+        }";
+    assert_eq!(simulate(source, &[1]), [9, 1]);
+}
+
+#[test]
+fn an_explicit_type_must_agree_with_a_const_argument() {
+    let source = "fn inc(x: u<8>) -> u<8> { x +% 1 }
+        module Apply<T, const f: fn(T) -> T>(x: in T) -> (y: out T) { y = f(x); }
+        #[top]
+        module M(a: in u<4>) -> (y: out u<4>) { y = Apply::<u<4>, inc>(a); }";
+    assert!(matches!(
+        lower_error(source),
+        ElabErrorKind::ComptimeTypeMismatch { .. }
+    ));
+    assert_eq!(error_text(source), "inc");
+}

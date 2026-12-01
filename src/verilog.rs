@@ -6,9 +6,9 @@ use num_bigint::{BigInt, Sign};
 
 use crate::bits::Bits;
 use crate::ir::{
-    AssertionKind, BinaryOp, Clocking, Design, Domain, DomainId, Edge, Init, Memory, Module,
-    NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity,
-    ShiftKind, Signal,
+    AssertionKind, BinaryOp, Clocking, Design, Domain, DomainId, Edge, Extern, Init, Memory,
+    Module, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind,
+    ResetPolarity, ShiftKind, Signal,
 };
 use crate::lexer::Symbol;
 
@@ -24,12 +24,30 @@ pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
             stack.extend(module.instances.iter().map(|instance| instance.module));
         }
     }
-    design
-        .modules
+    // The names each emitted module declares, which its instances avoid.
+    let mut declared: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
+    let mut modules = Vec::new();
+    for (index, module) in design.modules.iter().enumerate() {
+        if let Some(definition) = module.as_extern() {
+            declared[index] = extern_names(module, definition);
+        } else if emitted[index] {
+            let (text, names) = emit_module(design, module, &declared);
+            declared[index] = names;
+            modules.push((module.name.clone(), text));
+        }
+    }
+    modules
+}
+
+/// The names an extern module declares: its ports, by external name.
+fn extern_names(module: &Module, definition: &Extern) -> HashSet<String> {
+    module
+        .inputs
         .iter()
-        .zip(emitted)
-        .filter(|(_, emitted)| *emitted)
-        .map(|(module, _)| (module.name.clone(), emit_module(design, module)))
+        .map(|port| port.name.to_string())
+        .chain(module.outputs.iter().map(|output| output.name.to_string()))
+        .chain(module.inouts.iter().map(|inout| inout.name.to_string()))
+        .chain(definition.clocks.iter().map(|clock| clock.name.to_string()))
         .collect()
 }
 
@@ -51,7 +69,13 @@ fn clocked(module: &Module) -> impl Iterator<Item = DomainId> + '_ {
         .map(|clocking| clocking.domain)
 }
 
-fn emit_module(design: &Design, module: &Module) -> String {
+/// The text of `module` and every name it declares. `declarations` holds
+/// the names of the modules before it in the design.
+fn emit_module(
+    design: &Design,
+    module: &Module,
+    declarations: &[HashSet<String>],
+) -> (String, HashSet<String>) {
     let mut out = String::new();
 
     let mut taken: HashSet<String> = module
@@ -67,7 +91,8 @@ fn emit_module(design: &Design, module: &Module) -> String {
         taken.insert(clocking_name(design, clocking).to_string());
     }
 
-    let (names, instance_names, memory_names) = node_names(module, &mut taken);
+    let inside = |index: usize| &declarations[module.instances[index].module.0 as usize];
+    let (names, instance_names, memory_names) = node_names(module, &mut taken, &inside);
     let name = |id: NodeId| names[id.0 as usize].as_str();
     let read = read_nodes(module);
     let unused = unused_bits(module);
@@ -593,14 +618,16 @@ fn emit_module(design: &Design, module: &Module) -> String {
     }
 
     writeln!(out, "endmodule").unwrap();
-    out
+    (out, taken)
 }
 
 /// Verilog names of nodes, instances and memories: written names first,
 /// then loop-suffixed ones, then generated ones, then numbered duplicates.
-fn node_names(
+/// Instance `i` also avoids the names `inside(i)` its module declares.
+fn node_names<'d>(
     module: &Module,
     taken: &mut HashSet<String>,
+    inside: &dyn Fn(usize) -> &'d HashSet<String>,
 ) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut names: Vec<Option<String>> = vec![None; module.nodes.len()];
     let mut instances: Vec<Option<String>> = vec![None; module.instances.len()];
@@ -641,26 +668,28 @@ fn node_names(
         .iter()
         .zip(&memory_names)
         .map(|(memory, name)| (name, memory.iteration.as_slice()));
+    let nowhere = |_: usize, _: &str| false;
+    let in_instance = |index: usize, name: &str| inside(index).contains(name);
     for suffixed in [false, true] {
-        claim_names(nodes(false), suffixed, &mut names, &mut duplicates, taken);
-        claim_names(
-            named.clone(),
+        let mut claim = Claim {
             suffixed,
-            &mut instances,
-            &mut duplicate_instances,
-            taken,
-        );
-        claim_names(
-            stored.clone(),
-            suffixed,
-            &mut memories,
-            &mut duplicate_memories,
-            taken,
-        );
+            taken: &mut *taken,
+            avoid: &nowhere,
+        };
+        claim.names(nodes(false), &mut names, &mut duplicates);
+        claim.avoid = &in_instance;
+        claim.names(named.clone(), &mut instances, &mut duplicate_instances);
+        claim.avoid = &nowhere;
+        claim.names(stored.clone(), &mut memories, &mut duplicate_memories);
     }
 
     for suffixed in [false, true] {
-        claim_names(nodes(true), suffixed, &mut names, &mut duplicates, taken);
+        let mut claim = Claim {
+            suffixed,
+            taken: &mut *taken,
+            avoid: &nowhere,
+        };
+        claim.names(nodes(true), &mut names, &mut duplicates);
     }
 
     for (index, source) in duplicates {
@@ -669,8 +698,8 @@ fn node_names(
     }
 
     for (index, source) in duplicate_instances {
-        let unique = Symbol::from(fresh(taken, source).as_str());
-        instances[index] = Some(ident(&unique).into_owned());
+        let unique = fresh_avoiding(taken, source, inside(index));
+        instances[index] = Some(ident(&Symbol::from(unique.as_str())).into_owned());
     }
 
     for (index, source) in duplicate_memories {
@@ -686,7 +715,9 @@ fn node_names(
     let instances = instances
         .into_iter()
         .enumerate()
-        .map(|(index, name)| name.unwrap_or_else(|| fresh(taken, format!("_i{index}"))))
+        .map(|(index, name)| {
+            name.unwrap_or_else(|| fresh_avoiding(taken, format!("_i{index}"), inside(index)))
+        })
         .collect();
     let memories = memories
         .into_iter()
@@ -695,26 +726,35 @@ fn node_names(
     (names, instances, memories)
 }
 
-/// Claims the names of the entries inside loops if `suffixed`, else outside them. A taken name goes to `duplicates`.
-fn claim_names<'m>(
-    entries: impl Iterator<Item = (&'m Option<Symbol>, &'m [BigInt])>,
+/// Claims source names: those of entries inside loops if `suffixed`, else
+/// outside them. A name already taken, or one `avoid` rejects for its
+/// entry's index, goes to the duplicates instead.
+struct Claim<'c> {
     suffixed: bool,
-    names: &mut [Option<String>],
-    duplicates: &mut Vec<(usize, String)>,
-    taken: &mut HashSet<String>,
-) {
-    for (index, (name, iteration)) in entries.enumerate() {
-        let Some(source) = name else {
-            continue;
-        };
-        if iteration.is_empty() == suffixed {
-            continue;
-        }
-        let name = format!("{source}{}", loop_suffix(iteration));
-        if taken.insert(name.clone()) {
-            names[index] = Some(ident(&Symbol::from(name.as_str())).into_owned());
-        } else {
-            duplicates.push((index, name));
+    taken: &'c mut HashSet<String>,
+    avoid: &'c dyn Fn(usize, &str) -> bool,
+}
+
+impl Claim<'_> {
+    fn names<'m>(
+        &mut self,
+        entries: impl Iterator<Item = (&'m Option<Symbol>, &'m [BigInt])>,
+        names: &mut [Option<String>],
+        duplicates: &mut Vec<(usize, String)>,
+    ) {
+        for (index, (name, iteration)) in entries.enumerate() {
+            let Some(source) = name else {
+                continue;
+            };
+            if iteration.is_empty() == self.suffixed {
+                continue;
+            }
+            let name = format!("{source}{}", loop_suffix(iteration));
+            if !(self.avoid)(index, &name) && self.taken.insert(name.clone()) {
+                names[index] = Some(ident(&Symbol::from(name.as_str())).into_owned());
+            } else {
+                duplicates.push((index, name));
+            }
         }
     }
 }
@@ -1063,16 +1103,21 @@ fn asserted(reset: &Reset) -> String {
     }
 }
 
-/// `base`, or `base_1`, `base_2`, ... if that name is taken. Marks the result taken.
-fn fresh(taken: &mut HashSet<String>, base: String) -> String {
+/// `fresh`, also skipping the names in `avoid`.
+fn fresh_avoiding(taken: &mut HashSet<String>, base: String, avoid: &HashSet<String>) -> String {
     let mut name = base.clone();
     let mut suffix = 1;
-    while taken.contains(&name) {
+    while taken.contains(&name) || avoid.contains(&name) {
         name = format!("{base}_{suffix}");
         suffix += 1;
     }
     taken.insert(name.clone());
     name
+}
+
+/// `base`, or `base_1`, `base_2`, ... if that name is taken. Marks the result taken.
+fn fresh(taken: &mut HashSet<String>, base: String) -> String {
+    fresh_avoiding(taken, base, &HashSet::new())
 }
 
 /// Escapes names that are reserved in Verilog or SystemVerilog, e.g. `bit`
@@ -1584,6 +1629,27 @@ mod tests {
             out.contains("    Counter clk_1 (.clk(clk), .rst(rst), "),
             "{out}"
         );
+    }
+
+    #[test]
+    fn instance_names_avoid_names_inside_their_module() {
+        let out = verilog(
+            "module Counter(en: in bool) -> (count: out u<4>) {
+                reg c: u<4> = 0;
+                let c_1 = c +% 1;
+                c.next = if en { c_1 } else { c };
+                count = c;
+            }
+            #[top]
+            module Top(en: in bool) -> (y: out u<4>, z: out u<4>) {
+                let count = Counter(en);
+                let c = Counter(en);
+                y = count;
+                z = c;
+            }",
+        );
+        assert!(out.contains("    Counter count_1 ("), "{out}");
+        assert!(out.contains("    Counter c_2 ("), "{out}");
     }
 
     #[test]

@@ -900,6 +900,41 @@ mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn crossing_choices_match_verilator() {
+        differential(
+            "domain Fast { clock: fclk, reset: frst sync high, period_ps: 4_000 }
+
+            #[crossing]
+            module Take(d: in [u<4>; 4] @Sys, take: in bool, at: in u<2>) -> (held: out u<4>, picked: out u<4>) @Fast {
+                reg h: u<4> = 0;
+                h.next = if take { d[1] } else { h };
+                reg p: u<4> = 0;
+                comb {
+                    if at == 3 {
+                        p.next = 0;
+                    } else {
+                        p.next = d[at];
+                    }
+                }
+                held = h;
+                picked = p;
+            }
+
+            #[top]
+            module Top(en: in bool, take: in bool @Fast, at: in u<2> @Fast)
+                -> (held: out u<4> @Fast, picked: out u<4> @Fast) {
+                reg c: [u<4>; 4] = [0, 1, 2, 3];
+                c.next = if en { [c[1], c[2], c[3], c[0] +% 5] } else { c };
+                let t = Take(c, take, at);
+                held = t.held;
+                picked = t.picked;
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn interleaved_domains_match_verilator() {
         differential(
             "domain Odd { clock: oclk, reset: orst_n async low, edge: falling, period_ps: 7_000 }

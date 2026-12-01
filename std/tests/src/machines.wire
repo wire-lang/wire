@@ -1,0 +1,58 @@
+use std::fsm::{Mealy, Moore};
+use std::test::{expect, stimuli};
+
+enum Light { Red, Green, Yellow }
+
+/// Moves to the next light on `go`, and reports leaving yellow.
+fn light_step(light: Light, go: bool) -> (Light, bool) {
+    match light {
+        Light::Red => if go { (Light::Green, false) } else { (Light::Red, false) },
+        Light::Green => if go { (Light::Yellow, false) } else { (Light::Green, false) },
+        Light::Yellow => if go { (Light::Red, true) } else { (Light::Yellow, false) },
+    }
+}
+
+#[test(cycles = 7)]
+module mealy_steps_from_init() {
+    let go: bool @Sys = stimuli([true, false, true, true, true, true, false]);
+    // Lights: red, green, green, yellow, red, green, yellow.
+    expect(Mealy::<_, _, _, light_step, Light::Red>(go), [false, false, false, true, false, false, false]);
+}
+
+#[test(cycles = 4)]
+module mealy_output_follows_its_input() {
+    // From yellow, `y` is `go` within the same cycle.
+    let go: bool @Sys = stimuli([false, true, false, false]);
+    expect(Mealy::<Light, bool, bool, light_step, Light::Yellow>(go), [false, true, false, false]);
+}
+
+fn count(n: u<2>, go: bool) -> u<2> {
+    if go { n +% 1 } else { n }
+}
+
+fn at_top(n: u<2>) -> bool {
+    n == 3
+}
+
+fn same(n: u<2>) -> u<2> {
+    n
+}
+
+#[test(cycles = 6)]
+module moore_output_follows_its_state() {
+    let go: bool @Sys = stimuli([true, true, true, false, true, true]);
+    expect(Moore::<_, _, _, count, same, 0>(go), [0, 1, 2, 3, 3, 0]);
+    expect(Moore::<u<2>, bool, bool, count, at_top, 0>(go), [false, false, false, true, true, false]);
+}
+
+domain Fast {
+    clock: fclk,
+    reset: frst sync high,
+    period_ps: 5_000,
+}
+
+#[test(cycles = 6, reset_cycles = 0)]
+module machines_follow_their_domain() {
+    let go: bool @Fast = stimuli([true, true, false, true]);
+    expect(Moore::<_, _, _, count, same, 1>(go), [1, 2, 3, 3, 0, 1]);
+}

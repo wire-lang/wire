@@ -1,0 +1,115 @@
+use std::cdc::{AsyncFifo, GrayCount, PulseSync, Sync2};
+use std::stream::Stream;
+use std::test::{expect, stimuli};
+use streams::{Sink, Source};
+
+// `Sys` has edges every 10 ns, `Fast` every 5 ns. Both are reset at their
+// edge at 0 ps, so the first edge after reset is at 10 ns for `Sys` and 5 ns
+// for `Fast`.
+domain Fast {
+    clock: fclk,
+    reset: frst sync high,
+    period_ps: 5_000,
+}
+
+#[test(cycles = 7)]
+module sync2_lags_two_edges() {
+    // True from 10 ns to 20 ns: sampled by `Fast` at 15 ns and 20 ns.
+    let x: bool @Sys = stimuli([false, true, false]);
+    let y: bool @Fast = Sync2(x);
+    expect(y, [false, false, false, false, true, true, false]);
+}
+
+#[test(cycles = 30)]
+module pulses_cross_from_slow_to_fast() {
+    let x: bool @Sys = stimuli([true, false, true, true, false, false, true, false]);
+    let y: bool @Fast = PulseSync(x);
+    reg seen: u<4> @Fast = 0;
+    seen.next = if y { seen +% 1 } else { seen };
+    assert seen <= 4, "each pulse arrives once";
+    cover seen == 4;
+}
+
+#[test(cycles = 30)]
+module pulses_cross_from_fast_to_slow() {
+    // Each pulse has at least one edge of `Sys` before the next.
+    let x: bool @Fast = stimuli([true, false, true, false, false, true, false, true, false]);
+    let y: bool @Sys = PulseSync(x);
+    reg seen: u<4> = 0;
+    seen.next = if y { seen +% 1 } else { seen };
+    assert seen <= 4, "each pulse arrives once";
+    cover seen == 4;
+}
+
+#[test(cycles = 12)]
+module close_pulses_cancel_out() {
+    // Pulses at 10 ns and 15 ns, with no edge of `Sys` after 10 ns and up to 15 ns.
+    let x: bool @Fast = stimuli([false, true, true, false]);
+    let y: bool @Sys = PulseSync(x);
+    assert !y, "the pulses cancel out";
+}
+
+#[test(cycles = 40)]
+module counts_cross_in_gray_code() {
+    reg up: u<3> = 0;
+    up.next = up +% 1;
+    reg down: u<3> = 0;
+    down.next = down -% 1;
+    let up_fast: u<3> @Fast = GrayCount(up);
+    let down_fast: u<3> @Fast = GrayCount(down);
+    assert stable(up_fast) || up_fast == past(up_fast) +% 1, "the count only moves up";
+    assert stable(down_fast) || down_fast == past(down_fast) -% 1, "the count only moves down";
+    cover up_fast == 7;
+    cover down_fast == 1;
+}
+
+#[test(cycles = 8)]
+module gray_count_lags_three_edges() {
+    reg n: u<4> = 0;
+    n.next = n +% 1;
+    let slow: u<4> @Sys = GrayCount::<4, Sys, Sys>(n);
+    expect(slow, [0, 0, 0, 0, 1, 2, 3, 4]);
+}
+
+#[test(cycles = 80)]
+module async_fifo_from_slow_to_fast() {
+    let valid: bool @Sys = stimuli([true, true, false, true, true, true, false, true]);
+    let ready: bool @Fast = stimuli([
+        false, true, true, false, true, false, true, true, true, false, false, true,
+    ]);
+    let source = Source::<Sys>(valid);
+    let sink = Sink::<Fast>(AsyncFifo::<_, 4, Sys, Fast>(source.out), ready);
+    cover sink.got == 20;
+}
+
+#[test(cycles = 120)]
+module async_fifo_from_fast_to_slow() {
+    let ready: bool @Sys = stimuli([false, false, false, false, false, false, true, false, true]);
+    let source = Source::<Fast>(true);
+    let sink = Sink::<Sys>(AsyncFifo::<_, 2, Fast, Sys>(source.out), ready);
+    cover source.stalled;
+    cover sink.got == 12;
+}
+
+/// The words of `src`, each paired with its lowest bit.
+module Pairs<domain D>(src: in Stream<u<8>>) -> (dst: out Stream<(u<8>, bool)>) @D {
+    dst.valid = src.valid;
+    dst.data = (src.data, src.data[0]);
+    src.ready = dst.ready;
+}
+
+/// The words of `src`, each asserted to carry its lowest bit.
+module Unpairs<domain D>(src: in Stream<(u<8>, bool)>) -> (dst: out Stream<u<8>>) @D {
+    dst.valid = src.valid;
+    dst.data = src.data.0;
+    src.ready = dst.ready;
+    assert !src.valid || src.data.1 == src.data.0[0], "each word carries its lowest bit";
+}
+
+#[test(cycles = 120)]
+module async_fifo_carries_any_type() {
+    let source = Source::<Fast>(true);
+    let pairs = Pairs(source.out);
+    let sink = Sink::<Sys>(Unpairs(AsyncFifo::<_, 8, Fast, Sys>(pairs)), true);
+    cover sink.got == 20;
+}

@@ -89,11 +89,48 @@ pub(super) struct Signature {
     pub(super) returns: Option<Box<Declared>>,
 }
 
-/// A type something is declared with: a comptime or a hardware type.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A type something is declared with: a comptime or a hardware type. A
+/// comptime type made only of `bool`s equals the hardware type of the same
+/// shape, so `bool` written and `bool` bound to a type parameter are one type.
+#[derive(Debug, Clone)]
 pub(super) enum Declared {
     Comptime(ConstType),
     Hardware(Ty),
+}
+
+impl PartialEq for Declared {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Comptime(left), Self::Comptime(right)) => left == right,
+            (Self::Hardware(left), Self::Hardware(right)) => left == right,
+            (Self::Comptime(comptime), Self::Hardware(hardware))
+            | (Self::Hardware(hardware), Self::Comptime(comptime)) => {
+                comptime.as_hardware() == Some(*hardware)
+            }
+        }
+    }
+}
+
+impl Eq for Declared {}
+
+impl ConstType {
+    /// The hardware type of the same shape, for a type made only of `bool`s.
+    pub(super) fn as_hardware(&self) -> Option<Ty> {
+        match self {
+            Self::Bool => Some(Ty::Bool),
+            Self::Tuple(elements) => {
+                let elements = elements
+                    .iter()
+                    .map(Self::as_hardware)
+                    .collect::<Option<_>>()?;
+                Some(Ty::tuple(elements))
+            }
+            Self::Array(element, length) if *length > 0 => {
+                Some(Ty::array(element.as_hardware()?, *length))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for ConstType {

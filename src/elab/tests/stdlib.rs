@@ -134,31 +134,12 @@ fn reductions_group_as_documented() {
 
 #[test]
 fn unbuilt_std_packages_are_not_supported() {
-    for (source, text, message) in [
-        (
-            "module T(a: in bool) -> (y: out bool) { y = std::cdc::Sync2(a); }",
-            "cdc",
-            "the standard library package `std::cdc`",
-        ),
-        (
-            "use std::fsm::Mealy;\nmodule T(a: in bool) -> (y: out bool) { y = a; }",
-            "fsm",
-            "the standard library package `std::fsm`",
-        ),
-        (
-            "use std::stream::*;\nmodule T(a: in bool) -> (y: out bool) { y = a; }",
-            "stream",
-            "the standard library package `std::stream`",
-        ),
-        (
-            "module T(a: in bool) -> (y: out bool) { y = std::reset::Synchronizer(a); }",
-            "reset",
-            "the standard library package `std::reset`",
-        ),
-    ] {
-        assert_eq!(lower_error(source), ElabErrorKind::Unsupported(message));
-        assert_eq!(error_text(source), text);
-    }
+    let source = "module T(a: in bool) -> (y: out bool) { y = std::reset::Synchronizer(a); }";
+    assert_eq!(
+        lower_error(source),
+        ElabErrorKind::Unsupported("the standard library package `std::reset`")
+    );
+    assert_eq!(error_text(source), "reset");
 
     // Any other name `std` lacks is unknown.
     let unknown = "module T(a: in bool) -> (y: out bool) { y = std::other::X(a); }";
@@ -166,4 +147,62 @@ fn unbuilt_std_packages_are_not_supported() {
         lower_error(unknown),
         ElabErrorKind::UnknownName(Symbol::from("other"))
     );
+}
+
+#[test]
+fn the_prelude_is_a_package_of_re_exports() {
+    let source = "use std::prelude::delay as later;
+        module T(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            y = later::<0>(a);
+            z = std::prelude::delay::<0>(a);
+        }";
+    assert_eq!(simulate(source, &[4]), [4, 4]);
+}
+
+/// The message of `source`'s `StaticAssertFailed`.
+fn static_assert(source: &str) -> String {
+    let error = lower_source(source).unwrap_err();
+    assert!(
+        matches!(error.kind, ElabErrorKind::StaticAssertFailed { .. }),
+        "{error:?}"
+    );
+    error.to_string()
+}
+
+#[test]
+fn a_fifo_holds_at_least_one_word() {
+    let source = "module T(a: in std::stream::Stream<u<8>>) -> (y: out std::stream::Stream<u<8>>) {
+            y <> std::stream::Fifo::<_, 0>(a);
+        }";
+    assert!(static_assert(source).contains("a `Fifo` holds at least one word"));
+}
+
+#[test]
+fn an_async_fifo_holds_a_power_of_two_words() {
+    for depth in [0, 1, 3, 6] {
+        let source = format!(
+            "domain F {{ clock: fclk }}
+            module T(a: in std::stream::Stream<u<8>>) -> (y: out std::stream::Stream<u<8>> @F) {{
+                y <> std::cdc::AsyncFifo::<_, {depth}, Sys, F>(a);
+            }}"
+        );
+        assert!(static_assert(&source).contains("a power of two words, at least 2"));
+    }
+}
+
+#[test]
+fn an_interface_port_resolves_in_its_module_s_file() {
+    // `Stream` is not in this file's scope, only in that of `Fifo`.
+    let source = "module Src() -> (out: std::stream::Stream<u<8>>) {
+            out.valid = true;
+            out.data = 5;
+        }
+        #[top]
+        module T() -> (valid: out bool, data: out u<8>) {
+            let fifo = std::stream::Fifo::<_, 2>(Src());
+            fifo.dst.ready = true;
+            valid = fifo.dst.valid;
+            data = fifo.dst.data;
+        }";
+    lower_source(source).unwrap();
 }

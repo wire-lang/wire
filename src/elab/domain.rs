@@ -5,7 +5,7 @@ use num_bigint::Sign;
 use crate::ast::{self, DomainFieldKind, ExprKind};
 use crate::ir::{
     Clocking, Domain, DomainId, Edge, Init, Instance, InstanceId, NodeId, NodeKind, Output, Port,
-    ReadKind, Reset, ResetKind, ResetPolarity, Signal, Source,
+    ReadKind, Reset, ResetKind, ResetPolarity, ShiftKind, Signal, Source,
 };
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
@@ -604,12 +604,20 @@ impl Lowerer<'_, '_> {
         let mut unifier = Unifier::new(self.variables.len());
         let mut terms = vec![None; self.nodes.len()];
         let mut visiting = vec![false; self.nodes.len()];
+        let choices = match self.crossing {
+            true => self.choices(outputs),
+            false => HashMap::new(),
+        };
+        let visit = Visit {
+            inputs,
+            choices: &choices,
+        };
 
         // Elements meet their output's domain first, so a mismatch is reported at the element's assignment.
         for (output, elements) in outputs.iter().zip(elements) {
             let port = self.nodes[output.node().0 as usize].span;
             for &(wire, at) in elements {
-                let value = self.visit(wire, inputs, &mut terms, &mut visiting, &mut unifier)?;
+                let value = self.visit(wire, &visit, &mut terms, &mut visiting, &mut unifier)?;
                 let declared = Term::Domain(output.domain);
                 let subject = (port, |_: &mut Unifier| format!("`{}`", output.name));
                 self.drive(&mut unifier, value, declared, at, subject)?;
@@ -618,7 +626,7 @@ impl Lowerer<'_, '_> {
 
         for root in 0..self.nodes.len() {
             let root = NodeId(root as u32);
-            self.visit(root, inputs, &mut terms, &mut visiting, &mut unifier)?;
+            self.visit(root, &visit, &mut terms, &mut visiting, &mut unifier)?;
         }
         let term = |id: NodeId| terms[id.0 as usize].expect("every node is visited");
 
@@ -731,7 +739,7 @@ impl Lowerer<'_, '_> {
     fn visit(
         &self,
         root: NodeId,
-        inputs: &[Port],
+        visit: &Visit,
         terms: &mut [Option<Term>],
         visiting: &mut [bool],
         unifier: &mut Unifier,
@@ -755,7 +763,7 @@ impl Lowerer<'_, '_> {
             }
 
             stack.pop();
-            terms[index] = Some(self.node_term(index, inputs, terms, unifier)?);
+            terms[index] = Some(self.node_term(index, visit, terms, unifier)?);
         }
         Ok(terms[root.0 as usize].expect("a visited node has a term"))
     }
@@ -764,13 +772,16 @@ impl Lowerer<'_, '_> {
     fn node_term(
         &self,
         index: usize,
-        inputs: &[Port],
+        visit: &Visit,
         terms: &[Option<Term>],
         unifier: &mut Unifier,
     ) -> ElabResult<Term> {
         let node = &self.nodes[index];
+        if let Some(&domain) = visit.choices.get(&index) {
+            return self.choice_term(index, domain, terms, unifier);
+        }
         let kind = match node.kind {
-            NodeKind::Input(port) => return Ok(Term::Domain(inputs[port].domain)),
+            NodeKind::Input(port) => return Ok(Term::Domain(visit.inputs[port].domain)),
             NodeKind::Reg { domain, .. } => return Ok(Term::Domain(domain)),
             NodeKind::MemRead { memory, .. } => {
                 return Ok(Term::Domain(self.memories[memory.0 as usize].memory.domain));
@@ -822,6 +833,170 @@ impl Lowerer<'_, '_> {
         let subject = (pin.declared, |_: &mut Unifier| format!("`{}`", pin.name));
         self.drive(unifier, term, Term::Domain(pin.domain), at, subject)?;
         Ok(Term::Domain(pin.domain))
+    }
+
+    /// The term of node `index`, a choice feeding the `.next` of a register
+    /// in `domain` in a `#[crossing]` module. Its condition or index is in
+    /// `domain`, and the values it chooses among may be in any domain.
+    fn choice_term(
+        &self,
+        index: usize,
+        domain: DomainId,
+        terms: &[Option<Term>],
+        unifier: &mut Unifier,
+    ) -> ElabResult<Term> {
+        let node = &self.nodes[index];
+        let control = match node.kind {
+            NodeKind::Mux { select, .. } => Some(select),
+            NodeKind::Shift { amount, .. } => Some(amount),
+            _ => None,
+        };
+        if let Some(control) = control {
+            let term = terms[control.0 as usize].unwrap_or(Term::None);
+            if let Err((left, right)) = unifier.unify(Term::Domain(domain), term, node.span) {
+                let clash = DomainClash::Operands(self.domain_name(left), self.domain_name(right));
+                let mismatch = error(ElabErrorKind::DomainMismatch(clash), node.span)
+                    .with_label(
+                        self.nodes[control.0 as usize].span,
+                        format!("this chooses in domain `{}`", self.domain_name(right)),
+                    )
+                    .with_label(
+                        self.choice_register(index),
+                        format!("the register is in domain `{}`", self.domain_name(left)),
+                    );
+                return Err(self.with_inferences(mismatch, unifier, [Term::Domain(domain), term]));
+            }
+        }
+        Ok(Term::Domain(domain))
+    }
+
+    /// The span of a register whose `.next` choice `index` feeds.
+    fn choice_register(&self, index: usize) -> Span {
+        let mut stack = vec![index];
+        let mut seen = vec![false; self.nodes.len()];
+        let mut users: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (user, node) in self.nodes.iter().enumerate() {
+            if let NodeKind::Reg { next, .. } = node.kind {
+                users.entry(next.0 as usize).or_default().push(user);
+            }
+            for operand in choice_data(node.kind) {
+                users.entry(operand.0 as usize).or_default().push(user);
+            }
+        }
+        while let Some(at) = stack.pop() {
+            if std::mem::replace(&mut seen[at], true) {
+                continue;
+            }
+            for &user in users.get(&at).into_iter().flatten() {
+                if matches!(self.nodes[user].kind, NodeKind::Reg { .. }) {
+                    return self.nodes[user].span;
+                }
+                stack.push(user);
+            }
+        }
+        self.nodes[index].span
+    }
+
+    /// The choices of a `#[crossing]` module, each with the domain of the
+    /// register whose `.next` it feeds: the `Mux`, `ShrU`, `Slice` and
+    /// `Wire` nodes reached from a register's assigned `.next` through
+    /// their data operands, other than the wires of `let`s declared in a
+    /// domain, and used only as data of other choices or as the `.next` of
+    /// registers in that domain. `outputs` are the module's.
+    fn choices(&self, outputs: &[Output]) -> HashMap<usize, DomainId> {
+        let count = self.nodes.len();
+        let mut choices: HashMap<usize, DomainId> = HashMap::new();
+        // Nodes that more than one register domain reaches are no choices.
+        let mut shared = vec![false; count];
+        for (index, node) in self.nodes.iter().enumerate() {
+            let NodeKind::Reg { domain, next, .. } = node.kind else {
+                continue;
+            };
+            if !self.assigned_next.contains_key(&NodeId(index as u32)) {
+                continue;
+            }
+            let mut stack = vec![next.0 as usize];
+            while let Some(at) = stack.pop() {
+                // A `let` declared in a domain is in that domain, so it is no choice.
+                if !is_choice(self.nodes[at].kind) || self.pins.contains_key(&NodeId(at as u32)) {
+                    continue;
+                }
+                match choices.get(&at) {
+                    Some(&other) if other != domain => shared[at] = true,
+                    Some(_) => {}
+                    None => {
+                        choices.insert(at, domain);
+                        stack.extend(choice_data(self.nodes[at].kind).map(|data| data.0 as usize));
+                    }
+                }
+            }
+        }
+
+        // Every use that is neither data of a choice in the same domain nor
+        // the `.next` of a register in that domain.
+        let mut other_use = shared;
+        let mut mark = |node: NodeId| other_use[node.0 as usize] = true;
+        for (index, node) in self.nodes.iter().enumerate() {
+            let data: Vec<NodeId> = match choices.get(&index) {
+                Some(_) => choice_data(node.kind).collect(),
+                None => Vec::new(),
+            };
+            for operand in node.kind.operands() {
+                let same = choices.get(&(operand.0 as usize)) == choices.get(&index);
+                if !(data.contains(&operand) && same) {
+                    mark(operand);
+                }
+            }
+            match node.kind {
+                NodeKind::Reg { domain, next, .. } => {
+                    if choices
+                        .get(&(next.0 as usize))
+                        .is_some_and(|&at| at != domain)
+                    {
+                        mark(next);
+                    }
+                }
+                NodeKind::MemRead { address, .. } => mark(address),
+                _ => {}
+            }
+        }
+        for output in outputs {
+            mark(output.node());
+        }
+        for instance in &self.instances {
+            instance.inputs.iter().copied().for_each(&mut mark);
+        }
+        for slot in &self.memories {
+            for port in &slot.memory.writes {
+                [port.address, port.data, port.enable]
+                    .into_iter()
+                    .for_each(&mut mark);
+            }
+        }
+        for assertion in &self.assertions {
+            mark(assertion.condition);
+            assertion.path.iter().for_each(|&(node, _)| mark(node));
+        }
+        for observed in &self.observed {
+            mark(observed.node);
+            observed.path.iter().for_each(|&(node, _)| mark(node));
+        }
+
+        // A choice used elsewhere is an ordinary node, and so are the choices it reads.
+        let mut stack: Vec<usize> = (0..count)
+            .filter(|&index| other_use[index] && choices.contains_key(&index))
+            .collect();
+        while let Some(index) = stack.pop() {
+            if choices.remove(&index).is_none() {
+                continue;
+            }
+            stack.extend(
+                choice_data(self.nodes[index].kind)
+                    .map(|data| data.0 as usize)
+                    .filter(|data| choices.contains_key(data)),
+            );
+        }
+        choices
     }
 
     /// `ctr` for a named instance, else its module with the domains `unifier` knows so far.
@@ -904,4 +1079,43 @@ impl Lowerer<'_, '_> {
     fn domain_name(&self, id: DomainId) -> Symbol {
         self.elaborator.domains.get(id).name.clone()
     }
+}
+
+/// What visiting a node needs to know besides the nodes.
+struct Visit<'v> {
+    inputs: &'v [Port],
+    /// The choices of a `#[crossing]` module, each with its register's domain.
+    choices: &'v HashMap<usize, DomainId>,
+}
+
+/// Whether a node of `kind` can be part of a choice in a `#[crossing]` module.
+fn is_choice(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::Mux { .. }
+            | NodeKind::Shift {
+                kind: ShiftKind::RightLogical,
+                ..
+            }
+            | NodeKind::Slice { .. }
+            | NodeKind::Wire { .. }
+    )
+}
+
+/// The operands a choice chooses among.
+fn choice_data(kind: NodeKind) -> impl Iterator<Item = NodeId> {
+    let data = match kind {
+        NodeKind::Mux {
+            then, otherwise, ..
+        } => [Some(then), Some(otherwise)],
+        NodeKind::Shift {
+            kind: ShiftKind::RightLogical,
+            value,
+            ..
+        }
+        | NodeKind::Slice { value, .. } => [Some(value), None],
+        NodeKind::Wire { driver } => [Some(driver), None],
+        _ => [None, None],
+    };
+    data.into_iter().flatten()
 }

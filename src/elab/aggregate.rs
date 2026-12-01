@@ -646,6 +646,21 @@ impl<'a> Named<'a> {
             Named::Generic(generic) => generic.variant_index(name),
         }
     }
+
+    /// Whether this is an enum with a variant `name` that has no payload.
+    pub(super) fn has_unit_variant(self, name: &Symbol) -> bool {
+        let Some(index) = self.variant_index(name) else {
+            return false;
+        };
+        match self {
+            Named::Type(ty) => ty
+                .as_enum()
+                .is_some_and(|definition| definition.variants[index].form == Form::Unit),
+            Named::Generic(generic) => {
+                matches!(generic.variant_fields(index), VariantFields::Unit)
+            }
+        }
+    }
 }
 
 /// What `name` names where a value or pattern is written: a type
@@ -1213,7 +1228,7 @@ impl<'a> Lowerer<'a, '_> {
         }
         // An interface argument has the type the port's module sees, the
         // flip of the input's declared type.
-        let port = ports && self.declares_interface(declared);
+        let port = ports && self.declares_interface(declared, partial.key());
         let instantiate = port && self.returns_interface(expr);
         if let Some(interface) = self.resolve_interface(expr, instantiate)? {
             if !port {

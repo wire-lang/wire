@@ -1,0 +1,74 @@
+use std::stream::{Fifo, Skid, Stream};
+use std::test::{expect, stimuli};
+
+/// Offers 0, 1, 2, ... while `en`. `sent` counts the words taken, and
+/// `stalled` is whether a word is offered but not taken.
+pub module Source<domain D>(en: in bool) -> (out: out Stream<u<8>>, sent: out u<8>, stalled: out bool) @D {
+    reg n: u<8> = 0;
+    out.valid = en;
+    out.data = n;
+    n.next = if en && out.ready { n +% 1 } else { n };
+    sent = n;
+    stalled = en && !out.ready;
+}
+
+/// Takes words while `en` and asserts that they arrive in order. `got`
+/// counts the words taken.
+pub module Sink<domain D>(src: in Stream<u<8>>, en: in bool) -> (got: out u<8>) @D {
+    reg n: u<8> = 0;
+    src.ready = en;
+    let take = src.valid && en;
+    assert !take || src.data == n, "the words arrive in order";
+    n.next = if take { n +% 1 } else { n };
+    got = n;
+}
+
+#[test(cycles = 8)]
+module fifo_fills_and_drains() {
+    let source = Source::<Sys>(true);
+    let ready: bool @Sys = stimuli([false, false, false, true, true, true, false, true]);
+    let sink = Sink(Fifo::<_, 2>(source.out), ready);
+    // Full from edge 2 to edge 3, and again at edge 7.
+    expect(source.sent, [0, 1, 2, 2, 2, 3, 4, 5]);
+    expect(sink.got, [0, 0, 0, 0, 1, 2, 3, 3]);
+}
+
+#[test(cycles = 6)]
+module a_fifo_of_one_word_alternates() {
+    let source = Source::<Sys>(true);
+    let sink = Sink(Fifo::<_, 1>(source.out), true);
+    expect(source.sent, [0, 1, 1, 2, 2, 3]);
+    expect(sink.got, [0, 0, 1, 1, 2, 2]);
+}
+
+#[test(cycles = 8)]
+module skid_holds_a_word_while_stalled() {
+    let source = Source::<Sys>(true);
+    let ready: bool @Sys = stimuli([true, false, false, true, true, false, true, true]);
+    let sink = Sink(Skid(source.out), ready);
+    expect(source.sent, [0, 1, 2, 2, 2, 3, 4, 4]);
+    expect(sink.got, [0, 0, 0, 0, 1, 2, 2, 3]);
+}
+
+#[test(cycles = 6)]
+module skid_passes_a_word_per_edge() {
+    let source = Source::<Sys>(true);
+    let sink = Sink(Skid(source.out), true);
+    expect(source.sent, [0, 1, 2, 3, 4, 5]);
+    expect(sink.got, [0, 0, 1, 2, 3, 4]);
+}
+
+#[test(cycles = 40)]
+module chained_stages_keep_the_order() {
+    let valid: bool @Sys = stimuli([
+        true, true, false, true, true, true, false, false, true, true,
+        true, false, true, true, true, true, false, true, true, true,
+    ]);
+    let ready: bool @Sys = stimuli([
+        false, true, true, false, false, true, true, true, false, true,
+        true, true, false, true, false, true, true, true, true, true,
+    ]);
+    let source = Source::<Sys>(valid);
+    let sink = Sink(Skid(Fifo::<_, 3>(Skid(Fifo::<_, 1>(source.out)))), ready);
+    cover sink.got == 14;
+}

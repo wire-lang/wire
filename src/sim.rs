@@ -125,6 +125,14 @@ impl Value {
         Self { bits, poison }
     }
 
+    /// `bits` with the bits under `poison` poisoned, and stored as 0.
+    fn masked(bits: Bits, poison: Bits) -> Self {
+        Self {
+            bits: bits.and(&poison.not()),
+            poison,
+        }
+    }
+
     pub fn poison(width: u32) -> Self {
         Self {
             bits: Bits::zero(width),
@@ -626,7 +634,8 @@ impl Simulator {
                 NodeKind::Const(constant) => Value::defined(self.module.constant(constant).clone()),
                 NodeKind::Poison => Value::poison(node.width),
                 NodeKind::Not(operand) => {
-                    self.strict(&[operand], node.width, || self.get(operand).bits.not())
+                    let operand = self.get(operand);
+                    Value::masked(operand.bits.not(), operand.poison.clone())
                 }
                 NodeKind::Reduce(op, value) => self.strict(&[value], 1, || {
                     let bits = &self.get(value).bits;
@@ -642,9 +651,16 @@ impl Simulator {
                     kind,
                     value,
                     amount,
-                } => self.strict(&[value, amount], node.width, || {
-                    shift(kind, &self.get(value).bits, &self.get(amount).bits)
-                }),
+                } => {
+                    let (value, amount) = (self.get(value), self.get(amount));
+                    match amount.is_defined() {
+                        true => Value::masked(
+                            shift(kind, &value.bits, &amount.bits),
+                            shift(kind, &value.poison, &amount.bits),
+                        ),
+                        false => Value::poison(node.width),
+                    }
+                }
                 NodeKind::Concat { high, low } => Value::concat(self.get(high), self.get(low)),
                 NodeKind::Reverse(value) => self.get(value).reverse(),
                 NodeKind::Wire { driver } => self.get(driver).clone(),
@@ -655,6 +671,11 @@ impl Simulator {
                 ) if self.get(right).is_defined() && self.get(right).bits.is_zero() => {
                     Value::poison(node.width)
                 }
+                NodeKind::Binary(
+                    op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Xor),
+                    left,
+                    right,
+                ) => bitwise(op, self.get(left), self.get(right)),
                 NodeKind::Binary(op, left, right) => {
                     self.strict(&[left, right], node.width, || {
                         eval(op, &self.get(left).bits, &self.get(right).bits)
@@ -798,6 +819,28 @@ fn eval(op: BinaryOp, left: &Bits, right: &Bits) -> Bits {
         BinaryOp::LtS => Bits::from_bool(left.lt_signed(right)),
         BinaryOp::LeS => Bits::from_bool(!right.lt_signed(left)),
     }
+}
+
+/// `left op right` for a bitwise `op`, bit by bit. A result bit is poison
+/// if an operand bit is, unless the other operand's bit decides it: a
+/// defined 0 for `And`, a defined 1 for `Or`.
+fn bitwise(op: BinaryOp, left: &Value, right: &Value) -> Value {
+    // Poisoned bits are stored as 0, so `bits` holds only defined ones.
+    let poison = match op {
+        BinaryOp::And => {
+            let left_open = left.bits.or(&left.poison);
+            let right_open = right.bits.or(&right.poison);
+            left.poison
+                .and(&right_open)
+                .or(&right.poison.and(&left_open))
+        }
+        BinaryOp::Or => left
+            .poison
+            .and(&right.bits.not())
+            .or(&right.poison.and(&left.bits.not())),
+        _ => left.poison.or(&right.poison),
+    };
+    Value::masked(eval(op, &left.bits, &right.bits), poison)
 }
 
 /// Amounts of at least the width shift every bit out.
@@ -1159,9 +1202,22 @@ pub(crate) mod tests {
                 sum: out u<5>,
                 chosen: out u<4>,
                 blind: out u<4>,
+                masked: out u<4>,
+                filled: out u<4>,
+                flipped: out u<4>,
+                moved: out u<4>,
+                spread: out s<4>,
+                lost: out u<4>,
             ) {
                 reg r: u<4>;
                 r.next = d;
+                let partial = d & 0b1100 | r & 0b0011;
+                masked = partial & 0b1100;
+                filled = partial | 0b0011;
+                flipped = partial ^ d;
+                moved = partial >> 2;
+                spread = (partial as s<5>).trunc::<4>() >> 1;
+                lost = d >> r[1:0];
                 joined = r ++ d;
                 low = joined[3:0];
                 inverted = !r;
@@ -1179,6 +1235,29 @@ pub(crate) mod tests {
         assert_eq!(peek("joined"), value(0b0000_1010, 0b1111_0000, 8));
         assert_eq!(peek("low"), value(0b1010, 0, 4));
         assert_eq!(peek("inverted"), Value::poison(4));
+        // `partial` is poison in its low two bits, and 0b10 in its high two.
+        assert_eq!(
+            peek("masked"),
+            value(0b1000, 0, 4),
+            "a defined 0 decides an `&`"
+        );
+        assert_eq!(
+            peek("filled"),
+            value(0b1011, 0, 4),
+            "a defined 1 decides an `|`"
+        );
+        assert_eq!(peek("flipped"), value(0b0000, 0b0011, 4));
+        assert_eq!(
+            peek("moved"),
+            value(0b0010, 0, 4),
+            "poison moves with its bits"
+        );
+        assert_eq!(peek("spread"), value(0b1100, 0b0001, 4));
+        assert_eq!(
+            peek("lost"),
+            Value::poison(4),
+            "a poisoned amount poisons everything"
+        );
         assert_eq!(peek("sum"), Value::poison(5));
         assert_eq!(peek("chosen"), value(0b1010, 0, 4));
         assert_eq!(
