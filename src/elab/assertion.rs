@@ -94,12 +94,13 @@ impl Lowerer<'_, '_> {
 
         let value = self.lower_expr(condition, Some(Ty::Bool))?;
         self.expect_type(value, Ty::Bool, condition.span)?;
+        let (condition_node, path) = self.aligned_path(value.node);
         self.assertions.push(ir::Assertion {
             kind: assertion_kind(kind),
             domain: self.domain,
-            condition: value.node,
+            condition: condition_node,
             message: message.map(|message| message.value.clone()),
-            path: self.path.clone(),
+            path,
             span: condition.span,
             instances: Vec::new(),
         });

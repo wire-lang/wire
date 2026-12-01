@@ -969,7 +969,7 @@ pub(super) fn call_function(
     span: Span,
     names: Names,
 ) -> ElabResult<Comptime> {
-    let ordered = order_arguments(function, arguments, span)?;
+    let ordered = order_arguments(&function.name.value, &function.parameters, arguments, span)?;
     let name = &function.name.value;
     let label = |failure| call_label(failure, name, span);
     let mut partial = match bound {
@@ -1381,7 +1381,7 @@ impl Runner<'_> {
                 ElabErrorKind::NotInFunction("connect with `<>`"),
                 statement.span,
             )),
-            StmtKind::Stage => hardware(unsupported("this statement", statement.span)),
+            StmtKind::Stage => hardware(error(ElabErrorKind::StageOutsidePipeline, statement.span)),
         }
     }
 

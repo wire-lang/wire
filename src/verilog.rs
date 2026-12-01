@@ -522,7 +522,7 @@ fn emit_module(design: &Design, module: &Module) -> String {
 }
 
 /// Verilog names of nodes, instances and memories: written names first,
-/// then loop-suffixed ones, then numbered duplicates.
+/// then loop-suffixed ones, then generated ones, then numbered duplicates.
 fn node_names(
     module: &Module,
     taken: &mut HashSet<String>,
@@ -542,10 +542,16 @@ fn node_names(
         }
     }
 
-    let nodes = module
-        .nodes
-        .iter()
-        .map(|node| (&node.name, node.iteration.as_slice()));
+    // The names of written nodes, or of generated ones if `generated`.
+    let nodes = |generated: bool| {
+        module
+            .nodes
+            .iter()
+            .map(move |node| match node.generated == generated {
+                true => (&node.name, node.iteration.as_slice()),
+                false => (&None, &[][..]),
+            })
+    };
     let named = module
         .instances
         .iter()
@@ -561,7 +567,7 @@ fn node_names(
         .zip(&memory_names)
         .map(|(memory, name)| (name, memory.iteration.as_slice()));
     for suffixed in [false, true] {
-        claim_names(nodes.clone(), suffixed, &mut names, &mut duplicates, taken);
+        claim_names(nodes(false), suffixed, &mut names, &mut duplicates, taken);
         claim_names(
             named.clone(),
             suffixed,
@@ -576,6 +582,10 @@ fn node_names(
             &mut duplicate_memories,
             taken,
         );
+    }
+
+    for suffixed in [false, true] {
+        claim_names(nodes(true), suffixed, &mut names, &mut duplicates, taken);
     }
 
     for (index, source) in duplicates {
@@ -1310,6 +1320,16 @@ mod tests {
                 "double space in {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn stage_registers_yield_written_names() {
+        let out = verilog(
+            "pipeline p(a: u<8>) -> u<8> latency 1 { stage; let a_s1 = a +% 1; a_s1 }
+            module M(a: in u<8>) -> (y: out u<8>) { y = p(a); }",
+        );
+        assert!(out.contains("reg [7:0] a_s1_1;"), "{out}");
+        assert!(out.contains("wire [7:0] a_s1 = "), "{out}");
     }
 
     #[test]

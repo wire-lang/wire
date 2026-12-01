@@ -1,5 +1,7 @@
 use std::fmt;
 
+use num_bigint::BigInt;
+
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -170,6 +172,12 @@ pub enum ElabErrorKind {
     NotInComb(&'static str),
     #[error("`return` is only allowed in a function's body and its generate constructs")]
     ReturnOutsideFunction,
+    #[error("a pipeline cannot {0}")]
+    NotInPipeline(&'static str),
+    #[error("`stage;` is only allowed in a pipeline's body and its generate constructs")]
+    StageOutsidePipeline,
+    #[error("{0}")]
+    LatencyMismatch(Box<LatencyProblem>),
     #[error("`{function}` {}", if *.returns { "must return a value here" } else { "returns no value" })]
     ReturnMismatch { function: Symbol, returns: bool },
     #[error("a memory's type must be an array `[T; N]`, found {0}")]
@@ -195,6 +203,33 @@ pub enum TestProblem {
     Top,
     #[error("`{0}` is a test module, which cannot be instantiated")]
     Instantiated(Symbol),
+}
+
+/// Why a pipeline's stages don't match its latency.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum LatencyProblem {
+    /// The pipeline as written, and how many `stage;` statements ran.
+    #[error("`{pipeline}` has latency {latency}, but {}", counted_stages(*.stages))]
+    Stages {
+        pipeline: Symbol,
+        latency: BigInt,
+        stages: u32,
+    },
+    /// The pipeline as written, and the stage its result is in.
+    #[error("the result of `{pipeline}` is in stage {stage}, after its latency {latency}")]
+    Late {
+        pipeline: Symbol,
+        latency: u32,
+        stage: u32,
+    },
+}
+
+/// `1 stage; runs`, `2 stage; statements run`.
+fn counted_stages(stages: u32) -> String {
+    match stages {
+        1 => "1 `stage;` runs".to_owned(),
+        _ => format!("{stages} `stage;` statements run"),
+    }
 }
 
 /// Something named that has no value.

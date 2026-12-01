@@ -603,7 +603,7 @@ impl Parser {
         let parameters = self.parse_delimited(
             TokenKind::LeftParen,
             TokenKind::RightParen,
-            Self::parse_param,
+            Self::parse_pipeline_param,
         )?;
         self.expect(TokenKind::Arrow)?;
         let return_type = self.parse_type()?;
@@ -657,6 +657,21 @@ impl Parser {
 
         Ok(Param {
             is_const,
+            name,
+            ty,
+            span: self.span_from(start),
+        })
+    }
+
+    /// A pipeline parameter, which is never `const`.
+    fn parse_pipeline_param(&mut self) -> ParseResult<Param> {
+        let start = self.span();
+        let name = self.expect_ident()?;
+        self.expect(TokenKind::Colon)?;
+        let ty = self.parse_type()?;
+
+        Ok(Param {
+            is_const: false,
             name,
             ty,
             span: self.span_from(start),
@@ -2372,6 +2387,19 @@ mod tests {
             }
         );
     }
+    #[test]
+    fn pipeline_parameters_are_never_const() {
+        let error = parse_error("pipeline p(const a: u<4>) -> u<4> latency 0 { a }");
+        assert_eq!(
+            error.kind,
+            ParseErrorKind::ExpectedToken {
+                expected: TokenKind::Ident,
+                actual: Some(TokenKind::Const)
+            }
+        );
+        assert_eq!(error.span, Span::new(SOURCE_ID, 11, 16));
+    }
+
     #[test]
     fn destructuring_lets_need_a_value() {
         assert_eq!(

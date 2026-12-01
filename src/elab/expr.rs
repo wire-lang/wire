@@ -194,13 +194,18 @@ impl<'a> Lowerer<'a, '_> {
                 self.lower_bit_range(expr.span, value, high, low)
             }
             ExprKind::Cast { value, ty } => self.lower_cast(expr.span, value, ty),
-            ExprKind::Call { callee, arguments } => match self.module_callee(expr) {
-                Some(module) => {
-                    self.check_instantiation(expr.span)?;
-                    self.lower_inline_instance(module, arguments, expr.span, expected)
+            ExprKind::Call { callee, arguments } => {
+                if let Some(pipeline) = self.pipeline_callee(expr) {
+                    return self.lower_pipeline_call(pipeline, arguments, expr.span, expected);
                 }
-                None => self.lower_call(expr.span, callee, arguments, expected),
-            },
+                match self.module_callee(expr) {
+                    Some(module) => {
+                        self.check_instantiation(expr.span)?;
+                        self.lower_inline_instance(module, arguments, expr.span, expected)
+                    }
+                    None => self.lower_call(expr.span, callee, arguments, expected),
+                }
+            }
             ExprKind::Block(block) => self.lower_value_block(block, expected),
             ExprKind::If {
                 condition,

@@ -14,6 +14,7 @@ mod interface;
 mod literal;
 mod matching;
 mod memory;
+mod pipeline;
 mod types;
 mod value;
 
@@ -45,6 +46,7 @@ use instance::{DeferredInstance, DeferredState};
 use interface::{DeclaredPort, Flattened, InterfaceValue, Shape, not_a_value, port_type};
 use literal::constant;
 use memory::MemorySlot;
+use pipeline::{Pipeline, pipeline_module};
 use types::{Ty, Types, lower_type};
 
 /// An output or a value-less `let`: its wire, and where it is driven.
@@ -158,6 +160,8 @@ struct Signature {
     outputs: Vec<SignaturePort>,
     /// The ports as declared, in declaration order.
     ports: Vec<DeclaredPort>,
+    /// A pipeline's latency.
+    latency: Option<BigInt>,
 }
 
 impl Signature {
@@ -186,6 +190,7 @@ impl Signature {
             inputs: resolve(&self.inputs),
             outputs: resolve(&self.outputs),
             ports: self.ports.clone(),
+            latency: self.latency.clone(),
         }
     }
 }
@@ -238,7 +243,10 @@ struct PendingInstance<'a> {
 
 /// State shared by the elaboration of every module.
 struct Elaborator<'a> {
+    /// The modules, and each pipeline as a module with its signature.
     items: HashMap<Symbol, &'a ast::ModuleItem>,
+    /// The pipelines, whose bodies their entries in `items` leave out.
+    pipelines: HashMap<Symbol, &'a ast::PipelineItem>,
     /// The test modules.
     tests: HashSet<Symbol>,
     /// The modules marked `#[crossing]`.
@@ -316,6 +324,8 @@ struct Lowerer<'a, 'd> {
     path: Vec<(NodeId, bool)>,
     observed: Vec<Observed>,
     assertions: Vec<ir::Assertion>,
+    /// The pipeline whose body is being lowered.
+    pipeline: Option<Pipeline>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -363,6 +373,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             assertions: Vec::new(),
             locals: Vec::new(),
             function: None,
+            pipeline: None,
         }
     }
 }
@@ -411,7 +422,21 @@ fn elaborate(
     directory: &Path,
     test: Option<&Symbol>,
 ) -> ElabResult<(Design, TestSettings)> {
+    let pipelines: Vec<(&ast::Item, &ast::PipelineItem)> = file
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::Pipeline(pipeline) => Some((item, pipeline)),
+            _ => None,
+        })
+        .collect();
+    let pipeline_modules: Vec<ast::ModuleItem> = pipelines
+        .iter()
+        .map(|(_, pipeline)| pipeline_module(pipeline))
+        .collect();
+
     let mut items: HashMap<Symbol, &ast::ModuleItem> = HashMap::new();
+    let mut pipeline_items = HashMap::new();
     let mut crossing = HashSet::new();
     let mut tests = HashSet::new();
 
@@ -444,6 +469,20 @@ fn elaborate(
         if has_attribute(item, "crossing") {
             crossing.insert(name.value.clone());
         }
+    }
+    for ((item, pipeline), module) in pipelines.iter().zip(&pipeline_modules) {
+        check_attributes(&item.attributes, &[], &[])?;
+        let name = &pipeline.name;
+        check_built_in(name)?;
+        check_reserved(name)?;
+        if let Some(previous) = items.insert(name.value.clone(), module) {
+            return Err(duplicate(
+                &name.value,
+                previous.signature.name.span,
+                name.span,
+            ));
+        }
+        pipeline_items.insert(name.value.clone(), *pipeline);
     }
 
     let mut domains = Domains::new();
@@ -569,6 +608,7 @@ fn elaborate(
     for item in &file.items {
         let generics = match &item.kind {
             ast::ItemKind::Module(module) => &module.signature.generics,
+            ast::ItemKind::Pipeline(pipeline) => &pipeline.generics,
             ast::ItemKind::Struct(definition) => &definition.generics,
             ast::ItemKind::Enum(definition) => &definition.generics,
             ast::ItemKind::TypeAlias(alias) => &alias.generics,
@@ -578,7 +618,7 @@ fn elaborate(
         };
         if !matches!(
             item.kind,
-            ast::ItemKind::Module(_) | ast::ItemKind::Interface(_)
+            ast::ItemKind::Module(_) | ast::ItemKind::Pipeline(_) | ast::ItemKind::Interface(_)
         ) {
             check_no_domains(generics)?;
         }
@@ -591,11 +631,14 @@ fn elaborate(
                 return Err(duplicate(&name.value, first, name.span));
             }
         }
-        if let ast::ItemKind::Function(function) = &item.kind {
-            for param in &function.parameters {
-                if let Some(&generic) = seen.get(&param.name.value) {
-                    return Err(duplicate(&param.name.value, generic, param.name.span));
-                }
+        let parameters = match &item.kind {
+            ast::ItemKind::Function(function) => function.parameters.as_slice(),
+            ast::ItemKind::Pipeline(pipeline) => pipeline.parameters.as_slice(),
+            _ => &[],
+        };
+        for param in parameters {
+            if let Some(&generic) = seen.get(&param.name.value) {
+                return Err(duplicate(&param.name.value, generic, param.name.span));
             }
         }
     }
@@ -630,6 +673,7 @@ fn elaborate(
     });
     let mut elaborator = Elaborator {
         items,
+        pipelines: pipeline_items,
         tests,
         crossing,
         domains,
@@ -1020,7 +1064,12 @@ fn lower<'a>(
     }
     lowerer.declare_constants(&item.body)?;
 
-    let ports = module_ports(item, lowerer.names(), &[])?;
+    let pipeline = lowerer
+        .elaborator
+        .pipelines
+        .get(&signature.name.value)
+        .copied();
+    let ports = module_ports(item, lowerer.names(), &[], pipeline)?;
 
     // Each flattened port takes the span of the port it belongs to.
     let mut spans = (
@@ -1070,7 +1119,9 @@ fn lower<'a>(
         });
     }
 
-    for ((port, _), declared) in declared_ports(signature).zip(&ports.ports) {
+    // A pipeline's parameters are locals of its body.
+    let module_ports = declared_ports(signature).zip(&ports.ports);
+    for ((port, _), declared) in module_ports.filter(|_| pipeline.is_none()) {
         let binding = match declared.shape {
             Shape::Leaf { input: true, index } => Binding::Value(input_values[index]),
             Shape::Leaf {
@@ -1090,6 +1141,11 @@ fn lower<'a>(
             }
         };
         lowerer.define(&port.name, binding)?;
+    }
+
+    if let Some(pipeline) = pipeline {
+        let latency = ports.latency.as_ref().expect("a pipeline has a latency");
+        lowerer.lower_pipeline(pipeline, latency, &input_values)?;
     }
 
     let statements = lowerer.expand(&item.body)?;
@@ -1263,6 +1319,7 @@ fn module_ports(
     item: &ast::ModuleItem,
     names: Names,
     variables: &[(Symbol, Var)],
+    pipeline: Option<&ast::PipelineItem>,
 ) -> ElabResult<Signature> {
     let module = names.module.expect("ports see the module's constants");
     module.constants(BODY).evaluate_all(names)?;
@@ -1290,6 +1347,9 @@ fn module_ports(
             _ => (&port.ty, default),
         };
         let (ty, domains) = port_type(ty, names, &domain)?;
+        if pipeline.is_some() && ty.is_interface() {
+            return Err(not_a_value(ty, port.ty.span));
+        }
 
         let (first_input, first_output) = (inputs.len(), outputs.len());
         let mut flattened = Flattened {
@@ -1318,10 +1378,15 @@ fn module_ports(
         });
     }
 
+    let latency = match pipeline {
+        Some(pipeline) => Some(pipeline::latency(pipeline, names)?),
+        None => None,
+    };
     Ok(Signature {
         inputs,
         outputs,
         ports,
+        latency,
     })
 }
 
@@ -1335,25 +1400,38 @@ fn is_next(field: &ast::FieldName) -> bool {
 }
 
 impl<'a> Lowerer<'a, '_> {
+    /// Adds a node. In a pipeline, its operands are first aligned to its stage.
     fn push(&mut self, kind: NodeKind, width: u32, span: Span) -> NodeId {
+        let (kind, stage) = self.align_operands(kind);
         let id = NodeId(self.nodes.len() as u32);
         self.nodes.push(Node {
             kind,
             width,
             span,
             name: None,
+            generated: false,
             domain: None,
             iteration: Vec::new(),
         });
+        self.record_stage(id, stage);
         id
+    }
+
+    /// The values of the `for` loops around the code being lowered, outermost first.
+    fn iteration(&self) -> Vec<BigInt> {
+        match &self.pipeline {
+            Some(pipeline) if !self.isolated() => pipeline.iteration.clone(),
+            _ => self.module.iteration(self.current),
+        }
     }
 
     /// Checks `node` for poison where the code being lowered runs.
     fn observe(&mut self, node: NodeId, kind: ObservedKind, span: Span) {
+        let (node, path) = self.aligned_path(node);
         self.observed.push(Observed {
             node,
             kind,
-            path: self.path.clone(),
+            path,
             span,
         });
     }
@@ -1721,6 +1799,7 @@ impl<'a> Lowerer<'a, '_> {
                 condition,
                 message,
             } => self.lower_assertion(*kind, condition, message.as_ref()),
+            StmtKind::Stage => Err(error(ElabErrorKind::StageOutsidePipeline, statement.span)),
             _ => Err(unsupported("this statement", statement.span)),
         }
     }
@@ -1736,7 +1815,7 @@ impl<'a> Lowerer<'a, '_> {
         if self.is_memory_write(expr) {
             return self.lower_memory_write(expr);
         }
-        if self.is_memory_read(expr) {
+        if self.is_memory_read(expr) || self.pipeline_callee(expr).is_some() {
             self.lower_expr(expr, None)?;
             return Ok(());
         }
@@ -1797,8 +1876,8 @@ impl<'a> Lowerer<'a, '_> {
             .iter()
             .rev()
             .find(|(bound, _)| *bound == name.value);
-        if let Some((_, Local::Value(value))) = local {
-            return Ok(*value);
+        if let Some(&(_, Local::Value(value))) = local {
+            return Ok(self.read_in_stage(value));
         }
         match self.binding(&name.value) {
             Some(Binding::Value(value)) => Ok(value),
@@ -2057,6 +2136,7 @@ mod tests {
     mod memory;
     mod methods;
     mod module;
+    mod pipelines;
     mod poison;
     mod signed;
     mod type_parameters;

@@ -445,6 +445,9 @@ pub struct Node {
     pub span: Span,
     /// The source name of a register or `let`, or `None` for temporaries.
     pub name: Option<Symbol>,
+    /// Whether `name` is generated, as a pipeline stage register's is.
+    /// Written names are claimed first.
+    pub generated: bool,
     /// The domain of its value, or `None` for a value built only from constants.
     pub domain: Option<DomainId>,
     /// The values of the enclosing `for` loops, outermost first.

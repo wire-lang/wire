@@ -561,7 +561,7 @@ impl Lowerer<'_, '_> {
             for &(wire, at) in elements {
                 let value = self.visit(wire, inputs, &mut terms, &mut visiting, &mut unifier)?;
                 let declared = Term::Domain(output.domain);
-                let subject = (port, |_: &mut Unifier| output.name.to_string());
+                let subject = (port, |_: &mut Unifier| format!("`{}`", output.name));
                 self.drive(&mut unifier, value, declared, at, subject)?;
             }
         }
@@ -577,9 +577,13 @@ impl Lowerer<'_, '_> {
                 && !self.crossing
                 && let Some(&at) = self.assigned_next.get(&NodeId(index as u32))
             {
-                let name = node.name.as_ref().expect("registers are named");
+                // A pipeline's stage register may have no name.
+                let name = match &node.name {
+                    Some(name) => format!("`{name}`"),
+                    None => "this stage register".to_owned(),
+                };
                 let declared = Term::Domain(domain);
-                let subject = (node.span, |_: &mut Unifier| name.to_string());
+                let subject = (node.span, |_: &mut Unifier| name);
                 self.drive(&mut unifier, term(next), declared, at, subject)?;
             }
         }
@@ -600,7 +604,7 @@ impl Lowerer<'_, '_> {
         for (memory, operand, at) in reads.chain(writes) {
             let memory = &self.memories[memory].memory;
             let declared = Term::Domain(memory.domain);
-            let subject = (memory.span, |_: &mut Unifier| memory.name.to_string());
+            let subject = (memory.span, |_: &mut Unifier| format!("`{}`", memory.name));
             self.drive(&mut unifier, term(operand), declared, at, subject)?;
         }
 
@@ -638,14 +642,18 @@ impl Lowerer<'_, '_> {
         for ((output, name), &at) in outputs.iter().zip(output_names).zip(assignments) {
             let port = self.nodes[output.driver.0 as usize].span;
             let declared = Term::Domain(output.domain);
-            let subject = (port, |_: &mut Unifier| name.to_string());
+            let subject = (port, |_: &mut Unifier| format!("`{name}`"));
             self.drive(&mut unifier, term(output.driver), declared, at, subject)?;
         }
 
         for (index, instance) in self.instances.iter().enumerate() {
             for (port, &wire) in instance.signature.inputs.iter().zip(&instance.inputs) {
                 let subject = (instance.span, |unifier: &mut Unifier| {
-                    format!("{}.{}", self.instance_written(index, unifier), port.written)
+                    format!(
+                        "`{}.{}`",
+                        self.instance_written(index, unifier),
+                        port.written
+                    )
                 });
                 let at = self.nodes[wire.0 as usize].span;
                 self.drive(&mut unifier, term(wire), port.domain, at, subject)?;
@@ -772,7 +780,7 @@ impl Lowerer<'_, '_> {
     }
 
     /// Unifies `value` with the `declared` domain of `subject`, which it
-    /// drives at `at`.
+    /// drives at `at`. `subject` gives the signal as a label names it, such as `` `y` ``.
     fn drive(
         &self,
         unifier: &mut Unifier,
@@ -785,7 +793,7 @@ impl Lowerer<'_, '_> {
             return Ok(());
         };
         let subject = subject(unifier);
-        let label = format!("`{subject}` is in domain `{}`", self.domain_name(expected));
+        let label = format!("{subject} is in domain `{}`", self.domain_name(expected));
         let mismatch = self
             .domain_mismatch(expected, actual, at)
             .with_label(span, label);

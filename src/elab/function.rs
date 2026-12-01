@@ -119,17 +119,17 @@ pub(super) fn resolve_function(
     Ok((resolved, signature))
 }
 
-/// The arguments of the call to `function` at `span`, in parameter order:
-/// all positional or all named, each parameter exactly once.
+/// The arguments of the call to `callee`, with `parameters`, at `span`, in
+/// parameter order: all positional or all named, each parameter exactly once.
 pub(super) fn order_arguments<'e>(
-    function: &ast::FunctionItem,
+    callee: &Symbol,
+    parameters: &[ast::Param],
     arguments: &'e [ast::Argument],
     span: Span,
 ) -> ElabResult<Vec<&'e ast::Argument>> {
-    let parameters = &function.parameters;
     let count = || {
         let count = ElabErrorKind::ArgumentCount {
-            callee: function.name.value.clone(),
+            callee: callee.clone(),
             expected: parameters.len(),
             found: arguments.len(),
         };
@@ -273,15 +273,13 @@ impl<'a> Lowerer<'a, '_> {
         self.function.is_some()
     }
 
-    /// `NotInFunction` for instantiating a module at `span` inside a function.
+    /// `NotInFunction` or `NotInPipeline` for instantiating a module at
+    /// `span` inside a function or a pipeline.
     pub(super) fn check_instantiation(&self, span: Span) -> ElabResult<()> {
-        match self.isolated() {
-            true => Err(error(
-                ElabErrorKind::NotInFunction("instantiate a module"),
-                span,
-            )),
-            false => Ok(()),
+        if self.isolated() || self.in_pipeline() {
+            return Err(self.hardware_statement("instantiate a module", span));
         }
+        Ok(())
     }
 
     /// A call to `function`: its value, or `None` if it returns nothing. A
@@ -310,7 +308,7 @@ impl<'a> Lowerer<'a, '_> {
             return self.lower_comptime(&value, expected, span).map(Some);
         }
 
-        let ordered = order_arguments(function, arguments, span)?;
+        let ordered = order_arguments(&function.name.value, &function.parameters, arguments, span)?;
 
         // Generic arguments: explicit, then from the arguments, then from `expected`.
         let name = &function.name.value;
@@ -433,7 +431,7 @@ impl<'a> Lowerer<'a, '_> {
         value
     }
 
-    fn run_body_in_scope(&mut self, block: &ast::Block) -> ElabResult<Option<Value>> {
+    pub(super) fn run_body_in_scope(&mut self, block: &ast::Block) -> ElabResult<Option<Value>> {
         if let Flow::Return(value) = self.run_statements(block, true)? {
             return Ok(value);
         }
@@ -506,9 +504,14 @@ impl<'a> Lowerer<'a, '_> {
         self.returned(tail)
     }
 
-    /// What `expr` gives the function being called, lowered with its return type expected.
+    /// What `expr` gives the function being called, or the pipeline whose
+    /// body is being lowered, lowered with its result type expected.
     fn returned(&mut self, expr: &ast::Expr) -> ElabResult<Option<Value>> {
-        let Called { name, returns, .. } = self.function.clone().expect("only a function returns");
+        let (name, returns) = match (&self.function, &self.pipeline) {
+            (Some(called), _) => (called.name.clone(), called.returns),
+            (None, Some(pipeline)) => (self.written.clone(), Some(pipeline.returns)),
+            (None, None) => unreachable!("only a function or a pipeline returns"),
+        };
         let mismatch = |returns| {
             let mismatch = ElabErrorKind::ReturnMismatch {
                 function: name.clone(),
@@ -531,13 +534,11 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// Runs `block`'s statements, but not its tail. `return` leaves the
-    /// function if `in_function`, and is an error elsewhere, as in a value block.
-    pub(super) fn run_statements(
-        &mut self,
-        block: &ast::Block,
-        in_function: bool,
-    ) -> ElabResult<Flow> {
+    /// Runs `block`'s statements, but not its tail. `in_body` tells whether
+    /// they are in a function's or pipeline's body or a generate construct
+    /// in it: `return` leaves a function only there, and `stage;` is
+    /// allowed only there in a pipeline.
+    pub(super) fn run_statements(&mut self, block: &ast::Block, in_body: bool) -> ElabResult<Flow> {
         self.bind_block_constants(block, false)?;
         for statement in &block.statements {
             self.step(statement.span)?;
@@ -547,28 +548,32 @@ impl<'a> Lowerer<'a, '_> {
                 StmtKind::Empty | StmtKind::Const(_) => Flow::Next,
                 StmtKind::Let { pattern, ty, value } => {
                     let Some(value) = value else {
+                        if self.in_pipeline() {
+                            let what = "declare a `let` without a value";
+                            return Err(error(ElabErrorKind::NotInPipeline(what), statement.span));
+                        }
                         return Err(unsupported(
                             "a let without a value in a function or value block",
                             statement.span,
                         ));
                     };
-                    self.run_let(pattern, ty.as_ref(), value)?;
+                    self.run_let(pattern, ty.as_ref(), value, in_body)?;
                     Flow::Next
                 }
                 StmtKind::For {
                     pattern,
                     iterable,
                     body,
-                } => self.run_for(statement.span, pattern, iterable, body, in_function)?,
+                } => self.run_for(statement.span, pattern, iterable, body, in_body)?,
                 StmtKind::Expr(expr) if self.is_memory_write(expr) => {
                     return Err(error(
                         ElabErrorKind::NotInValueBlock("write a memory"),
                         expr.span,
                     ));
                 }
-                StmtKind::Expr(expr) => self.run_expr_statement(expr, in_function)?,
+                StmtKind::Expr(expr) => self.run_expr_statement(expr, in_body)?,
                 StmtKind::Return(value) => {
-                    if !in_function {
+                    if !(in_body && self.isolated()) {
                         return Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span));
                     }
                     let value = match value {
@@ -593,6 +598,9 @@ impl<'a> Lowerer<'a, '_> {
                 StmtKind::Mem { .. } => {
                     return Err(self.hardware_statement("declare a memory", statement.span));
                 }
+                StmtKind::Assign { .. } if self.in_pipeline() => {
+                    return Err(self.hardware_statement("assign a signal", statement.span));
+                }
                 StmtKind::Assign { target, .. } => return Err(not_assignable(target)),
                 StmtKind::Assertion {
                     kind,
@@ -606,7 +614,8 @@ impl<'a> Lowerer<'a, '_> {
                     return Err(self.hardware_statement("connect with `<>`", statement.span));
                 }
                 StmtKind::Stage => {
-                    return Err(unsupported("this statement", statement.span));
+                    self.run_stage(statement.span, in_body)?;
+                    Flow::Next
                 }
             };
             if let Flow::Return(value) = flow {
@@ -616,21 +625,27 @@ impl<'a> Lowerer<'a, '_> {
         Ok(Flow::Next)
     }
 
-    /// `NotInFunction` for `what` at `span` inside a function, else `NotInValueBlock`.
+    /// `NotInFunction` for `what` at `span` inside a function, `NotInPipeline`
+    /// inside a pipeline, else `NotInValueBlock`.
     fn hardware_statement(&self, what: &'static str, span: Span) -> ElabError {
-        match self.isolated() {
-            true => error(ElabErrorKind::NotInFunction(what), span),
-            false => error(ElabErrorKind::NotInValueBlock(what), span),
+        if self.isolated() {
+            error(ElabErrorKind::NotInFunction(what), span)
+        } else if self.in_pipeline() {
+            error(ElabErrorKind::NotInPipeline(what), span)
+        } else {
+            error(ElabErrorKind::NotInValueBlock(what), span)
         }
     }
 
     /// `let pattern: ty = value;`: a compile-time value binds that value,
-    /// else each name binds its part of the lowered value.
+    /// else each name binds its part of the lowered value. In a pipeline's
+    /// body, which `in_body` tells, each part is a named signal.
     fn run_let(
         &mut self,
         pattern: &ast::Pattern,
         ty: Option<&ast::Type>,
         value: &ast::Expr,
+        in_body: bool,
     ) -> ElabResult<()> {
         let mut bound = Vec::new();
         pattern_names(pattern, &mut bound);
@@ -653,8 +668,12 @@ impl<'a> Lowerer<'a, '_> {
             self.expect_type(whole, ty, value.span)?;
         }
         let checked = self.check_irrefutable(pattern, whole.ty)?;
+        let named = in_body && self.in_pipeline();
         for (name, lo, ty) in checked.bindings {
-            let part = self.slice(whole, lo, ty, name.span);
+            let mut part = self.slice(whole, lo, ty, name.span);
+            if named {
+                part = self.name_in_pipeline(part, &name.value, name.span);
+            }
             self.bind_local(name.value.clone(), Local::Value(part));
         }
         Ok(())
@@ -700,7 +719,7 @@ impl<'a> Lowerer<'a, '_> {
         pattern: &ast::Pattern,
         iterable: &ast::Expr,
         body: &ast::Block,
-        in_function: bool,
+        in_body: bool,
     ) -> ElabResult<Flow> {
         let (variable, mut value, end) = loop_range(pattern, iterable, self.names())?;
         if let Some(variable) = variable {
@@ -724,7 +743,14 @@ impl<'a> Lowerer<'a, '_> {
                 let local = Local::Variable(Comptime::Int(value.clone()));
                 self.bind_local(variable.value.clone(), local);
             }
-            flow = self.run_branch_in_scope(body, in_function);
+            let named = self.in_pipeline();
+            if let Some(pipeline) = self.pipeline.as_mut().filter(|_| named) {
+                pipeline.iteration.push(value.clone());
+            }
+            flow = self.run_branch_in_scope(body, in_body);
+            if let Some(pipeline) = self.pipeline.as_mut().filter(|_| named) {
+                pipeline.iteration.pop();
+            }
             self.close_locals(mark);
             if !matches!(flow, Ok(Flow::Next)) {
                 break;
@@ -737,7 +763,7 @@ impl<'a> Lowerer<'a, '_> {
 
     /// An expression statement: a generate `if` or `match` runs the branch
     /// it takes, and anything else is lowered and its value dropped.
-    fn run_expr_statement(&mut self, expr: &ast::Expr, in_function: bool) -> ElabResult<Flow> {
+    fn run_expr_statement(&mut self, expr: &ast::Expr, in_body: bool) -> ElabResult<Flow> {
         match &expr.kind {
             ExprKind::If {
                 condition,
@@ -748,11 +774,11 @@ impl<'a> Lowerer<'a, '_> {
                     return Err(self.outside_comb(expr.span, condition));
                 };
                 match (taken, else_branch.as_deref()) {
-                    (true, _) => self.run_branch(then_branch, in_function),
+                    (true, _) => self.run_branch(then_branch, in_body),
                     (false, None) => Ok(Flow::Next),
                     (false, Some(otherwise)) => match &otherwise.kind {
-                        ExprKind::Block(block) => self.run_branch(block, in_function),
-                        _ => self.run_expr_statement(otherwise, in_function),
+                        ExprKind::Block(block) => self.run_branch(block, in_body),
+                        _ => self.run_expr_statement(otherwise, in_body),
                     },
                 }
             }
@@ -775,8 +801,8 @@ impl<'a> Lowerer<'a, '_> {
                     self.bind_local(name.value.clone(), Local::Variable(value));
                 }
                 let flow = match &last.arm.body.kind {
-                    ExprKind::Block(block) => self.run_branch_in_scope(block, in_function),
-                    _ => self.run_expr_statement(&last.arm.body, in_function),
+                    ExprKind::Block(block) => self.run_branch_in_scope(block, in_body),
+                    _ => self.run_expr_statement(&last.arm.body, in_body),
                 };
                 self.close_locals(mark);
                 flow
@@ -793,23 +819,23 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Runs `block`, a generate construct's body or a nested block in
     /// statement position, in a local scope of its own.
-    fn run_branch(&mut self, block: &ast::Block, in_function: bool) -> ElabResult<Flow> {
+    fn run_branch(&mut self, block: &ast::Block, in_body: bool) -> ElabResult<Flow> {
         let mark = self.open_locals();
-        let flow = self.run_branch_in_scope(block, in_function);
+        let flow = self.run_branch_in_scope(block, in_body);
         self.close_locals(mark);
         flow
     }
 
     /// `block`'s statements, then its tail as an expression statement.
-    fn run_branch_in_scope(&mut self, block: &ast::Block, in_function: bool) -> ElabResult<Flow> {
-        if let Flow::Return(value) = self.run_statements(block, in_function)? {
+    fn run_branch_in_scope(&mut self, block: &ast::Block, in_body: bool) -> ElabResult<Flow> {
+        if let Flow::Return(value) = self.run_statements(block, in_body)? {
             return Ok(Flow::Return(value));
         }
         let Some(tail) = &block.tail else {
             return Ok(Flow::Next);
         };
         self.step(tail.span)?;
-        self.run_expr_statement(tail, in_function)
+        self.run_expr_statement(tail, in_body)
     }
 
     /// An expression used as a statement, such as a call to a function that

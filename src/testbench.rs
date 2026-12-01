@@ -1362,4 +1362,43 @@ mod tests {
             128,
         );
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn pipelines_match_verilator() {
+        differential(
+            "struct Pair { lo: u<8>, hi: s<5> }
+
+            pipeline inc<T>(x: T) -> T latency 1 {
+              stage;
+                x +% 1
+            }
+
+            pipeline mix(a: u<8>, b: s<4>, sel: bool) -> Pair latency 3 {
+                // `sel` is observed in stage 0, where it is defined from the first cycle.
+                let wide = inc(a) ++ a;
+                let n = -b;
+                let lo = if sel { wide[11:4] } else { a ^ wide[7:0] };
+              stage;
+              stage;
+                let r = inc(lo);
+              stage;
+                Pair { lo: r, hi: n }
+            }
+
+            pipeline delay<const N: uint>(x: u<8>) -> u<8> latency N {
+                for i in 0..N { stage; }
+                x
+            }
+
+            #[top]
+            module M(a: in u<8>, b: in s<4>, c: in bool) -> (lo: out u<8>, hi: out s<5>, d: out u<8>) {
+                let p = mix(a, b, c);
+                lo = p.lo;
+                hi = p.hi;
+                d = delay::<2>(a) +% inc(a);
+            }",
+            64,
+        );
+    }
 }

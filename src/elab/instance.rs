@@ -30,8 +30,15 @@ pub(super) struct Callee<'e> {
 }
 
 impl<'a> Lowerer<'a, '_> {
-    /// The module a call instantiates, if its callee names one.
+    /// The module a call instantiates, if its callee names one. A pipeline
+    /// is not one: its call is a value.
     pub(super) fn module_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>> {
+        self.item_callee(expr)
+            .filter(|callee| !self.elaborator.pipelines.contains_key(&callee.name.value))
+    }
+
+    /// The module or pipeline a call instantiates, if its callee names one.
+    pub(super) fn item_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>> {
         let ExprKind::Call { callee, .. } = &expr.kind else {
             return None;
         };
@@ -180,7 +187,8 @@ impl<'a> Lowerer<'a, '_> {
             // Elaborating the instance computes its ports again, so these
             // steps are given back.
             let steps = budget.steps();
-            let signature = module_ports(item, names, &variables).map_err(|failure| {
+            let pipeline = self.elaborator.pipelines.get(&callee.name.value).copied();
+            let signature = module_ports(item, names, &variables, pipeline).map_err(|failure| {
                 failure.with_label(
                     callee.span,
                     format!("in `{module_name}`, instantiated here"),
@@ -266,7 +274,7 @@ impl<'a> Lowerer<'a, '_> {
             interfaces,
             name: name.map(|name| name.value.clone()),
             span,
-            iteration: self.module.iteration(self.current),
+            iteration: self.iteration(),
         });
         Ok(index)
     }
@@ -403,7 +411,7 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// `ctr` for a named instance, `Counter` or `Delay::<8>` for an unnamed one.
-    fn instance_name(&self, index: usize) -> Symbol {
+    pub(super) fn instance_name(&self, index: usize) -> Symbol {
         let instance = &self.instances[index];
         match &instance.name {
             Some(name) => name.clone(),

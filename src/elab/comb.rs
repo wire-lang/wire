@@ -559,10 +559,7 @@ impl<'a> Lowerer<'a, '_> {
                 condition,
                 message,
             } => self.lower_assertion(*kind, condition, message.as_ref()),
-            _ => Err(unsupported(
-                "this statement in a `comb` block",
-                statement.span,
-            )),
+            StmtKind::Stage => Err(error(ElabErrorKind::StageOutsidePipeline, statement.span)),
         }
     }
 
