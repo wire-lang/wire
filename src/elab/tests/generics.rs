@@ -570,7 +570,7 @@ fn parameters_may_not_reuse_item_names() {
         lower_error(sys),
         ElabErrorKind::DuplicateName(Symbol::from("Sys"))
     );
-    assert_labels(sys, &[]);
+    assert_labels(sys, &[("Sys", "`Sys` is the default domain `std::Sys`")]);
 }
 
 #[test]

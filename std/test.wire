@@ -1,0 +1,25 @@
+/// `values[j]` at edge `j` after reset, and the last value once they run out.
+pub module stimuli<T, const N: uint, domain D>(values: in [T; N]) -> (y: out T) @D {
+    if N == 1 {
+        y = values[0];
+    } else {
+        reg at: Index<N> = 0;
+        at.next = if at == N - 1 { at } else { at +% 1 };
+        y = values[at];
+    }
+}
+
+/// Asserts `x == values[j]` at edge `j` after reset, and nothing once the
+/// values run out.
+pub module expect<T, const N: uint, domain D>(x: in T, values: in [T; N]) @D {
+    reg done: bool = false;
+    if N == 1 {
+        done.next = true;
+        assert done || x == values[0], "the value differs from the expected one";
+    } else {
+        reg at: Index<N> = 0;
+        at.next = if at == N - 1 { at } else { at +% 1 };
+        done.next = done || at == N - 1;
+        assert done || x == values[at], "the value differs from the expected one";
+    }
+}

@@ -12,7 +12,7 @@ use crate::ir::NodeKind;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
-use super::comptime::{BODY, Eval, Names, ScopeId, evaluate, integer, require};
+use super::comptime::{BODY, Eval, Names, ScopeId, evaluate, integer, require, typed_argument};
 use super::error::{
     ElabError, ElabErrorKind, ElabResult, Limit, Valueless, error, loop_error, unsupported,
 };
@@ -20,6 +20,7 @@ use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::types::{
     Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, lower_type, named_type, qualified,
 };
+use super::value::Comptime;
 use super::{Lowerer, Value, attribute_word, check_attributes, check_reserved_word, duplicate};
 
 /// The structs, enums, type aliases and interfaces of every file, by key.
@@ -1108,10 +1109,12 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Binds the parameters `partial` leaves unbound from `parts`, then
     /// from `expected`. A part binds from its own type, which lowering it
-    /// gives. A comptime part binds nothing. A part whose type comes from
-    /// its context binds only after `expected`, and only what is left. The
-    /// parts lowered go in `inferred`, for `lower_expr` to reuse. With
-    /// `ports`, the parts are a module instance's inputs, which may be interfaces.
+    /// gives, and a constant of a hardware type from that type. A part
+    /// whose type comes from its context binds only after `expected`, and
+    /// only what is left. So does any other comptime part: an array binds
+    /// its length and its elements, a tuple its elements. The parts lowered
+    /// go in `inferred`, for `lower_expr` to reuse. With `ports`, the parts
+    /// are a module instance's inputs, which may be interfaces.
     pub(super) fn infer_parts(
         &mut self,
         partial: &mut Partial,
@@ -1119,48 +1122,59 @@ impl<'a> Lowerer<'a, '_> {
         ports: bool,
         expected: impl FnOnce(&mut Partial) -> ElabResult<()>,
     ) -> ElabResult<()> {
-        let mut typed = Vec::new();
-        let mut contextual = Vec::new();
+        let mut sorted = Sorted::default();
         for &(declared, expr) in parts {
-            self.sort_part(partial, declared, expr, &mut typed, &mut contextual)?;
+            self.sort_part(partial, declared, expr, &mut sorted)?;
         }
-        for (declared, expr) in typed {
+        for (declared, expr) in sorted.typed {
             self.infer_part(partial, declared, expr, ports)?;
         }
         expected(partial)?;
-        for (declared, expr) in contextual {
+        for (declared, expr, value) in sorted.comptime {
+            let resolver = self.elaborator.resolver;
+            partial.infer_comptime(declared, &value, None, expr.span, resolver)?;
+        }
+        for (declared, expr) in sorted.contextual {
             self.infer_part(partial, declared, expr, ports)?;
         }
         Ok(())
     }
 
     /// Sorts `expr`, a part declared as `declared` that can bind a
-    /// parameter, into `typed` if it has a type of its own, else into
-    /// `contextual`. A tuple or array literal of a tuple or array type is
-    /// sorted element by element, and binds an array length from its own.
+    /// parameter, into `sorted`. A constant of a hardware type binds now. A
+    /// tuple or array literal of a tuple or array type is sorted element by
+    /// element, and binds an array length from its own.
     fn sort_part<'t, 'e>(
         &self,
         partial: &mut Partial,
         declared: &'t ast::Type,
         expr: &'e ast::Expr,
-        typed: &mut Vec<(&'t ast::Type, &'e ast::Expr)>,
-        contextual: &mut Vec<(&'t ast::Type, &'e ast::Expr)>,
+        sorted: &mut Sorted<'t, 'e>,
     ) -> ElabResult<()> {
-        if !partial.binds(declared) || self.is_comptime_value(expr)? {
+        if !partial.binds(declared) {
+            return Ok(());
+        }
+        if self.is_comptime_value(expr)? {
+            // Lowering the part spends its steps, so reading its value here spends none.
+            let names = self.names();
+            let steps = names.budget.steps();
+            let (value, ty) = typed_argument(expr, names)?;
+            names.budget.restore(steps);
+            if ty.is_some() || matches!(value, Comptime::Constant { .. }) {
+                let resolver = self.elaborator.resolver;
+                return partial.infer_comptime(declared, &value, ty, expr.span, resolver);
+            }
+            sorted.comptime.push((declared, expr, value));
             return Ok(());
         }
         match (&declared.kind, &expr.kind) {
-            (_, ExprKind::Parenthesized(inner)) => {
-                self.sort_part(partial, declared, inner, typed, contextual)
-            }
-            (TypeKind::Domain { ty, .. }, _) => {
-                self.sort_part(partial, ty, expr, typed, contextual)
-            }
+            (_, ExprKind::Parenthesized(inner)) => self.sort_part(partial, declared, inner, sorted),
+            (TypeKind::Domain { ty, .. }, _) => self.sort_part(partial, ty, expr, sorted),
             (TypeKind::Tuple(types), ExprKind::Tuple(elements))
                 if types.len() == elements.len() =>
             {
                 for (declared, element) in types.iter().zip(elements) {
-                    self.sort_part(partial, declared, element, typed, contextual)?;
+                    self.sort_part(partial, declared, element, sorted)?;
                 }
                 Ok(())
             }
@@ -1169,16 +1183,16 @@ impl<'a> Lowerer<'a, '_> {
             {
                 partial.infer_length(length, elements.len(), expr.span)?;
                 for value in elements {
-                    self.sort_part(partial, element, value, typed, contextual)?;
+                    self.sort_part(partial, element, value, sorted)?;
                 }
                 Ok(())
             }
             _ if self.needs_context(expr)? => {
-                contextual.push((declared, expr));
+                sorted.contextual.push((declared, expr));
                 Ok(())
             }
             _ => {
-                typed.push((declared, expr));
+                sorted.typed.push((declared, expr));
                 Ok(())
             }
         }
@@ -1407,4 +1421,15 @@ impl<'a> Lowerer<'a, '_> {
         }
         Ok(values)
     }
+}
+
+/// The parts of a call that can bind generic parameters, by when they bind.
+#[derive(Default)]
+struct Sorted<'t, 'e> {
+    /// Parts with a type of their own, which bind first.
+    typed: Vec<(&'t ast::Type, &'e ast::Expr)>,
+    /// Comptime parts, with their values, which bind after the expected type.
+    comptime: Vec<(&'t ast::Type, &'e ast::Expr, Comptime)>,
+    /// Parts whose type comes from their context, which bind last.
+    contextual: Vec<(&'t ast::Type, &'e ast::Expr)>,
 }

@@ -486,22 +486,26 @@ pub fn lower_test(
 /// package by package, the root package first, then in declaration order.
 pub fn test_modules(program: &Program, resolver: &Resolver) -> Vec<(ItemId, Symbol)> {
     resolver
-        .declared_items()
+        .spool_items()
         .filter(|(_, info)| {
-            let (file, index) = info.declared().expect("a declared item");
+            let (file, index) = info.declared();
             is_test(&program.files[file.0 as usize].ast.items[index])
         })
         .map(|(id, info)| (id, info.key.clone()))
         .collect()
 }
 
-/// Whether the program has a module that is not a test module.
+/// Whether the program has a module that is not a test module, outside
+/// the standard library.
 pub fn has_module(program: &Program) -> bool {
+    let std = Symbol::from("std");
     program.files.iter().any(|file| {
-        file.ast
-            .items
-            .iter()
-            .any(|item| matches!(item.kind, ast::ItemKind::Module(_)) && !is_test(item))
+        file.package.first() != Some(&std)
+            && file
+                .ast
+                .items
+                .iter()
+                .any(|item| matches!(item.kind, ast::ItemKind::Module(_)) && !is_test(item))
     })
 }
 
@@ -533,7 +537,7 @@ fn elaborate(
     let declared: Vec<Declared> = resolver
         .declared_items()
         .map(|(_, info)| {
-            let (file, index) = info.declared().expect("a declared item");
+            let (file, index) = info.declared();
             Declared {
                 file,
                 item: &program.files[file.0 as usize].ast.items[index],
@@ -619,11 +623,17 @@ fn elaborate(
         externs.insert(declared.key.clone(), declared.item);
     }
 
-    let mut domains = Domains::new();
-    for declared in &declared {
-        let ast::ItemKind::Domain(domain) = &declared.item.kind else {
-            continue;
-        };
+    let mut domains = Domains::default();
+    // `std::Sys` comes first, so it is `SYS`.
+    let mut domain_items: Vec<(&Declared, &ast::DomainItem)> = declared
+        .iter()
+        .filter_map(|declared| match &declared.item.kind {
+            ast::ItemKind::Domain(domain) => Some((declared, domain)),
+            _ => None,
+        })
+        .collect();
+    domain_items.sort_by_key(|(declared, _)| declared.key.as_str() != domain::SYS_KEY);
+    for (declared, domain) in domain_items {
         check_reserved(&domain.name)?;
         check_attributes(&declared.item.attributes, &[], &[])?;
         domains.declare(declared.key, domain)?;
@@ -885,7 +895,7 @@ fn select_top(
     request: Option<&TopRequest>,
 ) -> ElabResult<Option<ItemId>> {
     let item = |id: ItemId| {
-        let (file, index) = resolver.item(id).declared().expect("a declared item");
+        let (file, index) = resolver.item(id).declared();
         &program.files[file.0 as usize].ast.items[index]
     };
     let module_name = |id: ItemId| match &item(id).kind {
@@ -901,7 +911,7 @@ fn select_top(
             // Test modules count only when no other module has the name.
             ([], None) => {
                 let named: Vec<ItemId> = resolver
-                    .declared_items()
+                    .spool_items()
                     .filter(|(id, info)| info.name == *name && module_name(*id).is_some())
                     .map(|(id, _)| id)
                     .collect();
@@ -938,10 +948,8 @@ fn select_top(
         return match candidates.as_slice() {
             [] => Err(unknown()),
             [id] => match module_name(*id) {
-                None => Err(unknown().with_label(
-                    resolver.item(*id).at.expect("a declared item").2,
-                    format!("`{name}` is not a module"),
-                )),
+                None => Err(unknown()
+                    .with_label(resolver.item(*id).at.2, format!("`{name}` is not a module"))),
                 Some(_) if is_test(item(*id)) => Err(error(
                     ElabErrorKind::InvalidTest(TestProblem::Top),
                     request.span,
@@ -963,7 +971,7 @@ fn select_top(
 
     let modules = || {
         resolver
-            .declared_items()
+            .spool_items()
             .map(|(id, _)| id)
             .filter(|&id| module_name(id).is_some() && !is_test(item(id)))
     };
@@ -991,15 +999,12 @@ fn select_top(
 }
 
 /// `DuplicateName` if `name` is also the name of an item of `file`, of a
-/// name it imports with `use p;` or `use p as n;`, or of a built-in item.
+/// name it imports with `use p;` or `use p as n;`, or `Sys`.
 fn check_item_name(name: &ast::Ident, resolver: &Resolver, file: FileId) -> ElabResult<()> {
     check_built_in(name)?;
     match resolver.file_name(file, &name.value) {
         Some(Some(first)) => Err(duplicate(&name.value, first, name.span)),
-        Some(None) => Err(error(
-            ElabErrorKind::DuplicateName(name.value.clone()),
-            name.span,
-        )),
+        Some(None) => Err(crate::resolve::named_sys(name)),
         None => Ok(()),
     }
 }
@@ -2683,6 +2688,7 @@ mod tests {
     mod poison;
     mod signed;
     mod statements;
+    mod stdlib;
     mod type_parameters;
     mod wide;
 

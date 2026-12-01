@@ -20,9 +20,11 @@ use super::types::{Ty, lower_type};
 use super::value::Comptime;
 use super::{Lowerer, Value, check_reserved_word};
 
-/// The default domain `Sys`, built in until `std::Sys` exists. It is always
-/// the first domain.
+/// The default domain `std::Sys`. It is always the first domain.
 pub(super) const SYS: DomainId = DomainId(0);
+
+/// The key of the default domain.
+pub(super) const SYS_KEY: &str = "std::Sys";
 
 /// What unification knows about a value's domain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,38 +156,16 @@ impl Unifier {
 /// The clock period of a domain that doesn't set `period_ps`.
 const DEFAULT_PERIOD_PS: u64 = 10_000;
 
-/// The program's domains, `Sys` first, by item key.
+/// The program's domains, `std::Sys` first, by item key.
+#[derive(Default)]
 pub(super) struct Domains {
     pub(super) list: Vec<Domain>,
     ids: HashMap<Symbol, DomainId>,
-    /// Where each domain is defined, or `None` for the built-in `Sys`.
-    spans: Vec<Option<Span>>,
+    /// Where each domain is defined.
+    spans: Vec<Span>,
 }
 
 impl Domains {
-    /// Only `Sys`: clock `clk`, reset `rst sync high`, rising edge,
-    /// `init: defined`, a period of 10 ns.
-    pub(super) fn new() -> Self {
-        let sys = Domain {
-            name: Symbol::from("Sys"),
-            clock: Symbol::from("clk"),
-            reset: Some(Reset {
-                name: Symbol::from("rst"),
-                kind: ResetKind::Sync,
-                polarity: ResetPolarity::High,
-            }),
-            edge: Edge::Rising,
-            init: Init::Defined,
-            period_ps: DEFAULT_PERIOD_PS,
-        };
-
-        Self {
-            ids: HashMap::from([(sys.name.clone(), SYS)]),
-            list: vec![sys],
-            spans: vec![None],
-        }
-    }
-
     pub(super) fn get(&self, id: DomainId) -> &Domain {
         &self.list[id.0 as usize]
     }
@@ -201,17 +181,18 @@ impl Domains {
         self.list[id.0 as usize].period_ps = period_ps;
     }
 
-    /// Where domain `id` is defined, or `None` for `Sys`.
-    pub(super) fn span(&self, id: DomainId) -> Option<Span> {
+    /// Where domain `id` is defined.
+    pub(super) fn span(&self, id: DomainId) -> Span {
         self.spans[id.0 as usize]
     }
 
-    /// Declares the domain item `key`.
+    /// Declares the domain item `key`. The first one declared is `std::Sys`.
     pub(super) fn declare(&mut self, key: &Symbol, item: &ast::DomainItem) -> ElabResult<()> {
         let id = DomainId(self.list.len() as u32);
+        debug_assert_eq!(id == SYS, key.as_str() == SYS_KEY);
         self.list.push(lower_domain(item)?);
         self.ids.insert(key.clone(), id);
-        self.spans.push(Some(item.name.span));
+        self.spans.push(item.name.span);
         Ok(())
     }
 }

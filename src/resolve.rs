@@ -42,30 +42,53 @@ pub enum Target {
     Package(PackageId),
 }
 
-/// An item of the program, or one the compiler provides.
+/// An item of the program or of the standard library.
 #[derive(Debug, Clone)]
 pub struct ItemInfo {
     /// The item's path from the root package, which no other item has:
-    /// `Name` in the root package, `a::b::Name` in package `a::b`.
+    /// `Name` in the root package, `a::b::Name` in package `a::b`, and
+    /// `std::a::Name` in the standard library's package `std::a`.
     pub key: Symbol,
     pub name: Symbol,
-    /// Where the item is declared, or `None` for one the compiler provides.
-    pub at: Option<(FileId, usize, Span)>,
+    /// Its file, the index of the item in it, and the span of its name.
+    pub at: (FileId, usize, Span),
     pub public: bool,
+    /// Whether the standard library declares it.
+    pub std: bool,
 }
 
 impl ItemInfo {
-    /// The file and the index of its item, for one declared in the program.
-    pub fn declared(&self) -> Option<(FileId, usize)> {
-        self.at.map(|(file, index, _)| (file, index))
+    /// The file and the index of its item.
+    pub fn declared(&self) -> (FileId, usize) {
+        (self.at.0, self.at.1)
     }
 }
 
-/// The items the compiler provides, in the package `std`.
-const BUILT_IN: [&str; 1] = ["Sys"];
+/// The name only `std::Sys` may have.
+const DEFAULT_DOMAIN: &str = "Sys";
 
-/// The names every file imports from `std`.
-const PRELUDE: [&str; 1] = ["Sys"];
+/// The names every file imports, each with the path of its package below `std`.
+const PRELUDE: [(&str, &[&str]); 10] = [
+    ("Sys", &[]),
+    ("delay", &[]),
+    ("past", &[]),
+    ("rose", &[]),
+    ("fell", &[]),
+    ("stable", &[]),
+    ("clog2", &["math"]),
+    ("max", &["math"]),
+    ("min", &["math"]),
+    ("pow2", &["math"]),
+];
+
+/// The packages of `std` that are defined but not built yet, each with
+/// how messages name it.
+const UNBUILT: [(&str, &str); 4] = [
+    ("fsm", "the standard library package `std::fsm`"),
+    ("stream", "the standard library package `std::stream`"),
+    ("cdc", "the standard library package `std::cdc`"),
+    ("reset", "the standard library package `std::reset`"),
+];
 
 const ROOT: PackageId = PackageId(0);
 const STD: PackageId = PackageId(1);
@@ -115,8 +138,8 @@ enum Lookup {
     Missing,
     /// It depends on an import not resolved yet.
     Blocked,
-    /// A name in `std` that the standard library will provide.
-    Std,
+    /// A package of `std` that is defined but not built yet, named by this message.
+    Unbuilt(&'static str),
 }
 
 /// A path's target, and the segments after it, which name a variant or
@@ -149,20 +172,7 @@ impl Resolver {
             settled: Cell::new(false),
         };
         resolver.add_package(Vec::new());
-        let std = resolver.add_package(vec![Symbol::from("std")]);
-        for name in BUILT_IN {
-            let id = ItemId(resolver.items.len() as u32);
-            resolver.items.push(ItemInfo {
-                key: Symbol::from(name),
-                name: Symbol::from(name),
-                at: None,
-                public: true,
-            });
-            resolver.packages[std.0 as usize]
-                .items
-                .insert(Symbol::from(name), id);
-            resolver.keys.insert(Symbol::from(name), id);
-        }
+        resolver.add_package(vec![Symbol::from("std")]);
 
         for (index, file) in program.files.iter().enumerate() {
             let id = FileId(index as u32);
@@ -183,6 +193,7 @@ impl Resolver {
         }
         resolver.resolve_imports()?;
         resolver.check_imports_against_packages(program)?;
+        resolver.check_sys_imports()?;
         Ok(resolver)
     }
 
@@ -190,13 +201,18 @@ impl Resolver {
         &self.items[id.0 as usize]
     }
 
-    /// The items declared in the program, in file order and then in declaration order.
+    /// The items of the program and the standard library, in file order
+    /// and then in declaration order.
     pub fn declared_items(&self) -> impl Iterator<Item = (ItemId, &ItemInfo)> {
         self.items
             .iter()
             .enumerate()
-            .filter(|(_, item)| item.at.is_some())
             .map(|(index, item)| (ItemId(index as u32), item))
+    }
+
+    /// The items of the program, without those of the standard library.
+    pub fn spool_items(&self) -> impl Iterator<Item = (ItemId, &ItemInfo)> {
+        self.declared_items().filter(|(_, item)| !item.std)
     }
 
     /// What `name` names in the scope of `file`: one of its items or
@@ -223,10 +239,10 @@ impl Resolver {
         self.keys.get(key).map(|&item| &self.item(item).key)
     }
 
-    /// The file that declares the item `key`, or `None` for one the compiler provides.
+    /// The file that declares the item `key`, or `None` if no item has that key.
     pub fn file_of_key(&self, key: &Symbol) -> Option<FileId> {
         let item = *self.keys.get(key)?;
-        self.file_of(item)
+        Some(self.file_of(item))
     }
 
     /// The item or package `path` names from `file`, and the segments after
@@ -245,7 +261,7 @@ impl Resolver {
     }
 
     /// Where `name` is bound in `file` by an item or by `use p;` or
-    /// `use p as n;`: `Some(None)` for the name of a built-in item.
+    /// `use p as n;`: `Some(None)` for `Sys`, which only `std::Sys` may be.
     pub fn file_name(&self, file: FileId, name: &Symbol) -> Option<Option<Span>> {
         let scope = &self.packages[self.files[file.0 as usize].0 as usize];
         if let Some(&item) = scope.items.get(name) {
@@ -254,12 +270,12 @@ impl Resolver {
         if let Some(import) = scope.imports.get(name) {
             return Some(Some(import.name.span));
         }
-        BUILT_IN.contains(&name.as_str()).then_some(None)
+        (name.as_str() == DEFAULT_DOMAIN).then_some(None)
     }
 
-    /// The file `item` is declared in, or `None` for one the compiler provides.
-    pub fn file_of(&self, item: ItemId) -> Option<FileId> {
-        self.item(item).at.map(|(file, _, _)| file)
+    /// The file `item` is declared in.
+    pub fn file_of(&self, item: ItemId) -> FileId {
+        self.item(item).at.0
     }
 
     /// The package `segments` names from the root, if there is one.
@@ -289,10 +305,14 @@ impl Resolver {
         id
     }
 
-    /// The package at `path` from the root, created with its parents if missing.
+    /// The package at `path` from the root, created with its parents if
+    /// missing. A path that starts with `std` is in the standard library.
     fn package_at(&mut self, path: &[Symbol]) -> PackageId {
-        let mut package = ROOT;
-        for (depth, segment) in path.iter().enumerate() {
+        let (mut package, start) = match path.first() {
+            Some(first) if first.as_str() == "std" => (STD, 1),
+            _ => (ROOT, 0),
+        };
+        for (depth, segment) in path.iter().enumerate().skip(start) {
             package = match self.packages[package.0 as usize].children.get(segment) {
                 Some(&child) => child,
                 None => {
@@ -314,13 +334,14 @@ impl Resolver {
         ast: &ast::SourceFile,
     ) -> Result<(), ElabError> {
         let path = self.packages[package.0 as usize].path.clone();
+        let std = self.in_std(package);
         for (index, item) in ast.items.iter().enumerate() {
             let Some(name) = item_name(&item.kind) else {
                 continue;
             };
             check_built_in(name)?;
-            if BUILT_IN.contains(&name.value.as_str()) {
-                return Err(built_in(name));
+            if name.value.as_str() == DEFAULT_DOMAIN && package != STD {
+                return Err(named_sys(name));
             }
             let declared = &self.packages[package.0 as usize].items;
             if let Some(&first) = declared.get(&name.value) {
@@ -336,8 +357,9 @@ impl Resolver {
             self.items.push(ItemInfo {
                 key: Symbol::from(key.as_str()),
                 name: name.value.clone(),
-                at: Some((file, index, name.span)),
+                at: (file, index, name.span),
                 public: matches!(item.visibility, Visibility::Public(_)),
+                std,
             });
             self.packages[package.0 as usize]
                 .items
@@ -390,6 +412,20 @@ impl Resolver {
                     duplicate = duplicate.with_label(Span::new(source.source, 0, 0), label);
                 }
                 return Err(duplicate);
+            }
+        }
+        Ok(())
+    }
+
+    /// `DuplicateName` for an import named `Sys` of anything but `std::Sys`.
+    fn check_sys_imports(&self) -> Result<(), ElabError> {
+        let sys = self.keys.get(&Symbol::from("std::Sys")).copied();
+        for package in &self.packages {
+            let Some(import) = package.imports.get(&Symbol::from(DEFAULT_DOMAIN)) else {
+                continue;
+            };
+            if import.target != sys.map(Target::Item) {
+                return Err(named_sys(&import.name));
             }
         }
         Ok(())
@@ -681,13 +717,9 @@ impl Resolver {
     ) -> Result<Option<Resolved<'p>>, (Lookup, usize)> {
         let first = &path[0];
         let mut target = match first.value.as_str() {
+            "root" if self.in_std(package) => return Ok(None),
             "root" => Target::Package(ROOT),
-            "std" => match path.get(1) {
-                Some(next) if !BUILT_IN.contains(&next.value.as_str()) => {
-                    return Err((Lookup::Std, 1));
-                }
-                _ => Target::Package(STD),
-            },
+            "std" => Target::Package(STD),
             _ => match self.scope_lookup(package, &first.value) {
                 Lookup::Found(target) => target,
                 Lookup::Missing => return Ok(None),
@@ -698,6 +730,10 @@ impl Resolver {
         while let (Target::Package(current), Some(segment)) = (target, path.get(at)) {
             target = match self.member(current, &segment.value, package, &mut HashSet::new()) {
                 Lookup::Found(found) => found,
+                Lookup::Missing if current == STD => match unbuilt(&segment.value) {
+                    Some(message) => return Err((Lookup::Unbuilt(message), at)),
+                    None => return Err((Lookup::Missing, at)),
+                },
                 lookup => return Err((lookup, at)),
             };
             at += 1;
@@ -709,7 +745,9 @@ impl Resolver {
     }
 
     /// What `name` names in the scope of the file of `package`: its items
-    /// and imports, its glob imports, the root package's packages, then the prelude.
+    /// and imports, its glob imports, the root package's packages, then
+    /// the prelude. A file of the standard library doesn't see the root
+    /// package's packages.
     fn scope_lookup(&self, package: PackageId, name: &Symbol) -> Lookup {
         let scope = &self.packages[package.0 as usize];
         if let Some(&item) = scope.items.get(name) {
@@ -740,21 +778,35 @@ impl Resolver {
                 },
                 Lookup::Blocked => return Lookup::Blocked,
                 ambiguous @ Lookup::Ambiguous(..) => return ambiguous,
-                Lookup::Missing | Lookup::Private(_) | Lookup::Std => {}
+                Lookup::Missing | Lookup::Private(_) | Lookup::Unbuilt(_) => {}
             }
         }
         if let Some((target, _)) = found {
             return Lookup::Found(target);
         }
 
-        if let Some(&child) = self.packages[ROOT.0 as usize].children.get(name) {
+        if !self.in_std(package)
+            && let Some(&child) = self.packages[ROOT.0 as usize].children.get(name)
+        {
             return Lookup::Found(Target::Package(child));
         }
 
-        match PRELUDE.contains(&name.as_str()) {
-            true => self.member(STD, name, package, &mut HashSet::new()),
-            false => Lookup::Missing,
+        let Some((_, path)) = PRELUDE.iter().find(|(entry, _)| *entry == name.as_str()) else {
+            return Lookup::Missing;
+        };
+        let mut from = STD;
+        for segment in *path {
+            from = self.packages[from.0 as usize].children[&Symbol::from(*segment)];
         }
+        self.member(from, name, package, &mut HashSet::new())
+    }
+
+    /// Whether `package` is `std` or one of its packages.
+    fn in_std(&self, package: PackageId) -> bool {
+        self.packages[package.0 as usize]
+            .path
+            .first()
+            .is_some_and(|first| first.as_str() == "std")
     }
 
     /// What `name` names in `package`, seen from the file of `from`: an
@@ -808,7 +860,7 @@ impl Resolver {
                 },
                 Lookup::Blocked => return Lookup::Blocked,
                 ambiguous @ Lookup::Ambiguous(..) => return ambiguous,
-                Lookup::Missing | Lookup::Private(_) | Lookup::Std => {}
+                Lookup::Missing | Lookup::Private(_) | Lookup::Unbuilt(_) => {}
             }
         }
         match found {
@@ -827,7 +879,7 @@ impl Resolver {
             }
             Lookup::Private(item) => self.private(item, name.span),
             Lookup::Missing => error(ElabErrorKind::UnknownName(name.value.clone()), name.span),
-            Lookup::Std => unsupported("the standard library", name.span),
+            Lookup::Unbuilt(message) => unsupported(message, name.span),
             Lookup::Found(_) | Lookup::Blocked => {
                 unreachable!("only a failed lookup outside `use` resolution is an error")
             }
@@ -836,15 +888,12 @@ impl Resolver {
 
     fn private(&self, item: ItemId, span: Span) -> ElabError {
         let info = self.item(item);
-        let private = error(ElabErrorKind::PrivateItem(info.name.clone()), span);
-        match info.at {
-            Some((_, _, defined)) => private.with_label(defined, "defined here without `pub`"),
-            None => private,
-        }
+        error(ElabErrorKind::PrivateItem(info.name.clone()), span)
+            .with_label(info.at.2, "defined here without `pub`")
     }
 
     fn span(&self, item: ItemId) -> Span {
-        self.item(item).at.expect("a declared item").2
+        self.item(item).at.2
     }
 }
 
@@ -875,10 +924,20 @@ pub fn item_name(kind: &ItemKind) -> Option<&Ident> {
     })
 }
 
-/// `DuplicateName` for a declaration with the name of an item the compiler provides.
-pub fn built_in(name: &Ident) -> ElabError {
-    error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
-        .with_label(name.span, format!("`{}` is built in", name.value))
+/// `DuplicateName` for a declaration named `Sys`, the name only `std::Sys` may have.
+pub fn named_sys(name: &Ident) -> ElabError {
+    error(ElabErrorKind::DuplicateName(name.value.clone()), name.span).with_label(
+        name.span,
+        format!("`{}` is the default domain `std::Sys`", name.value),
+    )
+}
+
+/// The message naming `name` if it is a package of `std` not built yet.
+fn unbuilt(name: &Symbol) -> Option<&'static str> {
+    UNBUILT
+        .iter()
+        .find(|(package, _)| *package == name.as_str())
+        .map(|(_, message)| *message)
 }
 
 /// The name of the item `key`: its last segment.

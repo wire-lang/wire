@@ -11,6 +11,7 @@ mod schedule;
 mod sim;
 mod source;
 mod spool;
+mod stdlib;
 mod testbench;
 mod testing;
 mod verilog;

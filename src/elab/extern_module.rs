@@ -224,12 +224,11 @@ pub(super) fn lower_extern<'a>(
                 setting: Symbol::from("reset"),
                 expected: "set for a `reset` port",
             };
-            let mut failure = error(kind, port.ty.span);
-            if let Some(at) = lowerer.elaborator.domains.span(domain) {
-                let domain = &lowerer.elaborator.domains.get(domain).name;
-                failure = failure.with_label(at, format!("domain `{domain}` has no reset"));
-            }
-            return Err(failure);
+            let at = lowerer.elaborator.domains.span(domain);
+            let name = &lowerer.elaborator.domains.get(domain).name;
+            return Err(
+                error(kind, port.ty.span).with_label(at, format!("domain `{name}` has no reset"))
+            );
         }
         clocks.push(ClockPort {
             name: external.clone(),

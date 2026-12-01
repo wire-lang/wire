@@ -1,0 +1,39 @@
+use std::test::{expect, stimuli};
+
+#[test(cycles = 5)]
+module stimuli_holds_its_last_value() {
+    let x: u<4> @Sys = stimuli([1, 2, 3]);
+    expect(x, [1, 2, 3, 3, 3]);
+}
+
+#[test(cycles = 3)]
+module a_single_value_is_constant() {
+    let x: u<4> @Sys = stimuli([7]);
+    expect(x, [7, 7, 7]);
+    expect(x, [7]);
+}
+
+#[test(cycles = 6)]
+module expect_stops_after_its_values() {
+    reg n: u<4> = 0;
+    n.next = n +% 1;
+    // From edge 3 on, `n` is none of these values, and nothing is checked.
+    expect(n, [0, 1, 2]);
+}
+
+#[test(cycles = 4, reset_cycles = 3)]
+module edges_count_from_reset() {
+    reg n: u<4> = 0;
+    n.next = n +% 1;
+    let x: u<4> @Sys = stimuli([9, 8, 7, 6]);
+    expect(n, [0, 1, 2, 3]);
+    expect(x, [9, 8, 7, 6]);
+}
+
+enum Light { Red, Green, Blue }
+
+#[test(cycles = 3)]
+module stimuli_of_an_enum() {
+    let light: Light @Sys = stimuli([Light::Red, Light::Blue]);
+    expect(light, [Light::Red, Light::Blue, Light::Blue]);
+}

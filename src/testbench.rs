@@ -247,8 +247,11 @@ pub fn run(
     lint.extend(&names);
     verilator(directory, &lint)?;
 
+    // Registers without an initial value start at 0 in every run.
     let mut build = vec![
         "--binary",
+        "--x-initial",
+        "0",
         "--timing",
         "--timescale",
         "1ns/1ns",
@@ -1216,6 +1219,29 @@ mod tests {
                 ones = popcount(a, 0, 8);
                 bits = clog2(1000);
                 mean = { let sum = a + b; (sum >> 1).trunc::<8>() };
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn standard_library_matches_verilator() {
+        differential(
+            "fn mix(a: u<8>, b: u<8>) -> u<8> { a *% 3 +% b }
+
+            module Std(a: in u<8>, b: in u<8>, en: in bool) -> (
+                d: out u<8>, p: out u<8>, r: out bool, f: out bool, s: out bool,
+                t: out u<8>, c: out u<8>, w: out u<clog2(300)>
+            ) {
+                d = delay::<3>(a);
+                p = past(b);
+                r = rose(en);
+                f = fell(en);
+                s = stable(a);
+                t = std::reduce::tree([a, b, 3, a, b], mix);
+                c = std::reduce::chain([a, b, 3, a, b], mix);
+                w = (a as u<9>) +% (pow2(clog2(300)) - max(1, 2));
             }",
             500,
         );

@@ -1,0 +1,38 @@
+/// `xs` reduced with `f` as a balanced tree: the first half rounded up
+/// and the rest are reduced, then combined with `f`.
+pub fn tree<T, const N: uint>(xs: [T; N], const f: fn(T, T) -> T) -> T {
+    tree_part(xs, f, 0, N)
+}
+
+/// `xs[lo..hi]` reduced as `tree` reduces `xs`.
+fn tree_part<T, const N: uint>(xs: [T; N], const f: fn(T, T) -> T, const lo: uint, const hi: uint) -> T {
+    if hi - lo == 1 {
+        return xs[lo];
+    }
+    let mid = lo + (hi - lo + 1) / 2;
+    f(tree_part(xs, f, lo, mid), tree_part(xs, f, mid, hi))
+}
+
+/// `xs` reduced with `f` from left to right: `f(f(xs[0], xs[1]), xs[2])`.
+pub fn chain<T, const N: uint>(xs: [T; N], const f: fn(T, T) -> T) -> T {
+    if N == 1 {
+        return xs[0];
+    }
+    chain_part(xs, f, xs[0], 1, N)
+}
+
+/// `acc` combined with `xs[lo]`, then each later element up to `hi`, by
+/// `f`. Splitting the range keeps the call depth logarithmic.
+fn chain_part<T, const N: uint>(
+    xs: [T; N],
+    const f: fn(T, T) -> T,
+    acc: T,
+    const lo: uint,
+    const hi: uint,
+) -> T {
+    if hi - lo == 1 {
+        return f(acc, xs[lo]);
+    }
+    let mid = lo + (hi - lo) / 2;
+    chain_part(xs, f, chain_part(xs, f, acc, lo, mid), mid, hi)
+}

@@ -143,7 +143,7 @@ pub fn compile_spool(
 }
 
 /// The parsed files of `sources`, after an empty file for the root
-/// package if `sources` has none.
+/// package if `sources` has none, and then the standard library's files.
 fn parse(sources: &[Source]) -> Result<Program, CompileError> {
     let root = match sources.iter().any(|source| source.package.is_empty()) {
         true => None,
@@ -158,6 +158,7 @@ fn parse(sources: &[Source]) -> Result<Program, CompileError> {
     };
     let parsed = sources
         .iter()
+        .chain(&crate::stdlib::sources())
         .map(|source| {
             let tokens = lex(source.id, source.text)?;
             Ok(ProgramFile {

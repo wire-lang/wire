@@ -509,15 +509,43 @@ fn packages_are_not_values_or_types() {
 }
 
 #[test]
-fn std_paths_wait_for_the_standard_library() {
-    let module = "module T() -> (y: out u<4>) { y = std::delay(1); }";
-    let (kind, text, _) = program_error(&[("", module)], None);
-    assert_eq!(kind, ElabErrorKind::Unsupported("the standard library"));
-    assert_eq!(text, "delay");
+fn std_modules_are_never_the_top_module() {
+    // The spool's only module is the top module, though `std` has others.
+    let only = "module T(a: in u<4>) -> (y: out u<4>) { y = delay::<1>(a); }";
+    assert_eq!(lower_program(&[("", only)]).top().name.as_str(), "T");
 
-    // `std::Sys` is the built-in domain, which every file imports.
-    let import = "use std::Sys as Base;\nmodule T(a: in bool @Base) -> (y: out bool) { y = a; }";
-    lower_program(&[("", import)]);
+    let (kind, text, file) = program_error(&[("", only)], Some("delay"));
+    assert_eq!(kind, ElabErrorKind::UnknownName(name("delay")));
+    assert_eq!((text.as_str(), file), ("", None));
+
+    let tests_only = "#[test(cycles = 1)] module t() { assert past(true) || true; }";
+    assert!(matches!(
+        compile_top(&[("", tests_only)], None),
+        Err(CompileError::NoModule)
+    ));
+}
+
+#[test]
+fn packages_hide_prelude_names() {
+    let root = "#[top] module T(a: in u<4>) -> (y: out u<4>, z: out u<4>) {
+        y = delay::Plus(a);
+        z = std::delay::<0>(a);
+    }";
+    let plus = "pub module Plus(a: in u<4>) -> (y: out u<4>) { y = a +% 1; }";
+    let design = lower_program(&[("", root), ("delay", plus)]);
+    assert_eq!(outputs(&design, &[6]), [7, 6]);
+}
+
+#[test]
+fn compile_time_functions_run_through_paths() {
+    let root = "module T() -> (y: out u<{alu::double(3)}>) {
+        assert alu::double(2) == 4;
+        assert std::math::max(2, 5) == 5;
+        y = 0;
+    }";
+    let alu = "pub fn double(const n: uint) -> uint { 2 * n }";
+    let design = lower_program(&[("", root), ("alu", alu)]);
+    assert_eq!(design.top().outputs[0].width, 6);
 }
 
 #[test]

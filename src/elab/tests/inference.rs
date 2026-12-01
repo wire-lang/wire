@@ -374,3 +374,29 @@ fn top_domain_parameters_are_still_missing() {
         ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing(Symbol::from("D")))
     );
 }
+
+#[test]
+fn comptime_array_arguments_bind_their_length() {
+    let module = "module Last<T, const N: uint>(values: in [T; N]) -> (y: out T) {
+            y = values[N - 1];
+        }
+        fn first<T, const N: uint>(values: [T; N]) -> T { values[0] }
+        #[top]
+        module Top() -> (a: out u<8>, b: out u<8>, c: out bool) {
+            a = Last(values: [1, 2, 3]);
+            b = first([4, 5]);
+            c = Last([true, false]);
+        }";
+    assert_eq!(simulate(module, &[]), [3, 4, 0]);
+
+    // A comptime `bool` binds nothing, and nothing else gives `T`.
+    let unbound = "module Last<T, const N: uint>(values: in [T; N]) -> (y: out T) {
+            y = values[N - 1];
+        }
+        #[top]
+        module Top() -> (c: out bool) {
+            let v = Last([true, false]);
+            c = v;
+        }";
+    assert_eq!(lower_error(unbound), uninferred("T"));
+}

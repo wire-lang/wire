@@ -1,0 +1,43 @@
+/// The default domain of every module, pipeline and memory without `@D`.
+pub domain Sys {
+    clock: clk,
+    reset: rst sync high,
+    edge: rising,
+    init: defined,
+    period_ps: 10_000,
+}
+
+/// `x` delayed by `N` active edges. The registers have no reset value, so
+/// the result is poison for the first `N` edges after power-on.
+pub module delay<const N: uint, T, domain D>(x: in T) -> (y: out T) @D {
+    if N == 0 {
+        y = x;
+    } else {
+        reg stages: [T; N];
+        stages.next[0] = x;
+        for i in 1..N {
+            stages.next[i] = stages[i - 1];
+        }
+        y = stages[N - 1];
+    }
+}
+
+/// `x` as it was `N` active edges ago, for assertions.
+pub module past<const N: uint = 1, T, domain D>(x: in T) -> (y: out T) @D {
+    y = delay::<N>(x);
+}
+
+/// Whether `x` went from `false` to `true` at the last edge.
+pub module rose<domain D>(x: in bool) -> (y: out bool) @D {
+    y = x && !past(x);
+}
+
+/// Whether `x` went from `true` to `false` at the last edge.
+pub module fell<domain D>(x: in bool) -> (y: out bool) @D {
+    y = !x && past(x);
+}
+
+/// Whether `x` is unchanged since the last edge.
+pub module stable<T, domain D>(x: in T) -> (y: out bool) @D {
+    y = x == past(x);
+}

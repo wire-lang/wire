@@ -8,6 +8,17 @@ impl SourceId {
     pub const fn new(value: u32) -> Self {
         Self(value)
     }
+
+    /// The `index`th file of the standard library.
+    pub const fn std_file(index: u32) -> Self {
+        Self(u32::MAX - 1 - index)
+    }
+
+    /// The index of the standard library file this id names, if it names one.
+    pub fn std_index(self) -> Option<usize> {
+        let index = (u32::MAX - 1).checked_sub(self.0)? as usize;
+        (index < crate::stdlib::FILE_COUNT).then_some(index)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -50,6 +61,17 @@ pub struct SourceFile {
 }
 
 impl SourceFile {
+    pub fn new(name: impl Into<String>, text: String) -> Self {
+        let line_starts = std::iter::once(0)
+            .chain(text.match_indices('\n').map(|(index, _)| index as u32 + 1))
+            .collect();
+        Self {
+            name: name.into(),
+            text,
+            line_starts,
+        }
+    }
+
     /// The 0-based index of the line containing `offset`.
     pub fn line_index(&self, offset: u32) -> usize {
         self.line_starts.partition_point(|&start| start <= offset) - 1
@@ -85,19 +107,16 @@ pub struct SourceMap {
 
 impl SourceMap {
     pub fn add(&mut self, name: impl Into<String>, text: String) -> SourceId {
-        let line_starts = std::iter::once(0)
-            .chain(text.match_indices('\n').map(|(index, _)| index as u32 + 1))
-            .collect();
         let id = SourceId::new(self.files.len() as u32);
-        self.files.push(SourceFile {
-            name: name.into(),
-            text,
-            line_starts,
-        });
+        self.files.push(SourceFile::new(name, text));
         id
     }
 
+    /// The file `id` names: one added to the map, or a file of the standard library.
     pub fn file(&self, id: SourceId) -> &SourceFile {
-        &self.files[id.0 as usize]
+        match id.std_index() {
+            Some(index) => crate::stdlib::file(index),
+            None => &self.files[id.0 as usize],
+        }
     }
 }

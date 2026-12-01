@@ -1134,13 +1134,15 @@ fn call<'e>(
             )),
         };
     }
+    let callee = callee(target, names)?;
     if let ExprKind::Path(path) = &target.kind
         && path.as_single().is_none()
+        && callee.is_none()
     {
         return literal(expr, names, mode);
     }
 
-    let Some((key, bound)) = callee(target, names)? else {
+    let Some((key, bound)) = callee else {
         return Ok(runtime);
     };
     let function = names

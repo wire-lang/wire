@@ -1,0 +1,2 @@
+// The standard library's behaviour tests. Run them with
+// `wire test --spool std/tests --verilator`.
