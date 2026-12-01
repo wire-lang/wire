@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 use toml::de::{DeTable, DeValue};
 
+use crate::ast::GenericArg;
 use crate::lexer::{Symbol, Token, lex};
-use crate::source::{SourceId, SourceMap, Span, Spanned};
+use crate::parser::parse_top_path;
+use crate::source::{SourceId, SourceMap, Span};
 
 /// The file that marks a spool's directory.
 pub const MANIFEST: &str = "wire.toml";
@@ -22,6 +24,8 @@ pub const RESERVED_NAMES: [&str; 3] = ["std", "this", "root"];
 pub struct Spool {
     /// `None` for a single file.
     pub manifest: Option<Manifest>,
+    /// The directory that holds `wire.toml`, or `None` for a single file.
+    pub directory: Option<PathBuf>,
     /// The root package's file first, then the others in the order of their paths.
     pub files: Vec<SpoolFile>,
 }
@@ -29,10 +33,99 @@ pub struct Spool {
 /// What `wire.toml` says.
 #[derive(Debug)]
 pub struct Manifest {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub name: Symbol,
-    /// The path `top` holds, with the span of its value.
-    pub top: Option<Spanned<Vec<Symbol>>>,
+    /// In the order of their names.
+    pub targets: Vec<Target>,
+    /// The target `default` names, which is one of `targets`.
+    pub default: Option<String>,
+}
+
+/// A `[target.NAME]` table.
+#[derive(Debug)]
+pub struct Target {
+    pub name: String,
+    pub top: TopRequest,
+}
+
+impl Manifest {
+    /// The target `name` names, else the one `default` names, else the
+    /// only one. `None` for a spool without targets.
+    pub fn target(&self, name: Option<&str>) -> Result<Option<&Target>, String> {
+        let Some(wanted) = name.or(self.default.as_deref()) else {
+            return Ok(self.targets.first());
+        };
+        let found = self.targets.iter().find(|target| target.name == wanted);
+        if let Some(target) = found {
+            return Ok(Some(target));
+        }
+        let names: Vec<String> = self
+            .targets
+            .iter()
+            .map(|target| format!("`{}`", target.name))
+            .collect();
+        Err(match names.is_empty() {
+            true => format!("no target named `{wanted}`: the spool has no targets"),
+            false => format!(
+                "no target named `{wanted}`: the spool's targets are {}",
+                names.join(", ")
+            ),
+        })
+    }
+}
+
+/// A top module path, as a target's `top` holds it, and where it is written.
+#[derive(Debug, Clone)]
+pub struct TopRequest {
+    pub path: Vec<Symbol>,
+    pub arguments: Vec<GenericArg>,
+    pub span: Span,
+}
+
+impl TopRequest {
+    /// The top module path `text`, written at `span`. With `offset`, the
+    /// text starts at that offset in `span`'s source and each part of it
+    /// gets its own span. Without one, every part gets `span`.
+    pub fn parse(text: &str, span: Span, offset: Option<u32>) -> Result<Self, String> {
+        let invalid = |detail: String| format!("`{text}` is not a top module path: {detail}");
+        let mut tokens = lex(span.source, text).map_err(|error| invalid(error.to_string()))?;
+        // The lexer skips comments, so text between tokens must be whitespace.
+        let mut end = 0;
+        for token in &tokens {
+            let gap = &text[end..token.span.start as usize];
+            if !gap.trim().is_empty() {
+                return Err(invalid("it contains a comment".to_owned()));
+            }
+            end = token.span.end as usize;
+        }
+        if !text[end..].trim().is_empty() {
+            return Err(invalid("it contains a comment".to_owned()));
+        }
+        for token in &mut tokens {
+            token.span = match offset {
+                Some(offset) => Span::new(
+                    span.source,
+                    token.span.start + offset,
+                    token.span.end + offset,
+                ),
+                None => span,
+            };
+        }
+        let (path, arguments) =
+            parse_top_path(span.source, tokens).map_err(|error| invalid(error.to_string()))?;
+        let path: Vec<Symbol> = path
+            .segments
+            .into_iter()
+            .map(|segment| match name_problem(segment.value.as_str()) {
+                None => Ok(segment.value),
+                Some(problem) => Err(invalid(format!("`{}` {problem}", segment.value))),
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            path,
+            arguments,
+            span,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -91,6 +184,7 @@ pub fn load(directory: &Path, sources: &mut SourceMap) -> Result<Spool, SpoolErr
 
     Ok(Spool {
         manifest: Some(manifest),
+        directory: Some(directory.to_path_buf()),
         files,
     })
 }
@@ -105,6 +199,7 @@ pub fn load_file(path: &Path, sources: &mut SourceMap) -> Result<Spool, SpoolErr
     };
     Ok(Spool {
         manifest: None,
+        directory: None,
         files: vec![file],
     })
 }
@@ -238,23 +333,30 @@ fn manifest(source: SourceId, text: &str) -> Result<Manifest, SpoolError> {
     })?;
 
     let mut spool = None;
+    let mut targets = Vec::new();
     for (key, value) in table.get_ref() {
         match (key.get_ref().as_ref(), value.get_ref()) {
-            ("spool", DeValue::Table(settings)) => spool = Some(settings),
-            ("spool", _) => {
-                return Err(invalid("`spool` is not a table".to_owned(), value.span()));
+            ("spool", DeValue::Table(settings)) => spool = Some((key.span(), settings)),
+            ("target", DeValue::Table(tables)) => {
+                for (name, value) in tables {
+                    targets.push(target(source, text, name, value)?);
+                }
+            }
+            (name @ ("spool" | "target"), _) => {
+                return Err(invalid(format!("`{name}` is not a table"), value.span()));
             }
             (other, _) => {
                 return Err(invalid(format!("unknown table `{other}`"), key.span()));
             }
         }
     }
-    let Some(spool) = spool else {
+    let Some((header, spool)) = spool else {
         return Err(invalid("missing table `[spool]`".to_owned(), 0..0));
     };
+    targets.sort_by(|a: &Target, b| a.name.cmp(&b.name));
 
     let mut name = None;
-    let mut top = None;
+    let mut default = None;
     for (key, value) in spool {
         let text = match value.get_ref() {
             DeValue::String(text) => text.as_ref(),
@@ -274,36 +376,90 @@ fn manifest(source: SourceId, text: &str) -> Result<Manifest, SpoolError> {
                 }
                 name = Some(Symbol::from(text));
             }
-            "top" => {
-                let segments: Option<Vec<Symbol>> = text
-                    .split("::")
-                    .map(|segment| match name_problem(segment) {
-                        None => Some(Symbol::from(segment)),
-                        Some(_) => None,
-                    })
-                    .collect();
-                let Some(segments) = segments else {
-                    let message = format!("`{text}` is not a path to a module");
+            "default" => {
+                if !targets.iter().any(|target| target.name == text) {
+                    let message = format!("no target named `{text}`");
                     return Err(invalid(message, value.span()));
-                };
-                top = Some(Spanned {
-                    value: segments,
-                    span: span(value.span()),
-                });
+                }
+                default = Some(text.to_owned());
+            }
+            "top" => {
+                let message =
+                    "unknown key `top`: a top module goes in a `[target.NAME]` table".to_owned();
+                return Err(invalid(message, key.span()));
             }
             other => return Err(invalid(format!("unknown key `{other}`"), key.span())),
         }
     }
 
     let Some(name) = name else {
-        let header = table
-            .get_ref()
-            .keys()
-            .find(|key| key.get_ref() == "spool")
-            .map_or(0..0, |key| key.span());
         return Err(invalid("missing key `name`".to_owned(), header));
     };
-    Ok(Manifest { name, top })
+    if default.is_none() && targets.len() > 1 {
+        let message = "missing key `default`, which the spool needs with several targets";
+        return Err(invalid(message.to_owned(), header));
+    }
+    Ok(Manifest {
+        name,
+        targets,
+        default,
+    })
+}
+
+/// The target `[target.NAME]` in `text`, the `wire.toml` in source `source`.
+fn target(
+    source: SourceId,
+    text: &str,
+    name: &toml::Spanned<std::borrow::Cow<str>>,
+    value: &toml::Spanned<DeValue>,
+) -> Result<Target, SpoolError> {
+    let span = |range: Range<usize>| Span::new(source, range.start as u32, range.end as u32);
+    let invalid = |message: String, range: Range<usize>| SpoolError::Invalid {
+        message,
+        span: span(range),
+    };
+
+    let target_name = name.get_ref().as_ref();
+    let valid = !target_name.is_empty()
+        && target_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !valid {
+        let message = format!("`{target_name}` is not a target name");
+        return Err(invalid(message, name.span()));
+    }
+    let DeValue::Table(settings) = value.get_ref() else {
+        let message = format!("`target.{target_name}` is not a table");
+        return Err(invalid(message, value.span()));
+    };
+
+    let mut top = None;
+    for (key, value) in settings {
+        match key.get_ref().as_ref() {
+            "top" => {
+                let DeValue::String(top_text) = value.get_ref() else {
+                    return Err(invalid("`top` is not a string".to_owned(), value.span()));
+                };
+                // Parts of the string get their own spans unless it has escape sequences.
+                let range = value.span();
+                let raw = &text[range.clone()];
+                let plain = raw.len() == top_text.len() + 2 && raw[1..raw.len() - 1] == **top_text;
+                let offset = plain.then_some(range.start as u32 + 1);
+                let request = TopRequest::parse(top_text, span(range.clone()), offset)
+                    .map_err(|message| invalid(message, range))?;
+                top = Some(request);
+            }
+            other => return Err(invalid(format!("unknown key `{other}`"), key.span())),
+        }
+    }
+    let Some(top) = top else {
+        let message = format!("target `{target_name}` has no key `top`");
+        return Err(invalid(message, name.span()));
+    };
+    Ok(Target {
+        name: target_name.to_owned(),
+        top,
+    })
 }
 
 /// What `wire new` and `wire init` write.
@@ -322,6 +478,9 @@ module Top(en: in bool) -> (count: out u<8>) {
 }
 ";
 
+    /// The `.gitignore` of a new spool.
+    const GITIGNORE: &str = "/build/\n";
+
     /// Creates the directory `path` and a spool in it, named `name` or
     /// after the directory. Returns the spool's name.
     pub fn new(path: &Path, name: Option<&str>) -> Result<Symbol, String> {
@@ -332,6 +491,7 @@ module Top(en: in bool) -> (count: out u<8>) {
         fs::create_dir_all(path.join("src")).map_err(|error| cannot("create", path, error))?;
         write(&path.join(MANIFEST), &manifest_text(&name))?;
         write(&path.join("src").join("root.wire"), ROOT)?;
+        write(&path.join(".gitignore"), GITIGNORE)?;
         Ok(name)
     }
 
@@ -350,6 +510,10 @@ module Top(en: in bool) -> (count: out u<8>) {
         write(&manifest, &manifest_text(&name))?;
         if !has_sources {
             write(&src.join("root.wire"), ROOT)?;
+        }
+        let gitignore = path.join(".gitignore");
+        if !gitignore.exists() {
+            write(&gitignore, GITIGNORE)?;
         }
         Ok(name)
     }
@@ -439,18 +603,167 @@ mod tests {
     }
 
     fn invalid(text: &str) -> String {
+        invalid_at(text).0
+    }
+
+    /// The message of the `InvalidSpool` that `text` gives, and the text its span covers.
+    fn invalid_at(text: &str) -> (String, &str) {
         match parsed(text) {
-            Err(SpoolError::Invalid { message, .. }) => message,
+            Err(SpoolError::Invalid { message, span }) => {
+                (message, &text[span.start as usize..span.end as usize])
+            }
             other => panic!("expected `InvalidSpool`, got {other:?}"),
         }
     }
 
+    fn names(manifest: &Manifest) -> Vec<&str> {
+        manifest
+            .targets
+            .iter()
+            .map(|target| target.name.as_str())
+            .collect()
+    }
+
     #[test]
-    fn reads_the_name_and_top() {
-        let manifest = parsed("[spool]\nname = \"blinky\"\ntop = \"a::Top\"\n").unwrap();
+    fn reads_the_name_and_targets() {
+        let text = "[spool]
+name = \"blinky\"
+default = \"board\"
+
+[target.wide]
+top = \"a::Core::<32>\"
+
+[target.board]
+top = 'Top'
+";
+        let manifest = parsed(text).unwrap();
         assert_eq!(manifest.name, Symbol::from("blinky"));
-        let top = manifest.top.unwrap();
-        assert_eq!(top.value, vec![Symbol::from("a"), Symbol::from("Top")]);
+        assert_eq!(names(&manifest), ["board", "wide"]);
+        assert_eq!(manifest.default.as_deref(), Some("board"));
+
+        let wide = &manifest.targets[1].top;
+        assert_eq!(wide.path, [Symbol::from("a"), Symbol::from("Core")]);
+        assert_eq!(wide.arguments.len(), 1);
+        let span = |span: Span| &text[span.start as usize..span.end as usize];
+        assert_eq!(span(wide.span), "\"a::Core::<32>\"");
+        let crate::ast::GenericArg::Const(argument) = &wide.arguments[0] else {
+            panic!("a constant argument");
+        };
+        assert_eq!(span(argument.span), "32");
+        let board = &manifest.targets[0].top;
+        assert_eq!(board.path, [Symbol::from("Top")]);
+
+        // A string with escape sequences gives every part the string's span.
+        let escaped = "[spool]\nname = \"x\"\n[target.t]\ntop = \"Core::<\\u0033>\"\n";
+        let manifest = parsed(escaped).unwrap();
+        let top = &manifest.targets[0].top;
+        let crate::ast::GenericArg::Const(argument) = &top.arguments[0] else {
+            panic!("a constant argument");
+        };
+        assert_eq!(argument.span, top.span);
+        assert_eq!(
+            &escaped[top.span.start as usize..top.span.end as usize],
+            "\"Core::<\\u0033>\""
+        );
+
+        let none = parsed("[spool]\nname = \"x\"\n").unwrap();
+        assert!(none.targets.is_empty());
+        assert_eq!(none.default, None);
+    }
+
+    #[test]
+    fn picks_a_target() {
+        let one = parsed("[spool]\nname = \"x\"\n[target.only]\ntop = \"A\"\n").unwrap();
+        let picked = |manifest: &Manifest, name| {
+            manifest
+                .target(name)
+                .map(|target| target.map(|target| target.name.clone()))
+        };
+        assert_eq!(picked(&one, None), Ok(Some("only".to_owned())));
+        assert_eq!(picked(&one, Some("only")), Ok(Some("only".to_owned())));
+        assert_eq!(
+            picked(&one, Some("other")),
+            Err("no target named `other`: the spool's targets are `only`".to_owned())
+        );
+
+        let two = "[spool]\nname = \"x\"\ndefault = \"b\"\n[target.a]\ntop = \"A\"\n[target.b]\ntop = \"B\"\n";
+        let two = parsed(two).unwrap();
+        assert_eq!(picked(&two, None), Ok(Some("b".to_owned())));
+        assert_eq!(picked(&two, Some("a")), Ok(Some("a".to_owned())));
+        assert_eq!(
+            picked(&two, Some("c")),
+            Err("no target named `c`: the spool's targets are `a`, `b`".to_owned())
+        );
+
+        let none = parsed("[spool]\nname = \"x\"\n").unwrap();
+        assert_eq!(picked(&none, None), Ok(None));
+        assert_eq!(
+            picked(&none, Some("a")),
+            Err("no target named `a`: the spool has no targets".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_targets() {
+        let spool = "[spool]\nname = \"x\"\n";
+        let with = |rest: &str| format!("{spool}{rest}");
+
+        let cases = [
+            (
+                with("[target.\"a b\"]\ntop = \"A\"\n"),
+                "`a b` is not a target name",
+                "\"a b\"",
+            ),
+            (
+                with("[target.\"\"]\ntop = \"A\"\n"),
+                "`` is not a target name",
+                "\"\"",
+            ),
+            (with("[target.a]\n"), "target `a` has no key `top`", "a"),
+            (
+                with("[target.a]\ntop = \"A\"\nfamily = \"ice40\"\n"),
+                "unknown key `family`",
+                "family",
+            ),
+            (with("[target.a]\ntop = 3\n"), "`top` is not a string", "3"),
+            (
+                format!("target = 3\n{spool}"),
+                "`target` is not a table",
+                "3",
+            ),
+            (with("[target]\na = 3\n"), "`target.a` is not a table", "3"),
+            (
+                with("[target.a]\ntop = \"a::\"\n"),
+                "`a::` is not a top module path: expected `<`, found end of file",
+                "\"a::\"",
+            ),
+            (
+                "[spool]\nname = \"x\"\ndefault = \"b\"\n[target.a]\ntop = \"A\"\n".to_owned(),
+                "no target named `b`",
+                "\"b\"",
+            ),
+            (
+                "[spool]\nname = \"x\"\ndefault = \"b\"\n".to_owned(),
+                "no target named `b`",
+                "\"b\"",
+            ),
+            (
+                with("[target.a]\ntop = \"A\"\n[target.b]\ntop = \"B\"\n"),
+                "missing key `default`, which the spool needs with several targets",
+                "spool",
+            ),
+            (
+                "[spool]\nname = \"x\"\ntop = \"Top\"\n".to_owned(),
+                "unknown key `top`: a top module goes in a `[target.NAME]` table",
+                "top",
+            ),
+        ];
+        for (text, message, at) in cases {
+            assert_eq!(invalid_at(&text), (message.to_owned(), at), "{text}");
+        }
+
+        let named = "[spool]\nname = \"x\"\ndefault = \"top\"\n[target.arty-a7_2]\ntop = \"A\"\n[target.top]\ntop = \"B\"\n";
+        assert_eq!(names(&parsed(named).unwrap()), ["arty-a7_2", "top"]);
     }
 
     #[test]
@@ -474,10 +787,6 @@ mod tests {
         assert_eq!(
             invalid("[spool]\nname = \"std\"\n"),
             "`std` is the standard library's name"
-        );
-        assert_eq!(
-            invalid("[spool]\nname = \"x\"\ntop = \"a::\"\n"),
-            "`a::` is not a path to a module"
         );
         assert!(!invalid("[spool\n").is_empty());
     }
@@ -509,7 +818,7 @@ mod tests {
         for (path, text) in [
             (
                 "wire.toml",
-                "[spool]\nname = \"chip\"\ntop = \"core::Top\"\n",
+                "[spool]\nname = \"chip\"\n[target.t]\ntop = \"core::Top\"\n",
             ),
             ("src/zeta.wire", ""),
             ("src/root.wire", ""),
@@ -540,8 +849,10 @@ mod tests {
             ["", "alu", "alu::ops", "deep::inner::leaf", "zeta"]
         );
         assert_eq!(spool.files[2].directory, root.join("src/alu"));
-        let top = spool.manifest.unwrap().top.unwrap().value;
-        assert_eq!(top, [Symbol::from("core"), Symbol::from("Top")]);
+        assert_eq!(spool.directory.as_deref(), Some(root.as_path()));
+        let manifest = spool.manifest.unwrap();
+        let top = &manifest.targets[0].top.path;
+        assert_eq!(top, &[Symbol::from("core"), Symbol::from("Top")]);
 
         let nested = root.join("src/alu/ops");
         fs::create_dir_all(&nested).unwrap();
@@ -602,6 +913,8 @@ mod tests {
         assert_eq!(manifest, "[spool]\nname = \"blinky\"\n");
         let root_file = fs::read_to_string(blinky.join("src/root.wire")).unwrap();
         crate::compile::compile(SourceId::new(0), &root_file).expect("the starter module compiles");
+        let gitignore = fs::read_to_string(blinky.join(".gitignore")).unwrap();
+        assert_eq!(gitignore, "/build/\n");
         assert_eq!(
             scaffold::new(&blinky, None).unwrap_err(),
             format!("`{}` already exists", blinky.display())
@@ -627,6 +940,7 @@ mod tests {
             Symbol::from("existing")
         );
         assert!(!existing.join("src/root.wire").exists());
+        assert!(existing.join(".gitignore").is_file());
         assert_eq!(
             fs::read_to_string(existing.join("src/a/b.wire")).unwrap(),
             "// mine\n"
@@ -638,8 +952,12 @@ mod tests {
         );
 
         let fresh = root.join("fresh");
+        fs::create_dir_all(&fresh).unwrap();
+        fs::write(fresh.join(".gitignore"), "/target/\n").unwrap();
         scaffold::init(&fresh, None).unwrap();
         assert!(fresh.join("src/root.wire").is_file());
+        let gitignore = fs::read_to_string(fresh.join(".gitignore")).unwrap();
+        assert_eq!(gitignore, "/target/\n", "an existing `.gitignore` stays");
 
         // The name comes from the directory `..` leads to.
         let parent = root.join("parent");

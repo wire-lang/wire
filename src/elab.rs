@@ -33,6 +33,7 @@ use crate::ir::{
 use crate::lexer::Symbol;
 use crate::resolve::{FileId, ItemId, Program, Resolver};
 use crate::source::Span;
+use crate::spool::TopRequest;
 
 use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
 pub use assertion::TestSettings;
@@ -40,7 +41,7 @@ use comb::{Comb, Local, Target};
 use comptime::{BODY, Budget, Constants, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
-use error::{DirectionProblem, ElabResult, Limit, TestProblem, loop_error};
+use error::{DirectionProblem, ElabResult, GenericProblem, Limit, TestProblem, loop_error};
 pub(crate) use error::{ElabErrorKind, ImportProblem, error, unsupported};
 use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
@@ -448,14 +449,6 @@ struct Value {
     ty: Ty,
 }
 
-/// The module `--top` or `top` in `wire.toml` names: its path from the
-/// root package, and where it is written. A span in
-/// `SourceId::COMMAND_LINE` stands for `--top`.
-pub struct TopRequest {
-    pub path: Vec<Symbol>,
-    pub span: Span,
-}
-
 /// Elaborates the program's top module and every module it instantiates.
 pub fn lower_design(
     program: &Program,
@@ -507,7 +500,7 @@ fn is_test(item: &ast::Item) -> bool {
 /// Which module `elaborate` makes the top.
 #[derive(Clone, Copy)]
 enum Choice<'r> {
-    /// The one `--top` or `top` names, else the one `#[top]` marks, else the only one.
+    /// The one a target's `top` names, else the one `#[top]` marks, else the only one.
     Top(Option<&'r TopRequest>),
     Test(ItemId),
 }
@@ -815,7 +808,11 @@ fn elaborate(
         program,
         resolver,
     };
-    let top = elaborator.instantiate_top(&top_key, top_item)?;
+    let request = match choice {
+        Choice::Top(request) => request,
+        Choice::Test(_) => None,
+    };
+    let top = elaborator.instantiate_top(&top_key, top_item, request)?;
     elaborator.check_external_names(top)?;
 
     let design = Design {
@@ -1140,14 +1137,43 @@ fn invalid_attribute_arguments(attribute: &ast::Attribute, expected: &'static st
 }
 
 impl<'a> Elaborator<'a> {
-    /// The top module, with every generic parameter at its default.
-    fn instantiate_top(&mut self, key: &Symbol, item: &'a ast::ModuleItem) -> ElabResult<ModuleId> {
+    /// The top module, with every generic parameter at its default but
+    /// those `request` gives arguments for. Those are written in the root
+    /// package's file.
+    fn instantiate_top(
+        &mut self,
+        key: &Symbol,
+        item: &'a ast::ModuleItem,
+        request: Option<&TopRequest>,
+    ) -> ElabResult<ModuleId> {
+        let arguments = request.map_or(&[][..], |request| &request.arguments);
         let budget = Budget::default();
         let owner = item.signature.name.value.clone();
-        let caller = self.signature_names(key, &NO_PARAMS, &budget, &owner);
+        let base = self.signature_names(key, &NO_PARAMS, &budget, &owner);
+        let caller = Names {
+            file: FileId(0),
+            ..base
+        };
         let generics = &item.signature.generics;
-        let partial = Partial::explicit(&owner, key, generics, &[], caller)?;
-        let params = partial.finish(None, Unbound::Missing, true, caller, &|failure| failure)?;
+        for (generic, argument) in generics.iter().zip(arguments) {
+            if let ast::GenericArg::Infer(span) = argument {
+                let problem = GenericProblem::UninferredTop(generic.name().value.clone());
+                return Err(error(ElabErrorKind::InvalidGenericArgument(problem), *span));
+            }
+        }
+        let partial = Partial::explicit(&owner, key, generics, arguments, caller)?;
+        // A parameter of the top module without an argument is reported at the path.
+        let parameter = |span: Span| generics.iter().any(|generic| generic.name().span == span);
+        let params = partial
+            .finish(None, Unbound::Missing, true, base, &|failure| failure)
+            .map_err(|failure| match (request, &failure.kind) {
+                (
+                    Some(request),
+                    ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing(_)),
+                ) if parameter(failure.span) => error(failure.kind.clone(), request.span)
+                    .with_label(failure.span, "the parameter"),
+                _ => failure,
+            })?;
         self.elaborate_instance(key.clone(), item, params, budget, None)
     }
 

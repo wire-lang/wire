@@ -140,7 +140,7 @@ pub enum ElabErrorKind {
     MixedArguments,
     #[error("{}", not_a_value(.name, .what))]
     NotAValue { name: Symbol, what: Valueless },
-    /// The path of one of the modules `--top` or `top` names, or `None` if neither names one.
+    /// The path of one of the modules a target's `top` names, or `None` if it names none.
     #[error("{}", ambiguous_top(.0))]
     AmbiguousTop(Option<Symbol>),
     #[error("`{0}` is private to its file")]
@@ -405,6 +405,8 @@ pub enum GenericProblem {
     },
     #[error("cannot infer `{0}`; give it with `::<…>`")]
     Uninferred(Symbol),
+    #[error("cannot infer `{0}` of the top module; give its value")]
+    UninferredTop(Symbol),
     #[error("cannot infer `{parameter}` of `{item}`; give the value a type")]
     UninferredType { parameter: Symbol, item: Symbol },
 }

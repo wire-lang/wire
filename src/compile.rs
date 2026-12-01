@@ -1,14 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use crate::elab::{
-    ElabError, TestSettings, TopRequest, has_module, lower_design, lower_test, test_modules,
-};
+use crate::ast::SourceFile;
+use crate::elab::{ElabError, TestSettings, has_module, lower_design, lower_test, test_modules};
 use crate::ir::Design;
 use crate::lexer::{LexError, Symbol, lex};
 use crate::parser::{ParseError, parse_source_file};
 use crate::resolve::{Program, ProgramFile, Resolver};
-use crate::source::{SourceId, SourceMap};
-use crate::spool::{Spool, SpoolError};
+use crate::source::{SourceId, SourceMap, Span};
+use crate::spool::{Spool, SpoolError, TopRequest};
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum CompileError {
@@ -134,29 +133,30 @@ pub fn spool_sources<'s>(spool: &Spool, sources: &'s SourceMap) -> Vec<Source<'s
         .collect()
 }
 
-/// Compiles `spool`, whose top module is `top`, else the one `wire.toml` names.
+/// Compiles `spool`, whose top module `top` names, if given.
 pub fn compile_spool(
     spool: &Spool,
     sources: &SourceMap,
     top: Option<&TopRequest>,
 ) -> Result<Design, CompileError> {
-    let manifest_top = spool
-        .manifest
-        .as_ref()
-        .and_then(|manifest| manifest.top.as_ref())
-        .map(|top| TopRequest {
-            path: top.value.clone(),
-            span: top.span,
-        });
-    compile_sources(
-        &spool_sources(spool, sources),
-        top.or(manifest_top.as_ref()),
-    )
+    compile_sources(&spool_sources(spool, sources), top)
 }
 
-/// The parsed files of `sources`.
+/// The parsed files of `sources`, after an empty file for the root
+/// package if `sources` has none.
 fn parse(sources: &[Source]) -> Result<Program, CompileError> {
-    let files = sources
+    let root = match sources.iter().any(|source| source.package.is_empty()) {
+        true => None,
+        false => Some(ProgramFile {
+            package: Vec::new(),
+            ast: SourceFile {
+                items: Vec::new(),
+                span: Span::command_line(),
+            },
+            directory: PathBuf::new(),
+        }),
+    };
+    let parsed = sources
         .iter()
         .map(|source| {
             let tokens = lex(source.id, source.text)?;
@@ -166,7 +166,8 @@ fn parse(sources: &[Source]) -> Result<Program, CompileError> {
                 directory: source.directory.clone(),
             })
         })
-        .collect::<Result<_, CompileError>>()?;
+        .collect::<Result<Vec<_>, CompileError>>()?;
+    let files = root.into_iter().chain(parsed).collect();
     Ok(Program { files })
 }
 

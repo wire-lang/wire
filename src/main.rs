@@ -15,6 +15,7 @@ mod testing;
 mod verilog;
 
 use std::{
+    collections::HashSet,
     error::Error,
     fs,
     path::{Path, PathBuf},
@@ -28,11 +29,9 @@ use num_bigint::BigInt;
 use crate::bits::Bits;
 use crate::compile::{CompileError, compile_spool, source_tests, spool_sources};
 use crate::diagnostics::Diagnostic;
-use crate::elab::TopRequest;
 use crate::ir::{Design, Port};
-use crate::lexer::Symbol;
 use crate::sim::{SimError, Value};
-use crate::source::{SourceMap, Span};
+use crate::source::SourceMap;
 use crate::spool::Spool;
 use crate::testing::{Failure as TestFailure, missing_model, run_test, sim_diagnostic};
 
@@ -67,16 +66,16 @@ enum Command {
     /// Emit Verilog for the top module and everything it instantiates
     #[bpaf(command)]
     Verilog {
-        /// Write each module to DIR/Name.v instead of printing them
+        /// Write each module to DIR/Name.v instead of the build directory, or print them with -
         #[bpaf(long, argument("DIR"))]
         out: Option<PathBuf>,
 
         #[bpaf(external(sources))]
         sources: Sources,
 
-        /// The top module's path from the root package
-        #[bpaf(long, argument("PATH"))]
-        top: Option<String>,
+        /// The target to build, instead of the spool's default
+        #[bpaf(long, argument("NAME"))]
+        target: Option<String>,
     },
 
     /// Simulate the top module with constant inputs
@@ -93,9 +92,9 @@ enum Command {
         #[bpaf(external(sources))]
         sources: Sources,
 
-        /// The top module's path from the root package
-        #[bpaf(long, argument("PATH"))]
-        top: Option<String>,
+        /// The target to build, instead of the spool's default
+        #[bpaf(long, argument("NAME"))]
+        target: Option<String>,
     },
 
     /// Run the test modules
@@ -179,16 +178,24 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             println!("Created spool `{name}`");
             Ok(ExitCode::SUCCESS)
         }
-        Command::Verilog { out, sources, top } => {
-            emit(&load(&sources, top.as_deref())?.0, out.as_deref())
+        Command::Verilog {
+            out,
+            sources,
+            target,
+        } => {
+            let loaded = load(&sources, target.as_deref())?;
+            emit(&loaded.design, out.as_deref(), loaded.build.as_deref())?;
+            Ok(ExitCode::SUCCESS)
         }
         Command::Sim {
             cycles,
             set,
             sources,
-            top,
+            target,
         } => {
-            let (design, sources) = load(&sources, top.as_deref())?;
+            let Loaded {
+                design, sources, ..
+            } = load(&sources, target.as_deref())?;
             let design = design
                 .simulation()
                 .map_err(|missing| Rendered(missing_model(&missing).render(&sources)))?;
@@ -238,32 +245,39 @@ fn read(from: &Sources) -> Result<(Spool, SourceMap), Box<dyn Error>> {
     Ok((spool, sources))
 }
 
-/// `--top PATH` as the path it holds.
-fn top_request(text: &str) -> Result<TopRequest, Box<dyn Error>> {
-    let path: Option<Vec<Symbol>> = text
-        .split("::")
-        .map(|segment| match spool::name_problem(segment) {
-            None => Some(Symbol::from(segment)),
-            Some(_) => None,
-        })
-        .collect();
-    match path {
-        Some(path) => Ok(TopRequest {
-            path,
-            span: Span::command_line(),
-        }),
-        None => Err(format!("`{text}` is not a path to a module").into()),
-    }
+/// A compiled design, with its sources.
+#[derive(Debug)]
+struct Loaded {
+    design: Design,
+    sources: SourceMap,
+    /// The build directory, or `None` for a single file.
+    build: Option<PathBuf>,
 }
 
-/// Reads and compiles the design `from` names, whose top module is `top`
-/// if given, and returns it with its sources.
-fn load(from: &Sources, top: Option<&str>) -> Result<(Design, SourceMap), Box<dyn Error>> {
-    let top = top.map(top_request).transpose()?;
+/// Reads and compiles the design `from` names, whose top module is the
+/// top of the target `target` names, else of the spool's default target.
+fn load(from: &Sources, target: Option<&str>) -> Result<Loaded, Box<dyn Error>> {
     let (spool, sources) = read(from)?;
-    let design =
-        compile_spool(&spool, &sources, top.as_ref()).map_err(|error| rendered(error, &sources))?;
-    Ok((design, sources))
+    if target.is_some() && spool.manifest.is_none() {
+        return Err("`--target` cannot be combined with `--file`, which has no targets".into());
+    }
+
+    let (target, build) = match (&spool.manifest, &spool.directory) {
+        (Some(manifest), Some(directory)) => {
+            let target = manifest.target(target)?;
+            let name = target.map_or(manifest.name.as_str(), |target| target.name.as_str());
+            (target, Some(directory.join("build").join(name)))
+        }
+        _ => (None, None),
+    };
+    let top = target.map(|target| &target.top);
+
+    let design = compile_spool(&spool, &sources, top).map_err(|error| rendered(error, &sources))?;
+    Ok(Loaded {
+        design,
+        sources,
+        build,
+    })
 }
 
 /// `error`, rendered with its source location.
@@ -308,23 +322,57 @@ fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<d
     Ok(code)
 }
 
-/// Prints every module, or writes each to `out/Name.v`.
-fn emit(design: &Design, out: Option<&Path>) -> Result<ExitCode, Box<dyn Error>> {
+/// Writes each module to `out/Name.v`, or prints them if `out` is `-`.
+/// Without `out`, writes them to `build` and then deletes every other `.v`
+/// file there, or prints them if there is no build directory.
+fn emit(design: &Design, out: Option<&Path>, build: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let modules = verilog::emit_verilog(design);
 
-    let Some(directory) = out else {
+    let directory = match (out, build) {
+        (Some(out), _) if out == Path::new("-") => None,
+        (Some(out), _) => Some(out),
+        (None, build) => build,
+    };
+    let Some(directory) = directory else {
         for (_, text) in &modules {
             print!("{text}");
         }
-        return Ok(ExitCode::SUCCESS);
+        return Ok(());
     };
 
-    fs::create_dir_all(directory)?;
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("cannot create `{}`: {error}", directory.display()))?;
+    let mut written = HashSet::new();
     for (name, text) in &modules {
-        fs::write(directory.join(format!("{name}.v")), text)?;
+        let path = directory.join(format!("{name}.v"));
+        fs::write(&path, text)
+            .map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
+        written.insert(path);
+    }
+    if out.is_none() {
+        remove_verilog(directory, &written)?;
     }
 
-    Ok(ExitCode::SUCCESS)
+    let noun = match modules.len() {
+        1 => "module",
+        _ => "modules",
+    };
+    println!("Wrote {} {noun} to {}", modules.len(), directory.display());
+    Ok(())
+}
+
+/// Deletes the `.v` files in `directory` other than those in `kept`.
+fn remove_verilog(directory: &Path, kept: &HashSet<PathBuf>) -> Result<(), Box<dyn Error>> {
+    let cannot = |error: std::io::Error| format!("cannot clean `{}`: {error}", directory.display());
+    for entry in fs::read_dir(directory).map_err(cannot)? {
+        let path = entry.map_err(cannot)?.path();
+        let verilog = path.extension().is_some_and(|extension| extension == "v");
+        if verilog && path.is_file() && !kept.contains(&path) {
+            fs::remove_file(&path)
+                .map_err(|error| format!("cannot delete `{}`: {error}", path.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// Why `simulate` stopped early: an error of the simulator, which may need
@@ -489,6 +537,120 @@ mod tests {
         let (bits, fits) = input_bits(&huge, &(BigInt::from(1) << 100));
         assert!(!fits);
         assert_eq!(bits, Bits::zero(100));
+    }
+
+    /// A new, empty directory for test `name`.
+    fn scratch(name: &str) -> PathBuf {
+        let directory =
+            std::env::temp_dir().join(format!("wire-main-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    #[test]
+    fn targets_pick_the_top_module_and_build_directory() {
+        let root = scratch("targets");
+        let manifest = "[spool]
+name = \"chip\"
+default = \"narrow\"
+
+[target.narrow]
+top = \"Core::<4>\"
+
+[target.wide]
+top = \"Core::<WIDE>\"
+";
+        let source = "const WIDE: uint = 16;
+module Core<const W: uint>(x: in u<W>) -> (y: out u<W>) { y = x; }
+#[top]
+module Other(x: in bool) -> (y: out bool) { y = x; }
+";
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(spool::MANIFEST), manifest).unwrap();
+        fs::write(root.join("src/root.wire"), source).unwrap();
+        let spool = Sources {
+            spool: Some(root.clone()),
+            file: None,
+        };
+
+        let loaded = load(&spool, None).unwrap();
+        assert_eq!(loaded.design.top().name.as_str(), "Core__W_4");
+        assert_eq!(loaded.build, Some(root.join("build/narrow")));
+
+        let loaded = load(&spool, Some("wide")).unwrap();
+        assert_eq!(loaded.design.top().name.as_str(), "Core__W_16");
+        assert_eq!(loaded.build, Some(root.join("build/wide")));
+
+        let error = load(&spool, Some("big")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "no target named `big`: the spool's targets are `narrow`, `wide`"
+        );
+
+        // A spool without targets builds `#[top]` into a directory named after it.
+        fs::write(root.join(spool::MANIFEST), "[spool]\nname = \"chip\"\n").unwrap();
+        let loaded = load(&spool, None).unwrap();
+        assert_eq!(loaded.design.top().name.as_str(), "Other");
+        assert_eq!(loaded.build, Some(root.join("build/chip")));
+
+        let file = Sources {
+            spool: None,
+            file: Some(root.join("src/root.wire")),
+        };
+        let loaded = load(&file, None).unwrap();
+        assert_eq!(loaded.design.top().name.as_str(), "Other");
+        assert_eq!(loaded.build, None);
+        let error = load(&file, Some("wide")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`--target` cannot be combined with `--file`, which has no targets"
+        );
+        let both = Sources {
+            spool: Some(root.clone()),
+            file: Some(root.join("src/root.wire")),
+        };
+        let error = load(&both, Some("wide")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`--spool` and `--file` cannot be combined"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_build_directory_loses_only_its_verilog() {
+        let root = scratch("build");
+        let build = root.join("build/t");
+        fs::create_dir_all(build.join("sub.v")).unwrap();
+        fs::write(build.join("Gone.v"), "").unwrap();
+        fs::write(build.join("notes.txt"), "").unwrap();
+        let design = crate::compile::compile(
+            crate::source::SourceId::new(0),
+            "module Top(x: in bool) -> (y: out bool) { y = x; }",
+        )
+        .unwrap();
+
+        emit(&design, None, Some(&build)).unwrap();
+        let mut names: Vec<String> = fs::read_dir(&build)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["Top.v", "notes.txt", "sub.v"]);
+
+        // `--out DIR` deletes nothing.
+        let out = root.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("Kept.v"), "").unwrap();
+        emit(&design, Some(&out), Some(&build)).unwrap();
+        assert!(out.join("Kept.v").is_file() && out.join("Top.v").is_file());
+
+        // `--out -` prints and writes nothing.
+        fs::remove_file(build.join("Top.v")).unwrap();
+        emit(&design, Some(Path::new("-")), Some(&build)).unwrap();
+        assert!(!build.join("Top.v").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

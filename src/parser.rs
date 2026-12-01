@@ -60,6 +60,24 @@ pub fn parse_source_file(
     Parser::new(source_id, tokens).parse_source_file()
 }
 
+/// A top module path: a path, then generic arguments in `::<...>` if any,
+/// then the end of `tokens`.
+pub fn parse_top_path(
+    source_id: SourceId,
+    tokens: Vec<Spanned<Token>>,
+) -> ParseResult<(Path, Vec<GenericArg>)> {
+    let mut parser = Parser::new(source_id, tokens);
+    let path = parser.parse_path()?;
+    let arguments = match parser.eat(TokenKind::DoubleColon) {
+        Some(_) => parser.parse_generic_args()?,
+        None => Vec::new(),
+    };
+    if !parser.at_eof() {
+        return Err(parser.expected(TokenKind::Eof));
+    }
+    Ok((path, arguments))
+}
+
 /// Binding power of `as`: above every binary operator, below unary and postfix.
 const CAST_POWER: u8 = 11;
 

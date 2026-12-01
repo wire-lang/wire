@@ -13,7 +13,7 @@ use crate::source::Span;
 
 /// The parsed files of a spool.
 pub struct Program {
-    /// The root package's file first, if there is one.
+    /// The root package's file first.
     pub files: Vec<ProgramFile>,
 }
 

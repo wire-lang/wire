@@ -1,6 +1,6 @@
 use super::*;
 use crate::compile::{Source, compile_sources, source_tests};
-use crate::elab::error::Valueless;
+use crate::elab::error::{GenericProblem, Valueless};
 
 /// The sources of a program, each its package's path (`""` for the root
 /// package, `"a::b"` for `src/a/b.wire`) and its text. Source `i` has id `i`.
@@ -21,11 +21,11 @@ fn sources<'s>(files: &[(&str, &'s str)]) -> Vec<Source<'s>> {
         .collect()
 }
 
-/// Compiles the program `files`, whose top module `top` names, if given.
+/// Compiles the program `files`, whose top module the top module path
+/// `top` names, if given. The path is given without a location.
 fn compile_top(files: &[(&str, &str)], top: Option<&str>) -> Result<Design, CompileError> {
-    let top = top.map(|path| TopRequest {
-        path: path.split("::").map(Symbol::from).collect(),
-        span: Span::command_line(),
+    let top = top.map(|text| {
+        TopRequest::parse(text, Span::command_line(), None).expect("a top module path")
     });
     compile_sources(&sources(files), top.as_ref())
 }
@@ -35,7 +35,7 @@ fn lower_program(files: &[(&str, &str)]) -> Design {
 }
 
 /// The error of the program `files`: its kind, the text its span covers,
-/// and the index of the file it is in, or `None` for the command line.
+/// and the index of the file it is in, or `None` for the top module path.
 fn program_error(
     files: &[(&str, &str)],
     top: Option<&str>,
@@ -611,7 +611,7 @@ fn top_requests_name_modules_with_bodies() {
         ("p::check", ElabErrorKind::InvalidTest(TestProblem::Top)),
     ] {
         let (found, _, file) = program_error(&files, Some(top));
-        assert_eq!((found, file), (kind, None), "--top {top}");
+        assert_eq!((found, file), (kind, None), "top = {top}");
     }
     assert_eq!(
         outputs(&compile_top(&files, Some("p::M")).unwrap(), &[]),
@@ -738,4 +738,198 @@ fn messages_write_paths_only_for_types_that_read_the_same() {
 
     let plain = "#[top]\nmodule Top(x: in u<4>) -> (y: out u<4>) { y = a::Pair { a: x }; }";
     assert_eq!(message(plain), "expected u<4>, found Pair<4>");
+}
+
+/// The error of the program `files` whose top module `top` names, as a
+/// target's `top` does, with `top` the whole of its own source: the
+/// error's kind and the text its span covers.
+fn top_error(files: &[(&str, &str)], top: &str) -> (ElabErrorKind, String) {
+    let source = SourceId::new(files.len() as u32);
+    let span = Span::new(source, 0, top.len() as u32);
+    let request = TopRequest::parse(top, span, Some(0)).expect("a top module path");
+    let error = match compile_sources(&sources(files), Some(&request)) {
+        Err(CompileError::Elab(error)) => error,
+        other => panic!("the program should fail to elaborate: {other:?}"),
+    };
+    assert_eq!(error.span.source, source, "{error:?}");
+    let text = &top[error.span.start as usize..error.span.end as usize];
+    (error.kind, text.to_owned())
+}
+
+const CORE: &str =
+    "pub module Core<const W: uint, const B: uint = 1>(x: in u<W>) -> (y: out u<W>) {
+    y = x +% B;
+}";
+
+#[test]
+fn top_module_paths_give_generic_arguments() {
+    let files = [("", "const WIDTH: uint = 6;"), ("a", CORE)];
+
+    let design = compile_top(&files, Some("a::Core::<4>")).unwrap();
+    assert_eq!(design.top().inputs[0].width, 4);
+    assert_eq!(design.top().name.as_str(), "Core__W_4__B_1");
+    assert_eq!(outputs(&design, &[15]), [0], "`B` takes its default");
+
+    let design = compile_top(&files, Some("Core::<2 * 4, 3>")).unwrap();
+    assert_eq!(design.top().name.as_str(), "Core__W_8__B_3");
+    assert_eq!(outputs(&design, &[1]), [4]);
+
+    // The arguments see the root package's file: its items and imports.
+    let design = compile_top(&files, Some("Core::<WIDTH>")).unwrap();
+    assert_eq!(design.top().inputs[0].width, 6);
+    let root = "use a::Word; const N: uint = 3;";
+    let hold = "pub type Word = u<5>;\npub module Hold<T>(x: in T) -> (y: out T) { y = x; }";
+    let design = compile_top(&[("", root), ("a", hold)], Some("Hold::<Word>")).unwrap();
+    assert_eq!(design.top().inputs[0].width, 5);
+    let design = compile_top(&[("", root), ("a", hold)], Some("Hold::<[bool; N]>")).unwrap();
+    assert_eq!(design.top().inputs[0].width, 3);
+
+    // Without `src/root.wire` they see the root package's packages and the prelude.
+    let constants = "pub const K: uint = 7;";
+    let files = [("a", CORE), ("b", constants)];
+    let design = compile_top(&files, Some("Core::<b::K>")).unwrap();
+    assert_eq!(design.top().inputs[0].width, 7);
+    let (kind, _, file) = program_error(&files, Some("Core::<K>"));
+    assert_eq!((kind, file), (ElabErrorKind::UnknownName(name("K")), None));
+}
+
+#[test]
+fn top_module_paths_bind_domains() {
+    let root = "domain Fast { clock: fclk, reset: frst sync high }
+        module Inv<domain D>(a: in bool @D) -> (y: out bool @D) { y = !a; }";
+    let design = compile_top(&[("", root)], Some("Inv::<Fast>")).unwrap();
+    assert_eq!(design.top().name.as_str(), "Inv__D_Fast");
+    let domain = design.top().inputs[0].domain;
+    assert_eq!(design.domain(domain).name.as_str(), "Fast");
+
+    let (kind, _, _) = program_error(&[("", root)], Some("Inv"));
+    assert_eq!(
+        kind,
+        ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing(name("D")))
+    );
+}
+
+#[test]
+fn top_module_arguments_point_into_their_string() {
+    let files = [("", "const WIDTH: uint = 6;"), ("a", CORE)];
+
+    let (kind, text) = top_error(&files, "Core::<WIDHT>");
+    assert_eq!(
+        (kind, text.as_str()),
+        (ElabErrorKind::UnknownName(name("WIDHT")), "WIDHT")
+    );
+
+    let (kind, text) = top_error(&files, "Core::<4, _>");
+    assert_eq!(
+        (kind.clone(), text.as_str()),
+        (
+            ElabErrorKind::InvalidGenericArgument(GenericProblem::UninferredTop(name("B"))),
+            "_"
+        )
+    );
+    assert_eq!(
+        kind.to_string(),
+        "cannot infer `B` of the top module; give its value"
+    );
+
+    let (kind, text) = top_error(&files, "Core::<4, 1, 2>");
+    assert!(
+        matches!(
+            kind,
+            ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany { .. })
+        ),
+        "{kind:?}"
+    );
+    assert_eq!(text, "2");
+
+    let (kind, text) = top_error(&files, "Core::<6, bool>");
+    assert_eq!(
+        (kind, text.as_str()),
+        (ElabErrorKind::UnknownName(name("bool")), "bool")
+    );
+
+    let (kind, text) = top_error(&files, "Core");
+    assert_eq!(
+        (kind, text.as_str()),
+        (
+            ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing(name("W"))),
+            "Core"
+        )
+    );
+
+    // A default that is missing an argument of its own is reported where it is written.
+    let pair = "struct Pair<const N: uint> { a: u<N> }
+        module Hold<const W: uint = 2, T = Pair>(x: in u<W>) -> (y: out u<W>) { y = x; }";
+    let (kind, text, file) = program_error(&[("", pair)], Some("Hold"));
+    assert_eq!(
+        (kind, text.as_str(), file),
+        (
+            ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing(name("N"))),
+            "Pair",
+            Some(0)
+        )
+    );
+
+    // Without a top module path, it points at the parameter.
+    let only = [("", CORE)];
+    let (kind, text, file) = program_error(&only, None);
+    assert_eq!(
+        (kind, text.as_str(), file),
+        (
+            ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing(name("W"))),
+            "W",
+            Some(0)
+        )
+    );
+}
+
+#[test]
+fn top_module_paths_are_parsed_with_the_parser() {
+    let parse = |text: &str| TopRequest::parse(text, Span::command_line(), None);
+
+    let request = parse("a::b::Core::<8, u<4>>").unwrap();
+    assert_eq!(request.path, [name("a"), name("b"), name("Core")]);
+    assert_eq!(request.arguments.len(), 2);
+    assert!(parse("Top").unwrap().arguments.is_empty());
+
+    for (text, message) in [
+        (
+            "",
+            "`` is not a top module path: expected identifier, found end of file",
+        ),
+        (
+            "a::",
+            "`a::` is not a top module path: expected `<`, found end of file",
+        ),
+        (
+            "Core<8>",
+            "`Core<8>` is not a top module path: expected end of file, found `<`",
+        ),
+        (
+            "Core::<8",
+            "`Core::<8` is not a top module path: expected `>`, found end of file",
+        ),
+        (
+            "root::Top",
+            "`root::Top` is not a top module path: `root` is reserved",
+        ),
+        (
+            "module",
+            "`module` is not a top module path: expected identifier, found `module`",
+        ),
+        (
+            "Top $",
+            "`Top $` is not a top module path: unexpected character",
+        ),
+        (
+            "Top // x",
+            "`Top // x` is not a top module path: it contains a comment",
+        ),
+        (
+            "Core::</* w */ 8>",
+            "`Core::</* w */ 8>` is not a top module path: it contains a comment",
+        ),
+    ] {
+        assert_eq!(parse(text).unwrap_err(), message, "{text}");
+    }
 }

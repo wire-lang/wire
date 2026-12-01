@@ -545,6 +545,36 @@ mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn a_top_module_with_generic_arguments_matches_verilator() {
+        let root = "const STEP: uint = 3;
+            struct Pair<const N: uint> { a: u<N>, b: u<N> }
+            module Acc<const W: uint, T, const S: uint = 1>(x: in T) -> (y: out u<W>, z: out T) {
+                reg r: u<W> = 0;
+                r.next = r +% S;
+                y = r;
+                z = x;
+            }";
+        let sources = [Source {
+            package: Vec::new(),
+            id: SourceId::new(0),
+            text: root,
+            directory: std::path::PathBuf::new(),
+        }];
+        let top = crate::spool::TopRequest::parse(
+            "Acc::<12, Pair<5>, STEP * 2>",
+            crate::source::Span::command_line(),
+            None,
+        )
+        .unwrap();
+        let design = compile_sources(&sources, Some(&top)).expect("the program compiles");
+        let top = design.top();
+        assert_eq!(top.name.as_str(), "Acc__W_12__T_4Pair_5__S_6");
+        assert_eq!(top.inputs[0].width, 10);
+        differential_design(design, 200);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn arithmetic_matches_verilator() {
         differential(
             "module Arith(a: in u<8>, b: in u<8>, c: in s<8>, d: in s<8>) -> (
