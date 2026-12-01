@@ -116,7 +116,7 @@ fn observed<'s>(
         let width = port.expect("an input of the top").width;
         simulator.set(name, Bits::from_u64(value, width)).unwrap();
     }
-    let domain = design.top().domains[0];
+    let domain = design.top().clocked_domains()[0];
     for _ in 0..edges {
         if let Err(SimError::PoisonObserved {
             what, span, cycle, ..
@@ -151,7 +151,9 @@ fn poisoned_conditions_stop_the_simulation() {
 
     let design = lower_source(&source).unwrap();
     let mut simulator = Simulator::new(&design);
-    let error = simulator.step(design.top().domains[0]).unwrap_err();
+    let error = simulator
+        .step(design.top().clocked_domains()[0])
+        .unwrap_err();
     assert_eq!(
         error.to_string(),
         "the condition is poison at 0 ps, in cycle 0 of `Sys`"
@@ -297,7 +299,7 @@ fn observation_waits_for_reset_to_release() {
             reg q: u<4> = 0; q.next = if r { 1 } else { 2 }; y = q;
         }";
     let design = lower_source(source).unwrap();
-    let domain = design.top().domains[0];
+    let domain = design.top().clocked_domains()[0];
     let mut simulator = Simulator::new(&design);
     simulator.reset(domain, 3).unwrap();
     let Err(SimError::PoisonObserved { cycle, time, .. }) = simulator.step(domain) else {

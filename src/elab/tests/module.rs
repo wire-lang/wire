@@ -12,7 +12,7 @@ fn lowers_combinational_logic() {
     let module = design.top();
 
     assert_eq!(module.outputs.len(), 2);
-    assert_eq!(module.node(module.outputs[1].driver).width, 1);
+    assert_eq!(module.node(module.outputs[1].node()).width, 1);
 }
 
 #[test]
@@ -36,7 +36,7 @@ fn statement_order_does_not_matter() {
     let module = design.top();
 
     let position = |id: NodeId| module.order.iter().position(|&other| other == id).unwrap();
-    assert!(position(module.outputs[1].driver) < position(module.outputs[0].driver));
+    assert!(position(module.outputs[1].node()) < position(module.outputs[0].node()));
 }
 
 #[test]

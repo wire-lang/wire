@@ -3,13 +3,16 @@ use std::collections::HashMap;
 use crate::ast::{self, DomainFieldKind, ExprKind};
 use crate::elab::generics::Params;
 use crate::ir::{
-    Domain, DomainId, Edge, Init, Instance, NodeId, NodeKind, Output, Port, ReadKind, Reset,
-    ResetKind, ResetPolarity,
+    Clocking, Domain, DomainId, Edge, Init, Instance, InstanceId, NodeId, NodeKind, Output, Port,
+    ReadKind, Reset, ResetKind, ResetPolarity, Signal, Source,
 };
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::{Span, Spanned};
 
-use super::error::{DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::error::{
+    ClockClash, DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported,
+};
+use super::extern_module::clocking_name;
 use super::generics::uninferred;
 use super::types::{Ty, lower_type};
 use super::{Lowerer, check_reserved_word};
@@ -408,35 +411,29 @@ impl Lowerer<'_, '_> {
         }
     }
 
-    /// The domains of this module's registers, of its clocked memories, of
-    /// its assertions and of its `instances`' modules, ascending.
-    pub(super) fn domains_in_use(&self, instances: &[Instance]) -> Vec<DomainId> {
+    /// The first register, clocked memory and assertion in each domain this
+    /// module uses, in that order.
+    fn domain_uses(&self) -> Vec<(DomainId, Span)> {
         let registers = self.nodes.iter().filter_map(|node| match node.kind {
-            NodeKind::Reg { domain, .. } => Some(domain),
+            NodeKind::Reg { domain, .. } => Some((domain, node.span)),
             _ => None,
         });
-        let memories = self
-            .clocked_memories()
-            .map(|index| self.memories[index].memory.domain);
-
-        let instances = instances.iter().flat_map(|instance| {
-            self.elaborator.modules[instance.module.0 as usize]
-                .domains
-                .iter()
-                .copied()
+        let memories = self.clocked_memories().map(|index| {
+            let memory = &self.memories[index].memory;
+            (memory.domain, memory.span)
         });
+        let assertions = self
+            .assertions
+            .iter()
+            .map(|assertion| (assertion.domain, assertion.span));
 
-        let assertions = self.assertions.iter().map(|assertion| assertion.domain);
-
-        let mut domains: Vec<DomainId> = registers
-            .chain(memories)
-            .chain(assertions)
-            .chain(instances)
-            .collect();
-
-        domains.sort_unstable();
-        domains.dedup();
-        domains
+        let mut uses: Vec<(DomainId, Span)> = Vec::new();
+        for (domain, span) in registers.chain(memories).chain(assertions) {
+            if !uses.iter().any(|&(used, _)| used == domain) {
+                uses.push((domain, span));
+            }
+        }
+        uses
     }
 
     /// The memories with a write port, or with contents and a sync read port.
@@ -455,82 +452,119 @@ impl Lowerer<'_, '_> {
         })
     }
 
-    /// What puts `domain` in use: its first register, else its first
-    /// clocked memory, else its first assertion, else the first instance that uses it.
-    fn domain_use(&self, domain: DomainId, instances: &[Instance]) -> Span {
-        let register = self.nodes.iter().find(
-            |node| matches!(node.kind, NodeKind::Reg { domain: other, .. } if other == domain),
-        );
-        let memory = self
-            .clocked_memories()
-            .map(|index| &self.memories[index].memory)
-            .find(|memory| memory.domain == domain);
-
-        let assertion = self
-            .assertions
-            .iter()
-            .find(|assertion| assertion.domain == domain);
-
-        match (register, memory, assertion) {
-            (Some(register), _, _) => register.span,
-            (None, Some(memory), _) => memory.span,
-            (None, None, Some(assertion)) => assertion.span,
-            (None, None, None) => {
-                instances
-                    .iter()
-                    .find(|instance| {
-                        self.elaborator.modules[instance.module.0 as usize]
-                            .domains
-                            .contains(&domain)
-                    })
-                    .expect("a domain in use has a register, memory, assertion or instance")
-                    .span
-            }
-        }
-    }
-
-    /// Each domain in use adds a clock port, and a reset port if it has a
-    /// reset, named by the domain. Those names must not clash with a
-    /// data port or with another domain's ports.
-    pub(super) fn check_clock_ports(
+    /// Returns three lists: the clocks and resets this module needs,
+    /// ascending, those its extern `instances` source, and those it or its
+    /// instances source, ascending. Each clock and reset has one source: a second one, or a port for one
+    /// that an instance sources, is `MultipleClockSources`. The names of
+    /// those it needs and sources must not clash with a data port in `ports`
+    /// or with each other.
+    pub(super) fn clockings(
         &self,
-        domains: &[DomainId],
         instances: &[Instance],
         ports: &[(Symbol, Span)],
-    ) -> ElabResult<()> {
-        let mut claimed: HashMap<&Symbol, DomainId> = HashMap::new();
-        for &id in domains {
-            let domain = self.elaborator.domains.get(id);
-            let reset = domain.reset.iter().map(|reset| (&reset.name, "reset"));
+    ) -> ElabResult<(Vec<Clocking>, Vec<Source>, Vec<Clocking>)> {
+        let modules = &self.elaborator.modules;
+        let domains = &self.elaborator.domains;
 
-            for (name, role) in std::iter::once((&domain.clock, "clock")).chain(reset) {
-                if let Some((_, span)) = ports.iter().find(|(port, _)| port == name) {
-                    return Err(error(ElabErrorKind::DuplicateName(name.clone()), *span)
-                        .with_label(
-                            self.domain_use(id, instances),
-                            format!(
-                                "this uses domain `{}`, whose {role} port is `{name}`",
-                                domain.name
-                            ),
-                        ));
-                }
-
-                if let Some(other) = claimed.insert(name, id) {
-                    return Err(error(
-                        ElabErrorKind::DuplicateName(name.clone()),
-                        self.domain_use(id, instances),
-                    )
-                    .with_label(
-                        self.domain_use(other, instances),
-                        format!(
-                            "domain `{}` also has a port `{name}`",
-                            self.elaborator.domains.get(other).name
-                        ),
-                    ));
-                }
+        // Each clock and reset needed, with what needs it first.
+        let mut needs: Vec<(Clocking, Span)> = Vec::new();
+        let mut need = |clocking: Clocking, span: Span| {
+            if !needs.iter().any(|&(needed, _)| needed == clocking) {
+                needs.push((clocking, span));
+            }
+        };
+        for (domain, span) in self.domain_uses() {
+            need(Clocking::new(domain, Signal::Clock), span);
+            if domains.get(domain).reset.is_some() {
+                need(Clocking::new(domain, Signal::Reset), span);
             }
         }
-        Ok(())
+        for instance in instances {
+            for clocking in modules[instance.module.0 as usize].clock_ports() {
+                need(clocking, instance.span);
+            }
+        }
+
+        // Each clock and reset sourced here or inside an instance, with the instance.
+        let mut sources = Vec::new();
+        let mut sourced: Vec<(Clocking, Span, bool)> = Vec::new();
+        for (index, instance) in instances.iter().enumerate() {
+            let module = &modules[instance.module.0 as usize];
+            let here: Vec<Clocking> = match module.as_extern() {
+                Some(definition) => {
+                    let outputs = definition.clocks.iter().enumerate();
+                    for (port, clock) in outputs.filter(|(_, clock)| clock.output) {
+                        sources.push(Source {
+                            clocking: clock.clocking,
+                            instance: InstanceId(index as u32),
+                            port,
+                        });
+                    }
+                    let outputs = definition.clocks.iter().filter(|clock| clock.output);
+                    outputs.map(|clock| clock.clocking).collect()
+                }
+                None => self.elaborator.sourced[instance.module.0 as usize].clone(),
+            };
+            for clocking in here {
+                if let Some(&(_, first, _)) = sourced.iter().find(|(other, ..)| *other == clocking)
+                {
+                    let what = clocking_name(domains, clocking);
+                    return Err(error(
+                        ElabErrorKind::MultipleClockSources(ClockClash::Sources(what)),
+                        instance.span,
+                    )
+                    .with_label(first, "first sourced here"));
+                }
+                sourced.push((clocking, instance.span, module.as_extern().is_some()));
+            }
+        }
+
+        // What an instance sources inside it is not available here.
+        for &(clocking, span) in &needs {
+            if let Some(&(_, at, _)) = sourced
+                .iter()
+                .find(|&&(other, _, direct)| other == clocking && !direct)
+            {
+                let what = clocking_name(domains, clocking);
+                return Err(error(
+                    ElabErrorKind::MultipleClockSources(ClockClash::Port(what)),
+                    span,
+                )
+                .with_label(at, "sourced inside this instance"));
+            }
+        }
+
+        let direct = sourced
+            .iter()
+            .filter(|&&(_, _, direct)| direct)
+            .map(|&(clocking, span, _)| (clocking, span));
+        let mut claimed: HashMap<&Symbol, (Clocking, Span)> = HashMap::new();
+        for (clocking, span) in needs.iter().copied().chain(direct) {
+            let domain = domains.get(clocking.domain);
+            let name = match clocking.signal {
+                Signal::Clock => &domain.clock,
+                Signal::Reset => &domain.reset.as_ref().expect("a domain with a reset").name,
+            };
+            let what = clocking_name(domains, clocking);
+            if let Some((_, port)) = ports.iter().find(|(port, _)| port == name) {
+                return Err(error(ElabErrorKind::DuplicateName(name.clone()), *port)
+                    .with_label(span, format!("this uses {what}, which is named `{name}`")));
+            }
+            if let Some((other, at)) = claimed.insert(name, (clocking, span))
+                && other.domain != clocking.domain
+            {
+                let other = clocking_name(domains, other);
+                return Err(error(ElabErrorKind::DuplicateName(name.clone()), span)
+                    .with_label(at, format!("{other} is also named `{name}`")));
+            }
+        }
+
+        let mut needs: Vec<Clocking> = needs.into_iter().map(|(clocking, _)| clocking).collect();
+        needs.sort_unstable();
+        let mut sourced: Vec<Clocking> =
+            sourced.into_iter().map(|(clocking, ..)| clocking).collect();
+        sourced.sort_unstable();
+        Ok((needs, sources, sourced))
     }
 
     /// Unifies the domain of every node, in node order. Ports, registers
@@ -557,7 +591,7 @@ impl Lowerer<'_, '_> {
 
         // Elements meet their output's domain first, so a mismatch is reported at the element's assignment.
         for (output, elements) in outputs.iter().zip(elements) {
-            let port = self.nodes[output.driver.0 as usize].span;
+            let port = self.nodes[output.node().0 as usize].span;
             for &(wire, at) in elements {
                 let value = self.visit(wire, inputs, &mut terms, &mut visiting, &mut unifier)?;
                 let declared = Term::Domain(output.domain);
@@ -640,10 +674,10 @@ impl Lowerer<'_, '_> {
         }
 
         for ((output, name), &at) in outputs.iter().zip(output_names).zip(assignments) {
-            let port = self.nodes[output.driver.0 as usize].span;
+            let port = self.nodes[output.node().0 as usize].span;
             let declared = Term::Domain(output.domain);
             let subject = (port, |_: &mut Unifier| format!("`{name}`"));
-            self.drive(&mut unifier, term(output.driver), declared, at, subject)?;
+            self.drive(&mut unifier, term(output.node()), declared, at, subject)?;
         }
 
         for (index, instance) in self.instances.iter().enumerate() {

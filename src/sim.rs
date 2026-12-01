@@ -199,6 +199,7 @@ pub struct Simulator {
 
 impl Simulator {
     /// A simulator at time 0 in the power-on state, with every input 0.
+    /// `design` has no extern instances: see `Design::simulation`.
     pub fn new(design: &Design) -> Self {
         let module = design.flatten();
 
@@ -214,7 +215,11 @@ impl Simulator {
             .map(|port| Bits::zero(port.width))
             .collect();
 
-        let next_edges = module.domains.iter().map(|&id| (id, 0)).collect();
+        let next_edges = module
+            .clocked_domains()
+            .into_iter()
+            .map(|id| (id, 0))
+            .collect();
 
         // Contents apply in every domain. Words without contents start as poison.
         let memories = module
@@ -311,7 +316,7 @@ impl Simulator {
 
         self.settle();
 
-        Ok(self.get(self.module.outputs[output].driver).clone())
+        Ok(self.get(self.module.outputs[output].node()).clone())
     }
 
     /// The time of the next active edge and the domains with an edge then,
@@ -334,7 +339,9 @@ impl Simulator {
     /// Panics if `domain` is not in use.
     pub fn step(&mut self, domain: DomainId) -> Result<(), SimError> {
         assert!(
-            self.module.domains.contains(&domain),
+            self.next_edges
+                .iter()
+                .any(|&(clocked, _)| clocked == domain),
             "domain `{}` is not in use",
             self.domains[domain.0 as usize].name
         );
@@ -711,19 +718,18 @@ impl Simulator {
         self.reset_port(port).is_some()
     }
 
-    /// The domain in use whose reset port is `port`, and its polarity.
+    /// The domain whose reset the design has and names `port`, and its polarity.
     fn reset_port(&self, port: &str) -> Option<(DomainId, ResetPolarity)> {
-        self.module.domains.iter().find_map(|&id| {
+        self.module.reset_domains().into_iter().find_map(|id| {
             let reset = self.domains[id.0 as usize].reset.as_ref()?;
             (reset.name.as_str() == port).then_some((id, reset.polarity))
         })
     }
 
     fn is_clock(&self, port: &str) -> bool {
-        self.module
-            .domains
+        self.next_edges
             .iter()
-            .any(|&id| self.domains[id.0 as usize].clock.as_str() == port)
+            .any(|&(id, _)| self.domains[id.0 as usize].clock.as_str() == port)
     }
 
     fn get(&self, id: NodeId) -> &Value {
@@ -834,7 +840,7 @@ pub(crate) mod tests {
             .collect();
         let outputs = names.iter().map(|name| peek_u64(simulator, name)).collect();
 
-        if let Some(&domain) = simulator.module.domains.first() {
+        if let Some(&domain) = simulator.module.clocked_domains().first() {
             simulator.step(domain).unwrap();
         }
         outputs
@@ -942,7 +948,7 @@ pub(crate) mod tests {
     #[test]
     fn sync_reset_loads_at_the_edge() {
         let design = counter("rst sync high");
-        let domain = design.top().domains[0];
+        let domain = design.top().clocked_domains()[0];
         let mut simulator = Simulator::new(&design);
         simulator.step(domain).unwrap();
         simulator.step(domain).unwrap();
@@ -965,7 +971,7 @@ pub(crate) mod tests {
     #[test]
     fn async_reset_acts_when_asserted() {
         let design = counter("rst_n async low");
-        let domain = design.top().domains[0];
+        let domain = design.top().clocked_domains()[0];
         let mut simulator = Simulator::new(&design);
         simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 6);
@@ -984,7 +990,7 @@ pub(crate) mod tests {
     #[test]
     fn reset_holds_for_whole_cycles() {
         let design = counter("rst sync high");
-        let domain = design.top().domains[0];
+        let domain = design.top().clocked_domains()[0];
         let mut simulator = Simulator::new(&design);
         simulator.step(domain).unwrap();
         simulator.step(domain).unwrap();
@@ -1009,7 +1015,7 @@ pub(crate) mod tests {
             }",
         )
         .unwrap();
-        let [sys, fast] = design.top().domains[..] else {
+        let [sys, fast] = design.top().clocked_domains()[..] else {
             panic!("two domains in use");
         };
         let mut simulator = Simulator::new(&design);

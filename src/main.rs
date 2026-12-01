@@ -29,7 +29,7 @@ use crate::diagnostics::Diagnostic;
 use crate::ir::{Design, Port};
 use crate::sim::{SimError, Value};
 use crate::source::{SourceId, SourceMap};
-use crate::testing::{Failure as TestFailure, run_test, sim_diagnostic};
+use crate::testing::{Failure as TestFailure, missing_model, run_test, sim_diagnostic};
 
 /// Compile and simulate wire designs
 #[derive(Debug, Clone, Bpaf)]
@@ -124,6 +124,9 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         Command::Verilog { out, file } => emit(&load(&file)?.0, out.as_deref()),
         Command::Sim { cycles, set, file } => {
             let (design, sources) = load(&file)?;
+            let design = design
+                .simulation()
+                .map_err(|missing| Rendered(missing_model(&missing).render(&sources)))?;
             simulate(&design, cycles, &set).map_err(|error| match error {
                 Failure::Sim(
                     error @ (SimError::PoisonObserved { .. } | SimError::AssertionFailed { .. }),

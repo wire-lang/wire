@@ -24,7 +24,7 @@ fn kinds(source: &str) -> Vec<AssertionKind> {
 fn first_error(source: &str, inputs: &[u64]) -> Option<SimError> {
     let design = lower_source(source).unwrap();
     let mut simulator = Simulator::new(&design);
-    let domain = design.top().domains[0];
+    let domain = design.top().clocked_domains()[0];
     for &value in inputs {
         simulator.set("a", Bits::from_u64(value, 4)).unwrap();
         if let Err(error) = simulator.step(domain) {
@@ -71,7 +71,7 @@ fn a_comptime_assume_is_checked_like_assert() {
 fn a_true_comptime_assert_leaves_nothing_behind() {
     let source = "module M() -> (y: out u<4>) { y = 0; assert 2 > 1; assume true; }";
     assert!(kinds(source).is_empty());
-    assert!(lower_source(source).unwrap().top().domains.is_empty());
+    assert!(lower_source(source).unwrap().top().needs.is_empty());
 }
 
 #[test]
@@ -111,7 +111,8 @@ fn a_typed_constant_makes_the_condition_hardware() {
 fn a_hardware_assertion_puts_its_domain_in_use() {
     let source = "module M(a: in u<4>) -> (y: out u<4>) { y = a; cover a == 3; }";
     let design = lower_source(source).unwrap();
-    assert_eq!(design.top().domains, [SYS]);
+    assert_eq!(design.top().clocked_domains(), [SYS]);
+    assert_eq!(design.top().reset_domains(), [SYS]);
     assert_eq!(design.top().assertions[0].domain, SYS);
 }
 
@@ -123,7 +124,7 @@ fn an_assertion_takes_its_conditions_domain() {
             assert a != 3;
         }";
     let design = lower_source(source).unwrap();
-    let fast = design.top().domains[0];
+    let fast = design.top().clocked_domains()[0];
     assert_eq!(design.domain(fast).name.as_str(), "Fast");
     assert_eq!(design.top().assertions[0].domain, fast);
 }
@@ -269,7 +270,7 @@ fn assertions_wait_for_reset_and_skip_poison() {
     }";
     let design = lower_source(source).unwrap();
     let mut simulator = Simulator::new(&design);
-    let domain = design.top().domains[0];
+    let domain = design.top().clocked_domains()[0];
 
     // `r` is poison before its first write, so its assertion is skipped.
     simulator.set("a", Bits::from_u64(7, 4)).unwrap();
@@ -303,7 +304,7 @@ fn covers_count_the_checked_edges_where_they_hold() {
     }";
     let design = lower_source(source).unwrap();
     let mut simulator = Simulator::new(&design);
-    let domain = design.top().domains[0];
+    let domain = design.top().clocked_domains()[0];
     for value in [3, 1, 3, 3, 0] {
         simulator.set("a", Bits::from_u64(value, 4)).unwrap();
         simulator.step(domain).unwrap();
@@ -326,7 +327,7 @@ fn every_instance_has_its_own_covers() {
         }";
     let design = lower_source(source).unwrap();
     let mut simulator = Simulator::new(&design);
-    let domain = design.top().domains[0];
+    let domain = design.top().clocked_domains()[0];
     simulator.set("a", Bits::from_u64(1, 4)).unwrap();
     simulator.step(domain).unwrap();
 

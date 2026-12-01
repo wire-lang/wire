@@ -6,19 +6,49 @@ use num_bigint::{BigInt, Sign};
 
 use crate::bits::Bits;
 use crate::ir::{
-    AssertionKind, BinaryOp, Design, Domain, DomainId, Edge, Init, Memory, Module, NodeId,
-    NodeKind, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind,
+    AssertionKind, BinaryOp, Clocking, Design, Domain, DomainId, Edge, Init, Memory, Module,
+    NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity,
+    ShiftKind, Signal,
 };
 use crate::lexer::Symbol;
 
-/// One Verilog module per Wire module, with its name. A module comes after
-/// every module it instantiates.
+/// One Verilog module per emitted module, with its name: each module the
+/// top module reaches through instances, other than extern modules. A
+/// module comes after every module it instantiates.
 pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
+    let mut emitted = vec![false; design.modules.len()];
+    let mut stack = vec![design.top];
+    while let Some(id) = stack.pop() {
+        let module = design.module(id);
+        if module.as_extern().is_none() && !std::mem::replace(&mut emitted[id.0 as usize], true) {
+            stack.extend(module.instances.iter().map(|instance| instance.module));
+        }
+    }
     design
         .modules
         .iter()
-        .map(|module| (module.name.clone(), emit_module(design, module)))
+        .zip(emitted)
+        .filter(|(_, emitted)| *emitted)
+        .map(|(module, _)| (module.name.clone(), emit_module(design, module)))
         .collect()
+}
+
+/// The name of a domain's clock or reset.
+fn clocking_name(design: &Design, clocking: Clocking) -> &Symbol {
+    let domain = design.domain(clocking.domain);
+    match clocking.signal {
+        Signal::Clock => &domain.clock,
+        Signal::Reset => &domain.reset.as_ref().expect("a domain with a reset").name,
+    }
+}
+
+/// The domains whose clock `module` needs, ascending.
+fn clocked(module: &Module) -> impl Iterator<Item = DomainId> + '_ {
+    module
+        .needs
+        .iter()
+        .filter(|clocking| clocking.signal == Signal::Clock)
+        .map(|clocking| clocking.domain)
 }
 
 fn emit_module(design: &Design, module: &Module) -> String {
@@ -29,14 +59,12 @@ fn emit_module(design: &Design, module: &Module) -> String {
         .iter()
         .map(|port| port.name.to_string())
         .chain(module.outputs.iter().map(|output| output.name.to_string()))
+        .chain(module.inouts.iter().map(|inout| inout.name.to_string()))
         .collect();
 
-    for &id in &module.domains {
-        let domain = design.domain(id);
-        taken.insert(domain.clock.to_string());
-        if let Some(reset) = &domain.reset {
-            taken.insert(reset.name.to_string());
-        }
+    // The clocks and resets it needs are ports, or wires for those it sources.
+    for &clocking in &module.needs {
+        taken.insert(clocking_name(design, clocking).to_string());
     }
 
     let (names, instance_names, memory_names) = node_names(module, &mut taken);
@@ -80,29 +108,31 @@ fn emit_module(design: &Design, module: &Module) -> String {
     }
 
     // A domain's reset is read by the registers it loads, by its assertions
-    // and by instances in the domain.
+    // and by instances with a port for it.
     let reset_read =
         |id: DomainId| {
+            let reset = Clocking::new(id, Signal::Reset);
             module.nodes.iter().any(
             |node| matches!(node.kind, NodeKind::Reg { domain, init: Some(_), .. } if domain == id),
         ) || module.assertions.iter().any(|assertion| assertion.domain == id)
-            || module
-            .instances
-            .iter()
-            .any(|instance| design.module(instance.module).domains.contains(&id))
+            || module.instances.iter().any(|instance| {
+                design
+                    .module(instance.module)
+                    .clock_ports()
+                    .any(|clocking| clocking == reset)
+            })
         };
+    // A clock is read by whatever needs it.
+    let unread =
+        |clocking: Clocking| clocking.signal == Signal::Reset && !reset_read(clocking.domain);
 
     // Each port's declaration, whether nothing reads it, and its name.
     let mut ports: Vec<(String, bool, &Symbol)> = Vec::new();
 
-    for &id in &module.domains {
-        let domain = design.domain(id);
-        let clock = format!("input wire {}", ident(&domain.clock));
-        ports.push((clock, false, &domain.clock));
-        if let Some(reset) = &domain.reset {
-            let declaration = format!("input wire {}", ident(&reset.name));
-            ports.push((declaration, !reset_read(id), &reset.name));
-        }
+    for clocking in module.clock_ports() {
+        let name = clocking_name(design, clocking);
+        let declaration = format!("input wire {}", ident(name));
+        ports.push((declaration, unread(clocking), name));
     }
 
     for (port, &unread) in module.inputs.iter().zip(&unread_inputs) {
@@ -125,6 +155,11 @@ fn emit_module(design: &Design, module: &Module) -> String {
         ports.push((declaration, false, &output.name));
     }
 
+    for inout in &module.inouts {
+        let declaration = format!("inout wire {}{}", range(inout.width), ident(&inout.name));
+        ports.push((declaration, false, &inout.name));
+    }
+
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
     for (index, (port, unread, name)) in ports.iter().enumerate() {
         // An escaped name's terminating space is redundant before a line break.
@@ -144,6 +179,18 @@ fn emit_module(design: &Design, module: &Module) -> String {
         }
     }
     writeln!(out, ");").unwrap();
+
+    // The clocks and resets the module sources and needs.
+    for &clocking in &module.needs {
+        if module
+            .sources
+            .iter()
+            .any(|source| source.clocking == clocking)
+        {
+            let declaration = format!("wire {};", ident(clocking_name(design, clocking)));
+            declare(&mut out, unread(clocking), &declaration);
+        }
+    }
 
     for (index, memory) in module.memories.iter().enumerate() {
         if !declared(memory) {
@@ -349,7 +396,7 @@ fn emit_module(design: &Design, module: &Module) -> String {
 
     // Per domain, one `always` block for the registers its reset loads, and
     // one for every other register of the domain.
-    for &id in &module.domains {
+    for id in clocked(module) {
         let domain = design.domain(id);
         // The assignments each reset register gets in reset and out of it.
         let mut resets = Vec::new();
@@ -454,14 +501,26 @@ fn emit_module(design: &Design, module: &Module) -> String {
     for (index, instance) in module.instances.iter().enumerate() {
         let submodule = design.module(instance.module);
         let mut connections = Vec::new();
+        let mut unconnected = false;
 
-        for &id in &submodule.domains {
-            let domain = design.domain(id);
-            let clock = ident(&domain.clock);
-            connections.push(format!(".{clock}({clock})"));
-            if let Some(reset) = &domain.reset {
-                let reset = ident(&reset.name);
-                connections.push(format!(".{reset}({reset})"));
+        match submodule.as_extern() {
+            Some(definition) => {
+                for clock in &definition.clocks {
+                    let net = match clock.output && !module.needs.contains(&clock.clocking) {
+                        true => {
+                            unconnected = true;
+                            String::new()
+                        }
+                        false => ident(clocking_name(design, clock.clocking)).into_owned(),
+                    };
+                    connections.push(format!(".{}({net})", ident(&clock.name)));
+                }
+            }
+            None => {
+                for clocking in submodule.clock_ports() {
+                    let name = ident(clocking_name(design, clocking));
+                    connections.push(format!(".{name}({name})"));
+                }
             }
         }
 
@@ -474,7 +533,6 @@ fn emit_module(design: &Design, module: &Module) -> String {
             connections.push(format!(".{}({value})", ident(&port.name)));
         }
 
-        let mut unconnected = false;
         for (port, &node) in submodule.outputs.iter().zip(&instance.outputs) {
             let net = if read[node.0 as usize] {
                 signed_outputs.get(&node).map_or(name(node), String::as_str)
@@ -485,9 +543,26 @@ fn emit_module(design: &Design, module: &Module) -> String {
             connections.push(format!(".{}({net})", ident(&port.name)));
         }
 
+        for (port, &inout) in submodule.inouts.iter().zip(&instance.inouts) {
+            let net = ident(&module.inouts[inout].name);
+            connections.push(format!(".{}({net})", ident(&port.name)));
+        }
+
+        let (instantiated, params) = match submodule.as_extern() {
+            Some(definition) if !definition.params.is_empty() => {
+                let params: Vec<String> = definition
+                    .params
+                    .iter()
+                    .map(|(name, value)| format!(".{}({})", ident(name), param_literal(value)))
+                    .collect();
+                (&definition.name, format!(" #({})", params.join(", ")))
+            }
+            Some(definition) => (&definition.name, String::new()),
+            None => (&submodule.name, String::new()),
+        };
         let line = format!(
-            "    {} {} ({});",
-            ident(&submodule.name).trim_end(),
+            "    {}{params} {} ({});",
+            ident(instantiated).trim_end(),
             instance_names[index].trim_end(),
             connections.join(", ")
         );
@@ -503,7 +578,7 @@ fn emit_module(design: &Design, module: &Module) -> String {
     emit_assertions(&mut out, design, module, &name, &mut taken);
 
     for output in &module.outputs {
-        let driver = name(output.driver);
+        let driver = name(output.node());
         let value = if output.signed {
             format!("$signed({driver})")
         } else {
@@ -666,6 +741,52 @@ fn constant_literal(bits: &Bits) -> String {
     format!("{}'d{}", bits.width(), bits.to_biguint())
 }
 
+/// An extern module's parameter value. An integer that fits in 32-bit two's
+/// complement is decimal, any other a sized literal.
+fn param_literal(param: &Param) -> String {
+    match param {
+        Param::Int(value) if i32::try_from(value).is_ok() => value.to_string(),
+        Param::Int(value) => match value.sign() {
+            Sign::Minus => {
+                let magnitude = value.magnitude();
+                format!("-{}'sd{magnitude}", magnitude.bits() + 1)
+            }
+            _ => format!("{}'d{value}", value.bits()),
+        },
+        Param::Bool(value) => format!("1'b{}", u8::from(*value)),
+        Param::Str(text) => param_string(text),
+        Param::Constant {
+            bits,
+            signed: false,
+        } => constant_literal(bits),
+        Param::Constant { bits, signed: true } => {
+            let value = bits.to_bigint(true);
+            match value.sign() {
+                Sign::Minus => format!("-{}'sd{}", bits.width(), value.magnitude()),
+                _ => format!("{}'sd{value}", bits.width()),
+            }
+        }
+    }
+}
+
+/// `text` as a Verilog string literal for a parameter, with `\`, `"` and every byte
+/// outside printable ASCII escaped.
+fn param_string(text: &str) -> String {
+    let mut literal = String::from("\"");
+    for byte in text.bytes() {
+        match byte {
+            b'\\' => literal.push_str("\\\\"),
+            b'"' => literal.push_str("\\\""),
+            b'\n' => literal.push_str("\\n"),
+            b'\t' => literal.push_str("\\t"),
+            b' '..=b'~' => literal.push(byte as char),
+            _ => write!(literal, "\\{byte:03o}").unwrap(),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
 /// Per domain with assertions, an `always` block that checks them where
 /// they run while the domain's reset is deasserted, outside synthesis.
 /// Each cover reports its first hit once.
@@ -692,7 +813,7 @@ fn emit_assertions<'n>(
         flags.insert(index, flag);
     }
 
-    for &id in &module.domains {
+    for id in clocked(module) {
         let assertions = module
             .assertions
             .iter()
@@ -827,7 +948,7 @@ fn read_nodes(module: &Module) -> Vec<bool> {
         read[operand.0 as usize] = true;
     }
     for output in &module.outputs {
-        read[output.driver.0 as usize] = true;
+        read[output.node().0 as usize] = true;
     }
     for instance in &module.instances {
         for &input in &instance.inputs {
@@ -858,7 +979,7 @@ fn unused_bits(module: &Module) -> Vec<bool> {
         whole[operand.0 as usize] = true;
     }
     for output in &module.outputs {
-        whole[output.driver.0 as usize] = true;
+        whole[output.node().0 as usize] = true;
     }
     for instance in &module.instances {
         for &input in &instance.inputs {
@@ -1749,5 +1870,104 @@ mod tests {
             out.contains("if (\\logic  && \\bit  && !_cover0) begin"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn extern_instances_use_their_external_names_and_parameters() {
+        let out = verilog(
+            r#"domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }
+            domain Fb { clock: clk_fb, period_ps: 10_000 }
+            domain Spare { clock: clk_spare, period_ps: 5_000 }
+            const OFF: s<4> = -3;
+
+            #[name("PLLE2_BASE"), params(MULT = 10, BIG = 1 << 40, OFF = OFF, MODE = "x\"y")]
+            extern module Pll(
+                #[name("CLKIN1")] clk_in: in clock @Sys,
+                #[name("CLKFBIN")] fb_in: in clock @Fb,
+            ) -> (
+                #[name("CLKOUT0")] clk_out: out clock @Pix,
+                #[name("CLKOUT1")] spare: out clock @Spare,
+                #[name("CLKFBOUT")] fb_out: out clock @Fb,
+                #[name("LOCKED")] locked: out bool,
+            );
+
+            extern module Pad(i: in bool, io: inout bool) -> ();
+
+            #[top]
+            module Top(a: in bool, pad: inout bool) -> (count: out u<4> @Pix) {
+                let pll = Pll();
+                Pad(a, pad);
+                reg c: u<4> @Pix = 0;
+                c.next = c +% 1;
+                count = c;
+            }"#,
+        );
+        // Only `Top` is emitted. Its ports are `Sys`'s clock for the PLL, the
+        // reset of `Pix`, and `inout` ports after the outputs.
+        assert_eq!(out.matches("endmodule").count(), 1, "{out}");
+        assert!(
+            out.contains(
+                "module Top (\n    input wire clk,\n    input wire rst_pix,\n    input wire a,\n    output wire [3:0] count,\n    inout wire pad\n);"
+            ),
+            "{out}"
+        );
+        // The clocks it sources and needs are wires, and the spare output is unconnected.
+        assert!(
+            out.contains("    wire clk_pix;\n    wire clk_fb;\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                r#"    /* verilator lint_off PINCONNECTEMPTY */
+    PLLE2_BASE #(.MULT(10), .BIG(41'd1099511627776), .OFF(-4'sd3), .MODE("x\"y")) pll (.CLKIN1(clk), .CLKFBIN(clk_fb), .CLKOUT0(clk_pix), .CLKOUT1(), .CLKFBOUT(clk_fb), .LOCKED());
+    /* verilator lint_on PINCONNECTEMPTY */"#
+            ),
+            "{out}"
+        );
+        assert!(out.contains(", .io(pad));"), "{out}");
+    }
+
+    #[test]
+    fn parameters_print_as_verilog_literals() {
+        let int = |value: i64| param_literal(&Param::Int(value.into()));
+        assert_eq!(int(i64::from(i32::MAX)), "2147483647");
+        assert_eq!(int(i64::from(i32::MIN)), "-2147483648");
+        assert_eq!(int(1 << 31), "32'd2147483648");
+        assert_eq!(int(-(1 << 31) - 1), "-33'sd2147483649");
+        assert_eq!(param_literal(&Param::Bool(false)), "1'b0");
+        assert_eq!(param_literal(&Param::Str("a\\%\n".into())), r#""a\\%\n""#);
+        let constant = |value: u64, width: u32, signed: bool| {
+            param_literal(&Param::Constant {
+                bits: Bits::from_u64(value, width),
+                signed,
+            })
+        };
+        assert_eq!(constant(200, 8, false), "8'd200");
+        assert_eq!(constant(5, 8, true), "8'sd5");
+        assert_eq!(constant(0x80, 8, true), "-8'sd128");
+    }
+
+    #[test]
+    fn escaped_names_in_clock_and_inout_connections_keep_their_terminating_space() {
+        let out = verilog(
+            "domain D { clock: int, period_ps: 10_000 }
+            extern module Ip(c: in clock @D, io: inout bool) -> ();
+            extern module Osc() -> (o: out clock @D);
+            module Use() -> (y: out bool @D) {
+                reg r: bool @D = false;
+                r.next = !r;
+                y = r;
+            }
+            #[top]
+            module Top(logic: inout bool) -> (y: out bool @D) {
+                let osc = Osc();
+                Ip(logic);
+                y = Use();
+            }",
+        );
+        assert!(out.contains("wire \\int ;"), "{out}");
+        assert!(out.contains("(.o(\\int ));"), "{out}");
+        assert!(out.contains("(.c(\\int ), .io(\\logic ));"), "{out}");
+        assert!(out.contains("(.\\int (\\int ), .y("), "{out}");
     }
 }

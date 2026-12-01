@@ -6,6 +6,7 @@ mod comptime;
 mod domain;
 mod error;
 mod expr;
+mod extern_module;
 mod function;
 mod generate;
 mod generics;
@@ -27,8 +28,8 @@ use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
 use crate::elab::generics::{NO_PARAMS, Params, Partial, Unbound, check_no_domains};
 use crate::ir::{
-    self, ConstId, Design, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, Observed,
-    ObservedKind, Output, Port,
+    self, Clocking, ConstId, Design, DomainId, Instance, Module, ModuleId, ModuleKind, Node,
+    NodeId, NodeKind, Observed, ObservedKind, Output, Port, Signal as ClockSignal,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
@@ -39,7 +40,9 @@ use comb::{Comb, Local, Target};
 use comptime::{BODY, Budget, Constants, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
-use error::{ElabErrorKind, ElabResult, Limit, TestProblem, error, loop_error, unsupported};
+use error::{
+    DirectionProblem, ElabErrorKind, ElabResult, Limit, TestProblem, error, loop_error, unsupported,
+};
 use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
 use instance::{DeferredInstance, DeferredState};
@@ -112,6 +115,8 @@ enum Binding {
     Memory(usize),
     /// An interface port, in `Lowerer::interfaces`.
     Interface(usize),
+    /// An `inout` port, in `Lowerer::inouts`.
+    Inout(usize),
 }
 
 /// The names declared in one scope of the module body.
@@ -151,6 +156,25 @@ struct SignaturePort {
     domain: Term,
 }
 
+/// A `clock` or `reset` port of an extern module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignatureClock {
+    name: Symbol,
+    /// Where the port is declared.
+    span: Span,
+    signal: ClockSignal,
+    /// A variable while its domain parameter is being inferred.
+    domain: Term,
+    output: bool,
+}
+
+/// An `inout` port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SignatureInout {
+    name: Symbol,
+    ty: Ty,
+}
+
 /// The ports of a module instance, with their types and domains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Signature {
@@ -158,6 +182,10 @@ struct Signature {
     inputs: Vec<SignaturePort>,
     /// The flattened outputs, in declaration order.
     outputs: Vec<SignaturePort>,
+    /// An extern module's `clock` and `reset` ports, in declaration order.
+    clocks: Vec<SignatureClock>,
+    /// The `inout` ports, in declaration order.
+    inouts: Vec<SignatureInout>,
     /// The ports as declared, in declaration order.
     ports: Vec<DeclaredPort>,
     /// A pipeline's latency.
@@ -186,9 +214,22 @@ impl Signature {
                 })
                 .collect()
         };
+        let clocks = self
+            .clocks
+            .iter()
+            .map(|port| SignatureClock {
+                domain: match port.domain {
+                    Term::Var(var) => Term::Domain(inferred[var.0 as usize]),
+                    domain => domain,
+                },
+                ..port.clone()
+            })
+            .collect();
         Self {
             inputs: resolve(&self.inputs),
             outputs: resolve(&self.outputs),
+            clocks,
+            inouts: self.inouts.clone(),
             ports: self.ports.clone(),
             latency: self.latency.clone(),
         }
@@ -204,6 +245,8 @@ struct InstanceSlot {
     signature: Signature,
     inputs: Vec<NodeId>,
     outputs: Vec<NodeId>,
+    /// The instantiating module's `inout` port connected to each of the module's.
+    inouts: Vec<Option<usize>>,
     /// The value of each interface port, as the instantiating module sees
     /// it, by declared port.
     interfaces: Vec<Option<InterfaceValue>>,
@@ -221,6 +264,11 @@ impl InstanceSlot {
                 .expect("instances are elaborated once their domains are inferred"),
             inputs: self.inputs,
             outputs: self.outputs,
+            inouts: self
+                .inouts
+                .into_iter()
+                .map(|inout| inout.expect("every `inout` port is connected"))
+                .collect(),
             name: self.name,
             span: self.span,
             iteration: self.iteration,
@@ -251,6 +299,8 @@ struct Elaborator<'a> {
     tests: HashSet<Symbol>,
     /// The modules marked `#[crossing]`.
     crossing: HashSet<Symbol>,
+    /// The extern modules, whose entries in `items` have empty bodies.
+    externs: HashMap<Symbol, &'a ast::Item>,
     domains: Domains,
     constants: Constants<'a>,
     types: TypeItems<'a>,
@@ -260,6 +310,10 @@ struct Elaborator<'a> {
     signatures: Vec<Signature>,
     /// Each module in `modules` as messages name it: `Delay::<8>`.
     written: Vec<Symbol>,
+    /// The name of each module's item in `modules`, where it is declared.
+    spans: Vec<Span>,
+    /// The clocks and resets each module in `modules` sources, itself or inside its instances.
+    sourced: Vec<Vec<Clocking>>,
     ids: HashMap<(Symbol, Params), ModuleId>,
     /// The instances being elaborated, outermost first.
     active: Vec<(Symbol, Params)>,
@@ -286,6 +340,8 @@ struct Lowerer<'a, 'd> {
     let_slots: Vec<Signal>,
     /// The module's interface ports.
     interfaces: Vec<InterfaceValue>,
+    /// The module's `inout` ports: each one's type, and where it is connected.
+    inouts: Vec<(Ty, Option<Span>)>,
     /// Each name assigned element by element, with every scope enclosing such an assignment.
     element_targets: HashSet<(Symbol, ScopeId)>,
     assigned_next: HashMap<NodeId, Span>,
@@ -351,6 +407,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             outputs: Vec::new(),
             let_slots: Vec::new(),
             interfaces: Vec::new(),
+            inouts: Vec::new(),
             element_targets: HashSet::new(),
             assigned_next: HashMap::new(),
             lets: Vec::new(),
@@ -435,10 +492,31 @@ fn elaborate(
         .map(|(_, pipeline)| pipeline_module(pipeline))
         .collect();
 
+    // An extern module is a module without a body.
+    let extern_modules: Vec<(&ast::Item, ast::ModuleItem)> = file
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::ExternModule(signature) => Some((
+                item,
+                ast::ModuleItem {
+                    signature: signature.clone(),
+                    body: ast::Block {
+                        statements: Vec::new(),
+                        tail: None,
+                        span: signature.name.span,
+                    },
+                },
+            )),
+            _ => None,
+        })
+        .collect();
+
     let mut items: HashMap<Symbol, &ast::ModuleItem> = HashMap::new();
     let mut pipeline_items = HashMap::new();
     let mut crossing = HashSet::new();
     let mut tests = HashSet::new();
+    let mut externs = HashMap::new();
 
     for item in &file.items {
         let ast::ItemKind::Module(module) = &item.kind else {
@@ -452,6 +530,9 @@ fn elaborate(
             }
         }
         check_unique(&item.attributes)?;
+        for (port, _) in declared_ports(&module.signature) {
+            check_attributes(&port.attributes, &[], &[])?;
+        }
         let name = &module.signature.name;
         if is_test(item) {
             check_test(item, module)?;
@@ -484,6 +565,20 @@ fn elaborate(
         }
         pipeline_items.insert(name.value.clone(), *pipeline);
     }
+    for (item, module) in &extern_modules {
+        extern_module::check_extern_attributes(item, &module.signature)?;
+        let name = &module.signature.name;
+        check_built_in(name)?;
+        check_reserved(name)?;
+        if let Some(previous) = items.insert(name.value.clone(), module) {
+            return Err(duplicate(
+                &name.value,
+                previous.signature.name.span,
+                name.span,
+            ));
+        }
+        externs.insert(name.value.clone(), *item);
+    }
 
     let mut domains = Domains::new();
     for item in &file.items {
@@ -510,6 +605,11 @@ fn elaborate(
             ast::ItemKind::Interface(definition) => &definition.name,
             _ => continue,
         };
+        if let ast::ItemKind::Interface(definition) = &item.kind {
+            for field in &definition.ports {
+                check_attributes(&field.attributes, &[], &[])?;
+            }
+        }
         // An enum's `#[encoding]` is checked by `insert_enum`.
         for attribute in &item.attributes {
             let encoding = matches!(item.kind, ast::ItemKind::Enum(_))
@@ -608,6 +708,7 @@ fn elaborate(
     for item in &file.items {
         let generics = match &item.kind {
             ast::ItemKind::Module(module) => &module.signature.generics,
+            ast::ItemKind::ExternModule(signature) => &signature.generics,
             ast::ItemKind::Pipeline(pipeline) => &pipeline.generics,
             ast::ItemKind::Struct(definition) => &definition.generics,
             ast::ItemKind::Enum(definition) => &definition.generics,
@@ -618,7 +719,10 @@ fn elaborate(
         };
         if !matches!(
             item.kind,
-            ast::ItemKind::Module(_) | ast::ItemKind::Pipeline(_) | ast::ItemKind::Interface(_)
+            ast::ItemKind::Module(_)
+                | ast::ItemKind::ExternModule(_)
+                | ast::ItemKind::Pipeline(_)
+                | ast::ItemKind::Interface(_)
         ) {
             check_no_domains(generics)?;
         }
@@ -676,6 +780,7 @@ fn elaborate(
         pipelines: pipeline_items,
         tests,
         crossing,
+        externs,
         domains,
         constants,
         types,
@@ -683,11 +788,14 @@ fn elaborate(
         modules: Vec::new(),
         signatures: Vec::new(),
         written: Vec::new(),
+        spans: Vec::new(),
+        sourced: Vec::new(),
         ids: HashMap::new(),
         active: Vec::new(),
         directory,
     };
     let top = elaborator.instantiate_top(top)?;
+    elaborator.check_external_names(top)?;
 
     let design = Design {
         modules: elaborator.modules,
@@ -800,7 +908,9 @@ fn has_attribute(item: &ast::Item, name: &str) -> bool {
 }
 
 /// The built-in type names, which are names of every file.
-const BUILT_IN_TYPES: [&str; 7] = ["bool", "u", "s", "Index", "uint", "int", "str"];
+const BUILT_IN_TYPES: [&str; 9] = [
+    "bool", "u", "s", "Index", "uint", "int", "str", "clock", "reset",
+];
 
 /// Names no declaration may have: Verilator rejects them in Verilog.
 const RESERVED_WORDS: [&str; 2] = ["std", "this"];
@@ -900,7 +1010,7 @@ fn attribute_argument<'s>(
             [
                 ast::AttributeArgument {
                     name: None,
-                    value: ast::AttributeValue::Expr(expr),
+                    value: expr,
                     ..
                 },
             ],
@@ -1004,7 +1114,14 @@ impl<'a> Elaborator<'a> {
         }
 
         self.active.push(key.clone());
-        let lowered = lower(self, item, key.1.clone(), budget);
+        let lowered = match self.externs.get(&key.0).copied() {
+            Some(definition) => {
+                let attributes = &definition.attributes;
+                extern_module::lower_extern(self, item, attributes, key.1.clone(), budget)
+                    .map(|(module, signature)| (module, signature, Vec::new()))
+            }
+            None => lower(self, item, key.1.clone(), budget),
+        };
         self.active.pop();
 
         let trace = |mut failure: ElabError| match site {
@@ -1017,7 +1134,7 @@ impl<'a> Elaborator<'a> {
             }
             None => failure,
         };
-        let (mut module, signature) = lowered.map_err(trace)?;
+        let (mut module, signature, sourced) = lowered.map_err(trace)?;
 
         // Hashed arguments can collide: later modules get `__2`, `__3`, ...
         let taken = |name: &Symbol| self.modules.iter().any(|other| other.name == *name);
@@ -1033,17 +1150,71 @@ impl<'a> Elaborator<'a> {
         self.modules.push(module);
         self.signatures.push(signature);
         self.written.push(written);
+        self.spans.push(item.signature.name.span);
+        self.sourced.push(sourced);
         self.ids.insert(key, id);
         Ok(id)
     }
+
+    /// `DuplicateName` if an extern module that `top` reaches has the
+    /// external name of a module that is emitted: one `top` reaches through
+    /// instances of modules other than extern modules.
+    fn check_external_names(&self, top: ModuleId) -> ElabResult<()> {
+        let mut emitted: HashMap<&Symbol, ModuleId> = HashMap::new();
+        let mut externs = Vec::new();
+        let mut stack = vec![top];
+        while let Some(id) = stack.pop() {
+            let module = &self.modules[id.0 as usize];
+            if module.as_extern().is_some() {
+                externs.push(id);
+                continue;
+            }
+            if emitted.insert(&module.name, id).is_none() {
+                stack.extend(module.instances.iter().map(|instance| instance.module));
+            }
+        }
+
+        externs.sort_unstable_by_key(|id| id.0);
+        externs.dedup();
+        for id in externs {
+            let definition = self.modules[id.0 as usize]
+                .as_extern()
+                .expect("collected as an extern module");
+            let Some(&other) = emitted.get(&definition.name) else {
+                continue;
+            };
+            let item = self
+                .externs
+                .values()
+                .find(|item| match &item.kind {
+                    ast::ItemKind::ExternModule(signature) => {
+                        signature.name.span == self.spans[id.0 as usize]
+                    }
+                    _ => false,
+                })
+                .expect("an extern module has an item");
+            let named =
+                extern_module::external_name_span(item).unwrap_or(self.spans[id.0 as usize]);
+            let written = &self.written[other.0 as usize];
+            return Err(
+                error(ElabErrorKind::DuplicateName(definition.name.clone()), named).with_label(
+                    self.spans[other.0 as usize],
+                    format!("module `{written}` is emitted under the same name"),
+                ),
+            );
+        }
+        Ok(())
+    }
 }
 
+/// Lowers module `item` with `params`. Returns the module, its ports, and
+/// the clocks and resets it or its instances source.
 fn lower<'a>(
     elaborator: &mut Elaborator<'a>,
     item: &'a ast::ModuleItem,
     params: Params,
     budget: Budget,
-) -> ElabResult<(Module, Signature)> {
+) -> ElabResult<(Module, Signature, Vec<Clocking>)> {
     let signature = &item.signature;
     let name = params.mangled(&signature.name.value, &elaborator.domains);
     let written = params.written(&signature.name.value, &elaborator.domains);
@@ -1069,7 +1240,22 @@ fn lower<'a>(
         .pipelines
         .get(&signature.name.value)
         .copied();
-    let ports = module_ports(item, lowerer.names(), &[], pipeline)?;
+    let ports = module_ports(item, lowerer.names(), &[], pipeline, false)?;
+
+    // Only the top module has `inout` ports.
+    if lowerer.elaborator.active.len() > 1
+        && let Some(inout) = ports.inouts.first()
+    {
+        let (port, _) = declared_ports(signature)
+            .find(|(port, _)| port.name.value == inout.name)
+            .expect("an `inout` port is declared");
+        let span = port.direction.as_ref().map_or(port.span, |at| at.span);
+        let problem = DirectionProblem::Instantiated {
+            module: lowerer.written.clone(),
+            port: inout.name.clone(),
+        };
+        return Err(error(ElabErrorKind::InvalidDirection(problem), span));
+    }
 
     // Each flattened port takes the span of the port it belongs to.
     let mut spans = (
@@ -1078,6 +1264,9 @@ fn lower<'a>(
     );
     let mut flattened_names = Vec::new();
     for ((port, _), declared) in declared_ports(signature).zip(&ports.ports) {
+        if let Shape::Inout { .. } = declared.shape {
+            flattened_names.push((declared.name.clone(), port.name.span));
+        }
         let mut leaves = Vec::new();
         declared.shape.leaves(&mut leaves);
         for (input, index) in leaves {
@@ -1139,6 +1328,11 @@ fn lower<'a>(
                 lowerer.interfaces.push(value);
                 Binding::Interface(lowerer.interfaces.len() - 1)
             }
+            Shape::Inout { index } => {
+                lowerer.inouts.push((ports.inouts[index].ty, None));
+                Binding::Inout(index)
+            }
+            Shape::Clock { .. } => unreachable!("only extern modules have `clock` ports"),
         };
         lowerer.define(&port.name, binding)?;
     }
@@ -1210,7 +1404,7 @@ fn lower<'a>(
             width: signal.wire.ty.width(),
             signed: signal.wire.ty.is_signed(),
             domain,
-            driver: signal.wire.node,
+            driver: Some(signal.wire.node),
         });
     }
 
@@ -1232,8 +1426,7 @@ fn lower<'a>(
         .map(InstanceSlot::into_instance)
         .collect();
 
-    let domains = lowerer.domains_in_use(&instances);
-    lowerer.check_clock_ports(&domains, &instances, &flattened_names)?;
+    let (needs, sources, sourced) = lowerer.clockings(&instances, &flattened_names)?;
 
     let dependencies = ir::dependencies(&lowerer.nodes, &instances, &lowerer.elaborator.modules);
 
@@ -1248,10 +1441,20 @@ fn lower<'a>(
 
     let summary = ir::summarize(&lowerer.nodes, &dependencies, &outputs);
 
+    let inouts = ports
+        .inouts
+        .iter()
+        .map(|inout| ir::Inout {
+            name: inout.name.clone(),
+            width: inout.ty.width(),
+        })
+        .collect();
     let module = Module {
         name,
+        kind: ModuleKind::Normal,
         inputs,
         outputs,
+        inouts,
         nodes: lowerer.nodes,
         order,
         constants: lowerer.constants,
@@ -1264,9 +1467,10 @@ fn lower<'a>(
         assertions: lowerer.assertions,
         instances,
         summary,
-        domains,
+        needs,
+        sources,
     };
-    Ok((module, ports))
+    Ok((module, ports, sourced))
 }
 
 /// The ports of `signature` in declaration order, each with whether it is
@@ -1276,50 +1480,48 @@ fn declared_ports(signature: &ast::ModuleSignature) -> impl Iterator<Item = (&as
     inputs.chain(signature.outputs.iter().map(|port| (port, false)))
 }
 
-/// Whether `port`, written in the first list if `listed`, is an input.
-/// `inout` ports aren't supported yet.
-fn is_input(port: &ast::Port, listed: bool) -> ElabResult<bool> {
+/// The direction of `port`, written in the first list if `listed`.
+fn port_direction(port: &ast::Port, listed: bool) -> ast::Direction {
     match &port.direction {
-        None => Ok(listed),
-        Some(direction) => match direction.value {
-            ast::Direction::In => Ok(true),
-            ast::Direction::Out => Ok(false),
-            ast::Direction::Inout => Err(unsupported("`inout` ports", direction.span)),
-        },
+        Some(direction) => direction.value,
+        None if listed => ast::Direction::In,
+        None => ast::Direction::Out,
     }
 }
 
-/// The declared inputs of `item`, in declaration order.
-fn item_inputs(item: &ast::ModuleItem) -> ElabResult<Vec<&ast::Port>> {
-    let mut inputs = Vec::new();
-    for (port, listed) in declared_ports(&item.signature) {
-        if is_input(port, listed)? {
-            inputs.push(port);
-        }
-    }
-    Ok(inputs)
+/// The ports of `item` that take arguments, in declaration order: its
+/// inputs and `inout` ports, but not the `clock` and `reset` inputs of
+/// an `external` item, an extern module.
+fn item_inputs(item: &ast::ModuleItem, external: bool) -> Vec<&ast::Port> {
+    declared_ports(&item.signature)
+        .filter(|&(port, listed)| match port_direction(port, listed) {
+            ast::Direction::In => !external || extern_module::clock_type(&port.ty).is_none(),
+            ast::Direction::Inout => true,
+            ast::Direction::Out => false,
+        })
+        .map(|(port, _)| port)
+        .collect()
 }
 
 /// The declared outputs of `item`, in declaration order.
-fn item_outputs(item: &ast::ModuleItem) -> ElabResult<Vec<&ast::Port>> {
-    let mut outputs = Vec::new();
-    for (port, listed) in declared_ports(&item.signature) {
-        if !is_input(port, listed)? {
-            outputs.push(port);
-        }
-    }
-    Ok(outputs)
+fn item_outputs(item: &ast::ModuleItem) -> Vec<&ast::Port> {
+    declared_ports(&item.signature)
+        .filter(|&(port, listed)| port_direction(port, listed) == ast::Direction::Out)
+        .map(|(port, _)| port)
+        .collect()
 }
 
 /// The ports of an instance of `item`, from its signature and body
 /// constants alone, with interface ports flattened. `names` sees the
 /// instance's parameters and constants, and `variables` stand for its
-/// domain parameters still to infer.
+/// domain parameters still to infer. Only an `external` item, an extern
+/// module, has `clock` and `reset` ports.
 fn module_ports(
     item: &ast::ModuleItem,
     names: Names,
     variables: &[(Symbol, Var)],
     pipeline: Option<&ast::PipelineItem>,
+    external: bool,
 ) -> ElabResult<Signature> {
     let module = names.module.expect("ports see the module's constants");
     module.constants(BODY).evaluate_all(names)?;
@@ -1338,10 +1540,68 @@ fn module_ports(
 
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
+    let mut clocks = Vec::new();
+    let mut inouts = Vec::new();
     let mut ports = Vec::new();
     let mut seen: HashMap<Symbol, Span> = HashMap::new();
     for (port, listed) in declared_ports(&item.signature) {
-        let input = is_input(port, listed)?;
+        let direction = port_direction(port, listed);
+        let clock = extern_module::clock_type(&port.ty).filter(|_| external);
+        if clock.is_some() || direction == ast::Direction::Inout {
+            if let Some(first) = seen.insert(port.name.value.clone(), port.name.span) {
+                return Err(duplicate(&port.name.value, first, port.name.span));
+            }
+            let shape = match clock {
+                Some((signal, written)) => {
+                    if direction == ast::Direction::Inout {
+                        let found = Symbol::from(signal_name(signal));
+                        return Err(inout_type(port, found));
+                    }
+                    let domain = match written {
+                        Some(written) => domain(written)?,
+                        None => default,
+                    };
+                    clocks.push(SignatureClock {
+                        name: port.name.value.clone(),
+                        span: port.name.span,
+                        signal,
+                        domain,
+                        output: direction == ast::Direction::Out,
+                    });
+                    Shape::Clock {
+                        index: clocks.len() - 1,
+                    }
+                }
+                None => {
+                    if let ast::TypeKind::Domain { .. } = &port.ty.kind {
+                        let problem = DirectionProblem::Domain(port.name.value.clone());
+                        return Err(error(
+                            ElabErrorKind::InvalidDirection(problem),
+                            port.ty.span,
+                        ));
+                    }
+                    let ty = lower_type(&port.ty, names)?;
+                    if !matches!(ty, Ty::Bool | Ty::U(_)) {
+                        return Err(inout_type(port, Symbol::from(ty.to_string().as_str())));
+                    }
+                    inouts.push(SignatureInout {
+                        name: port.name.value.clone(),
+                        ty,
+                    });
+                    Shape::Inout {
+                        index: inouts.len() - 1,
+                    }
+                }
+            };
+            ports.push(DeclaredPort {
+                name: port.name.value.clone(),
+                input: direction != ast::Direction::Out,
+                shape,
+            });
+            continue;
+        }
+
+        let input = direction == ast::Direction::In;
         let (ty, port_domain) = match &port.ty.kind {
             ast::TypeKind::Domain { ty, domain: name } => (ty.as_ref(), domain(name)?),
             _ => (&port.ty, default),
@@ -1385,9 +1645,37 @@ fn module_ports(
     Ok(Signature {
         inputs,
         outputs,
+        clocks,
+        inouts,
         ports,
         latency,
     })
+}
+
+/// `NotAValue` for `inout` port `name` used as a value or assigned.
+fn inout_value(name: &ast::Ident) -> ElabError {
+    let kind = ElabErrorKind::NotAValue {
+        name: name.value.clone(),
+        what: error::Valueless::Inout,
+    };
+    error(kind, name.span)
+}
+
+/// How messages name a clock or reset: `clock`.
+fn signal_name(signal: ClockSignal) -> &'static str {
+    match signal {
+        ClockSignal::Clock => "clock",
+        ClockSignal::Reset => "reset",
+    }
+}
+
+/// `InvalidDirection` for `inout` port `port`, whose type, `found`, is not `bool` or `u<N>`.
+fn inout_type(port: &ast::Port, found: Symbol) -> ElabError {
+    let problem = DirectionProblem::Type {
+        port: port.name.value.clone(),
+        found,
+    };
+    error(ElabErrorKind::InvalidDirection(problem), port.ty.span)
 }
 
 fn single_name(path: &ast::Path) -> ElabResult<&ast::Ident> {
@@ -1516,6 +1804,9 @@ impl<'a> Lowerer<'a, '_> {
 
     /// The error for assigning to `name`, which is neither an output nor a value-less `let`.
     fn assignment_error(&self, name: &ast::Ident) -> ElabError {
+        if let Some(Binding::Inout(_)) = self.binding(&name.value) {
+            return inout_value(name);
+        }
         let defined = self.binding(&name.value).is_some() || self.names().is_comptime(&name.value);
         let kind = if defined {
             ElabErrorKind::NotAssignable(name.value.clone())
@@ -1897,6 +2188,7 @@ impl<'a> Lowerer<'a, '_> {
             Some(Binding::Interface(index)) => {
                 Err(not_a_value(self.interfaces[index].ty, name.span))
             }
+            Some(Binding::Inout(_)) => Err(inout_value(name)),
         }
     }
 
@@ -2124,6 +2416,7 @@ mod tests {
     mod comptime;
     mod comptime_values;
     mod domain;
+    mod extern_modules;
     mod functions;
     mod generate;
     mod generics;

@@ -21,7 +21,8 @@ fn modules_default_to_sys() {
     )
     .unwrap();
     assert_eq!(design.domains[0].name, Symbol::from("Sys"));
-    assert_eq!(design.top().domains, [SYS]);
+    assert_eq!(design.top().clocked_domains(), [SYS]);
+    assert_eq!(design.top().reset_domains(), [SYS]);
     assert_eq!(design.top().inputs[0].domain, SYS);
 }
 
@@ -44,7 +45,8 @@ fn domain_settings() {
     );
     assert_eq!(fast.edge, Edge::Falling);
     assert_eq!(fast.period_ps, 2_500);
-    assert_eq!(design.top().domains, [DomainId(1)]);
+    assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
+    assert_eq!(design.top().reset_domains(), [DomainId(1)]);
 }
 
 #[test]
@@ -173,7 +175,8 @@ fn instance_ports_keep_their_domains() {
     let top = |ports: &str| format!("{OTHER} {SLOW} #[top] module Top{ports} {{ y = Slow(a); }}");
 
     let design = lower_source(&top("(a: in bool @Other) -> (y: out bool @Other)")).unwrap();
-    assert_eq!(design.top().domains, [DomainId(1)]);
+    assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
+    assert_eq!(design.top().reset_domains(), [DomainId(1)]);
 
     // A `Sys` value can't drive an `Other` input.
     assert_eq!(
@@ -193,7 +196,8 @@ fn ports_alone_put_no_domain_in_use() {
         "{OTHER} module M(b: in bool @Other) -> (y: out bool @Other) {{ y = b; }}"
     ))
     .unwrap();
-    assert!(design.top().domains.is_empty());
+    assert!(design.top().clocked_domains().is_empty());
+    assert!(design.top().reset_domains().is_empty());
 }
 
 #[test]
@@ -226,7 +230,8 @@ module Sync2(a: in bool) -> (y: out bool @Other) {
 #[test]
 fn crossing_modules_read_other_domains_into_registers() {
     let design = lower_source(&format!("{OTHER} {SYNC2}")).unwrap();
-    assert_eq!(design.top().domains, [DomainId(1)]);
+    assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
+    assert_eq!(design.top().reset_domains(), [DomainId(1)]);
 }
 
 #[test]

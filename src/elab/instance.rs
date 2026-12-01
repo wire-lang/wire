@@ -2,7 +2,7 @@
 //! reading their outputs.
 
 use crate::ast::{self, ExprKind};
-use crate::ir::{DomainId, InstanceId, NodeId, NodeKind};
+use crate::ir::{DomainId, InstanceId, NodeId, NodeKind, Signal as ClockSignal};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
@@ -10,14 +10,16 @@ use super::comb::Target;
 use super::comptime::{Budget, ModuleNames, Names, ScopeId};
 use super::domain::{Var, Variable};
 use super::error::{
-    ElabError, ElabErrorKind, ElabResult, TestProblem, Valueless, error, unsupported,
+    DirectionProblem, ElabError, ElabErrorKind, ElabResult, TestProblem, Valueless, error,
+    unsupported,
 };
+use super::extern_module::clock_type;
 use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
 use super::interface::{DeclaredPort, InterfaceValue, Shape, not_a_value};
 use super::types::Ty;
 use super::{
     Binding, Drivers, InstanceSlot, Lowerer, PendingInstance, Signal, Value, item_inputs,
-    item_outputs, module_ports, single_name,
+    item_outputs, module_ports, signal_name, single_name,
 };
 
 /// A call's module and its generic arguments.
@@ -94,11 +96,11 @@ impl<'a> Lowerer<'a, '_> {
     /// Whether an instance of `callee` with `partial` has arguments to infer from its inputs.
     pub(super) fn infers_from_inputs(&self, callee: Callee<'_>, partial: &Partial) -> bool {
         let item = self.elaborator.items[&callee.name.value];
+        let external = self.elaborator.externs.contains_key(&callee.name.value);
         partial.is_open()
-            && item_inputs(item)
-                .unwrap_or_default()
+            && item_inputs(item, external)
                 .iter()
-                .any(|port| partial.binds(&port.ty))
+                .any(|port| !is_inout(port) && partial.binds(&port.ty))
     }
 
     /// Creates an instance of `callee` connected to `arguments`, whose
@@ -134,13 +136,16 @@ impl<'a> Lowerer<'a, '_> {
     ) -> ElabResult<usize> {
         let item = self.elaborator.items[&callee.name.value];
         let module = &callee.name.value;
+        let external = self.elaborator.externs.contains_key(module);
 
         if partial.is_open() {
-            let parts = input_parts(item, arguments)?;
-            let outputs = item_outputs(item)?;
+            let parts = input_parts(item, external, arguments);
+            let outputs = item_outputs(item);
             self.infer_parts(&mut partial, &parts, true, |partial| {
                 match (expected, &outputs[..]) {
-                    (Some(expected), [output]) => partial.infer(&output.ty, expected, span),
+                    (Some(expected), [output]) if !external || clock_type(&output.ty).is_none() => {
+                        partial.infer(&output.ty, expected, span)
+                    }
                     _ => Ok(()),
                 }
             })?;
@@ -188,12 +193,13 @@ impl<'a> Lowerer<'a, '_> {
             // steps are given back.
             let steps = budget.steps();
             let pipeline = self.elaborator.pipelines.get(&callee.name.value).copied();
-            let signature = module_ports(item, names, &variables, pipeline).map_err(|failure| {
-                failure.with_label(
-                    callee.span,
-                    format!("in `{module_name}`, instantiated here"),
-                )
-            })?;
+            let signature =
+                module_ports(item, names, &variables, pipeline, external).map_err(|failure| {
+                    failure.with_label(
+                        callee.span,
+                        format!("in `{module_name}`, instantiated here"),
+                    )
+                })?;
             budget.restore(steps);
 
             self.pending.push(PendingInstance {
@@ -237,7 +243,7 @@ impl<'a> Lowerer<'a, '_> {
             .ports
             .iter()
             .map(|port| match &port.shape {
-                Shape::Leaf { .. } => None,
+                Shape::Leaf { .. } | Shape::Clock { .. } | Shape::Inout { .. } => None,
                 shape => Some(Lowerer::interface_value(
                     shape,
                     &format!("{instance_name}.{}", port.name),
@@ -265,12 +271,14 @@ impl<'a> Lowerer<'a, '_> {
             })
             .collect();
 
+        let inouts = vec![None; signature.inouts.len()];
         self.instances.push(InstanceSlot {
             module,
             module_name,
             signature,
             inputs,
             outputs,
+            inouts,
             interfaces,
             name: name.map(|name| name.value.clone()),
             span,
@@ -307,7 +315,9 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Drives an instance's inputs from call arguments: positional ones in
     /// port order, named ones by name, every input exactly once. An
-    /// interface input is connected to its argument with `<>`.
+    /// interface input is connected to its argument with `<>`, and an
+    /// `inout` port to an `inout` port of this module. An extern module's
+    /// `clock` and `reset` inputs take no argument.
     pub(super) fn connect_instance(
         &mut self,
         index: usize,
@@ -320,7 +330,13 @@ impl<'a> Lowerer<'a, '_> {
             .iter()
             .cloned()
             .enumerate()
-            .filter(|(_, port)| port.input)
+            .filter(|(_, port)| port.input && !matches!(port.shape, Shape::Clock { .. }))
+            .collect();
+        let clocks: Vec<(Symbol, Span, ClockSignal)> = signature
+            .clocks
+            .iter()
+            .filter(|clock| !clock.output)
+            .map(|clock| (clock.name.clone(), clock.span, clock.signal))
             .collect();
         let module_name = self.instances[index].module_name.clone();
 
@@ -339,13 +355,24 @@ impl<'a> Lowerer<'a, '_> {
                     .iter()
                     .position(|(_, port)| port.name == name.value)
                     .ok_or_else(|| {
-                        error(
+                        let unknown = error(
                             ElabErrorKind::UnknownInput {
                                 module: module_name.clone(),
                                 port: name.value.clone(),
                             },
                             name.span,
-                        )
+                        );
+                        match clocks.iter().find(|(clock, ..)| *clock == name.value) {
+                            Some(&(_, declared, signal)) => unknown.with_label(
+                                declared,
+                                format!(
+                                    "`{}` is connected to its domain's {} and takes no argument",
+                                    name.value,
+                                    signal_name(signal)
+                                ),
+                            ),
+                            None => unknown,
+                        }
                     })?,
                 None if position < ports.len() => position,
                 None => {
@@ -385,6 +412,12 @@ impl<'a> Lowerer<'a, '_> {
                     self.connect_interfaces(&port_value, &value, argument.span)?;
                     continue;
                 }
+                Shape::Inout { index: inout } => {
+                    let written = self.input_name(index, &port_shape.name);
+                    self.connect_inout(index, inout, written, argument)?;
+                    continue;
+                }
+                Shape::Clock { .. } => unreachable!("clock inputs take no argument"),
             };
 
             let ty = self.instances[index].signature.inputs[leaf].ty;
@@ -403,6 +436,50 @@ impl<'a> Lowerer<'a, '_> {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Connects `inout` port `inout` of instance `index`, `written` in
+    /// messages, to the `inout` port of this module `argument` names.
+    fn connect_inout(
+        &mut self,
+        index: usize,
+        inout: usize,
+        written: Symbol,
+        argument: &ast::Argument,
+    ) -> ElabResult<()> {
+        let invalid = || {
+            let problem = DirectionProblem::Argument(written.clone());
+            error(
+                ElabErrorKind::InvalidDirection(problem),
+                argument.value.span,
+            )
+        };
+        let ExprKind::Path(path) = &argument.value.kind else {
+            return Err(invalid());
+        };
+        let Some(name) = path.as_single() else {
+            return Err(invalid());
+        };
+        let Some(Binding::Inout(port)) = self.binding(&name.value) else {
+            return Err(invalid());
+        };
+        let expected = self.instances[index].signature.inouts[inout].ty;
+        let actual = self.inouts[port].0;
+        if actual != expected {
+            return Err(error(
+                ElabErrorKind::TypeMismatch { expected, actual },
+                argument.value.span,
+            ));
+        }
+        if let Some(first) = self.inouts[port].1.replace(argument.span) {
+            return Err(error(
+                ElabErrorKind::MultipleDrivers(name.value.clone()),
+                argument.span,
+            )
+            .with_label(first, "first connected here"));
+        }
+        self.instances[index].inouts[inout] = Some(port);
+        Ok(())
     }
 
     /// `ctr.en` for a named instance, `Counter.en` for an unnamed one.
@@ -496,7 +573,8 @@ impl<'a> Lowerer<'a, '_> {
         connected
     }
 
-    /// The value of declared output `port` of an instance, which isn't an interface.
+    /// The value of declared output `port` of an instance, which isn't an
+    /// interface, a clock or a reset.
     fn instance_output(&self, index: usize, port: &DeclaredPort, span: Span) -> ElabResult<Value> {
         let instance = &self.instances[index];
         match port.shape {
@@ -505,6 +583,30 @@ impl<'a> Lowerer<'a, '_> {
                 ty: instance.signature.outputs[leaf].ty,
             }),
             Shape::Interface { ty, .. } => Err(not_a_value(ty.flip(), span)),
+            Shape::Clock { index: clock } => {
+                let signal = match instance.signature.clocks[clock].signal {
+                    ClockSignal::Clock => "clock",
+                    ClockSignal::Reset => "reset",
+                };
+                let name = format!("{}.{}", self.instance_name(index), port.name);
+                Err(error(
+                    ElabErrorKind::NotAValue {
+                        name: Symbol::from(name.as_str()),
+                        what: Valueless::Clocking(signal),
+                    },
+                    span,
+                ))
+            }
+            Shape::Inout { .. } => {
+                let name = format!("{}.{}", self.instance_name(index), port.name);
+                Err(error(
+                    ElabErrorKind::NotAValue {
+                        name: Symbol::from(name.as_str()),
+                        what: Valueless::Inout,
+                    },
+                    span,
+                ))
+            }
         }
     }
 
@@ -574,9 +676,12 @@ impl<'a> Lowerer<'a, '_> {
             return Err(unsupported("tuple fields", field.span));
         };
         let instance = &self.instances[index];
+        let inout = |declared: &&DeclaredPort| matches!(declared.shape, Shape::Inout { .. });
         match instance
             .signature
-            .declared_outputs()
+            .ports
+            .iter()
+            .filter(|declared| !declared.input || inout(declared))
             .find(|output| output.name == *port)
         {
             Some(output) => self.instance_output(index, output, span),
@@ -611,14 +716,22 @@ fn signature_label(failure: ElabError, module: &Symbol, site: Span) -> ElabError
     failure.with_label(site, format!("in `{module}`, instantiated here"))
 }
 
+/// Whether `port` is declared `inout`.
+fn is_inout(port: &ast::Port) -> bool {
+    port.direction
+        .as_ref()
+        .is_some_and(|direction| direction.value == ast::Direction::Inout)
+}
+
 /// The inputs `arguments` connect, each with the type its port is declared
 /// with. Arguments that name no input, or repeat one, are left to
-/// `connect_instance` to report.
+/// `connect_instance` to report, and `inout` ports bind no generic arguments.
 fn input_parts<'a, 'e>(
     item: &'a ast::ModuleItem,
+    external: bool,
     arguments: &'e [ast::Argument],
-) -> ElabResult<Vec<(&'a ast::Type, &'e ast::Expr)>> {
-    let ports = item_inputs(item)?;
+) -> Vec<(&'a ast::Type, &'e ast::Expr)> {
+    let ports = item_inputs(item, external);
     let mut seen = vec![false; ports.len()];
     let mut parts = Vec::new();
     for (position, argument) in arguments.iter().enumerate() {
@@ -628,11 +741,12 @@ fn input_parts<'a, 'e>(
         };
         if let Some(port) = port
             && !std::mem::replace(&mut seen[port], true)
+            && !is_inout(ports[port])
         {
             parts.push((&ports[port].ty, &argument.value));
         }
     }
-    Ok(parts)
+    parts
 }
 
 /// A named instance whose arguments are inferred from its inputs, created

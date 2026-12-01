@@ -7,7 +7,7 @@ use std::fs;
 use crate::bits::Bits;
 use crate::diagnostics::Diagnostic;
 use crate::elab::TestSettings;
-use crate::ir::{Assertion, AssertionKind, Design, DomainId};
+use crate::ir::{Assertion, AssertionKind, Design, DomainId, MissingModel};
 use crate::lexer::Symbol;
 use crate::sim::{SimError, Simulator, failed};
 use crate::source::Span;
@@ -24,6 +24,11 @@ pub enum Failure {
 /// Runs the test `design` with `settings` in the simulator, then, if
 /// `verilator`, in Verilator. Returns every failure, none if it passed.
 pub fn run_test(design: &Design, settings: TestSettings, verilator: bool) -> Vec<Failure> {
+    let design = match design.simulation() {
+        Ok(design) => design,
+        Err(missing) => return vec![Failure::Diagnostic(missing_model(&missing))],
+    };
+    let design = &design;
     let mut simulator = Simulator::new(design);
     let (events, error) = simulate(design, settings, &mut simulator);
 
@@ -52,10 +57,12 @@ fn simulate(
     simulator: &mut Simulator,
 ) -> (Vec<Event>, Option<SimError>) {
     let top = design.top();
+    let clocked = top.clocked_domains();
     let mut resets = vec![false; design.domains.len()];
     let mut held: Vec<(DomainId, u64)> = Vec::new();
-    for &id in &top.domains {
-        if design.domain(id).reset.is_some() && settings.reset_cycles > 0 {
+    // A reset is held for edges of its domain, so only if the domain has a clock.
+    for id in top.reset_domains() {
+        if clocked.contains(&id) && settings.reset_cycles > 0 {
             held.push((id, settings.reset_cycles));
             resets[id.0 as usize] = true;
         }
@@ -76,8 +83,7 @@ fn simulate(
     }
 
     // The smallest period, the first declared on a tie.
-    let fastest = top
-        .domains
+    let fastest = clocked
         .iter()
         .copied()
         .min_by_key(|&id| (design.domain(id).period_ps, id.0));
@@ -125,6 +131,15 @@ fn with_instances(mut diagnostic: Diagnostic, instances: &[(Option<Symbol>, Span
         diagnostic.labels.push((*span, label));
     }
     diagnostic
+}
+
+/// `MissingSimModel` for an extern instance a simulation can't replace.
+pub fn missing_model(missing: &MissingModel) -> Diagnostic {
+    let message = format!(
+        "`{}` is an extern module without a `#[sim]` model, so it can't be simulated",
+        missing.module
+    );
+    Diagnostic::new("MissingSimModel", message, missing.span)
 }
 
 /// The diagnostic for an error that stopped the simulator.

@@ -48,7 +48,8 @@ fn instances_have_separate_state() {
     );
     let design = lower_source(&source).unwrap();
     assert_eq!(design.modules.len(), 2);
-    assert_eq!(design.top().domains, [SYS]);
+    assert_eq!(design.top().clocked_domains(), [SYS]);
+    assert_eq!(design.top().reset_domains(), [SYS]);
 
     let mut simulator = crate::sim::Simulator::new(&design);
     assert_eq!(step_u64(&mut simulator, &[1]), vec![0, 0]);

@@ -115,7 +115,8 @@ fn domain_parameters() {
         names(&design),
         ["Flop__D_Board", "Inv__D_Board", "Inv__D_Sys", "Top"]
     );
-    assert_eq!(design.top().domains, [DomainId(1)]);
+    assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
+    assert!(design.top().reset_domains().is_empty());
 }
 
 #[test]
@@ -329,8 +330,10 @@ fn domain_parameters_on_registers_and_passed_through() {
             .iter()
             .any(|node| matches!(node.kind, NodeKind::Reg { domain, .. } if domain == DomainId(1)))
     );
-    assert_eq!(flop.domains, [DomainId(1)]);
-    assert_eq!(design.top().domains, [DomainId(1)]);
+    assert_eq!(flop.clocked_domains(), [DomainId(1)]);
+    assert!(flop.reset_domains().is_empty());
+    assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
+    assert!(design.top().reset_domains().is_empty());
 }
 
 #[test]

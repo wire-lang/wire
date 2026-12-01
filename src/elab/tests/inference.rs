@@ -85,7 +85,8 @@ fn infers_domains_from_outside_the_instance() {
     );
     let design = lower_source(&output).unwrap();
     assert_eq!(names(&design), ["Lfsr__D_Board", "Top"]);
-    assert_eq!(design.top().domains, [DomainId(1)]);
+    assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
+    assert!(design.top().reset_domains().is_empty());
 
     let operation = format!(
         "{BOARD} {INV}
@@ -362,7 +363,8 @@ fn crossing_modules_infer_both_domains() {
         names(&design),
         ["Counter", "Sync2__Src_Sys__Dst_Fast", "Top"]
     );
-    assert_eq!(design.top().domains, [SYS, DomainId(1)]);
+    assert_eq!(design.top().clocked_domains(), [SYS, DomainId(1)]);
+    assert_eq!(design.top().reset_domains(), [SYS, DomainId(1)]);
 }
 
 #[test]

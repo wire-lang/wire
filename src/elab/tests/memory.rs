@@ -18,7 +18,7 @@ fn program(body: &str) -> String {
 fn run(source: &str, steps: &[[u64; 4]]) -> Vec<Value> {
     let design = lower_source(source).unwrap();
     let mut simulator = Simulator::new(&design);
-    let domain = design.top().domains.first().copied();
+    let domain = design.top().clocked_domains().first().copied();
     steps
         .iter()
         .map(|&[we, wa, wd, ra]| {
@@ -81,7 +81,7 @@ fn async_reads_are_combinational() {
 
     let design = lower_source(&source).unwrap();
     assert!(
-        design.top().domains.is_empty(),
+        design.top().needs.is_empty(),
         "a memory with only async reads and no writes has no clock"
     );
 }
@@ -191,7 +191,7 @@ fn observation(source: &str, [we, wa, wd, ra]: [u64; 4]) -> Option<(Observation,
     for (name, value, width) in [("we", we, 1), ("wa", wa, 2), ("wd", wd, 8), ("ra", ra, 2)] {
         simulator.set(name, Bits::from_u64(value, width)).unwrap();
     }
-    let domain = design.top().domains[0];
+    let domain = design.top().clocked_domains()[0];
     for _ in 0..3 {
         if let Err(SimError::PoisonObserved { what, span, .. }) = simulator.step(domain) {
             return Some((what, &source[span.start as usize..span.end as usize]));
@@ -250,7 +250,9 @@ fn after_reset(body: &str, [we, wa, wd, ra]: [u64; 4], reads: &[u64]) -> Vec<Val
     for (name, value, width) in [("we", we, 1), ("wa", wa, 2), ("wd", wd, 8), ("ra", ra, 2)] {
         simulator.set(name, Bits::from_u64(value, width)).unwrap();
     }
-    simulator.reset(design.top().domains[0], 1).unwrap();
+    simulator
+        .reset(design.top().clocked_domains()[0], 1)
+        .unwrap();
     reads
         .iter()
         .map(|&address| {
@@ -327,7 +329,7 @@ fn contents_ignore_init_unknown_and_reset() {
             y = m.read(a);
         }";
     let design = lower_source(source).unwrap();
-    let cold = design.top().domains[0];
+    let cold = design.top().clocked_domains()[0];
     let mut simulator = Simulator::new(&design);
     simulator.set("a", Bits::from_u64(1, 2)).unwrap();
     assert_eq!(simulator.peek("y").unwrap(), Value::poison(8));
@@ -784,5 +786,9 @@ fn ports_are_in_the_memorys_domain() {
         module M(a: in u<2> @Fast) -> (y: out u<8> @Fast) {{ mem m: [u<8>; 4] @Fast = [1, 2, 3, 4]; y = m.read(a); }}"
     );
     let design = lower_source(&placed).unwrap();
-    assert_eq!(design.top().domains, [design.top().memories[0].domain]);
+    assert_eq!(
+        design.top().clocked_domains(),
+        [design.top().memories[0].domain]
+    );
+    assert!(design.top().reset_domains().is_empty());
 }

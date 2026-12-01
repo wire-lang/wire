@@ -42,14 +42,103 @@ impl Design {
         &self.domains[id.0 as usize]
     }
 
+    /// The design as simulation sees it: each extern instance replaced by
+    /// an instance of its model, or left out if its outputs are all clocks
+    /// and resets. The clocks and resets extern instances sourced become
+    /// ports of every module that needs them, up to the top.
+    pub fn simulation(&self) -> Result<Design, MissingModel> {
+        let mut modules = self.modules.clone();
+
+        // Instances come before the modules that instantiate them.
+        for index in 0..modules.len() {
+            if modules[index].as_extern().is_some() {
+                continue;
+            }
+            let module = &modules[index];
+            let mut instances = Vec::new();
+            // Each instance's new index, and its new port for each old output.
+            let mut moved: Vec<Option<(InstanceId, Vec<usize>)>> = Vec::new();
+            for instance in &module.instances {
+                let submodule = self.module(instance.module);
+                let Some(definition) = submodule.as_extern() else {
+                    let ports = (0..instance.outputs.len()).collect();
+                    moved.push(Some((InstanceId(instances.len() as u32), ports)));
+                    instances.push(instance.clone());
+                    continue;
+                };
+                let Some(model) = &definition.model else {
+                    if !submodule.outputs.is_empty() {
+                        return Err(MissingModel {
+                            module: definition.written.clone(),
+                            span: instance.span,
+                        });
+                    }
+                    moved.push(None);
+                    continue;
+                };
+
+                let replaced = self.module(model.module);
+                let mut inputs = vec![NodeId(0); replaced.inputs.len()];
+                for (&input, &port) in instance.inputs.iter().zip(&model.inputs) {
+                    inputs[port] = input;
+                }
+                let mut outputs = vec![NodeId(0); replaced.outputs.len()];
+                for (&output, &port) in instance.outputs.iter().zip(&model.outputs) {
+                    outputs[port] = output;
+                }
+                moved.push(Some((
+                    InstanceId(instances.len() as u32),
+                    model.outputs.clone(),
+                )));
+                instances.push(Instance {
+                    module: model.module,
+                    inputs,
+                    outputs,
+                    inouts: Vec::new(),
+                    ..instance.clone()
+                });
+            }
+
+            let mut needs = module.needs.clone();
+            for instance in &instances {
+                needs.extend(&modules[instance.module.0 as usize].needs);
+            }
+            needs.sort_unstable();
+            needs.dedup();
+
+            let module = &mut modules[index];
+            for node in &mut module.nodes {
+                if let NodeKind::InstanceOutput { instance, port } = &mut node.kind {
+                    let (moved, ports) = moved[instance.0 as usize]
+                        .as_ref()
+                        .expect("an instance left out has no outputs");
+                    *instance = *moved;
+                    *port = ports[*port];
+                }
+            }
+            module.instances = instances;
+            module.needs = needs;
+            module.sources.clear();
+        }
+
+        Ok(Design {
+            modules,
+            domains: self.domains.clone(),
+            top: self.top,
+        })
+    }
+
     /// The design as one module without instances: every instance's
-    /// nodes copied in, its ports replaced by wires.
+    /// nodes copied in, its ports replaced by wires. The design has no
+    /// extern instances: see `simulation`.
     pub fn flatten(&self) -> Module {
         let top = self.top();
         let mut flat = Module {
             name: top.name.clone(),
+            kind: ModuleKind::Normal,
             inputs: top.inputs.clone(),
             outputs: Vec::new(),
+            inouts: top.inouts.clone(),
             nodes: Vec::new(),
             order: Vec::new(),
             constants: Vec::new(),
@@ -58,14 +147,15 @@ impl Design {
             assertions: Vec::new(),
             instances: Vec::new(),
             summary: top.summary.clone(),
-            domains: top.domains.clone(),
+            needs: top.needs.clone(),
+            sources: Vec::new(),
         };
         let base = self.inline(&mut flat, top, None, &[]);
         flat.outputs = top
             .outputs
             .iter()
             .map(|output| Output {
-                driver: NodeId(base + output.driver.0),
+                driver: Some(NodeId(base + output.node().0)),
                 ..output.clone()
             })
             .collect();
@@ -166,17 +256,22 @@ impl Design {
             .instances
             .iter()
             .map(|instance| {
+                let submodule = self.module(instance.module);
+                assert!(
+                    submodule.as_extern().is_none(),
+                    "a simulated design has no extern instances"
+                );
                 let inputs: Vec<NodeId> = instance.inputs.iter().map(|&input| at(input)).collect();
                 let mut nested = instances.to_vec();
                 nested.push((instance.name.clone(), instance.span));
-                self.inline(flat, self.module(instance.module), Some(&inputs), &nested)
+                self.inline(flat, submodule, Some(&inputs), &nested)
             })
             .collect();
 
         for (index, node) in module.nodes.iter().enumerate() {
             if let NodeKind::InstanceOutput { instance, port } = node.kind {
                 let submodule = self.module(module.instances[instance.0 as usize].module);
-                let driver = NodeId(bases[instance.0 as usize] + submodule.outputs[port].driver.0);
+                let driver = NodeId(bases[instance.0 as usize] + submodule.outputs[port].node().0);
                 flat.nodes[base as usize + index].kind = NodeKind::Wire { driver };
             }
         }
@@ -185,12 +280,23 @@ impl Design {
     }
 }
 
+/// An extern instance without a model, in a design being simulated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingModel {
+    /// The extern module, as messages name it.
+    pub module: Symbol,
+    /// The instance.
+    pub span: Span,
+}
+
 #[derive(Debug, Clone)]
 pub struct Instance {
     pub module: ModuleId,
     pub inputs: Vec<NodeId>,
     /// The `InstanceOutput` node of each output, in port order.
     pub outputs: Vec<NodeId>,
+    /// The instantiating module's `inout` port for each of the module's.
+    pub inouts: Vec<usize>,
     pub name: Option<Symbol>,
     pub span: Span,
     /// The values of the enclosing `for` loops, outermost first.
@@ -200,8 +306,11 @@ pub struct Instance {
 #[derive(Debug, Clone)]
 pub struct Module {
     pub name: Symbol,
+    pub kind: ModuleKind,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Output>,
+    /// Only the top module and extern modules have them.
+    pub inouts: Vec<Inout>,
     pub nodes: Vec<Node>,
     pub order: Vec<NodeId>,
     pub constants: Vec<Bits>,
@@ -212,12 +321,132 @@ pub struct Module {
     pub instances: Vec<Instance>,
     /// For each output, the inputs it reads combinationally, ascending.
     pub summary: Vec<Vec<usize>>,
-    /// The domains whose clock and reset ports the module has: those of
-    /// its registers, clocked memories, assertions and instances, ascending.
-    pub domains: Vec<DomainId>,
+    /// The clocks and resets the module needs: those of the domains its
+    /// registers, clocked memories and assertions use, and those its
+    /// instances have ports for. Ascending.
+    pub needs: Vec<Clocking>,
+    /// The clocks and resets its extern instances drive.
+    pub sources: Vec<Source>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModuleKind {
+    Normal,
+    Extern(Box<Extern>),
+}
+
+/// A black box, instantiated by its external name.
+#[derive(Debug, Clone)]
+pub struct Extern {
+    /// The name it is instantiated under.
+    pub name: Symbol,
+    /// As messages name it: `Ram::<8>`.
+    pub written: Symbol,
+    /// The parameter overrides, in the order written.
+    pub params: Vec<(Symbol, Param)>,
+    /// Its `clock` and `reset` ports, in declaration order.
+    pub clocks: Vec<ClockPort>,
+    pub model: Option<Model>,
+}
+
+/// A Verilog parameter value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Param {
+    Int(BigInt),
+    Bool(bool),
+    Str(String),
+    Constant { bits: Bits, signed: bool },
+}
+
+/// A `clock` or `reset` port of an extern module.
+#[derive(Debug, Clone)]
+pub struct ClockPort {
+    /// Its external name.
+    pub name: Symbol,
+    pub clocking: Clocking,
+    pub output: bool,
+}
+
+/// The module that stands for an extern module in simulation.
+#[derive(Debug, Clone)]
+pub struct Model {
+    pub module: ModuleId,
+    /// The model's input for each of the extern module's inputs.
+    pub inputs: Vec<usize>,
+    /// The model's output for each of the extern module's outputs.
+    pub outputs: Vec<usize>,
+}
+
+/// A domain's clock or its reset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Clocking {
+    pub domain: DomainId,
+    pub signal: Signal,
+}
+
+impl Clocking {
+    pub fn new(domain: DomainId, signal: Signal) -> Self {
+        Self { domain, signal }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Signal {
+    Clock,
+    Reset,
+}
+
+/// A clock or reset an extern instance drives: port `port` of the
+/// instance's `Extern::clocks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Source {
+    pub clocking: Clocking,
+    pub instance: InstanceId,
+    pub port: usize,
+}
+
+/// A top-level or extern `inout` port.
+#[derive(Debug, Clone)]
+pub struct Inout {
+    pub name: Symbol,
+    pub width: u32,
 }
 
 impl Module {
+    /// The extern module this is, if it is one.
+    pub fn as_extern(&self) -> Option<&Extern> {
+        match &self.kind {
+            ModuleKind::Extern(definition) => Some(definition),
+            ModuleKind::Normal => None,
+        }
+    }
+
+    /// The clocks and resets the module has ports for: those it needs and doesn't source.
+    pub fn clock_ports(&self) -> impl Iterator<Item = Clocking> + '_ {
+        self.needs.iter().copied().filter(|&clocking| {
+            !self
+                .sources
+                .iter()
+                .any(|source| source.clocking == clocking)
+        })
+    }
+
+    /// The domains whose clock the module has a port for, ascending.
+    pub fn clocked_domains(&self) -> Vec<DomainId> {
+        self.clock_ports()
+            .filter(|clocking| clocking.signal == Signal::Clock)
+            .map(|clocking| clocking.domain)
+            .collect()
+    }
+
+    /// The domains whose reset the module has a port for, ascending.
+    pub fn reset_domains(&self) -> Vec<DomainId> {
+        self.clock_ports()
+            .filter(|clocking| clocking.signal == Signal::Reset)
+            .map(|clocking| clocking.domain)
+            .collect()
+    }
+
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0 as usize]
     }
@@ -393,7 +622,16 @@ pub struct Output {
     pub signed: bool,
     /// The domain of its values.
     pub domain: DomainId,
-    pub driver: NodeId,
+    /// `None` only in an extern module.
+    pub driver: Option<NodeId>,
+}
+
+impl Output {
+    /// The node driving the output, which every module but an extern module has.
+    pub fn node(&self) -> NodeId {
+        self.driver
+            .expect("only an extern module's outputs have no driver")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -676,7 +914,7 @@ pub fn summarize(
         .iter()
         .map(|output| {
             let mut seen = vec![false; nodes.len()];
-            let mut stack = vec![output.driver];
+            let mut stack = vec![output.node()];
             let mut inputs = Vec::new();
             while let Some(id) = stack.pop() {
                 let index = id.0 as usize;

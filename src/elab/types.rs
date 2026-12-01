@@ -600,7 +600,7 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
     };
 
     match (name.value.as_str(), arguments.as_slice()) {
-        ("uint" | "int" | "str" | "type" | "domain", _) => Err(error(
+        ("uint" | "int" | "str" | "type" | "domain" | "clock" | "reset", _) => Err(error(
             ElabErrorKind::NotPackable(name.value.clone()),
             ty.span,
         )),

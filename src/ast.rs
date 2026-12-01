@@ -37,18 +37,8 @@ pub struct Attribute {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributeArgument {
     pub name: Option<Ident>,
-    pub value: AttributeValue,
+    pub value: Expr,
     pub span: Span,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttributeValue {
-    /// `params(A = 8, B = 1)`
-    List {
-        path: Path,
-        arguments: Vec<AttributeArgument>,
-    },
-    Expr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +186,7 @@ pub struct InterfaceItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
+    pub attributes: Vec<Attribute>,
     pub name: Ident,
     pub direction: Option<Spanned<Direction>>,
     pub ty: Type,

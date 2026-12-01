@@ -30,10 +30,10 @@ pub(super) fn test_settings(attribute: &ast::Attribute, names: Names) -> ElabRes
     let mut cycles = None;
     let mut reset_cycles = None;
     for argument in arguments {
-        let (Some(name), ast::AttributeValue::Expr(value)) = (&argument.name, &argument.value)
-        else {
+        let Some(name) = &argument.name else {
             return Err(invalid());
         };
+        let value = &argument.value;
         let setting = match name.value.as_str() {
             "cycles" => &mut cycles,
             "reset_cycles" => &mut reset_cycles,

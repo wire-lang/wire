@@ -21,7 +21,7 @@ fn trace(source: &str, cycles: &[&[u64]]) -> Vec<Option<u64>> {
         .iter()
         .map(|port| (port.name.to_string(), port.width))
         .collect();
-    let domain = top.domains.first().copied();
+    let domain = top.clocked_domains().first().copied();
 
     let mut values = Vec::new();
     for inputs in cycles {

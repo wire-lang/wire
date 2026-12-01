@@ -1,5 +1,5 @@
 use super::*;
-use crate::elab::error::GenericProblem;
+use crate::elab::error::{DirectionProblem, GenericProblem};
 
 const STREAM: &str = "interface Stream<T> { valid: out bool, ready: in bool, data: out T }";
 
@@ -247,10 +247,10 @@ fn written_directions_override_the_list() {
 
     let source = "#[top]
         module Top(a: inout u<4>) -> () {}";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::Unsupported("`inout` ports")
-    );
+    let design = lower_source(source).unwrap();
+    let inouts = &design.top().inouts;
+    assert_eq!(inouts.len(), 1);
+    assert_eq!((inouts[0].name.as_str(), inouts[0].width), ("a", 4));
 }
 
 #[test]
@@ -603,7 +603,7 @@ fn interface_items_are_checked() {
     let source = program("interface Bad { a: inout bool }", "(b: Bad) -> ()", "");
     assert_eq!(
         lower_error(&source),
-        ElabErrorKind::InvalidDirection("a".into())
+        ElabErrorKind::InvalidDirection(DirectionProblem::Field("a".into()))
     );
     assert_eq!(error_text(&source), "inout");
 

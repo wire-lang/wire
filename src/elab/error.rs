@@ -55,8 +55,8 @@ pub enum ElabErrorKind {
     NotAssignable(Symbol),
     #[error("expected an interface")]
     NotAnInterface,
-    #[error("interface field `{0}` cannot be `inout`")]
-    InvalidDirection(Symbol),
+    #[error("{0}")]
+    InvalidDirection(DirectionProblem),
     #[error("expected {expected}, found {actual}")]
     TypeMismatch { expected: Ty, actual: Ty },
     #[error("{0}")]
@@ -192,6 +192,75 @@ pub enum ElabErrorKind {
     },
     #[error("{0}")]
     InvalidTest(TestProblem),
+    #[error("{0}")]
+    MultipleClockSources(ClockClash),
+    #[error("{0}")]
+    IncompatibleSimModel(Box<ModelProblem>),
+}
+
+/// Why an `inout` direction or connection is invalid.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum DirectionProblem {
+    #[error("interface field `{0}` cannot be `inout`")]
+    Field(Symbol),
+    /// The port, and its type as written.
+    #[error("`inout` port `{port}` must be bool or u<N>, found {found}")]
+    Type { port: Symbol, found: Symbol },
+    #[error("`inout` port `{0}` has no domain")]
+    Domain(Symbol),
+    /// The module as messages name it, and its port.
+    #[error("`{module}` has `inout` port `{port}`, so it can only be the top module")]
+    Instantiated { module: Symbol, port: Symbol },
+    /// The extern module's port, as messages name it.
+    #[error("the argument of `inout` port `{0}` must be an `inout` port of this module")]
+    Argument(Symbol),
+}
+
+/// How a clock or reset gets a second source.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum ClockClash {
+    /// What has two sources: "the clock of `Pix`".
+    #[error("{0} has more than one source")]
+    Sources(String),
+    /// What is needed here from a port while an instance sources it.
+    #[error("{0} is sourced inside an instance, so it can't come from a port here")]
+    Port(String),
+}
+
+/// Why a module can't be an extern module's model.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum ModelProblem {
+    #[error("`{0}` is an extern module; a model must be a module")]
+    Extern(Symbol),
+    #[error("`{0}` is a pipeline; a model must be a module")]
+    Pipeline(Symbol),
+    /// The model, the extern module's port, and whether it is an input.
+    #[error("`{model}` has no {} `{port}`", if *.input { "input" } else { "output" })]
+    MissingPort {
+        model: Symbol,
+        port: Symbol,
+        input: bool,
+    },
+    /// The model, and its port the extern module doesn't have.
+    #[error("`{model}` has a port `{port}`, which the extern module doesn't have")]
+    ExtraPort { model: Symbol, port: Symbol },
+    #[error("`{port}` of the model is {found}, but the extern module's is {expected}")]
+    PortType {
+        port: Symbol,
+        expected: Ty,
+        found: Ty,
+    },
+    #[error(
+        "`{port}` of the model is in domain `{found}`, but the extern module's is in `{expected}`"
+    )]
+    PortDomain {
+        port: Symbol,
+        expected: Symbol,
+        found: Symbol,
+    },
+    /// The model, and what it needs: "the clock of `Sys`".
+    #[error("`{model}` needs {what}, which the extern module has no port for")]
+    Needs { model: Symbol, what: String },
 }
 
 /// Why a test module is used where it can't be.
@@ -242,6 +311,10 @@ pub enum Valueless {
     Memory,
     /// A memory's `write`.
     Write,
+    /// An extern instance's clock or reset output: `clock` or `reset`.
+    Clocking(&'static str),
+    /// An `inout` port.
+    Inout,
 }
 
 /// Why a memory's contents can't be read from its `#[init_file]`.
@@ -379,6 +452,12 @@ fn not_a_value(name: &Symbol, what: &Valueless) -> String {
             format!("`{name}` is a memory; read it with `{name}.read(address)`")
         }
         Valueless::Write => format!("`{name}.write` has no value"),
+        Valueless::Clocking(signal) => {
+            format!("`{name}` is a {signal}; it drives its domain's {signal}, not a value")
+        }
+        Valueless::Inout => format!(
+            "`{name}` is an `inout` port; it can only be connected to an extern module's `inout` port"
+        ),
     }
 }
 

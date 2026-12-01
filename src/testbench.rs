@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, fs, process};
 
 use crate::bits::Bits;
-use crate::ir::{Design, Domain, DomainId, Edge, Reset, ResetPolarity};
+use crate::ir::{Design, Domain, DomainId, Edge, Reset, ResetPolarity, Signal};
 use crate::sim::Value;
 use crate::verilog::{ident, range};
 
@@ -33,10 +33,14 @@ fn literal(bits: &Bits) -> String {
 pub fn testbench(design: &Design, events: &[Event]) -> String {
     let module = design.top();
 
-    let domains: Vec<(DomainId, &Domain)> = module
-        .domains
-        .iter()
-        .map(|&id| (id, design.domain(id)))
+    // The top module's clock and reset ports.
+    let resets: Vec<(DomainId, &Reset)> = module
+        .reset_domains()
+        .into_iter()
+        .map(|id| {
+            let reset = design.domain(id).reset.as_ref();
+            (id, reset.expect("a domain with a reset"))
+        })
         .collect();
 
     let mut out = String::new();
@@ -45,14 +49,18 @@ pub fn testbench(design: &Design, events: &[Event]) -> String {
     // with a port.
     writeln!(out, "module wire_testbench;").unwrap();
 
-    for &(_, domain) in &domains {
-        let (_, idle) = clock_levels(domain);
-
-        writeln!(out, "    reg {} = {idle};", ident(&domain.clock).trim_end()).unwrap();
-
-        if let Some(reset) = &domain.reset {
-            let level = u8::from(level(reset, false));
-            writeln!(out, "    reg {} = {level};", ident(&reset.name).trim_end()).unwrap();
+    for clocking in module.clock_ports() {
+        let domain = design.domain(clocking.domain);
+        match clocking.signal {
+            Signal::Clock => {
+                let (_, idle) = clock_levels(domain);
+                writeln!(out, "    reg {} = {idle};", ident(&domain.clock).trim_end()).unwrap();
+            }
+            Signal::Reset => {
+                let reset = domain.reset.as_ref().expect("a domain with a reset");
+                let level = u8::from(level(reset, false));
+                writeln!(out, "    reg {} = {level};", ident(&reset.name).trim_end()).unwrap();
+            }
         }
     }
     writeln!(out, "    integer tb$errors = 0;").unwrap();
@@ -71,22 +79,33 @@ pub fn testbench(design: &Design, events: &[Event]) -> String {
         .unwrap();
     }
 
+    for inout in &module.inouts {
+        writeln!(
+            out,
+            "    wire {}{};",
+            range(inout.width),
+            ident(&inout.name)
+        )
+        .unwrap();
+    }
+
     let mut connections = Vec::new();
 
-    for &(_, domain) in &domains {
-        let clock = ident(&domain.clock);
-        connections.push(format!(".{clock}({clock})"));
-        if let Some(reset) = &domain.reset {
-            let reset = ident(&reset.name);
-            connections.push(format!(".{reset}({reset})"));
-        }
+    for clocking in module.clock_ports() {
+        let domain = design.domain(clocking.domain);
+        let name = match clocking.signal {
+            Signal::Clock => ident(&domain.clock),
+            Signal::Reset => ident(&domain.reset.as_ref().expect("a domain with a reset").name),
+        };
+        connections.push(format!(".{name}({name})"));
     }
 
     let names = module
         .inputs
         .iter()
         .map(|port| &port.name)
-        .chain(module.outputs.iter().map(|output| &output.name));
+        .chain(module.outputs.iter().map(|output| &output.name))
+        .chain(module.inouts.iter().map(|inout| &inout.name));
 
     for name in names {
         let name = ident(name);
@@ -105,11 +124,9 @@ pub fn testbench(design: &Design, events: &[Event]) -> String {
     // starts in.
     writeln!(out, "    initial begin").unwrap();
     for (index, event) in events.iter().enumerate() {
-        for &(id, domain) in &domains {
-            if let Some(reset) = &domain.reset {
-                let level = u8::from(level(reset, event.resets[id.0 as usize]));
-                writeln!(out, "        {} = {level};", ident(&reset.name).trim_end()).unwrap();
-            }
+        for &(id, reset) in &resets {
+            let level = u8::from(level(reset, event.resets[id.0 as usize]));
+            writeln!(out, "        {} = {level};", ident(&reset.name).trim_end()).unwrap();
         }
 
         for (port, value) in module.inputs.iter().zip(&event.inputs) {
@@ -331,6 +348,9 @@ mod tests {
     /// requires the emitted Verilog to produce the same outputs in Verilator.
     fn differential(source: &str, events: usize) {
         let design = compile(SourceId::new(0), source).expect("source compiles");
+        let design = design
+            .simulation()
+            .expect("every extern module has a model");
         let top = design.top();
         let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
         let mut simulator = Simulator::new(&design);
@@ -356,13 +376,12 @@ mod tests {
                     .map(|domain| domain.reset.is_some() && rng.next().is_multiple_of(16))
                     .collect();
 
-                for &id in &top.domains {
-                    if let Some(reset) = &design.domain(id).reset {
-                        let level = level(reset, resets[id.0 as usize]);
-                        simulator
-                            .set(reset.name.as_str(), Bits::from_bool(level))
-                            .unwrap();
-                    }
+                for id in top.reset_domains() {
+                    let reset = design.domain(id).reset.as_ref().unwrap();
+                    let level = level(reset, resets[id.0 as usize]);
+                    simulator
+                        .set(reset.name.as_str(), Bits::from_bool(level))
+                        .unwrap();
                 }
 
                 let outputs = top
@@ -426,6 +445,30 @@ mod tests {
         assert!(
             !out.contains("tb$clk"),
             "a module without registers needs no clock: {out}"
+        );
+    }
+
+    #[test]
+    fn testbench_connects_inout_ports() {
+        let design = compile(
+            SourceId::new(0),
+            "module M(a: in bool, pad: inout u<2>) -> (y: out bool) { y = a; }",
+        )
+        .unwrap();
+
+        let events = [Event {
+            inputs: vec![Bits::from_bool(true)],
+            resets: vec![false],
+            outputs: vec![Value::defined(Bits::from_bool(true))],
+            edges: Vec::new(),
+        }];
+
+        let out = testbench(&design, &events);
+
+        assert!(out.contains("    wire [1:0] pad;"), "{out}");
+        assert!(
+            out.contains("    M tb$dut (.a(a), .y(y), .pad(pad));"),
+            "{out}"
         );
     }
 
@@ -1400,5 +1443,125 @@ mod tests {
             }",
             64,
         );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn extern_modules_match_verilator_through_their_models() {
+        differential(
+            "domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 30_000 }
+
+            extern module Osc() -> (clk: out clock @Pix, rst: out reset @Pix);
+
+            module MacModel(a: in s<6>, b: in s<6>) -> (p: out s<16>) {
+                reg acc: s<16> = 0;
+                acc.next = acc +% (a as s<16>) *% (b as s<16>);
+                p = acc;
+            }
+
+            #[name(\"dsp_mac\"), sim(MacModel)]
+            extern module Mac(clk: in clock, rst: in reset, b: in s<6>, a: in s<6>) -> (p: out s<16>);
+
+            module PadModel(a: in bool) -> (y: out bool) { y = !a; }
+
+            #[sim(PadModel)]
+            extern module Pad(a: in bool, io: inout u<2>) -> (y: out bool);
+
+            module Count() -> (count: out u<5> @Pix) {
+                reg c: u<5> @Pix = 0;
+                c.next = c +% 1;
+                count = c;
+            }
+
+            #[top]
+            module Top(a: in s<6>, b: in s<6>, pad: inout u<2>) -> (p: out s<16>, y: out bool, count: out u<5> @Pix) {
+                let osc = Osc();
+                p = Mac(a: a, b: b);
+                y = Pad(a < 0, pad);
+                count = Count();
+            }",
+            64,
+        );
+    }
+
+    /// Runs `verilator --lint-only -Wall` on `files` in a scratch directory.
+    fn lint(files: &[(String, String)]) -> Result<(), String> {
+        let directory = scratch_directory();
+        for (file, text) in files {
+            fs::write(directory.join(file), text).map_err(|error| error.to_string())?;
+        }
+        let mut arguments = vec!["--lint-only", "-Wall", "--top-module", "Top"];
+        arguments.extend(files.iter().map(|(file, _)| file.as_str()));
+        let result = verilator(&directory, &arguments);
+        if result.is_ok() {
+            let _ = fs::remove_dir_all(&directory);
+        }
+        result
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn extern_instances_lint_against_black_boxes() {
+        let source = r#"domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }
+            domain Fb { clock: clk_fb, period_ps: 10_000 }
+            const OFF: s<4> = -3;
+
+            #[name("PLLE2_BASE"), params(MULT = 10, BIG = 1 << 40, OFF = OFF, MODE = "fast")]
+            extern module Pll(
+                #[name("CLKIN1")] clk_in: in clock @Sys,
+                #[name("CLKFBIN")] fb_in: in clock @Fb,
+            ) -> (
+                #[name("CLKOUT0")] clk_out: out clock @Pix,
+                #[name("CLKFBOUT")] fb_out: out clock @Fb,
+                #[name("LOCKED")] locked: out bool,
+            );
+
+            extern module Pad(i: in bool, io: inout u<2>) -> (o: out bool);
+
+            module Count() -> (count: out u<4> @Pix) {
+                reg c: u<4> @Pix = 0;
+                c.next = c +% 1;
+                count = c;
+            }
+
+            #[top]
+            module Top(a: in bool, pad: inout u<2>, spare: inout bool) -> (count: out u<4> @Pix, o: out bool, locked: out bool) {
+                let pll = Pll();
+                locked = pll.locked;
+                o = Pad(a, pad);
+                count = Count();
+            }"#;
+        let design = compile(SourceId::new(0), source).expect("source compiles");
+        let mut files: Vec<(String, String)> = emit_verilog(&design)
+            .into_iter()
+            .map(|(name, text)| (format!("{name}.v"), text))
+            .collect();
+        // The PLL's feedback input is read, but not combinationally.
+        let pll = [
+            "/* verilator lint_off UNUSEDPARAM */",
+            "module PLLE2_BASE #(parameter MULT = 1, parameter BIG = 0, parameter OFF = 0, parameter MODE = \"\") (",
+            "    input wire CLKIN1, input wire CLKFBIN,",
+            "    output wire CLKOUT0, output wire CLKFBOUT, output wire LOCKED",
+            ");",
+            "    reg lock_q;",
+            "    always @(posedge CLKFBIN) lock_q <= 1'b1;",
+            "    assign CLKOUT0 = CLKIN1;",
+            "    assign CLKFBOUT = CLKIN1;",
+            "    assign LOCKED = lock_q;",
+            "endmodule",
+            "/* verilator lint_on UNUSEDPARAM */",
+        ];
+        let pad = [
+            "module Pad (input wire i, inout wire [1:0] io, output wire o);",
+            "    assign io = i ? 2'b11 : 2'bzz;",
+            "    assign o = io[0];",
+            "endmodule",
+        ];
+        files.push(("PLLE2_BASE.v".into(), pll.join("\n") + "\n"));
+        files.push(("Pad.v".into(), pad.join("\n") + "\n"));
+        if let Err(error) = lint(&files) {
+            let text: Vec<String> = files.iter().map(|(_, text)| text.clone()).collect();
+            panic!("{error}\n{}", text.join("\n"));
+        }
     }
 }

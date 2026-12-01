@@ -10,7 +10,9 @@ use crate::source::Span;
 use super::comb::Target;
 use super::comptime::Names;
 use super::domain::Term;
-use super::error::{ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
+use super::error::{
+    DirectionProblem, ElabErrorKind, ElabResult, GenericProblem, error, unsupported,
+};
 use super::generics::{argument_name, argument_span, wrong_kind};
 use super::types::{DomainRef, Interface, InterfaceField, Origin, Ty, lower_port_type};
 use super::{Lowerer, SignaturePort, Value, check_reserved_word, duplicate};
@@ -25,6 +27,10 @@ pub(super) enum Shape {
         ty: Ty,
         fields: Vec<(Symbol, Shape)>,
     },
+    /// An extern module's `clock` or `reset` port, by index among them.
+    Clock { index: usize },
+    /// An `inout` port, by index among them.
+    Inout { index: usize },
 }
 
 impl Shape {
@@ -37,6 +43,7 @@ impl Shape {
                     field.leaves(leaves);
                 }
             }
+            Shape::Clock { .. } | Shape::Inout { .. } => {}
         }
     }
 }
@@ -103,7 +110,8 @@ pub(super) fn lower_interface(
                 Direction::Out => false,
                 Direction::In => true,
                 Direction::Inout => {
-                    let kind = ElabErrorKind::InvalidDirection(port.name.value.clone());
+                    let field = DirectionProblem::Field(port.name.value.clone());
+                    let kind = ElabErrorKind::InvalidDirection(field);
                     return Err(error(kind, direction.span));
                 }
             },
@@ -352,7 +360,7 @@ impl<'a> Lowerer<'a, '_> {
             return false;
         };
         let item = self.elaborator.items[&callee.name.value];
-        let outputs = super::item_outputs(item).unwrap_or_default();
+        let outputs = super::item_outputs(item);
         let output = match port {
             Some(port) => outputs.iter().find(|output| output.name.value == *port),
             None => match outputs.as_slice() {
@@ -588,6 +596,9 @@ impl<'a> Lowerer<'a, '_> {
                     Shape::Interface { .. } => Member::Interface(Self::interface_value(
                         shape, &written, flip, read, driven,
                     )),
+                    Shape::Clock { .. } | Shape::Inout { .. } => {
+                        unreachable!("interface fields are hardware values or interfaces")
+                    }
                 };
                 (field.clone(), member)
             })

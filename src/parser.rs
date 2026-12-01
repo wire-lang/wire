@@ -192,7 +192,7 @@ impl Parser {
         )
     }
 
-    /// `(name =)? value`, where a value is a nested `path(...)` list or an expression.
+    /// `(name =)? value`, where a value is an expression.
     fn parse_attribute_argument(&mut self) -> ParseResult<AttributeArgument> {
         let start = self.span();
 
@@ -204,34 +204,13 @@ impl Parser {
             None
         };
 
-        let value = if self.at_path_and_paren() {
-            let path = self.parse_path()?;
-            let arguments = self.parse_attribute_arguments()?;
-            AttributeValue::List { path, arguments }
-        } else {
-            AttributeValue::Expr(self.parse_expr()?)
-        };
+        let value = self.parse_expr()?;
 
         Ok(AttributeArgument {
             name,
             value,
             span: self.span_from(start),
         })
-    }
-
-    /// Whether a path followed by `(` comes next.
-    fn at_path_and_paren(&self) -> bool {
-        let mut index = 0;
-
-        while self.nth_kind(index) == Some(TokenKind::Ident) {
-            match self.nth_kind(index + 1) {
-                Some(TokenKind::DoubleColon) => index += 2,
-                Some(TokenKind::LeftParen) => return true,
-                _ => return false,
-            }
-        }
-
-        false
     }
 
     fn parse_use(&mut self) -> ParseResult<UseTree> {
@@ -546,12 +525,14 @@ impl Parser {
 
     fn parse_port(&mut self) -> ParseResult<Port> {
         let start = self.span();
+        let attributes = self.parse_attributes()?;
         let name = self.expect_ident()?;
         self.expect(TokenKind::Colon)?;
         let direction = self.parse_direction();
         let ty = self.parse_type()?;
 
         Ok(Port {
+            attributes,
             name,
             direction,
             ty,
@@ -2208,24 +2189,19 @@ mod tests {
     }
 
     #[test]
-    fn attribute_values_can_be_nested_lists() {
+    fn attribute_arguments_are_expressions() {
         let file = parse(
-            "#[verilog(name = \"PLLE2_BASE\", params(CLKFBOUT_MULT = 8, DIVCLK_DIVIDE = 1))]
-            module M() {}",
+            "#[params(WIDTH = clog2(DEPTH), MODE = \"fast\"), sim(Model::<8>)]
+            extern module M() -> ();",
         );
-        let arguments = file.items[0].attributes[0].arguments.as_ref().unwrap();
-
-        assert!(matches!(arguments[0].value, AttributeValue::Expr(_)));
-
-        let AttributeValue::List { path, arguments } = &arguments[1].value else {
-            panic!("`params(...)` is a nested list: {:?}", arguments[1].value);
-        };
-        assert_eq!(path.as_single().unwrap().value.as_str(), "params");
-        assert_eq!(arguments.len(), 2);
-        assert_eq!(
-            arguments[0].name.as_ref().unwrap().value.as_str(),
-            "CLKFBOUT_MULT"
-        );
+        let attributes = &file.items[0].attributes;
+        let params = attributes[0].arguments.as_ref().unwrap();
+        assert_eq!(params[0].name.as_ref().unwrap().value.as_str(), "WIDTH");
+        assert!(matches!(params[0].value.kind, ExprKind::Call { .. }));
+        assert_eq!(params[1].name.as_ref().unwrap().value.as_str(), "MODE");
+        let sim = attributes[1].arguments.as_ref().unwrap();
+        assert!(sim[0].name.is_none());
+        assert!(matches!(sim[0].value.kind, ExprKind::Generic { .. }));
     }
 
     #[test]
@@ -2317,6 +2293,24 @@ mod tests {
             panic!("expected tuple-struct pattern")
         };
         assert!(matches!(elements[0].kind, PatternKind::Wildcard));
+    }
+
+    #[test]
+    fn ports_take_attributes() {
+        let file =
+            parse(r#"extern module P(#[name("A")] a: in bool) -> (#[x] #[y(1)] b: out bool);"#);
+        let ItemKind::ExternModule(signature) = &file.items[0].kind else {
+            panic!("expected extern module")
+        };
+        let names = |port: &Port| -> Vec<String> {
+            let attributes = port.attributes.iter();
+            attributes
+                .map(|attribute| attribute.path.segments[0].value.to_string())
+                .collect()
+        };
+        assert_eq!(names(&signature.inputs[0]), ["name"]);
+        assert_eq!(names(&signature.outputs[0]), ["x", "y"]);
+        assert_eq!(signature.inputs[0].name.value.as_str(), "a");
     }
 
     #[test]
