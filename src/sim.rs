@@ -1,13 +1,14 @@
-use crate::bits::Bits;
-use std::collections::HashMap;
+mod engine;
+mod limbs;
 
+use crate::bits::Bits;
 use crate::ir::{
-    Assertion, AssertionKind, BinaryOp, Design, Domain, DomainId, Init, Memory, Module, NodeId,
-    NodeKind, ObservedKind, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity,
-    ShiftKind,
+    Assertion, AssertionKind, Design, Domain, DomainId, Module, NodeId, ObservedKind, Reset,
+    ResetKind, ResetPolarity,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
+use engine::Engine;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SimError {
@@ -125,14 +126,6 @@ impl Value {
         Self { bits, poison }
     }
 
-    /// `bits` with the bits under `poison` poisoned, and stored as 0.
-    fn masked(bits: Bits, poison: Bits) -> Self {
-        Self {
-            bits: bits.and(&poison.not()),
-            poison,
-        }
-    }
-
     pub fn poison(width: u32) -> Self {
         Self {
             bits: Bits::zero(width),
@@ -153,47 +146,16 @@ impl Value {
     pub fn is_poison(&self) -> bool {
         self.poison.not().is_zero()
     }
-
-    fn extend(&self, width: u32, signed: bool) -> Self {
-        Self {
-            bits: self.bits.extend(width, signed),
-            poison: self.poison.extend(width, signed),
-        }
-    }
-
-    fn slice(&self, lo: u32, width: u32) -> Self {
-        Self {
-            bits: self.bits.slice(lo, width),
-            poison: self.poison.slice(lo, width),
-        }
-    }
-
-    fn concat(high: &Self, low: &Self) -> Self {
-        Self {
-            bits: Bits::concat(&high.bits, &low.bits),
-            poison: Bits::concat(&high.poison, &low.poison),
-        }
-    }
-
-    fn reverse(&self) -> Self {
-        Self {
-            bits: self.bits.reverse(),
-            poison: self.poison.reverse(),
-        }
-    }
 }
 
 pub struct Simulator {
     module: Module,
     domains: Vec<Domain>,
-    inputs: Vec<Bits>,
+    engine: Engine,
     /// Whether each domain's reset is asserted, by id.
     resets: Vec<bool>,
-    values: Vec<Value>,
-    /// The words of each memory, by id.
-    memories: Vec<Vec<Value>>,
-    /// Whether `values` hold the combinational values of the current inputs
-    /// and state.
+    /// Whether the engine holds the combinational values of the current
+    /// inputs and state.
     settled: bool,
     /// Picoseconds.
     time: u64,
@@ -210,18 +172,7 @@ impl Simulator {
     /// `design` has no extern instances: see `Design::simulation`.
     pub fn new(design: &Design) -> Self {
         let module = design.flatten();
-
-        let values = module
-            .nodes
-            .iter()
-            .map(|node| Value::defined(Bits::zero(node.width)))
-            .collect();
-
-        let inputs = module
-            .inputs
-            .iter()
-            .map(|port| Bits::zero(port.width))
-            .collect();
+        let engine = Engine::new(&module, &design.domains);
 
         let next_edges = module
             .clocked_domains()
@@ -229,58 +180,16 @@ impl Simulator {
             .map(|id| (id, 0))
             .collect();
 
-        // Contents apply in every domain. Words without contents start as poison.
-        let memories = module
-            .memories
-            .iter()
-            .map(|memory| {
-                (0..memory.depth as usize)
-                    .map(|word| match memory.init.get(word) {
-                        Some(bits) => Value::defined(bits.clone()),
-                        None => Value::poison(memory.width),
-                    })
-                    .collect()
-            })
-            .collect();
-
-        let mut simulator = Self {
+        Self {
+            hits: vec![0; module.assertions.len()],
             module,
             domains: design.domains.clone(),
-            inputs,
+            engine,
             resets: vec![false; design.domains.len()],
-            values,
-            memories,
             settled: false,
             time: 0,
             next_edges,
             cycles: vec![0; design.domains.len()],
-            hits: Vec::new(),
-        };
-        simulator.hits = vec![0; simulator.module.assertions.len()];
-
-        simulator.power_on();
-        simulator
-    }
-
-    /// Registers with a reset value start at it in an `init: defined`
-    /// domain. Every other register, and every sync read, starts as poison.
-    fn power_on(&mut self) {
-        for (index, node) in self.module.nodes.iter().enumerate() {
-            match node.kind {
-                NodeKind::Reg { domain, init, .. } => {
-                    self.values[index] = match init {
-                        Some(init) if self.domains[domain.0 as usize].init == Init::Defined => {
-                            Value::defined(self.module.constant(init).clone())
-                        }
-                        _ => Value::poison(node.width),
-                    };
-                }
-                NodeKind::MemRead {
-                    kind: ReadKind::Sync(_),
-                    ..
-                } => self.values[index] = Value::poison(node.width),
-                _ => {}
-            }
         }
     }
 
@@ -300,7 +209,7 @@ impl Simulator {
                     value: value.to_biguint().to_string(),
                 });
             }
-            self.inputs[index] = value;
+            self.engine.set_input(index, &value);
         } else if let Some((domain, polarity)) = self.reset_port(port) {
             expect_width(port, 1, &value)?;
             self.resets[domain.0 as usize] = value.bit(0) == (polarity == ResetPolarity::High);
@@ -324,7 +233,7 @@ impl Simulator {
 
         self.settle();
 
-        Ok(self.get(self.module.outputs[output].node()).clone())
+        Ok(self.engine.value(self.module.outputs[output].node()))
     }
 
     /// The time of the next active edge and the domains with an edge then,
@@ -443,7 +352,7 @@ impl Simulator {
             if !checked.contains(&domain) || !self.runs(&observed.path) {
                 continue;
             }
-            if !self.get(observed.node).is_defined() {
+            if !self.engine.is_defined(observed.node) {
                 return Err(self.observed(observed.kind.into(), observed.span, domain));
             }
         }
@@ -453,13 +362,12 @@ impl Simulator {
                 continue;
             }
             for port in &memory.writes {
-                let enable = self.get(port.enable);
-                let what = if !enable.is_defined() {
-                    Observation::WriteEnable
-                } else if enable.bits.bit(0) && !self.get(port.address).is_defined() {
-                    Observation::WriteAddress
-                } else {
-                    continue;
+                let what = match self.engine.flag(port.enable) {
+                    None => Observation::WriteEnable,
+                    Some(true) if !self.engine.is_defined(port.address) => {
+                        Observation::WriteAddress
+                    }
+                    Some(_) => continue,
                 };
                 return Err(self.observed(what, port.span, memory.domain));
             }
@@ -470,11 +378,9 @@ impl Simulator {
             if !checked.contains(&assertion.domain) || !self.runs(&assertion.path) {
                 continue;
             }
-            let condition = self.get(assertion.condition);
-            if !condition.is_defined() {
+            let Some(holds) = self.engine.flag(assertion.condition) else {
                 continue;
-            }
-            let holds = condition.bits.bit(0);
+            };
             match assertion.kind {
                 AssertionKind::Cover => self.hits[index] += u64::from(holds),
                 kind if !holds => {
@@ -497,10 +403,8 @@ impl Simulator {
 
     /// Whether every node of `path` holds its value.
     fn runs(&self, path: &[(NodeId, bool)]) -> bool {
-        path.iter().all(|&(node, value)| {
-            let held = self.get(node);
-            held.is_defined() && held.bits.bit(0) == value
-        })
+        path.iter()
+            .all(|&(node, value)| self.engine.flag(node) == Some(value))
     }
 
     fn observed(&self, what: Observation, span: Span, domain: DomainId) -> SimError {
@@ -519,91 +423,11 @@ impl Simulator {
     /// values are computed before any register or memory changes.
     fn commit(&mut self, edges: &[DomainId]) {
         self.settle();
-
-        let written: Vec<Option<Written>> = self
-            .module
-            .memories
-            .iter()
-            .map(|memory| edges.contains(&memory.domain).then(|| self.written(memory)))
-            .collect();
-
-        let next: Vec<(usize, Value)> = self
-            .module
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| match node.kind {
-                NodeKind::Reg { domain, init, next } if edges.contains(&domain) => {
-                    // A register without a reset value ignores reset.
-                    let value = match (init, self.asserted_reset(domain)) {
-                        (Some(init), Some(_)) => Value::defined(self.module.constant(init).clone()),
-                        _ => self.get(next).clone(),
-                    };
-                    Some((index, value))
-                }
-                NodeKind::MemRead {
-                    memory,
-                    address,
-                    kind: ReadKind::Sync(policy),
-                } => {
-                    let written = written[memory.0 as usize].as_ref()?;
-                    let contents = &self.memories[memory.0 as usize];
-                    let depth = contents.len();
-                    let value = match (word(self.get(address), depth), policy) {
-                        (None, _) => Value::poison(node.width),
-                        (Some(word), ReadDuringWrite::New) => written.word(contents, word),
-                        (Some(word), ReadDuringWrite::Old) => contents[word].clone(),
-                    };
-                    Some((index, value))
-                }
-                _ => None,
-            })
-            .collect();
-
-        for (index, value) in next {
-            self.values[index] = value;
-        }
-        for (memory, written) in written.into_iter().enumerate() {
-            let Some(written) = written else {
-                continue;
-            };
-            let contents = &mut self.memories[memory];
-            if written.everything {
-                contents.fill(Value::poison(self.module.memories[memory].width));
-                continue;
-            }
-            for (word, value) in written.words {
-                contents[word] = value;
-            }
-        }
+        let (domains, resets) = (&self.domains, &self.resets);
+        self.engine.commit(edges, |domain| {
+            resets[domain.0 as usize] && domains[domain.0 as usize].reset.is_some()
+        });
         self.settled = false;
-    }
-
-    /// What `memory`'s write ports write at this edge. A word written by two
-    /// ports, or by one whose enable is poison, becomes poison. A poisoned
-    /// address with an enable that is not a defined 0 poisons every word.
-    fn written(&self, memory: &Memory) -> Written {
-        let mut written = Written {
-            everything: false,
-            words: HashMap::new(),
-        };
-        for port in &memory.writes {
-            let enable = self.get(port.enable);
-            if enable.is_defined() && !enable.bits.bit(0) {
-                continue;
-            }
-            let Some(address) = word(self.get(port.address), memory.depth as usize) else {
-                written.everything = true;
-                continue;
-            };
-            let data = if enable.is_defined() && !written.words.contains_key(&address) {
-                self.get(port.data).clone()
-            } else {
-                Value::poison(memory.width)
-            };
-            written.words.insert(address, data);
-        }
-        written
     }
 
     /// Computes every combinational node. Registers whose async reset is
@@ -612,120 +436,17 @@ impl Simulator {
         if self.settled {
             return;
         }
-
-        for index in 0..self.values.len() {
-            if let NodeKind::Reg {
-                domain,
-                init: Some(init),
-                ..
-            } = self.module.nodes[index].kind
-                && self
-                    .asserted_reset(domain)
-                    .is_some_and(|reset| reset.kind == ResetKind::Async)
+        for index in 0..self.domains.len() {
+            let domain = DomainId(index as u32);
+            if self
+                .asserted_reset(domain)
+                .is_some_and(|reset| reset.kind == ResetKind::Async)
             {
-                self.values[index] = Value::defined(self.module.constant(init).clone());
+                self.engine.hold(domain);
             }
         }
-
-        for &id in &self.module.order {
-            let node = self.module.node(id);
-            let value = match node.kind {
-                NodeKind::Input(port) => Value::defined(self.inputs[port].clone()),
-                NodeKind::Const(constant) => Value::defined(self.module.constant(constant).clone()),
-                NodeKind::Poison => Value::poison(node.width),
-                NodeKind::Not(operand) => {
-                    let operand = self.get(operand);
-                    Value::masked(operand.bits.not(), operand.poison.clone())
-                }
-                NodeKind::Reduce(op, value) => self.strict(&[value], 1, || {
-                    let bits = &self.get(value).bits;
-                    Bits::from_bool(match op {
-                        ReduceOp::And => bits.not().is_zero(),
-                        ReduceOp::Or => !bits.is_zero(),
-                        ReduceOp::Xor => bits.count_ones() % 2 == 1,
-                    })
-                }),
-                NodeKind::Extend { value, signed } => self.get(value).extend(node.width, signed),
-                NodeKind::Slice { value, lo } => self.get(value).slice(lo, node.width),
-                NodeKind::Shift {
-                    kind,
-                    value,
-                    amount,
-                } => {
-                    let (value, amount) = (self.get(value), self.get(amount));
-                    match amount.is_defined() {
-                        true => Value::masked(
-                            shift(kind, &value.bits, &amount.bits),
-                            shift(kind, &value.poison, &amount.bits),
-                        ),
-                        false => Value::poison(node.width),
-                    }
-                }
-                NodeKind::Concat { high, low } => Value::concat(self.get(high), self.get(low)),
-                NodeKind::Reverse(value) => self.get(value).reverse(),
-                NodeKind::Wire { driver } => self.get(driver).clone(),
-                NodeKind::Binary(
-                    BinaryOp::DivU | BinaryOp::DivS | BinaryOp::RemU | BinaryOp::RemS,
-                    _,
-                    right,
-                ) if self.get(right).is_defined() && self.get(right).bits.is_zero() => {
-                    Value::poison(node.width)
-                }
-                NodeKind::Binary(
-                    op @ (BinaryOp::And | BinaryOp::Or | BinaryOp::Xor),
-                    left,
-                    right,
-                ) => bitwise(op, self.get(left), self.get(right)),
-                NodeKind::Binary(op, left, right) => {
-                    self.strict(&[left, right], node.width, || {
-                        eval(op, &self.get(left).bits, &self.get(right).bits)
-                    })
-                }
-                NodeKind::Mux {
-                    select,
-                    then,
-                    otherwise,
-                } => {
-                    let select = self.get(select);
-                    if !select.is_defined() {
-                        Value::poison(node.width)
-                    } else if select.bits.bit(0) {
-                        self.get(then).clone()
-                    } else {
-                        self.get(otherwise).clone()
-                    }
-                }
-                NodeKind::Reg { .. }
-                | NodeKind::MemRead {
-                    kind: ReadKind::Sync(_),
-                    ..
-                } => continue,
-                NodeKind::MemRead {
-                    memory, address, ..
-                } => match word(self.get(address), self.memories[memory.0 as usize].len()) {
-                    Some(word) => self.memories[memory.0 as usize][word].clone(),
-                    None => Value::poison(node.width),
-                },
-                NodeKind::InstanceOutput { .. } => {
-                    unreachable!("a flattened design has no instances")
-                }
-            };
-            debug_assert_eq!(value.width(), node.width, "node {id:?}");
-            self.values[id.0 as usize] = value;
-        }
+        self.engine.run();
         self.settled = true;
-    }
-
-    /// `compute()`, or all poison if any bit of `operands` is poison.
-    fn strict(&self, operands: &[NodeId], width: u32, compute: impl FnOnce() -> Bits) -> Value {
-        if operands
-            .iter()
-            .all(|&operand| self.get(operand).is_defined())
-        {
-            Value::defined(compute())
-        } else {
-            Value::poison(width)
-        }
     }
 
     /// `domain`'s reset, if it has one and it is asserted.
@@ -752,40 +473,6 @@ impl Simulator {
             .iter()
             .any(|&(id, _)| self.domains[id.0 as usize].clock.as_str() == port)
     }
-
-    fn get(&self, id: NodeId) -> &Value {
-        &self.values[id.0 as usize]
-    }
-}
-
-/// The writes of one memory at one edge.
-struct Written {
-    /// Whether every word becomes poison.
-    everything: bool,
-    /// The new value of each word written.
-    words: HashMap<usize, Value>,
-}
-
-impl Written {
-    /// Word `word` of `contents` after these writes.
-    fn word(&self, contents: &[Value], word: usize) -> Value {
-        match self.words.get(&word) {
-            _ if self.everything => Value::poison(contents[word].width()),
-            Some(value) => value.clone(),
-            None => contents[word].clone(),
-        }
-    }
-}
-
-/// The word an address selects in a memory `depth` words deep, or `None`
-/// if any of its bits is poison. An address of type `Index<N>` set from
-/// outside may be `depth` or more, and is poison too.
-fn word(address: &Value, depth: usize) -> Option<usize> {
-    if !address.is_defined() {
-        return None;
-    }
-    let word = address.bits.to_u32()? as usize;
-    (word < depth).then_some(word)
 }
 
 fn expect_width(port: &str, width: u32, value: &Bits) -> Result<(), SimError> {
@@ -800,64 +487,10 @@ fn expect_width(port: &str, width: u32, value: &Bits) -> Result<(), SimError> {
     }
 }
 
-fn eval(op: BinaryOp, left: &Bits, right: &Bits) -> Bits {
-    match op {
-        BinaryOp::And => left.and(right),
-        BinaryOp::Or => left.or(right),
-        BinaryOp::Xor => left.xor(right),
-        BinaryOp::Add => left.add(right),
-        BinaryOp::Sub => left.sub(right),
-        BinaryOp::Mul => left.mul(right),
-        BinaryOp::DivU => left.div(right, false),
-        BinaryOp::DivS => left.div(right, true),
-        BinaryOp::RemU => left.rem(right, false),
-        BinaryOp::RemS => left.rem(right, true),
-        BinaryOp::Eq => Bits::from_bool(left == right),
-        BinaryOp::Ne => Bits::from_bool(left != right),
-        BinaryOp::LtU => Bits::from_bool(left.lt_unsigned(right)),
-        BinaryOp::LeU => Bits::from_bool(!right.lt_unsigned(left)),
-        BinaryOp::LtS => Bits::from_bool(left.lt_signed(right)),
-        BinaryOp::LeS => Bits::from_bool(!right.lt_signed(left)),
-    }
-}
-
-/// `left op right` for a bitwise `op`, bit by bit. A result bit is poison
-/// if an operand bit is, unless the other operand's bit decides it: a
-/// defined 0 for `And`, a defined 1 for `Or`.
-fn bitwise(op: BinaryOp, left: &Value, right: &Value) -> Value {
-    // Poisoned bits are stored as 0, so `bits` holds only defined ones.
-    let poison = match op {
-        BinaryOp::And => {
-            let left_open = left.bits.or(&left.poison);
-            let right_open = right.bits.or(&right.poison);
-            left.poison
-                .and(&right_open)
-                .or(&right.poison.and(&left_open))
-        }
-        BinaryOp::Or => left
-            .poison
-            .and(&right.bits.not())
-            .or(&right.poison.and(&left.bits.not())),
-        _ => left.poison.or(&right.poison),
-    };
-    Value::masked(eval(op, &left.bits, &right.bits), poison)
-}
-
-/// Amounts of at least the width shift every bit out.
-fn shift(kind: ShiftKind, value: &Bits, amount: &Bits) -> Bits {
-    let width = value.width();
-    let amount = amount.to_u32().filter(|&amount| amount < width);
-    match (kind, amount) {
-        (ShiftKind::Left, Some(amount)) => value.shl(amount),
-        (ShiftKind::RightLogical, Some(amount)) => value.lshr(amount),
-        (ShiftKind::RightArithmetic, Some(amount)) => value.ashr(amount),
-        (ShiftKind::RightArithmetic, None) => value.ashr(width - 1),
-        (_, None) => Bits::zero(width),
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
+    use num_bigint::BigInt;
+
     use super::*;
     use crate::compile::compile;
     use crate::source::SourceId;
@@ -1103,27 +736,11 @@ pub(crate) mod tests {
     }
 
     /// A `width`-bit value with the given bits and poison mask.
-    fn value(bits: u64, poison: u64, width: u32) -> Value {
+    pub(crate) fn value(bits: u64, poison: u64, width: u32) -> Value {
         Value {
             bits: Bits::from_u64(bits, width),
             poison: Bits::from_u64(poison, width),
         }
-    }
-
-    #[test]
-    fn sign_extension_copies_the_sign_bits_poison() {
-        assert_eq!(
-            value(0b1000, 0b0001, 4).extend(8, true),
-            value(0b1111_1000, 0b0000_0001, 8)
-        );
-        assert_eq!(
-            value(0b0001, 0b1000, 4).extend(8, true),
-            value(0b0000_0001, 0b1111_1000, 8)
-        );
-        assert_eq!(
-            value(0b0001, 0b1000, 4).extend(8, false),
-            value(0b0000_0001, 0b0000_1000, 8)
-        );
     }
 
     #[test]
@@ -1268,5 +885,98 @@ pub(crate) mod tests {
 
         simulator.set("s", Bits::from_bool(false)).unwrap();
         assert_eq!(simulator.peek("chosen").unwrap(), Value::poison(4));
+    }
+
+    #[test]
+    fn wide_registers_and_memory_words_commit_whole() {
+        let design = compile(
+            SourceId::new(0),
+            "module W(a: in u<130>, b: in u<130>, wa: in u<2>, wb: in u<2>, ra: in u<2>) -> (
+                first: out u<100>, second: out u<100>, older: out u<130>, newer: out u<130>
+            ) {
+                reg p: u<100> = 1 << 70;
+                reg q: u<100> = 3;
+                p.next = q;
+                q.next = p;
+                first = p;
+                second = q;
+
+                #[read(sync), read_during_write(old)]
+                mem m: [u<130>; 4] = [1, 1 << 129, 3, 4];
+                m.write(wa, a);
+                m.write(wb, b);
+                older = m.read(ra);
+
+                #[read(sync), read_during_write(new)]
+                mem n: [u<130>; 4] = [1, 1 << 129, 3, 4];
+                n.write(wa, a);
+                newer = n.read(ra);
+            }",
+        )
+        .unwrap();
+        let domain = design.top().clocked_domains()[0];
+        let mut simulator = Simulator::new(&design);
+
+        let power = |exponent: u32| BigInt::from(1) << exponent;
+        let (a, b) = (power(128) + 5, power(100) + 7);
+        let wide = |value: &BigInt, width| Value::defined(Bits::from_bigint(value, width));
+        let outputs = |simulator: &mut Simulator| -> Vec<Value> {
+            ["first", "second", "older", "newer"]
+                .iter()
+                .map(|port| simulator.peek(port).unwrap())
+                .collect()
+        };
+        let step = |simulator: &mut Simulator, wa, wb, ra| {
+            for (port, value) in [("wa", wa), ("wb", wb), ("ra", ra)] {
+                simulator.set(port, Bits::from_u64(value, 2)).unwrap();
+            }
+            simulator.step(domain).unwrap();
+            outputs(simulator)
+        };
+
+        simulator.set("a", Bits::from_bigint(&a, 130)).unwrap();
+        simulator.set("b", Bits::from_bigint(&b, 130)).unwrap();
+        let (high, three) = (power(70), BigInt::from(3));
+        assert_eq!(
+            outputs(&mut simulator),
+            [
+                wide(&high, 100),
+                wide(&three, 100),
+                Value::poison(130),
+                Value::poison(130)
+            ]
+        );
+
+        assert_eq!(
+            step(&mut simulator, 1, 2, 1),
+            [
+                wide(&three, 100),
+                wide(&high, 100),
+                wide(&power(129), 130),
+                wide(&a, 130)
+            ],
+            "the registers swap, `old` reads the word before the write and `new` the word written"
+        );
+
+        assert_eq!(
+            step(&mut simulator, 3, 3, 2),
+            [
+                wide(&high, 100),
+                wide(&three, 100),
+                wide(&b, 130),
+                wide(&three, 130)
+            ]
+        );
+
+        assert_eq!(
+            step(&mut simulator, 0, 1, 3),
+            [
+                wide(&three, 100),
+                wide(&high, 100),
+                Value::poison(130),
+                wide(&a, 130)
+            ],
+            "two ports writing one word poison it"
+        );
     }
 }

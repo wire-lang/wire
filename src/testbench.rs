@@ -668,6 +668,74 @@ mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn wide_operations_match_verilator() {
+        differential(
+            "module WideOps(
+                a: in u<100>, b: in u<100>, c: in s<130>, d: in s<130>, e: in u<70>,
+                n: in u<8>, s: in bool, i: in Index<3>, j: in Index<3>
+            ) -> (
+                sum: out u<100>, difference: out u<100>, product: out u<100>,
+                quotient: out u<100>, remainder: out u<100>,
+                signed_quotient: out s<131>, signed_remainder: out s<130>,
+                less: out bool, signed_less: out bool, at_most: out bool, same: out bool,
+                left: out u<100>, right: out u<100>, arithmetic: out s<130>,
+                masked: out u<100>, either: out u<100>, toggled: out u<100>, inverted: out u<100>,
+                some: out bool, every: out bool, odd: out bool, reversed: out u<100>,
+                middle: out u<40>, high: out u<64>, joined: out u<170>,
+                extended: out s<200>, widened: out u<200>, chosen: out u<100>,
+                looked: out u<100>, fresh: out u<130>, acc: out u<130>
+            ) {
+                sum = a +% b;
+                difference = a -% b;
+                product = a *% b;
+                quotient = a / b;
+                remainder = a % b;
+                signed_quotient = c / d;
+                signed_remainder = c % d;
+                less = a < b;
+                signed_less = c < d;
+                at_most = c <= d;
+                same = a == b;
+                left = a << n;
+                right = a >> n;
+                arithmetic = c >> n;
+                masked = a & b;
+                either = a | b;
+                toggled = a ^ b;
+                inverted = !a;
+                some = a.any();
+                every = a.all();
+                odd = a.parity();
+                reversed = a.reverse();
+                middle = a[69:30];
+                high = a[99:36];
+                joined = a ++ e;
+                extended = c as s<200>;
+                widened = a as u<200>;
+                chosen = if s { a } else { b };
+
+                #[read(async)]
+                mem table: [u<100>; 4] = [1, 2, 3, 4];
+                comb {
+                    if s { table.write(n[1:0], a); }
+                }
+                looked = table.read(n[3:2]);
+
+                #[read(sync), read_during_write(new)]
+                mem ring: [u<130>; 3];
+                ring.write(i, c.bits());
+                fresh = ring.read(j);
+
+                reg r: u<130> = 1;
+                r.next = (r *% d.bits()) ^ (a as u<130>);
+                acc = r;
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn index_counters_and_comb_match_verilator() {
         differential(
             "module Ring(step: in Index<10>, en: in bool, clear: in bool) -> (

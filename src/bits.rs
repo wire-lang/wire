@@ -50,8 +50,24 @@ impl Bits {
         Self::from_u64(u64::from(value), 1)
     }
 
+    /// `width` bits from `words`, least significant first, one word per 64
+    /// bits. Bits above `width` are dropped.
+    pub fn from_words(width: u32, words: &[u64]) -> Self {
+        assert_eq!(words.len(), word_count(width), "{width} bits");
+        Self {
+            width,
+            words: SmallVec::from_slice(words),
+        }
+        .masked()
+    }
+
     pub fn width(&self) -> u32 {
         self.width
+    }
+
+    /// The words, least significant first, one per 64 bits.
+    pub fn words(&self) -> &[u64] {
+        &self.words
     }
 
     pub fn bit(&self, index: u32) -> bool {
