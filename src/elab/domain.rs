@@ -496,7 +496,7 @@ impl Lowerer<'_, '_> {
         &self,
         domains: &[DomainId],
         instances: &[Instance],
-        signature: &ast::ModuleSignature,
+        ports: &[(Symbol, Span)],
     ) -> ElabResult<()> {
         let mut claimed: HashMap<&Symbol, DomainId> = HashMap::new();
         for &id in domains {
@@ -504,19 +504,15 @@ impl Lowerer<'_, '_> {
             let reset = domain.reset.iter().map(|reset| (&reset.name, "reset"));
 
             for (name, role) in std::iter::once((&domain.clock, "clock")).chain(reset) {
-                let mut ports = signature.inputs.iter().chain(&signature.outputs);
-
-                if let Some(port) = ports.find(|port| port.name.value == *name) {
-                    return Err(
-                        error(ElabErrorKind::DuplicateName(name.clone()), port.name.span)
-                            .with_label(
-                                self.domain_use(id, instances),
-                                format!(
-                                    "this uses domain `{}`, whose {role} port is `{name}`",
-                                    domain.name
-                                ),
+                if let Some((_, span)) = ports.iter().find(|(port, _)| port == name) {
+                    return Err(error(ElabErrorKind::DuplicateName(name.clone()), *span)
+                        .with_label(
+                            self.domain_use(id, instances),
+                            format!(
+                                "this uses domain `{}`, whose {role} port is `{name}`",
+                                domain.name
                             ),
-                    );
+                        ));
                 }
 
                 if let Some(other) = claimed.insert(name, id) {
@@ -542,14 +538,16 @@ impl Lowerer<'_, '_> {
     /// and every other node in the domain its operands share. A register's
     /// `.next`, an output and an instance input must then be in the domain
     /// they are declared in, except that in a `#[crossing]` module a
-    /// register's `.next` may come from any domain. `assignments[i]` is
-    /// where output `i` is assigned, and `elements[i]` its element wires
-    /// with their assignments if it is driven element by element. Returns
+    /// register's `.next` may come from any domain. `output_names[i]` is
+    /// how messages name output `i`, `assignments[i]` where it is assigned,
+    /// and `elements[i]` its element wires with their assignments if it is
+    /// driven element by element. Returns
     /// each variable's domain and each node's.
     pub(super) fn unify_domains(
         &self,
         inputs: &[Port],
         outputs: &[Output],
+        output_names: &[Symbol],
         assignments: &[Span],
         elements: &[Vec<(NodeId, Span)>],
     ) -> ElabResult<(Vec<DomainId>, Vec<Option<DomainId>>)> {
@@ -637,17 +635,17 @@ impl Lowerer<'_, '_> {
             }
         }
 
-        for (output, &at) in outputs.iter().zip(assignments) {
+        for ((output, name), &at) in outputs.iter().zip(output_names).zip(assignments) {
             let port = self.nodes[output.driver.0 as usize].span;
             let declared = Term::Domain(output.domain);
-            let subject = (port, |_: &mut Unifier| output.name.to_string());
+            let subject = (port, |_: &mut Unifier| name.to_string());
             self.drive(&mut unifier, term(output.driver), declared, at, subject)?;
         }
 
         for (index, instance) in self.instances.iter().enumerate() {
             for (port, &wire) in instance.signature.inputs.iter().zip(&instance.inputs) {
                 let subject = (instance.span, |unifier: &mut Unifier| {
-                    format!("{}.{}", self.instance_written(index, unifier), port.name)
+                    format!("{}.{}", self.instance_written(index, unifier), port.written)
                 });
                 let at = self.nodes[wire.0 as usize].span;
                 self.drive(&mut unifier, term(wire), port.domain, at, subject)?;

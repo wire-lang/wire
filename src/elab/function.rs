@@ -338,9 +338,11 @@ impl<'a> Lowerer<'a, '_> {
             .collect();
         let params_and_locals = self.with_inferred(|lowerer| {
             let returns = &function.return_type;
-            lowerer.infer_parts(&mut partial, &parts, |partial| match (expected, returns) {
-                (Some(expected), Some(returns)) => partial.infer(returns, expected, span),
-                _ => Ok(()),
+            lowerer.infer_parts(&mut partial, &parts, false, |partial| {
+                match (expected, returns) {
+                    (Some(expected), Some(returns)) => partial.infer(returns, expected, span),
+                    _ => Ok(()),
+                }
             })?;
             let file = lowerer.file_names();
             let params = partial.finish(Some(callee.span), Unbound::Call, false, file, &label)?;
@@ -600,7 +602,10 @@ impl<'a> Lowerer<'a, '_> {
                     self.lower_assertion(*kind, condition, message.as_ref())?;
                     Flow::Next
                 }
-                StmtKind::Connect { .. } | StmtKind::Stage => {
+                StmtKind::Connect { .. } => {
+                    return Err(self.hardware_statement("connect with `<>`", statement.span));
+                }
+                StmtKind::Stage => {
                     return Err(unsupported("this statement", statement.span));
                 }
             };

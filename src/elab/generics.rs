@@ -13,7 +13,7 @@ use crate::source::Span;
 use super::comptime::{BODY, Comptime, Names, require_argument, require_value};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error};
-use super::types::{Ty, lower_type};
+use super::types::{Ty, lower_port_type, lower_type};
 use super::value::{self, ConstType, Declared, Function, admit, declared_type, to_constant};
 
 /// Mangled arguments longer than this are hashed.
@@ -137,6 +137,20 @@ impl Params {
         self.listed(name, "<", domains)
     }
 
+    /// `Name<8, u<4>>`, an interface as messages name it: without its domain arguments.
+    pub(super) fn interface_name(&self, name: &Symbol, domains: &Domains) -> Symbol {
+        let arguments: Vec<String> = self
+            .0
+            .iter()
+            .filter(|(_, bound)| !matches!(bound, Bound::Domain(_) | Bound::Inferred))
+            .map(|(_, bound)| bound.written(domains))
+            .collect();
+        match arguments.is_empty() {
+            true => name.clone(),
+            false => Symbol::from(format!("{name}<{}>", arguments.join(", ")).as_str()),
+        }
+    }
+
     fn listed(&self, name: &Symbol, open: &str, domains: &Domains) -> Symbol {
         if self.0.is_empty() {
             return name.clone();
@@ -237,6 +251,8 @@ pub(super) struct Partial<'g> {
     /// written. It is converted to the parameter's type there, once the
     /// parameters before it are bound.
     unchecked: Vec<Option<Span>>,
+    /// Whether type arguments, defaults included, may be interfaces.
+    interfaces: bool,
 }
 
 impl<'g> Partial<'g> {
@@ -248,6 +264,36 @@ impl<'g> Partial<'g> {
         generics: &'g [GenericParam],
         arguments: &[GenericArg],
         caller: Names,
+    ) -> ElabResult<Self> {
+        Self::explicit_with(item, generics, arguments, caller, false)
+    }
+
+    /// `explicit` for an interface, whose type arguments may be interfaces.
+    /// Its domain parameters stay unbound: their arguments are read where the type is a port's.
+    pub(super) fn explicit_interface(
+        item: &Symbol,
+        generics: &'g [GenericParam],
+        arguments: &[GenericArg],
+        caller: Names,
+    ) -> ElabResult<Self> {
+        let arguments: Vec<GenericArg> = generics
+            .iter()
+            .zip(arguments)
+            .map(|(generic, argument)| match is_domain(generic) {
+                true => GenericArg::Infer(argument_span(argument)),
+                false => argument.clone(),
+            })
+            .chain(arguments.iter().skip(generics.len()).cloned())
+            .collect();
+        Self::explicit_with(item, generics, &arguments, caller, true)
+    }
+
+    fn explicit_with(
+        item: &Symbol,
+        generics: &'g [GenericParam],
+        arguments: &[GenericArg],
+        caller: Names,
+        interfaces: bool,
     ) -> ElabResult<Self> {
         if let Some(extra) = arguments.get(generics.len()) {
             let problem = GenericProblem::TooMany {
@@ -266,6 +312,7 @@ impl<'g> Partial<'g> {
             slots: vec![None; generics.len()],
             holes: vec![None; generics.len()],
             unchecked: vec![None; generics.len()],
+            interfaces,
         };
         for (index, (generic, argument)) in generics.iter().zip(arguments).enumerate() {
             if let GenericArg::Infer(span) = argument {
@@ -282,7 +329,7 @@ impl<'g> Partial<'g> {
                     Bound::Value(value)
                 }
                 GenericParamKind::Type { name, .. } => {
-                    Bound::Type(type_argument(&name.value, argument, caller)?)
+                    Bound::Type(type_argument(&name.value, argument, caller, interfaces)?)
                 }
                 GenericParamKind::Domain { name } => {
                     let Some(domain) = argument_name(argument) else {
@@ -323,6 +370,7 @@ impl<'g> Partial<'g> {
             slots: function.arguments.clone(),
             holes: vec![None; generics.len()],
             unchecked: vec![None; generics.len()],
+            interfaces: false,
         })
     }
 
@@ -360,7 +408,7 @@ impl<'g> Partial<'g> {
     /// so that the type of a value of `declared` can bind it.
     pub(super) fn binds(&self, declared: &ast::Type) -> bool {
         match &declared.kind {
-            TypeKind::Domain { ty, .. } => self.binds(ty),
+            TypeKind::Domain { ty, .. } | TypeKind::Flip(ty) => self.binds(ty),
             TypeKind::Array { element, length } => {
                 self.binds(element)
                     || expr_name(length).is_some_and(|name| self.is_open_const(name))
@@ -399,6 +447,7 @@ impl<'g> Partial<'g> {
     pub(super) fn infer(&mut self, declared: &ast::Type, actual: Ty, span: Span) -> ElabResult<()> {
         match &declared.kind {
             TypeKind::Domain { ty, .. } => self.infer(ty, actual, span),
+            TypeKind::Flip(ty) => self.infer(ty, actual.flip(), span),
             TypeKind::Array { element, length } => {
                 let Some(array) = actual.as_array() else {
                     return Ok(());
@@ -429,6 +478,12 @@ impl<'g> Partial<'g> {
                 };
                 if arguments.is_empty() {
                     if self.is_open_type(name) {
+                        if actual.is_interface() {
+                            let kind = ElabErrorKind::NotPackable(Symbol::from(
+                                actual.to_string().as_str(),
+                            ));
+                            return Err(error(kind, span));
+                        }
                         let index = self.open(&name.value).expect("an open parameter");
                         self.slots[index] = Some(Bound::Type(actual));
                     }
@@ -659,7 +714,13 @@ impl<'g> Partial<'g> {
                 GenericParamKind::Type {
                     default: Some(default),
                     ..
-                } => Bound::Type(lower_type(default, names).map_err(trace)?),
+                } => {
+                    let ty = match self.interfaces {
+                        true => lower_port_type(default, names),
+                        false => lower_type(default, names),
+                    };
+                    Bound::Type(ty.map_err(trace)?)
+                }
             };
             params.0.push((name.value.clone(), bound));
         }
@@ -672,7 +733,13 @@ fn is_domain(generic: &GenericParam) -> bool {
 }
 
 /// The hardware type `argument` names for type parameter `param`.
-fn type_argument(param: &Symbol, argument: &GenericArg, caller: Names) -> ElabResult<Ty> {
+/// An interface only if `interfaces` allows one.
+fn type_argument(
+    param: &Symbol,
+    argument: &GenericArg,
+    caller: Names,
+    interfaces: bool,
+) -> ElabResult<Ty> {
     let span = argument_span(argument);
     let GenericArg::Type(ty) = argument else {
         return Err(wrong_kind(param, "a type", span));
@@ -682,7 +749,10 @@ fn type_argument(param: &Symbol, argument: &GenericArg, caller: Names) -> ElabRe
     {
         return Err(wrong_kind(param, "a type", span));
     }
-    lower_type(ty, caller)
+    match interfaces {
+        true => lower_port_type(ty, caller),
+        false => lower_type(ty, caller),
+    }
 }
 
 /// What a const parameter declared with `ty` expects, as `WrongKind` names it.

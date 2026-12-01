@@ -1323,4 +1323,43 @@ mod tests {
             64,
         );
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn interfaces_match_verilator() {
+        differential(
+            "interface Stream<T> { valid: out bool, ready: in bool, data: out T }
+            interface Bus { req: Stream<s<4>>, resp: in Stream<(bool, u<3>)> }
+
+            module Skid<T>(src: Stream<T>) -> (dst: Stream<T>) {
+                reg full: bool = false;
+                reg held: T;
+                src.ready = !full;
+                dst.valid = full || src.valid;
+                dst.data = if full { held } else { src.data };
+                comb {
+                    if full {
+                        if dst.ready { full.next = false; }
+                    } else if src.valid && !dst.ready {
+                        full.next = true;
+                        held.next = src.data;
+                    }
+                }
+            }
+
+            module Server(bus: Bus) -> () {
+                bus.resp.valid = bus.req.valid;
+                bus.resp.data = (bus.req.data < 0, bus.req.data.bits()[2:0]);
+                bus.req.ready = bus.resp.ready;
+            }
+
+            #[top]
+            module M(src: Stream<u<8>>, bus: Bus, go: in bool) -> (dst: Stream<u<8>>, served: out bool) {
+                dst <> Skid(Skid::<u<8>>(src));
+                let server = Server(bus: bus);
+                served = go && bus.req.valid;
+            }",
+            128,
+        );
+    }
 }

@@ -51,6 +51,10 @@ pub enum ElabErrorKind {
     MultipleDrivers(Symbol),
     #[error("`{0}` cannot be assigned")]
     NotAssignable(Symbol),
+    #[error("expected an interface")]
+    NotAnInterface,
+    #[error("interface field `{0}` cannot be `inout`")]
+    InvalidDirection(Symbol),
     #[error("expected {expected}, found {actual}")]
     TypeMismatch { expected: Ty, actual: Ty },
     #[error("{0}")]

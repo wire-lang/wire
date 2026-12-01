@@ -36,6 +36,7 @@ enum TypeItem<'a> {
     /// An enum, and the encoding its attributes choose.
     Enum(&'a ast::EnumItem, Option<Encoding>),
     Alias(&'a ast::TypeAlias),
+    Interface(&'a ast::InterfaceItem),
 }
 
 impl<'a> TypeItem<'a> {
@@ -44,6 +45,7 @@ impl<'a> TypeItem<'a> {
             TypeItem::Struct(item) => &item.name,
             TypeItem::Enum(item, _) => &item.name,
             TypeItem::Alias(alias) => &alias.name,
+            TypeItem::Interface(item) => &item.name,
         }
     }
 
@@ -52,6 +54,7 @@ impl<'a> TypeItem<'a> {
             TypeItem::Struct(item) => &item.generics,
             TypeItem::Enum(item, _) => &item.generics,
             TypeItem::Alias(alias) => &alias.generics,
+            TypeItem::Interface(item) => &item.generics,
         }
     }
 }
@@ -162,7 +165,31 @@ impl<'a> TypeItems<'a> {
             .insert(alias.name.value.clone(), TypeItem::Alias(alias));
     }
 
-    /// Where the struct, enum or alias `name` is defined.
+    pub(super) fn insert_interface(&mut self, item: &'a ast::InterfaceItem) {
+        self.items
+            .insert(item.name.value.clone(), TypeItem::Interface(item));
+    }
+
+    /// The generic parameters of interface `name`, or `None` if it names no interface.
+    pub(super) fn interface_generics(&self, name: &Symbol) -> Option<&'a [ast::GenericParam]> {
+        match self.items.get(name)? {
+            TypeItem::Interface(item) => Some(&item.generics),
+            _ => None,
+        }
+    }
+
+    /// `NotPackable` if `name` names an interface, where a value is written.
+    pub(super) fn not_interface(&self, name: &ast::Ident) -> ElabResult<()> {
+        match self.items.get(&name.value) {
+            Some(TypeItem::Interface(_)) => Err(error(
+                ElabErrorKind::NotPackable(name.value.clone()),
+                name.span,
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Where the struct, enum, alias or interface `name` is defined.
     pub(super) fn span(&self, name: &Symbol) -> Option<Span> {
         self.items.get(name).map(|item| item.name().span)
     }
@@ -170,7 +197,8 @@ impl<'a> TypeItems<'a> {
     /// The generic struct or enum `name`, or `None` if it is something else.
     pub(super) fn generic(&self, name: &Symbol) -> Option<GenericItem<'a>> {
         let item = *self.items.get(name)?;
-        let generic = !matches!(item, TypeItem::Alias(_)) && !item.generics().is_empty();
+        let generic =
+            matches!(item, TypeItem::Struct(_) | TypeItem::Enum(..)) && !item.generics().is_empty();
         generic.then_some(GenericItem(item))
     }
 
@@ -187,7 +215,12 @@ impl<'a> TypeItems<'a> {
         let Some(&item) = self.items.get(&name.value) else {
             return Ok(None);
         };
-        let partial = Partial::explicit(&name.value, item.generics(), arguments, names)?;
+        let partial = match item {
+            TypeItem::Interface(_) => {
+                Partial::explicit_interface(&name.value, item.generics(), arguments, names)?
+            }
+            _ => Partial::explicit(&name.value, item.generics(), arguments, names)?,
+        };
         self.instance(item, name.span, partial, site, Unbound::Missing, names)
             .map(Some)
     }
@@ -257,9 +290,17 @@ impl<'a> TypeItems<'a> {
         }
 
         let params = &key.1;
+        let interface = matches!(item, TypeItem::Interface(_));
         let naming = Naming {
-            name: params.type_name(&name, names.domains),
-            mangled: params.type_mangled(&name, names.domains),
+            name: match interface {
+                true => params.interface_name(&name, names.domains),
+                false => params.type_name(&name, names.domains),
+            },
+            // An interface is never part of a Verilog name.
+            mangled: match interface {
+                true => name.clone(),
+                false => params.type_mangled(&name, names.domains),
+            },
             origin: Origin {
                 item: name,
                 params: params.clone(),
@@ -274,6 +315,12 @@ impl<'a> TypeItems<'a> {
             TypeItem::Struct(item) => lower_struct(item, naming.clone(), file),
             TypeItem::Enum(item, encoding) => lower_enum(item, encoding, naming.clone(), file),
             TypeItem::Alias(alias) => lower_type(&alias.ty, file),
+            TypeItem::Interface(item) => super::interface::lower_interface(
+                item,
+                naming.name.clone(),
+                naming.origin.clone(),
+                file,
+            ),
         }
         .map_err(trace)?;
 
@@ -590,6 +637,7 @@ pub(super) fn named<'a>(
     types: &TypeItems<'a>,
     names: Names,
 ) -> ElabResult<Option<Named<'a>>> {
+    types.not_interface(name)?;
     if names.params.ty(&name.value).is_none()
         && let Some(generic) = types.generic(&name.value)
     {
@@ -941,7 +989,7 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> ElabResult<Ty> {
         let mut partial = Partial::explicit(generic.name(), generic.generics(), &[], self.names())?;
-        self.infer_parts(&mut partial, parts, |partial| {
+        self.infer_parts(&mut partial, parts, false, |partial| {
             if let Some((item, params)) = expected.and_then(Ty::origin)
                 && item == *generic.name()
             {
@@ -958,11 +1006,13 @@ impl<'a> Lowerer<'a, '_> {
     /// from `expected`. A part binds from its own type, which lowering it
     /// gives. A comptime part binds nothing. A part whose type comes from
     /// its context binds only after `expected`, and only what is left. The
-    /// parts lowered go in `inferred`, for `lower_expr` to reuse.
+    /// parts lowered go in `inferred`, for `lower_expr` to reuse. With
+    /// `ports`, the parts are a module instance's inputs, which may be interfaces.
     pub(super) fn infer_parts(
         &mut self,
         partial: &mut Partial,
         parts: &[(&ast::Type, &ast::Expr)],
+        ports: bool,
         expected: impl FnOnce(&mut Partial) -> ElabResult<()>,
     ) -> ElabResult<()> {
         let mut typed = Vec::new();
@@ -971,11 +1021,11 @@ impl<'a> Lowerer<'a, '_> {
             self.sort_part(partial, declared, expr, &mut typed, &mut contextual)?;
         }
         for (declared, expr) in typed {
-            self.infer_part(partial, declared, expr)?;
+            self.infer_part(partial, declared, expr, ports)?;
         }
         expected(partial)?;
         for (declared, expr) in contextual {
-            self.infer_part(partial, declared, expr)?;
+            self.infer_part(partial, declared, expr, ports)?;
         }
         Ok(())
     }
@@ -1031,15 +1081,32 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// Lowers `expr` without an expected type and binds what `declared`
-    /// still leaves unbound from its type.
+    /// still leaves unbound from its type. With `ports`, `declared` is an
+    /// input port's type.
     fn infer_part(
         &mut self,
         partial: &mut Partial,
         declared: &ast::Type,
         expr: &ast::Expr,
+        ports: bool,
     ) -> ElabResult<()> {
         if !partial.binds(declared) {
             return Ok(());
+        }
+        // An interface argument has the type the port's module sees, the
+        // flip of the input's declared type.
+        let port = ports && self.declares_interface(declared);
+        let instantiate = port && self.returns_interface(expr);
+        if let Some(interface) = self.resolve_interface(expr, instantiate)? {
+            if !port {
+                return Err(super::interface::not_a_value(interface.ty, expr.span));
+            }
+            partial.infer(declared, interface.ty.flip(), expr.span)?;
+            self.inferred_interfaces.push((expr, interface));
+            return Ok(());
+        }
+        if port {
+            return Err(error(ElabErrorKind::NotAnInterface, expr.span));
         }
         let value = self.lower_expr(expr, None)?;
         partial.infer(declared, value.ty, expr.span)?;
@@ -1053,9 +1120,10 @@ impl<'a> Lowerer<'a, '_> {
         &mut self,
         lower: impl FnOnce(&mut Self) -> ElabResult<T>,
     ) -> ElabResult<T> {
-        let mark = self.inferred.len();
+        let mark = (self.inferred.len(), self.inferred_interfaces.len());
         let lowered = lower(self);
-        self.inferred.truncate(mark);
+        self.inferred.truncate(mark.0);
+        self.inferred_interfaces.truncate(mark.1);
         lowered
     }
 

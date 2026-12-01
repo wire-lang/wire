@@ -35,6 +35,7 @@ fn require_bitwise(value: Value, span: Span) -> ElabResult<()> {
         | Ty::Struct { .. }
         | Ty::Enum { .. } => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
         Ty::Bool | Ty::U(_) | Ty::S(_) => Ok(()),
+        Ty::Interface { .. } => unreachable!("an interface is never a value"),
     }
 }
 
@@ -74,6 +75,7 @@ pub(super) fn bit_width(value: Value, span: Span) -> ElabResult<u32> {
         | Ty::Tuple { .. }
         | Ty::Struct { .. }
         | Ty::Enum { .. } => Err(error(ElabErrorKind::NotInteger(value.ty), span)),
+        Ty::Interface { .. } => unreachable!("an interface is never a value"),
     }
 }
 
@@ -116,6 +118,11 @@ impl<'a> Lowerer<'a, '_> {
     ) -> ElabResult<Value> {
         if let Some(value) = self.inferred_value(expr) {
             return Ok(value);
+        }
+        if matches!(expr.kind, ExprKind::Field { .. })
+            && let Some((member, name)) = self.interface_member(expr, false)?
+        {
+            return self.read_member(member, name, expr.span);
         }
 
         // Literals, tuples and arrays keep their written widths. Parentheses,
@@ -1191,6 +1198,7 @@ impl<'a> Lowerer<'a, '_> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> ElabResult<Value> {
+        self.elaborator.types.not_interface(name)?;
         let Some(ty) = named_type(name, &[], name.span, self.names())? else {
             return Err(error(
                 ElabErrorKind::UnknownName(name.value.clone()),

@@ -5,7 +5,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, GenericArg, TypeKind};
 use crate::bits::Bits;
-use crate::ir::Limit;
+use crate::ir::{DomainId, Limit};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -40,6 +40,11 @@ pub enum Ty {
     Enum {
         id: TypeId,
         width: u32,
+    },
+    /// Each interface instance has its own id. A flipped interface has every direction reversed.
+    Interface {
+        id: TypeId,
+        flipped: bool,
     },
 }
 
@@ -86,6 +91,38 @@ pub struct Enum {
     pub origin: Origin,
     pub tag_width: u32,
     pub variants: Vec<Variant>,
+}
+
+/// An interface instance: its name as written, and its fields in declaration order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Interface {
+    /// `Stream<u<8>>`, without domain arguments.
+    pub name: Symbol,
+    pub origin: Origin,
+    /// The number of its domain parameters.
+    pub domain_params: usize,
+    pub fields: Vec<InterfaceField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InterfaceField {
+    pub name: Symbol,
+    /// Declared `in`.
+    pub flipped: bool,
+    /// A hardware type or an interface.
+    pub ty: Ty,
+    /// The `@D` it is written with.
+    pub domain: Option<DomainRef>,
+    /// For a field of an interface type, that interface's domain arguments in parameter order.
+    pub domains: Vec<DomainRef>,
+}
+
+/// A domain an interface field names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainRef {
+    Domain(DomainId),
+    /// The interface's domain parameter of this index among its domain parameters.
+    Param(usize),
 }
 
 /// How a variant is declared and written: `V`, `V(a, b)` or `V { f: a }`.
@@ -243,6 +280,41 @@ impl Ty {
         }
     }
 
+    /// A new interface type, equal to no other.
+    pub fn new_interface(definition: Interface) -> Self {
+        let id = Types::with(|types| {
+            types.interfaces.push(definition);
+            TypeId(types.interfaces.len() as u32 - 1)
+        });
+        Self::Interface { id, flipped: false }
+    }
+
+    /// The interface definition, and whether this type flips it.
+    pub fn as_interface(self) -> Option<(Interface, bool)> {
+        match self {
+            Self::Interface { id, flipped } => Some((
+                Types::with(|types| types.interfaces[id.0 as usize].clone()),
+                flipped,
+            )),
+            _ => None,
+        }
+    }
+
+    pub fn is_interface(self) -> bool {
+        matches!(self, Self::Interface { .. })
+    }
+
+    /// This interface type with every direction reversed. Other types are returned unchanged.
+    pub fn flip(self) -> Self {
+        match self {
+            Self::Interface { id, flipped } => Self::Interface {
+                id,
+                flipped: !flipped,
+            },
+            ty => ty,
+        }
+    }
+
     /// The parts of a value of this type at bit `lo` that not every bit
     /// pattern is a value of: `Index` types whose bound is not a power of
     /// two, and enums whose tags or payloads leave patterns out.
@@ -330,6 +402,7 @@ impl Ty {
         let origin = match self {
             Self::Struct { .. } => self.as_struct()?.origin,
             Self::Enum { .. } => self.as_enum()?.origin,
+            Self::Interface { .. } => self.as_interface()?.0.origin,
             _ => return None,
         };
         Some((origin.item, origin.params))
@@ -357,6 +430,7 @@ impl Ty {
             }
             Self::Struct { .. } => self.as_struct().expect("a struct type").mangled.to_string(),
             Self::Enum { .. } => self.as_enum().expect("an enum type").mangled.to_string(),
+            Self::Interface { .. } => unreachable!("an interface is never part of a Verilog name"),
         }
     }
 
@@ -369,6 +443,7 @@ impl Ty {
             | Self::Tuple { width, .. }
             | Self::Struct { width, .. }
             | Self::Enum { width, .. } => width,
+            Self::Interface { .. } => unreachable!("an interface has no width"),
         }
     }
 
@@ -383,9 +458,11 @@ impl Ty {
             Self::U(width) => crate::bits::fits(value, width, false),
             Self::S(width) => crate::bits::fits(value, width, true),
             Self::Index(bound) => value.sign() != Sign::Minus && *value < BigInt::from(bound),
-            Self::Array { .. } | Self::Tuple { .. } | Self::Struct { .. } | Self::Enum { .. } => {
-                false
-            }
+            Self::Array { .. }
+            | Self::Tuple { .. }
+            | Self::Struct { .. }
+            | Self::Enum { .. }
+            | Self::Interface { .. } => false,
         }
     }
 }
@@ -423,11 +500,18 @@ impl std::fmt::Display for Ty {
                 let definition = self.as_enum().expect("an enum type");
                 write!(f, "{}", definition.name)
             }
+            Self::Interface { .. } => {
+                let (definition, flipped) = self.as_interface().expect("an interface type");
+                match flipped {
+                    true => write!(f, "flip {}", definition.name),
+                    false => write!(f, "{}", definition.name),
+                }
+            }
         }
     }
 }
 
-/// The array, tuple, struct and enum types of one elaboration.
+/// The array, tuple, struct, enum and interface types of one elaboration.
 #[derive(Debug, Default)]
 pub(super) struct Types {
     arrays: Vec<Array>,
@@ -436,6 +520,7 @@ pub(super) struct Types {
     tuple_ids: HashMap<Vec<Ty>, TypeId>,
     structs: Vec<Struct>,
     enums: Vec<Enum>,
+    interfaces: Vec<Interface>,
 }
 
 impl Types {
@@ -463,8 +548,26 @@ impl Types {
     }
 }
 
+/// The hardware type `ty` names. An interface is `NotPackable`.
 pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
+    let lowered = lower_port_type(ty, names)?;
+    if lowered.is_interface() {
+        let written = Symbol::from(lowered.to_string().as_str());
+        return Err(error(ElabErrorKind::NotPackable(written), ty.span));
+    }
+    Ok(lowered)
+}
+
+/// The hardware type or interface `ty` names.
+pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
     let (path, arguments) = match &ty.kind {
+        TypeKind::Flip(inner) => {
+            let inner = lower_port_type(inner, names)?;
+            if !inner.is_interface() {
+                return Err(error(ElabErrorKind::NotAnInterface, ty.span));
+            }
+            return Ok(inner.flip());
+        }
         TypeKind::Path { path, arguments } => (path, arguments),
         TypeKind::Array { element, length } => {
             let element = lower_type(element, names)?;
@@ -491,7 +594,6 @@ pub(super) fn lower_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
                 ty.span,
             ));
         }
-        _ => return Err(unsupported("this kind of type", ty.span)),
     };
     let Some(name) = path.as_single() else {
         return Err(unsupported("qualified type names", ty.span));

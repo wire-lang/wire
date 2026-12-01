@@ -1377,9 +1377,11 @@ impl Runner<'_> {
                 },
                 Eval::Runtime { at } => self.runtime(at),
             },
-            StmtKind::Connect { .. } | StmtKind::Stage => {
-                hardware(unsupported("this statement", statement.span))
-            }
+            StmtKind::Connect { .. } => hardware(error(
+                ElabErrorKind::NotInFunction("connect with `<>`"),
+                statement.span,
+            )),
+            StmtKind::Stage => hardware(unsupported("this statement", statement.span)),
         }
     }
 

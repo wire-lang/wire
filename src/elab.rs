@@ -10,6 +10,7 @@ mod function;
 mod generate;
 mod generics;
 mod instance;
+mod interface;
 mod literal;
 mod matching;
 mod memory;
@@ -41,6 +42,7 @@ use error::{ElabErrorKind, ElabResult, Limit, TestProblem, error, loop_error, un
 use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
 use instance::{DeferredInstance, DeferredState};
+use interface::{DeclaredPort, Flattened, InterfaceValue, Shape, not_a_value, port_type};
 use literal::constant;
 use memory::MemorySlot;
 use types::{Ty, Types, lower_type};
@@ -55,6 +57,8 @@ struct Signal {
 
 struct OutputSlot {
     signal: Signal,
+    /// Its port's name: `y`, or `s_valid` for a field of interface port `s`.
+    port: Symbol,
     domain: DomainId,
 }
 
@@ -104,6 +108,8 @@ enum Binding {
     Part(usize),
     /// A memory, in `Lowerer::memories`.
     Memory(usize),
+    /// An interface port, in `Lowerer::interfaces`.
+    Interface(usize),
 }
 
 /// The names declared in one scope of the module body.
@@ -131,10 +137,13 @@ struct PendingLet<'a> {
     scope: ScopeId,
 }
 
-/// A port of a module instance.
+/// A port of a module instance, after flattening interfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SignaturePort {
+    /// `y`, or `s_valid` for a field of interface port `s`.
     name: Symbol,
+    /// As messages name it: `y`, or `s.valid`.
+    written: Symbol,
     ty: Ty,
     /// A variable while its domain parameter is being inferred.
     domain: Term,
@@ -143,8 +152,19 @@ struct SignaturePort {
 /// The ports of a module instance, with their types and domains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Signature {
+    /// The flattened inputs, in declaration order.
     inputs: Vec<SignaturePort>,
+    /// The flattened outputs, in declaration order.
     outputs: Vec<SignaturePort>,
+    /// The ports as declared, in declaration order.
+    ports: Vec<DeclaredPort>,
+}
+
+impl Signature {
+    /// The declared outputs, in declaration order.
+    fn declared_outputs(&self) -> impl Iterator<Item = &DeclaredPort> {
+        self.ports.iter().filter(|port| !port.input)
+    }
 }
 
 impl Signature {
@@ -165,6 +185,7 @@ impl Signature {
         Self {
             inputs: resolve(&self.inputs),
             outputs: resolve(&self.outputs),
+            ports: self.ports.clone(),
         }
     }
 }
@@ -178,6 +199,9 @@ struct InstanceSlot {
     signature: Signature,
     inputs: Vec<NodeId>,
     outputs: Vec<NodeId>,
+    /// The value of each interface port, as the instantiating module sees
+    /// it, by declared port.
+    interfaces: Vec<Option<InterfaceValue>>,
     name: Option<Symbol>,
     span: Span,
     /// The values of the enclosing `for` loops, outermost first.
@@ -250,7 +274,10 @@ struct Lowerer<'a, 'd> {
     /// The scope being lowered.
     current: ScopeId,
     outputs: Vec<OutputSlot>,
+    /// The value-less `let`s, and the instance inputs that interface fields drive.
     let_slots: Vec<Signal>,
+    /// The module's interface ports.
+    interfaces: Vec<InterfaceValue>,
     /// Each name assigned element by element, with every scope enclosing such an assignment.
     element_targets: HashSet<(Symbol, ScopeId)>,
     assigned_next: HashMap<NodeId, Span>,
@@ -269,6 +296,8 @@ struct Lowerer<'a, 'd> {
     /// Values lowered to bind generic arguments, by expression, kept until
     /// the call, literal or instance they belong to is lowered.
     inferred: Vec<(*const ast::Expr, Value)>,
+    /// `inferred` for interface values.
+    inferred_interfaces: Vec<(*const ast::Expr, InterfaceValue)>,
     pending: Vec<PendingInstance<'a>>,
     /// The domain parameters of `pending`, as `Var(index)`.
     variables: Vec<Variable>,
@@ -311,6 +340,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             current: BODY,
             outputs: Vec::new(),
             let_slots: Vec::new(),
+            interfaces: Vec::new(),
             element_targets: HashSet::new(),
             assigned_next: HashMap::new(),
             lets: Vec::new(),
@@ -323,6 +353,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             connections: Vec::new(),
             deferred: Vec::new(),
             inferred: Vec::new(),
+            inferred_interfaces: Vec::new(),
             pending: Vec::new(),
             variables: Vec::new(),
             budget,
@@ -437,6 +468,7 @@ fn elaborate(
             ast::ItemKind::Struct(definition) => &definition.name,
             ast::ItemKind::Enum(definition) => &definition.name,
             ast::ItemKind::TypeAlias(alias) => &alias.name,
+            ast::ItemKind::Interface(definition) => &definition.name,
             _ => continue,
         };
         // An enum's `#[encoding]` is checked by `insert_enum`.
@@ -463,7 +495,8 @@ fn elaborate(
             ast::ItemKind::Struct(definition) => types.insert_struct(definition),
             ast::ItemKind::Enum(definition) => types.insert_enum(definition, &item.attributes)?,
             ast::ItemKind::TypeAlias(alias) => types.insert_alias(alias),
-            _ => unreachable!("only structs, enums and aliases are collected"),
+            ast::ItemKind::Interface(definition) => types.insert_interface(definition),
+            _ => unreachable!("only structs, enums, aliases and interfaces are collected"),
         }
     }
 
@@ -540,9 +573,13 @@ fn elaborate(
             ast::ItemKind::Enum(definition) => &definition.generics,
             ast::ItemKind::TypeAlias(alias) => &alias.generics,
             ast::ItemKind::Function(function) => &function.generics,
+            ast::ItemKind::Interface(definition) => &definition.generics,
             _ => continue,
         };
-        if !matches!(item.kind, ast::ItemKind::Module(_)) {
+        if !matches!(
+            item.kind,
+            ast::ItemKind::Module(_) | ast::ItemKind::Interface(_)
+        ) {
             check_no_domains(generics)?;
         }
         let mut seen: HashMap<&Symbol, Span> = HashMap::new();
@@ -985,12 +1022,31 @@ fn lower<'a>(
 
     let ports = module_ports(item, lowerer.names(), &[])?;
 
-    let mut inputs = Vec::new();
-    for (index, (port, input)) in signature.inputs.iter().zip(&ports.inputs).enumerate() {
-        let ty = input.ty;
-        let node = lowerer.push(NodeKind::Input(index), ty.width(), port.span);
+    // Each flattened port takes the span of the port it belongs to.
+    let mut spans = (
+        vec![signature.name.span; ports.inputs.len()],
+        vec![signature.name.span; ports.outputs.len()],
+    );
+    let mut flattened_names = Vec::new();
+    for ((port, _), declared) in declared_ports(signature).zip(&ports.ports) {
+        let mut leaves = Vec::new();
+        declared.shape.leaves(&mut leaves);
+        for (input, index) in leaves {
+            let (list, names) = match input {
+                true => (&mut spans.0, &ports.inputs),
+                false => (&mut spans.1, &ports.outputs),
+            };
+            list[index] = port.span;
+            flattened_names.push((names[index].name.clone(), port.name.span));
+        }
+    }
 
-        lowerer.define(&port.name, Binding::Value(Value { node, ty }))?;
+    let mut inputs = Vec::new();
+    let mut input_values = Vec::new();
+    for (index, input) in ports.inputs.iter().enumerate() {
+        let ty = input.ty;
+        let node = lowerer.push(NodeKind::Input(index), ty.width(), spans.0[index]);
+        input_values.push(Value { node, ty });
         inputs.push(Port {
             name: input.name.clone(),
             width: ty.width(),
@@ -1000,19 +1056,40 @@ fn lower<'a>(
         });
     }
 
-    for (port, output) in signature.outputs.iter().zip(&ports.outputs) {
-        let wire = lowerer.push_placeholder_wire(output.ty, port.span);
-
-        lowerer.define(&port.name, Binding::Value(wire))?;
+    for (index, output) in ports.outputs.iter().enumerate() {
+        let wire = lowerer.push_placeholder_wire(output.ty, spans.1[index]);
         lowerer.outputs.push(OutputSlot {
             signal: Signal {
-                name: output.name.clone(),
+                name: output.written.clone(),
                 wire,
                 drivers: Drivers::default(),
-                span: port.span,
+                span: spans.1[index],
             },
+            port: output.name.clone(),
             domain: output.domain.known(),
         });
+    }
+
+    for ((port, _), declared) in declared_ports(signature).zip(&ports.ports) {
+        let binding = match declared.shape {
+            Shape::Leaf { input: true, index } => Binding::Value(input_values[index]),
+            Shape::Leaf {
+                input: false,
+                index,
+            } => Binding::Value(lowerer.outputs[index].signal.wire),
+            Shape::Interface { .. } => {
+                let value = Lowerer::interface_value(
+                    &declared.shape,
+                    port.name.value.as_str(),
+                    false,
+                    &mut |input, index| input.then(|| input_values[index]),
+                    &mut |_, index, _| Target::Output(index),
+                );
+                lowerer.interfaces.push(value);
+                Binding::Interface(lowerer.interfaces.len() - 1)
+            }
+        };
+        lowerer.define(&port.name, binding)?;
     }
 
     let statements = lowerer.expand(&item.body)?;
@@ -1056,7 +1133,14 @@ fn lower<'a>(
     let mut outputs = vec![];
     let mut assignments = vec![];
     let mut elements = vec![];
-    for OutputSlot { signal, domain } in std::mem::take(&mut lowerer.outputs) {
+    let mut output_names = Vec::new();
+    for OutputSlot {
+        signal,
+        port,
+        domain,
+    } in std::mem::take(&mut lowerer.outputs)
+    {
+        output_names.push(signal.name.clone());
         let ty = signal.wire.ty;
         assignments.push(signal.drivers.check(&signal.name, ty, signal.span)?);
         let assigned = signal.drivers.elements.iter().flatten();
@@ -1066,7 +1150,7 @@ fn lower<'a>(
                 .collect(),
         );
         outputs.push(Output {
-            name: signal.name,
+            name: port,
             width: signal.wire.ty.width(),
             signed: signal.wire.ty.is_signed(),
             domain,
@@ -1080,7 +1164,7 @@ fn lower<'a>(
     }
 
     let (inferred, node_domains) =
-        lowerer.unify_domains(&inputs, &outputs, &assignments, &elements)?;
+        lowerer.unify_domains(&inputs, &outputs, &output_names, &assignments, &elements)?;
     for (node, domain) in lowerer.nodes.iter_mut().zip(node_domains) {
         node.domain = domain;
     }
@@ -1093,7 +1177,7 @@ fn lower<'a>(
         .collect();
 
     let domains = lowerer.domains_in_use(&instances);
-    lowerer.check_clock_ports(&domains, &instances, signature)?;
+    lowerer.check_clock_ports(&domains, &instances, &flattened_names)?;
 
     let dependencies = ir::dependencies(&lowerer.nodes, &instances, &lowerer.elaborator.modules);
 
@@ -1129,9 +1213,52 @@ fn lower<'a>(
     Ok((module, ports))
 }
 
+/// The ports of `signature` in declaration order, each with whether it is
+/// in the first list.
+fn declared_ports(signature: &ast::ModuleSignature) -> impl Iterator<Item = (&ast::Port, bool)> {
+    let inputs = signature.inputs.iter().map(|port| (port, true));
+    inputs.chain(signature.outputs.iter().map(|port| (port, false)))
+}
+
+/// Whether `port`, written in the first list if `listed`, is an input.
+/// `inout` ports aren't supported yet.
+fn is_input(port: &ast::Port, listed: bool) -> ElabResult<bool> {
+    match &port.direction {
+        None => Ok(listed),
+        Some(direction) => match direction.value {
+            ast::Direction::In => Ok(true),
+            ast::Direction::Out => Ok(false),
+            ast::Direction::Inout => Err(unsupported("`inout` ports", direction.span)),
+        },
+    }
+}
+
+/// The declared inputs of `item`, in declaration order.
+fn item_inputs(item: &ast::ModuleItem) -> ElabResult<Vec<&ast::Port>> {
+    let mut inputs = Vec::new();
+    for (port, listed) in declared_ports(&item.signature) {
+        if is_input(port, listed)? {
+            inputs.push(port);
+        }
+    }
+    Ok(inputs)
+}
+
+/// The declared outputs of `item`, in declaration order.
+fn item_outputs(item: &ast::ModuleItem) -> ElabResult<Vec<&ast::Port>> {
+    let mut outputs = Vec::new();
+    for (port, listed) in declared_ports(&item.signature) {
+        if !is_input(port, listed)? {
+            outputs.push(port);
+        }
+    }
+    Ok(outputs)
+}
+
 /// The ports of an instance of `item`, from its signature and body
-/// constants alone. `names` sees the instance's parameters and constants, and
-/// `variables` stand for its domain parameters still to infer.
+/// constants alone, with interface ports flattened. `names` sees the
+/// instance's parameters and constants, and `variables` stand for its
+/// domain parameters still to infer.
 fn module_ports(
     item: &ast::ModuleItem,
     names: Names,
@@ -1152,31 +1279,49 @@ fn module_ports(
         None => Term::Domain(SYS),
     };
 
-    let port = |port: &ast::Port| {
-        let (ty, domain) = match &port.ty.kind {
-            ast::TypeKind::Domain { ty, domain: name } => (lower_type(ty, names)?, domain(name)?),
-            _ => (lower_type(&port.ty, names)?, default),
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    let mut ports = Vec::new();
+    let mut seen: HashMap<Symbol, Span> = HashMap::new();
+    for (port, listed) in declared_ports(&item.signature) {
+        let input = is_input(port, listed)?;
+        let (ty, port_domain) = match &port.ty.kind {
+            ast::TypeKind::Domain { ty, domain: name } => (ty.as_ref(), domain(name)?),
+            _ => (&port.ty, default),
         };
-        Ok(SignaturePort {
+        let (ty, domains) = port_type(ty, names, &domain)?;
+
+        let (first_input, first_output) = (inputs.len(), outputs.len());
+        let mut flattened = Flattened {
+            inputs: &mut inputs,
+            outputs: &mut outputs,
+        };
+        let name = port.name.value.as_str();
+        let shape = match ty.is_interface() {
+            true => {
+                let view = if input { ty.flip() } else { ty };
+                flattened.interface(view, name, name, port_domain, &domains)
+            }
+            false => flattened.leaf(!input, name, name, ty, port_domain),
+        };
+
+        let added = inputs[first_input..].iter().chain(&outputs[first_output..]);
+        for flattened in added {
+            if let Some(first) = seen.insert(flattened.name.clone(), port.name.span) {
+                return Err(duplicate(&flattened.name, first, port.name.span));
+            }
+        }
+        ports.push(DeclaredPort {
             name: port.name.value.clone(),
-            ty,
-            domain,
-        })
-    };
+            input,
+            shape,
+        });
+    }
 
     Ok(Signature {
-        inputs: item
-            .signature
-            .inputs
-            .iter()
-            .map(&port)
-            .collect::<ElabResult<_>>()?,
-        outputs: item
-            .signature
-            .outputs
-            .iter()
-            .map(&port)
-            .collect::<ElabResult<_>>()?,
+        inputs,
+        outputs,
+        ports,
     })
 }
 
@@ -1568,6 +1713,7 @@ impl<'a> Lowerer<'a, '_> {
             | StmtKind::Const(_)
             | StmtKind::Empty => Ok(()),
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
+            StmtKind::Connect { left, right } => self.lower_connect(left, right, statement.span),
             StmtKind::Expr(expr) => self.connect_expr(expr),
             StmtKind::Return(_) => Err(error(ElabErrorKind::ReturnOutsideFunction, statement.span)),
             StmtKind::Assertion {
@@ -1669,6 +1815,9 @@ impl<'a> Lowerer<'a, '_> {
             }
             Some(Binding::Part(index)) => self.force_part(index, &name.value),
             Some(Binding::Memory(index)) => Err(self.memory_value(index, name.span)),
+            Some(Binding::Interface(index)) => {
+                Err(not_a_value(self.interfaces[index].ty, name.span))
+            }
         }
     }
 
@@ -1782,6 +1931,17 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     fn lower_assign(&mut self, target: &ast::Expr, value: &ast::Expr) -> ElabResult<()> {
+        // An interface field is driven whole.
+        if let Some((member, name, root)) = self.member_root(target)? {
+            if !std::ptr::eq(root, target) {
+                return Err(error(ElabErrorKind::NotAssignable(name), target.span));
+            }
+            return self.assign_member(member, name, target.span, |lowerer, ty| {
+                let driver = lowerer.lower_expr(value, Some(ty))?;
+                lowerer.expect_type(driver, ty, value.span)?;
+                Ok(driver)
+            });
+        }
         match &target.kind {
             ExprKind::Path(path) => {
                 let name = single_name(path)?;
@@ -1891,6 +2051,7 @@ mod tests {
     mod index;
     mod inference;
     mod instance;
+    mod interfaces;
     mod lets;
     mod matching;
     mod memory;

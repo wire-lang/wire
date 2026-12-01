@@ -2,18 +2,23 @@
 //! reading their outputs.
 
 use crate::ast::{self, ExprKind};
-use crate::ir::{DomainId, InstanceId, NodeKind};
+use crate::ir::{DomainId, InstanceId, NodeId, NodeKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
+use super::comb::Target;
 use super::comptime::{Budget, ModuleNames, Names, ScopeId};
 use super::domain::{Var, Variable};
 use super::error::{
     ElabError, ElabErrorKind, ElabResult, TestProblem, Valueless, error, unsupported,
 };
 use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
+use super::interface::{DeclaredPort, InterfaceValue, Shape, not_a_value};
 use super::types::Ty;
-use super::{Binding, InstanceSlot, Lowerer, PendingInstance, Value, module_ports, single_name};
+use super::{
+    Binding, Drivers, InstanceSlot, Lowerer, PendingInstance, Signal, Value, item_inputs,
+    item_outputs, module_ports, single_name,
+};
 
 /// A call's module and its generic arguments.
 #[derive(Debug, Clone, Copy)]
@@ -83,9 +88,8 @@ impl<'a> Lowerer<'a, '_> {
     pub(super) fn infers_from_inputs(&self, callee: Callee<'_>, partial: &Partial) -> bool {
         let item = self.elaborator.items[&callee.name.value];
         partial.is_open()
-            && item
-                .signature
-                .inputs
+            && item_inputs(item)
+                .unwrap_or_default()
                 .iter()
                 .any(|port| partial.binds(&port.ty))
     }
@@ -125,11 +129,13 @@ impl<'a> Lowerer<'a, '_> {
         let module = &callee.name.value;
 
         if partial.is_open() {
-            let parts = input_parts(item, arguments);
-            let outputs = item.signature.outputs.as_slice();
-            self.infer_parts(&mut partial, &parts, |partial| match (expected, outputs) {
-                (Some(expected), [output]) => partial.infer(&output.ty, expected, span),
-                _ => Ok(()),
+            let parts = input_parts(item, arguments)?;
+            let outputs = item_outputs(item)?;
+            self.infer_parts(&mut partial, &parts, true, |partial| {
+                match (expected, &outputs[..]) {
+                    (Some(expected), [output]) => partial.infer(&output.ty, expected, span),
+                    _ => Ok(()),
+                }
             })?;
         }
 
@@ -193,13 +199,13 @@ impl<'a> Lowerer<'a, '_> {
             (None, module_name, signature)
         };
 
-        let inputs = signature
+        let inputs: Vec<NodeId> = signature
             .inputs
             .iter()
             .map(|port| self.push_placeholder_wire(port.ty, span).node)
             .collect();
 
-        let outputs = signature
+        let outputs: Vec<NodeId> = signature
             .outputs
             .iter()
             .enumerate()
@@ -212,12 +218,52 @@ impl<'a> Lowerer<'a, '_> {
             })
             .collect();
 
+        // Interface fields that are inputs of the instance are driven from
+        // this module, each as a signal of its own.
+        let instance_name = match name {
+            Some(name) => name.value.clone(),
+            None => module_name.clone(),
+        };
+        let let_slots = &mut self.let_slots;
+        let interfaces = signature
+            .ports
+            .iter()
+            .map(|port| match &port.shape {
+                Shape::Leaf { .. } => None,
+                shape => Some(Lowerer::interface_value(
+                    shape,
+                    &format!("{instance_name}.{}", port.name),
+                    true,
+                    &mut |input, index| {
+                        (!input).then(|| Value {
+                            node: outputs[index],
+                            ty: signature.outputs[index].ty,
+                        })
+                    },
+                    &mut |_, index, written| {
+                        let wire = Value {
+                            node: inputs[index],
+                            ty: signature.inputs[index].ty,
+                        };
+                        let_slots.push(Signal {
+                            name: Symbol::from(written),
+                            wire,
+                            drivers: Drivers::default(),
+                            span,
+                        });
+                        Target::Let(let_slots.len() - 1)
+                    },
+                )),
+            })
+            .collect();
+
         self.instances.push(InstanceSlot {
             module,
             module_name,
             signature,
             inputs,
             outputs,
+            interfaces,
             name: name.map(|name| name.value.clone()),
             span,
             iteration: self.module.iteration(self.current),
@@ -252,14 +298,22 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// Drives an instance's inputs from call arguments: positional ones in
-    /// port order, named ones by name, every input exactly once.
+    /// port order, named ones by name, every input exactly once. An
+    /// interface input is connected to its argument with `<>`.
     pub(super) fn connect_instance(
         &mut self,
         index: usize,
         arguments: &[ast::Argument],
         span: Span,
     ) -> ElabResult<()> {
-        let ports = self.instances[index].signature.inputs.clone();
+        let signature = &self.instances[index].signature;
+        let ports: Vec<(usize, DeclaredPort)> = signature
+            .ports
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, port)| port.input)
+            .collect();
         let module_name = self.instances[index].module_name.clone();
 
         if let Some(first) = arguments.first()
@@ -275,7 +329,7 @@ impl<'a> Lowerer<'a, '_> {
             let port = match &argument.name {
                 Some(name) => ports
                     .iter()
-                    .position(|port| port.name == name.value)
+                    .position(|(_, port)| port.name == name.value)
                     .ok_or_else(|| {
                         error(
                             ElabErrorKind::UnknownInput {
@@ -297,24 +351,46 @@ impl<'a> Lowerer<'a, '_> {
                 }
             };
 
+            let (declared, port_shape) = &ports[port];
             if let Some(first) = driven[port].replace(argument.span) {
-                let signal = self.input_name(index, &ports[port].name);
+                let signal = self.input_name(index, &port_shape.name);
                 return Err(error(ElabErrorKind::MultipleDrivers(signal), argument.span)
                     .with_label(first, "first connected here"));
             }
 
-            let ty = ports[port].ty;
+            let leaf = match port_shape.shape {
+                Shape::Leaf { index: leaf, .. } => leaf,
+                Shape::Interface { ty, .. } => {
+                    let value = self.interface_operand(&argument.value)?;
+                    if value.ty != ty {
+                        return Err(error(
+                            ElabErrorKind::TypeMismatch {
+                                expected: ty,
+                                actual: value.ty,
+                            },
+                            argument.value.span,
+                        ));
+                    }
+                    let port_value = self.instances[index].interfaces[*declared]
+                        .clone()
+                        .expect("an interface port has a value");
+                    self.connect_interfaces(&port_value, &value, argument.span)?;
+                    continue;
+                }
+            };
+
+            let ty = self.instances[index].signature.inputs[leaf].ty;
             let value = self.lower_expr(&argument.value, Some(ty))?;
             self.expect_type(value, ty, argument.value.span)?;
 
-            let wire = self.instances[index].inputs[port];
+            let wire = self.instances[index].inputs[leaf];
             self.nodes[wire.0 as usize].span = argument.span;
             self.nodes[wire.0 as usize].kind = NodeKind::Wire { driver: value.node };
         }
 
         match driven.iter().position(Option::is_none) {
             Some(port) => Err(error(
-                ElabErrorKind::UndrivenSignal(self.input_name(index, &ports[port].name)),
+                ElabErrorKind::UndrivenSignal(self.input_name(index, &ports[port].1.name)),
                 span,
             )),
             None => Ok(()),
@@ -412,19 +488,24 @@ impl<'a> Lowerer<'a, '_> {
         connected
     }
 
-    /// The value of output `port` of an instance.
-    fn instance_output(&self, index: usize, port: usize) -> Value {
+    /// The value of declared output `port` of an instance, which isn't an interface.
+    fn instance_output(&self, index: usize, port: &DeclaredPort, span: Span) -> ElabResult<Value> {
         let instance = &self.instances[index];
-        Value {
-            node: instance.outputs[port],
-            ty: instance.signature.outputs[port].ty,
+        match port.shape {
+            Shape::Leaf { index: leaf, .. } => Ok(Value {
+                node: instance.outputs[leaf],
+                ty: instance.signature.outputs[leaf].ty,
+            }),
+            Shape::Interface { ty, .. } => Err(not_a_value(ty.flip(), span)),
         }
     }
 
     /// An instance read as a value at `span`: its output, if it has exactly one.
     pub(super) fn instance_value(&self, index: usize, span: Span) -> ElabResult<Value> {
-        match self.instances[index].outputs.as_slice() {
-            [_] => Ok(self.instance_output(index, 0)),
+        let outputs: Vec<&DeclaredPort> =
+            self.instances[index].signature.declared_outputs().collect();
+        match outputs.as_slice() {
+            [output] => self.instance_output(index, output, span),
             outputs => Err(error(
                 ElabErrorKind::NotAValue {
                     name: self.instance_name(index),
@@ -434,6 +515,28 @@ impl<'a> Lowerer<'a, '_> {
                 },
                 span,
             )),
+        }
+    }
+
+    /// The interface output `port` of an instance, or `None` if it has no such interface output.
+    pub(super) fn instance_interface(&self, index: usize, port: &Symbol) -> Option<InterfaceValue> {
+        let instance = &self.instances[index];
+        let declared = instance
+            .signature
+            .ports
+            .iter()
+            .position(|declared| !declared.input && declared.name == *port)?;
+        instance.interfaces[declared].clone()
+    }
+
+    /// The single output of an instance, if it has exactly one and it is an interface.
+    pub(super) fn single_interface_output(&self, index: usize) -> Option<InterfaceValue> {
+        let instance = &self.instances[index];
+        let mut outputs = (0..instance.signature.ports.len())
+            .filter(|&declared| !instance.signature.ports[declared].input);
+        match (outputs.next(), outputs.next()) {
+            (Some(declared), None) => instance.interfaces[declared].clone(),
+            _ => None,
         }
     }
 
@@ -465,11 +568,10 @@ impl<'a> Lowerer<'a, '_> {
         let instance = &self.instances[index];
         match instance
             .signature
-            .outputs
-            .iter()
-            .position(|output| output.name == *port)
+            .declared_outputs()
+            .find(|output| output.name == *port)
         {
-            Some(position) => Ok(self.instance_output(index, position)),
+            Some(output) => self.instance_output(index, output, span),
             None => Err(error(
                 ElabErrorKind::UnknownOutput {
                     module: instance.module_name.clone(),
@@ -507,8 +609,8 @@ fn signature_label(failure: ElabError, module: &Symbol, site: Span) -> ElabError
 fn input_parts<'a, 'e>(
     item: &'a ast::ModuleItem,
     arguments: &'e [ast::Argument],
-) -> Vec<(&'a ast::Type, &'e ast::Expr)> {
-    let ports = &item.signature.inputs;
+) -> ElabResult<Vec<(&'a ast::Type, &'e ast::Expr)>> {
+    let ports = item_inputs(item)?;
     let mut seen = vec![false; ports.len()];
     let mut parts = Vec::new();
     for (position, argument) in arguments.iter().enumerate() {
@@ -522,7 +624,7 @@ fn input_parts<'a, 'e>(
             parts.push((&ports[port].ty, &argument.value));
         }
     }
-    parts
+    Ok(parts)
 }
 
 /// A named instance whose arguments are inferred from its inputs, created

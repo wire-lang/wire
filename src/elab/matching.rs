@@ -1613,6 +1613,7 @@ impl Coverage<'_> {
             Ty::U(_) | Ty::S(_) | Ty::Index(_) => self.uncovered_integers(&rows, ty, rest),
             // Arrays have no patterns of their own, so only a wildcard covers one.
             Ty::Array { .. } => self.uncovered(specialize(&rows, 0, &|_| None), rest),
+            Ty::Interface { .. } => unreachable!("an interface is never matched"),
         }
     }
 

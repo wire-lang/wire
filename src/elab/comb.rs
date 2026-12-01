@@ -11,6 +11,7 @@ use super::comptime::{Comptime, Eval, comptime_condition, evaluate};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
 use super::expr::bit_range;
 use super::generate::loop_range;
+use super::interface::Member;
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
 use super::{
@@ -143,6 +144,38 @@ impl<'a> Lowerer<'a, '_> {
             },
         };
         comb.read(slot, name).map(Some)
+    }
+
+    /// The value `target`, named `name`, has at `span` on the path being
+    /// lowered, if the `comb` block being lowered assigns it.
+    pub(super) fn read_comb_target(
+        &self,
+        target: Target,
+        name: &Symbol,
+        span: Span,
+    ) -> ElabResult<Option<Value>> {
+        let Some(comb) = &self.comb else {
+            return Ok(None);
+        };
+        match comb.slot(target) {
+            Some(slot) => {
+                let name = ast::Ident {
+                    value: name.clone(),
+                    span,
+                };
+                comb.read(slot, &name).map(Some)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The slot of interface field `member`, named `name`, which the block assigns at `span`.
+    fn member_slot(&mut self, member: Member, name: Symbol, span: Span) -> ElabResult<usize> {
+        let slot = match member {
+            Member::Driven(target) => self.comb().slot(target),
+            Member::Read(_) | Member::Interface(_) => None,
+        };
+        slot.ok_or_else(|| error(ElabErrorKind::NotAssignable(name), span))
     }
 
     pub(super) fn comb(&mut self) -> &mut Comb {
@@ -324,6 +357,21 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Targets other than outputs, value-less `let`s and `.next`s are checked when lowered.
     fn claim_target(&mut self, assigned: &ast::Expr, slots: &mut Vec<Slot>) -> ElabResult<()> {
+        // Fields of interfaces the module reads are checked when lowered.
+        if let Some((member, name, root)) = self.member_root(assigned)? {
+            if let Member::Driven(target) = member
+                && !slots.iter().any(|slot| slot.target == target)
+            {
+                let written = ast::Ident {
+                    value: name.clone(),
+                    span: root.span,
+                };
+                self.claim_driver(target, &written, root.span)?;
+                let ty = self.signal(target).wire.ty;
+                slots.push(Slot { target, name, ty });
+            }
+            return Ok(());
+        }
         let assigned = self.assigned_root(assigned);
 
         let (name, target, ty) = match &assigned.kind {
@@ -602,9 +650,19 @@ impl<'a> Lowerer<'a, '_> {
         produce: &mut dyn FnMut(&mut Self, Ty) -> ElabResult<Value>,
     ) -> ElabResult<()> {
         // Assigning part of something that can't be assigned is the same error as assigning all of it.
-        let root = self.assigned_root(target);
-        if !std::ptr::eq(root, target) {
-            self.comb_target(root)?;
+        if let Some((member, name, root)) = self.member_root(target)? {
+            let slot = self.member_slot(member, name, root.span)?;
+            if std::ptr::eq(root, target) {
+                let ty = self.comb().slots[slot].ty;
+                let value = produce(self, ty)?;
+                self.comb().set(slot, value.node);
+                return Ok(());
+            }
+        } else {
+            let root = self.assigned_root(target);
+            if !std::ptr::eq(root, target) {
+                self.comb_target(root)?;
+            }
         }
 
         let (base, whole) = match &target.kind {
