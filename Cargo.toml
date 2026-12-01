@@ -10,3 +10,4 @@ num-bigint = "0.5"
 smallvec = "1"
 strum = { version = "0.28", features = ["derive"] }
 thiserror = "2"
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse"] }

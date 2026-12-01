@@ -22,8 +22,8 @@ use super::interface::Shape;
 use super::types::Ty;
 use super::value::{Comptime, to_bits};
 use super::{
-    Elaborator, Lowerer, Signature, declared_ports, duplicate, invalid_attribute_arguments,
-    module_ports, single_name,
+    Elaborator, Lowerer, Signature, attribute_name, declared_ports, duplicate,
+    invalid_attribute_arguments, module_ports,
 };
 
 /// What `#[name]` takes.
@@ -78,7 +78,7 @@ pub(super) fn check_extern_attributes(
 /// `UnknownName` for an attribute other than `defined`, and `DuplicateName` for one given twice.
 fn check_names(attributes: &[ast::Attribute], defined: &[&str]) -> ElabResult<()> {
     for attribute in attributes {
-        let name = single_name(&attribute.path)?;
+        let name = attribute_name(attribute)?;
         if !defined.contains(&name.value.as_str()) {
             return Err(error(
                 ElabErrorKind::UnknownName(name.value.clone()),
@@ -120,6 +120,7 @@ fn is_verilog_identifier(name: &str) -> bool {
 /// parameters, and its model, elaborated now. `attributes` are the item's.
 pub(super) fn lower_extern<'a>(
     elaborator: &mut Elaborator<'a>,
+    key: &Symbol,
     item: &'a ast::ModuleItem,
     attributes: &'a [ast::Attribute],
     params: Params,
@@ -129,15 +130,18 @@ pub(super) fn lower_extern<'a>(
     let name = params.mangled(&signature.name.value, &elaborator.domains);
     let written = params.written(&signature.name.value, &elaborator.domains);
     let domain = match &signature.domain {
-        Some(domain) => elaborator.domains.resolve(domain, &params)?,
+        Some(domain) => {
+            let names = elaborator.signature_names(key, &params, &budget, &written);
+            names.domain(domain)?
+        }
         None => super::domain::SYS,
     };
 
     let module = ModuleNames::new(item);
     let mut lowerer = Lowerer::new(
         elaborator,
+        key,
         domain,
-        false,
         params,
         written.clone(),
         module,
@@ -435,14 +439,16 @@ impl<'a> Lowerer<'a, '_> {
         let ExprKind::Path(path) = &target.kind else {
             return Err(invalid_attribute_arguments(attribute, SIM_ARGUMENTS));
         };
-        let Some(name) = path.as_single() else {
-            return Err(invalid_attribute_arguments(attribute, SIM_ARGUMENTS));
+        let names = self.names();
+        let (key, name) = match names.path_item(path)? {
+            Some(found) if found.rest.is_empty() => (found.key, found.name),
+            _ => return Err(super::aggregate::unknown_path(path, names)),
         };
 
         let elaborator = &*self.elaborator;
-        let problem = if elaborator.externs.contains_key(&name.value) {
+        let problem = if elaborator.externs.contains_key(&key) {
             Some(ModelProblem::Extern(name.value.clone()))
-        } else if elaborator.pipelines.contains_key(&name.value) {
+        } else if elaborator.pipelines.contains_key(&key) {
             Some(ModelProblem::Pipeline(name.value.clone()))
         } else {
             None
@@ -451,11 +457,11 @@ impl<'a> Lowerer<'a, '_> {
             let kind = ElabErrorKind::IncompatibleSimModel(Box::new(problem));
             return Err(error(kind, name.span));
         }
-        if elaborator.tests.contains(&name.value) {
+        if elaborator.tests.contains(&key) {
             let problem = TestProblem::Instantiated(name.value.clone());
             return Err(error(ElabErrorKind::InvalidTest(problem), name.span));
         }
-        let Some(&item) = elaborator.items.get(&name.value) else {
+        let Some(&item) = elaborator.items.get(&key) else {
             return Err(error(
                 ElabErrorKind::UnknownName(name.value.clone()),
                 name.span,
@@ -464,12 +470,12 @@ impl<'a> Lowerer<'a, '_> {
 
         // Arguments see the extern module's parameters. Left out, they take defaults.
         let generics = &item.signature.generics;
-        let partial = Partial::explicit(&name.value, generics, arguments, self.names())?;
+        let partial = Partial::explicit(&name.value, &key, generics, arguments, self.names())?;
         let budget = Budget::default();
         let params = {
             let base = self
                 .elaborator
-                .signature_names(&NO_PARAMS, &budget, &name.value);
+                .signature_names(&key, &NO_PARAMS, &budget, &name.value);
             let trace = |failure: ElabError| {
                 failure.with_label(expr.span, format!("in `{}`, the model", name.value))
             };
@@ -484,7 +490,7 @@ impl<'a> Lowerer<'a, '_> {
         }
         let id = self
             .elaborator
-            .elaborate_instance(item, params, budget, Some(expr.span))?;
+            .elaborate_instance(key, item, params, budget, Some(expr.span))?;
         self.check_model(id, item, expr.span, ports, clocks)
     }
 

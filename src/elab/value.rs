@@ -41,16 +41,22 @@ pub(super) enum Comptime {
 /// A function used as a value.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct Function {
-    pub(super) name: Symbol,
+    /// The function item's key.
+    pub(super) key: Symbol,
     /// Its generic arguments in parameter order, `None` where still open.
     pub(super) arguments: Vec<Option<Bound>>,
 }
 
 impl Function {
+    /// The function's name as written in its item.
+    pub(super) fn name(&self) -> &str {
+        crate::resolve::bare(&self.key)
+    }
+
     /// `next`, `next::<u<8>>`, or `next::<_>` with an open argument.
     pub(super) fn written(&self, domains: &Domains) -> String {
         if self.arguments.is_empty() {
-            return self.name.to_string();
+            return self.name().to_string();
         }
         let arguments: Vec<String> = self
             .arguments
@@ -60,7 +66,7 @@ impl Function {
                 None => "_".to_owned(),
             })
             .collect();
-        format!("{}::<{}>", self.name, arguments.join(", "))
+        format!("{}::<{}>", self.name(), arguments.join(", "))
     }
 }
 
@@ -218,7 +224,7 @@ pub(super) fn describe(value: &Comptime) -> Symbol {
         Comptime::Array(elements) => {
             format!("an array of {}", count_of(elements.len(), "element"))
         }
-        Comptime::Function(function) => format!("function `{}`", function.name),
+        Comptime::Function(function) => format!("function `{}`", function.name()),
         Comptime::Constant { ty, .. } => format!("a `{ty}`"),
     };
     Symbol::from(text.as_str())
@@ -319,7 +325,7 @@ fn admitted(
             // A function of another shape fails before inference could.
             let item = names
                 .functions
-                .get(&function.name)
+                .get(&function.key)
                 .expect("a function value names a function");
             let count = item.parameters.len();
             let shape = match (count == signature.params.len(), &item.return_type) {
@@ -329,7 +335,7 @@ fn admitted(
                 _ => None,
             };
             if let Some(shape) = shape {
-                let found = format!("function `{}` with {shape}", function.name);
+                let found = format!("function `{}` with {shape}", function.name());
                 return Ok(Err((ty.expected(), Symbol::from(found.as_str()))));
             }
             // A `const` parameter of a hardware type has no function type.
@@ -340,7 +346,8 @@ fn admitted(
             {
                 let found = format!(
                     "function `{}`, whose parameter `{}` is `const`",
-                    function.name, param.name.value
+                    function.name(),
+                    param.name.value
                 );
                 return Ok(Err((ty.expected(), Symbol::from(found.as_str()))));
             }
@@ -348,7 +355,7 @@ fn admitted(
             match actual == *signature {
                 true => Ok(Comptime::Function(Box::new(resolved))),
                 false => {
-                    let found = format!("function `{}` of type `{actual}`", function.name);
+                    let found = format!("function `{}` of type `{actual}`", function.name());
                     Err((ty.expected(), Symbol::from(found.as_str())))
                 }
             }
@@ -425,7 +432,7 @@ pub(super) fn to_bits(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Bits> 
         }
         (Comptime::Str(_), _) => Err(error(ElabErrorKind::NotPackable(Symbol::from("str")), span)),
         (Comptime::Function(function), _) => Err(error(
-            ElabErrorKind::NotPackable(Symbol::from(format!("fn {}", function.name).as_str())),
+            ElabErrorKind::NotPackable(Symbol::from(format!("fn {}", function.name()).as_str())),
             span,
         )),
         (Comptime::Tuple(_) | Comptime::Array(_), _) => Err(mismatch(
@@ -797,7 +804,7 @@ pub(super) fn mangled(value: &Comptime, domains: &Domains) -> String {
         Comptime::Tuple(elements) => listed("t", elements),
         Comptime::Array(elements) => listed("a", elements),
         Comptime::Function(function) => {
-            let mut mangled = format!("{}{}", function.name.as_str().len(), function.name);
+            let mut mangled = format!("{}{}", function.name().len(), function.name());
             for bound in function.arguments.iter().flatten() {
                 mangled.push('_');
                 mangled.push_str(&bound.mangled(domains));

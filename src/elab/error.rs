@@ -5,7 +5,7 @@ use num_bigint::BigInt;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
-use super::types::{MAX_WIDTH, Ty};
+use super::types::{MAX_WIDTH, Ty, distinct};
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 #[error("{message}")]
@@ -17,13 +17,13 @@ pub struct ElabError {
 }
 
 impl ElabError {
-    pub(super) fn with_label(mut self, span: Span, label: impl Into<String>) -> Self {
+    pub(crate) fn with_label(mut self, span: Span, label: impl Into<String>) -> Self {
         self.labels.push((span, label.into()));
         self
     }
 
     /// Writes the message while the types it names still exist.
-    pub(super) fn rendered(mut self) -> Self {
+    pub(crate) fn rendered(mut self) -> Self {
         self.message = self.kind.to_string();
         self
     }
@@ -57,7 +57,7 @@ pub enum ElabErrorKind {
     NotAnInterface,
     #[error("{0}")]
     InvalidDirection(DirectionProblem),
-    #[error("expected {expected}, found {actual}")]
+    #[error("expected {}, found {}", distinct(*.expected, *.actual)[0], distinct(*.expected, *.actual)[1])]
     TypeMismatch { expected: Ty, actual: Ty },
     #[error("{0}")]
     ComptimeTypeMismatch(Box<ComptimeMismatch>),
@@ -65,7 +65,7 @@ pub enum ElabErrorKind {
     NotInteger(Ty),
     #[error("logical operators need bool operands, found {0}")]
     NotBool(Ty),
-    #[error("cannot cast {from} to {to}")]
+    #[error("cannot cast {} to {}", distinct(*.from, *.to)[0], distinct(*.from, *.to)[1])]
     InvalidCast { from: Ty, to: Ty },
     #[error("cannot truncate {from} to {width} bits")]
     InvalidTruncation { from: Ty, width: u32 },
@@ -140,8 +140,18 @@ pub enum ElabErrorKind {
     MixedArguments,
     #[error("{}", not_a_value(.name, .what))]
     NotAValue { name: Symbol, what: Valueless },
-    #[error("more than one module could be the top; mark one `#[top]`")]
-    AmbiguousTop,
+    /// The path of one of the modules `--top` or `top` names, or `None` if neither names one.
+    #[error("{}", ambiguous_top(.0))]
+    AmbiguousTop(Option<Symbol>),
+    #[error("`{0}` is private to its file")]
+    PrivateItem(Symbol),
+    #[error("cannot import `{path}`: {problem}")]
+    UnresolvedImport {
+        path: Symbol,
+        problem: ImportProblem,
+    },
+    #[error("`{0}` is ambiguous: two glob imports provide different items of that name")]
+    AmbiguousName(Symbol),
     #[error("{0}")]
     ElaborationLimit(Limit),
     #[error("division by zero")]
@@ -244,7 +254,11 @@ pub enum ModelProblem {
     /// The model, and its port the extern module doesn't have.
     #[error("`{model}` has a port `{port}`, which the extern module doesn't have")]
     ExtraPort { model: Symbol, port: Symbol },
-    #[error("`{port}` of the model is {found}, but the extern module's is {expected}")]
+    #[error(
+        "`{port}` of the model is {}, but the extern module's is {}",
+        distinct(*.found, *.expected)[0],
+        distinct(*.found, *.expected)[1]
+    )]
     PortType {
         port: Symbol,
         expected: Ty,
@@ -315,6 +329,21 @@ pub enum Valueless {
     Clocking(&'static str),
     /// An `inout` port.
     Inout,
+    Package,
+}
+
+/// Why a `use` names nothing it can import.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum ImportProblem {
+    #[error("`{0}` names no item or package here")]
+    Unknown(Symbol),
+    /// The segment after an item.
+    #[error("`{0}` is not an item or a package; only those can be imported")]
+    NotAnItem(Symbol),
+    #[error("`{0}` is not a package")]
+    NotAPackage(Symbol),
+    #[error("it can be resolved only through itself")]
+    Cycle,
 }
 
 /// Why a memory's contents can't be read from its `#[init_file]`.
@@ -382,7 +411,7 @@ pub enum GenericProblem {
 
 pub type ElabResult<T> = Result<T, ElabError>;
 
-pub(super) fn error(kind: ElabErrorKind, span: Span) -> ElabError {
+pub(crate) fn error(kind: ElabErrorKind, span: Span) -> ElabError {
     ElabError {
         kind,
         span,
@@ -402,7 +431,7 @@ pub(super) fn loop_error(path: Vec<Span>) -> ElabError {
     result
 }
 
-pub(super) fn unsupported(what: &'static str, span: Span) -> ElabError {
+pub(crate) fn unsupported(what: &'static str, span: Span) -> ElabError {
     error(ElabErrorKind::Unsupported(what), span)
 }
 
@@ -458,6 +487,7 @@ fn not_a_value(name: &Symbol, what: &Valueless) -> String {
         Valueless::Inout => format!(
             "`{name}` is an `inout` port; it can only be connected to an extern module's `inout` port"
         ),
+        Valueless::Package => format!("`{name}` is a package, not a value"),
     }
 }
 
@@ -481,9 +511,19 @@ fn index_hint(ty: Ty) -> String {
 }
 
 /// Why `name` is reserved.
+fn ambiguous_top(name: &Option<Symbol>) -> String {
+    match name {
+        Some(path) => {
+            format!("more than one module has this name; give its path, such as `{path}`")
+        }
+        None => "more than one module could be the top; mark one `#[top]`".to_owned(),
+    }
+}
+
 fn reserved(name: &Symbol) -> String {
     match name.as_str() {
         "std" | "this" => format!("`{name}` is reserved: Verilator rejects it as a name"),
+        "root" => format!("`{name}` is reserved: it starts a path from the root package"),
         _ => {
             format!("`{name}` contains `__` or ends in `_`, which generated Verilog names reserve")
         }

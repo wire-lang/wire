@@ -7,14 +7,15 @@ use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
 use super::aggregate::{
-    Named, Written, enum_path, needs_check, struct_inits, struct_named, variant_path,
+    Named, Written, enum_path, needs_check, not_a_value_path, struct_inits, struct_named,
+    variant_path,
 };
 use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, no_value, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
 use super::types::{
     Part, Ty, array_type, integer, lower_type, named_type, tuple_type, width_argument,
 };
-use super::{Lowerer, Value, is_next, single_name};
+use super::{Lowerer, Value, is_next};
 
 /// Whether `value` is or holds a comptime integer, which has no width of its own.
 fn holds_integer(value: &Comptime) -> bool {
@@ -152,22 +153,37 @@ impl<'a> Lowerer<'a, '_> {
                     let unit = Written::Unit;
                     return self.lower_variant(named, index, unit, path, expr.span, expected);
                 }
-                let name = single_name(path)?;
+                let Some(name) = path.as_single() else {
+                    return match self.names().path_constant(path)? {
+                        Some(constant) => {
+                            let ty = constant.ty.or(expected);
+                            self.lower_comptime(&constant.value, ty, expr.span)
+                        }
+                        None => Err(not_a_value_path(path, self.names())),
+                    };
+                };
                 match self.names().constant(name)? {
                     // A `const` with a hardware type has that type. `expected` only types untyped ones.
                     Some(constant) => {
                         let ty = constant.ty.or(expected);
                         self.lower_comptime(&constant.value, ty, expr.span)
                     }
-                    None if self.elaborator.functions.get(&name.value).is_some()
+                    None if self.names().is_function(&name.value)
                         && !self.names().is_signal(&name.value) =>
                     {
                         let function = require(expr, self.names())?;
                         self.lower_comptime(&function, expected, expr.span)
                     }
-                    None => self
-                        .lookup(name)
-                        .map_err(|failure| self.domain_hint(failure, name)),
+                    None => self.lookup(name).map_err(|failure| match failure.kind {
+                        ElabErrorKind::UnknownName(_) => {
+                            let failure = self.domain_hint(failure, name);
+                            match self.names().is_package(path) {
+                                Ok(true) => not_a_value_path(path, self.names()),
+                                _ => failure,
+                            }
+                        }
+                        _ => self.domain_hint(failure, name),
+                    }),
                 }
             }
             ExprKind::Int(literal) => self.lower_literal(literal, expected, expr.span),
@@ -592,24 +608,23 @@ impl<'a> Lowerer<'a, '_> {
         }
 
         if let ExprKind::Path(path) = &target.kind
-            && let [ty, function] = path.segments.as_slice()
+            && let [ty @ .., function] = path.segments.as_slice()
+            && !ty.is_empty()
             && function.value.as_str() == "from_bits"
         {
             return self.lower_from_bits(ty, generic_arguments, arguments, span);
         }
 
-        if let Some((function, bound)) = self.function_callee(target)? {
-            let value =
-                self.lower_function_call(function, bound, callee, arguments, span, expected)?;
+        if let Some(called) = self.function_callee(target)? {
+            let value = self.lower_function_call(called, callee, arguments, span, expected)?;
             return value.ok_or_else(|| no_value(span));
         }
 
         if let ExprKind::Path(path) = &target.kind {
-            let name = single_name(path)?;
-            return Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                name.span,
-            ));
+            return Err(match path.as_single() {
+                Some(name) => error(ElabErrorKind::UnknownName(name.value.clone()), name.span),
+                None => not_a_value_path(path, self.names()),
+            });
         }
 
         let ExprKind::Field {
@@ -1077,7 +1092,7 @@ impl<'a> Lowerer<'a, '_> {
             return self.lower_variant(named, index, written, path, span, expected);
         }
 
-        let named = struct_named(single_name(path)?, &self.elaborator.types, self.names())?;
+        let named = struct_named(path, &self.elaborator.types, self.names())?;
         self.with_inferred(|lowerer| {
             let ty = match named {
                 Named::Type(ty) => ty,
@@ -1198,17 +1213,35 @@ impl<'a> Lowerer<'a, '_> {
     /// `T::from_bits(x)`: `x` as a `T`, with each out-of-range `Index` part and invalid enum tag poison.
     fn lower_from_bits(
         &mut self,
-        name: &ast::Ident,
+        path: &[ast::Ident],
         generic_arguments: &[GenericArg],
         arguments: &[ast::Argument],
         span: Span,
     ) -> ElabResult<Value> {
-        self.elaborator.types.not_interface(name)?;
-        let Some(ty) = named_type(name, &[], name.span, self.names())? else {
-            return Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                name.span,
-            ));
+        let names = self.names();
+        let unknown =
+            |name: &ast::Ident| error(ElabErrorKind::UnknownName(name.value.clone()), name.span);
+        let ty = match path {
+            [name] => {
+                if names.params.ty(&name.value).is_none()
+                    && let Some(key) = names.item(name)?
+                {
+                    self.elaborator.types.not_interface(&key, name)?;
+                }
+                named_type(name, &[], name.span, names)?.ok_or_else(|| unknown(name))?
+            }
+            _ => match names.segments_item(path)? {
+                Some(item) if item.rest.is_empty() => {
+                    let name = item.name;
+                    self.elaborator.types.not_interface(&item.key, name)?;
+                    let resolved = names
+                        .types
+                        .resolve(&item.key, name, &[], name.span, names)?;
+                    resolved.ok_or_else(|| unknown(name))?
+                }
+                Some(item) => return Err(unknown(&item.rest[0])),
+                None => return Err(unknown(&path[0])),
+            },
         };
 
         let callee = Symbol::from("from_bits");

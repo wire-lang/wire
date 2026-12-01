@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use num_bigint::{BigInt, Sign};
@@ -51,6 +51,27 @@ pub enum Ty {
 thread_local! {
     /// The array, tuple, struct and enum types of the elaboration running on this thread.
     static TYPES: RefCell<Option<Types>> = const { RefCell::new(None) };
+    /// Whether types display with their paths from the root package.
+    static QUALIFIED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Runs `render` with struct, enum and interface types written with their
+/// paths from the root package: `a::Pair<4>`.
+pub(super) fn qualified<T>(render: impl FnOnce() -> T) -> T {
+    let previous = QUALIFIED.replace(true);
+    let rendered = render();
+    QUALIFIED.set(previous);
+    rendered
+}
+
+/// `a` and `b` as messages write them: with their paths from the root
+/// package if they are different types that would read the same.
+pub(super) fn distinct(a: Ty, b: Ty) -> [String; 2] {
+    let short = [a.to_string(), b.to_string()];
+    match short[0] == short[1] && a != b {
+        true => qualified(|| [a.to_string(), b.to_string()]),
+        false => short,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -75,6 +96,8 @@ pub struct Origin {
 pub struct Struct {
     /// `Pair<u<8>>`
     pub name: Symbol,
+    /// `a::Pair<u<8>>`, with the paths of its type arguments too.
+    pub qualified: Symbol,
     /// `4Pair_u8`
     pub mangled: Symbol,
     pub origin: Origin,
@@ -86,6 +109,8 @@ pub struct Struct {
 pub struct Enum {
     /// `Maybe<u<8>>`
     pub name: Symbol,
+    /// `a::Maybe<u<8>>`, with the paths of its type arguments too.
+    pub qualified: Symbol,
     /// `5Maybe_u8`
     pub mangled: Symbol,
     pub origin: Origin,
@@ -98,6 +123,8 @@ pub struct Enum {
 pub struct Interface {
     /// `Stream<u<8>>`, without domain arguments.
     pub name: Symbol,
+    /// `a::Stream<u<8>>`, with the paths of its type arguments too.
+    pub qualified: Symbol,
     pub origin: Origin,
     /// The number of its domain parameters.
     pub domain_params: usize,
@@ -467,6 +494,14 @@ impl Ty {
     }
 }
 
+/// `name`, or `qualified` while types display with their paths.
+fn written<'s>(name: &'s Symbol, qualified: &'s Symbol) -> &'s str {
+    match QUALIFIED.get() {
+        true => qualified.as_str(),
+        false => name.as_str(),
+    }
+}
+
 impl std::fmt::Display for Ty {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -494,17 +529,18 @@ impl std::fmt::Display for Ty {
             }
             Self::Struct { .. } => {
                 let definition = self.as_struct().expect("a struct type");
-                write!(f, "{}", definition.name)
+                f.write_str(written(&definition.name, &definition.qualified))
             }
             Self::Enum { .. } => {
                 let definition = self.as_enum().expect("an enum type");
-                write!(f, "{}", definition.name)
+                f.write_str(written(&definition.name, &definition.qualified))
             }
             Self::Interface { .. } => {
                 let (definition, flipped) = self.as_interface().expect("an interface type");
+                let name = written(&definition.name, &definition.qualified);
                 match flipped {
-                    true => write!(f, "flip {}", definition.name),
-                    false => write!(f, "{}", definition.name),
+                    true => write!(f, "flip {name}"),
+                    false => f.write_str(name),
                 }
             }
         }
@@ -596,7 +632,21 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
         }
     };
     let Some(name) = path.as_single() else {
-        return Err(unsupported("qualified type names", ty.span));
+        return match names.path_item(path)? {
+            Some(item) if item.rest.is_empty() => {
+                match names
+                    .types
+                    .resolve(&item.key, item.name, arguments, ty.span, names)?
+                {
+                    Some(ty) => Ok(ty),
+                    None => Err(error(
+                        ElabErrorKind::UnknownName(item.name.value.clone()),
+                        item.name.span,
+                    )),
+                }
+            }
+            _ => Err(super::aggregate::unknown_path(path, names)),
+        };
     };
 
     match (name.value.as_str(), arguments.as_slice()) {
@@ -623,10 +673,7 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
         )),
         _ => match named_type(name, arguments, ty.span, names)? {
             Some(ty) => Ok(ty),
-            None => Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                name.span,
-            )),
+            None => Err(super::aggregate::unknown_path(path, names)),
         },
     }
 }
@@ -652,7 +699,10 @@ pub(super) fn named_type(
         }
         return Ok(Some(ty));
     }
-    names.types.resolve(name, arguments, site, names)
+    match names.item(name)? {
+        Some(key) => names.types.resolve(&key, name, arguments, site, names),
+        None => Ok(None),
+    }
 }
 
 /// The width or bound of built-in `parameter` (`u`, `Index`, ...), which must be compile-time.

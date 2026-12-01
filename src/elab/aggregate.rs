@@ -13,17 +13,20 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::comptime::{BODY, Eval, Names, ScopeId, evaluate, integer, require};
-use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, loop_error, unsupported};
+use super::error::{
+    ElabError, ElabErrorKind, ElabResult, Limit, Valueless, error, loop_error, unsupported,
+};
 use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::types::{
-    Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, lower_type, named_type,
+    Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, lower_type, named_type, qualified,
 };
 use super::{Lowerer, Value, attribute_word, check_attributes, check_reserved_word, duplicate};
 
-/// The file's structs, enums and type aliases. Each instance is lowered on first use.
+/// The structs, enums, type aliases and interfaces of every file, by key.
+/// Each instance is lowered on first use.
 #[derive(Default)]
 pub(super) struct TypeItems<'a> {
-    items: HashMap<Symbol, TypeItem<'a>>,
+    items: HashMap<Symbol, (&'a Symbol, TypeItem<'a>)>,
     /// The instances lowered so far, by item and arguments.
     lowered: RefCell<HashMap<(Symbol, Params), Ty>>,
     /// The items being lowered, innermost last.
@@ -62,13 +65,18 @@ impl<'a> TypeItem<'a> {
 /// Parts of a value, each with the type it is declared with.
 type Parts<'a, 'e> = Vec<(&'a ast::Type, &'e ast::Expr)>;
 
-/// A generic struct or enum, named in a value or pattern without arguments.
+/// A generic struct or enum, named in a value or pattern without
+/// arguments, with its key.
 #[derive(Clone, Copy)]
-pub(super) struct GenericItem<'a>(TypeItem<'a>);
+pub(super) struct GenericItem<'a>(TypeItem<'a>, &'a Symbol);
 
 impl<'a> GenericItem<'a> {
     pub(super) fn name(self) -> &'a Symbol {
         &self.0.name().value
+    }
+
+    pub(super) fn key(self) -> &'a Symbol {
+        self.1
     }
 
     pub(super) fn generics(self) -> &'a [ast::GenericParam] {
@@ -138,50 +146,51 @@ impl<'a> GenericItem<'a> {
 
     /// Whether `ty` is an instance of this item.
     pub(super) fn has_instance(self, ty: Ty) -> bool {
-        ty.origin().is_some_and(|(item, _)| item == *self.name())
+        ty.origin().is_some_and(|(item, _)| item == *self.key())
     }
 }
 
 impl<'a> TypeItems<'a> {
-    pub(super) fn insert_struct(&mut self, item: &'a ast::StructItem) {
+    pub(super) fn insert_struct(&mut self, key: &'a Symbol, item: &'a ast::StructItem) {
         self.items
-            .insert(item.name.value.clone(), TypeItem::Struct(item));
+            .insert(key.clone(), (key, TypeItem::Struct(item)));
     }
 
     /// Adds an enum with the encoding an `#[encoding]` among its `attributes` chooses.
     pub(super) fn insert_enum(
         &mut self,
+        key: &'a Symbol,
         item: &'a ast::EnumItem,
         attributes: &[ast::Attribute],
     ) -> ElabResult<()> {
         let encoding = encoding(item, attributes)?;
         self.items
-            .insert(item.name.value.clone(), TypeItem::Enum(item, encoding));
+            .insert(key.clone(), (key, TypeItem::Enum(item, encoding)));
         Ok(())
     }
 
-    pub(super) fn insert_alias(&mut self, alias: &'a ast::TypeAlias) {
+    pub(super) fn insert_alias(&mut self, key: &'a Symbol, alias: &'a ast::TypeAlias) {
         self.items
-            .insert(alias.name.value.clone(), TypeItem::Alias(alias));
+            .insert(key.clone(), (key, TypeItem::Alias(alias)));
     }
 
-    pub(super) fn insert_interface(&mut self, item: &'a ast::InterfaceItem) {
+    pub(super) fn insert_interface(&mut self, key: &'a Symbol, item: &'a ast::InterfaceItem) {
         self.items
-            .insert(item.name.value.clone(), TypeItem::Interface(item));
+            .insert(key.clone(), (key, TypeItem::Interface(item)));
     }
 
-    /// The generic parameters of interface `name`, or `None` if it names no interface.
-    pub(super) fn interface_generics(&self, name: &Symbol) -> Option<&'a [ast::GenericParam]> {
-        match self.items.get(name)? {
+    /// The generic parameters of interface `key`, or `None` if it is no interface.
+    pub(super) fn interface_generics(&self, key: &Symbol) -> Option<&'a [ast::GenericParam]> {
+        match self.items.get(key)?.1 {
             TypeItem::Interface(item) => Some(&item.generics),
             _ => None,
         }
     }
 
-    /// `NotPackable` if `name` names an interface, where a value is written.
-    pub(super) fn not_interface(&self, name: &ast::Ident) -> ElabResult<()> {
-        match self.items.get(&name.value) {
-            Some(TypeItem::Interface(_)) => Err(error(
+    /// `NotPackable` if `name`, the item `key`, is an interface, where a value is written.
+    pub(super) fn not_interface(&self, key: &Symbol, name: &ast::Ident) -> ElabResult<()> {
+        match self.items.get(key) {
+            Some((_, TypeItem::Interface(_))) => Err(error(
                 ElabErrorKind::NotPackable(name.value.clone()),
                 name.span,
             )),
@@ -189,39 +198,35 @@ impl<'a> TypeItems<'a> {
         }
     }
 
-    /// Where the struct, enum, alias or interface `name` is defined.
-    pub(super) fn span(&self, name: &Symbol) -> Option<Span> {
-        self.items.get(name).map(|item| item.name().span)
-    }
-
-    /// The generic struct or enum `name`, or `None` if it is something else.
-    pub(super) fn generic(&self, name: &Symbol) -> Option<GenericItem<'a>> {
-        let item = *self.items.get(name)?;
+    /// The generic struct or enum `key`, or `None` if it is something else.
+    pub(super) fn generic(&self, key: &Symbol) -> Option<GenericItem<'a>> {
+        let (key, item) = *self.items.get(key)?;
         let generic =
             matches!(item, TypeItem::Struct(_) | TypeItem::Enum(..)) && !item.generics().is_empty();
-        generic.then_some(GenericItem(item))
+        generic.then_some(GenericItem(item, key))
     }
 
-    /// The type `name` with generic `arguments` names at `site`, or `None`
-    /// if no struct, enum or alias has that name. Arguments left out take
-    /// their defaults.
+    /// The type the item `key`, named by `name`, with generic `arguments`
+    /// names at `site`, or `None` if it is no struct, enum, alias or
+    /// interface. Arguments left out take their defaults.
     pub(super) fn resolve(
         &self,
+        key: &Symbol,
         name: &ast::Ident,
         arguments: &[GenericArg],
         site: Span,
         names: Names,
     ) -> ElabResult<Option<Ty>> {
-        let Some(&item) = self.items.get(&name.value) else {
+        let Some(&(key, item)) = self.items.get(key) else {
             return Ok(None);
         };
         let partial = match item {
             TypeItem::Interface(_) => {
-                Partial::explicit_interface(&name.value, item.generics(), arguments, names)?
+                Partial::explicit_interface(&name.value, key, item.generics(), arguments, names)?
             }
-            _ => Partial::explicit(&name.value, item.generics(), arguments, names)?,
+            _ => Partial::explicit(&name.value, key, item.generics(), arguments, names)?,
         };
-        self.instance(item, name.span, partial, site, Unbound::Missing, names)
+        self.instance(item, key, name.span, partial, site, Unbound::Missing, names)
             .map(Some)
     }
 
@@ -234,30 +239,40 @@ impl<'a> TypeItems<'a> {
         site: Span,
         names: Names,
     ) -> ElabResult<Ty> {
-        self.instance(generic.0, site, partial, site, Unbound::Value, names)
+        self.instance(
+            generic.0,
+            generic.1,
+            site,
+            partial,
+            site,
+            Unbound::Value,
+            names,
+        )
     }
 
-    /// The instance of `item` with `partial`'s arguments, finished with
-    /// defaults. Reaching an item that is being lowered, with any
-    /// arguments, is `ElaborationLimit` at `at`.
+    /// The instance of `item`, whose key is `key`, with `partial`'s
+    /// arguments, finished with defaults. Reaching an item that is being
+    /// lowered, with any arguments, is `ElaborationLimit` at `at`.
+    #[allow(clippy::too_many_arguments)]
     fn instance(
         &self,
         item: TypeItem<'a>,
+        key: &Symbol,
         at: Span,
         partial: Partial,
         site: Span,
         unbound: Unbound,
         names: Names,
     ) -> ElabResult<Ty> {
-        let name = &item.name().value;
-        if self.active.borrow().contains(name) {
+        if self.active.borrow().contains(key) {
+            let name = item.name().value.clone();
             return Err(error(
-                ElabErrorKind::ElaborationLimit(Limit::Type(name.clone())),
+                ElabErrorKind::ElaborationLimit(Limit::Type(name)),
                 at,
             ));
         }
-        self.active.borrow_mut().push(name.clone());
-        let lowered = self.lower_instance(item, partial, site, unbound, names);
+        self.active.borrow_mut().push(key.clone());
+        let lowered = self.lower_instance(item, key, partial, site, unbound, names);
         self.active.borrow_mut().pop();
         lowered
     }
@@ -265,12 +280,13 @@ impl<'a> TypeItems<'a> {
     fn lower_instance(
         &self,
         item: TypeItem<'a>,
+        item_key: &Symbol,
         partial: Partial,
         site: Span,
         unbound: Unbound,
         names: Names,
     ) -> ElabResult<Ty> {
-        // Items see only file names and their own parameters.
+        // Items see only the names of their file and their own parameters.
         let file = Names {
             params: &NO_PARAMS,
             module: None,
@@ -278,31 +294,33 @@ impl<'a> TypeItems<'a> {
             scope: BODY,
             locals: &[],
             block: None,
-            ..names
+            ..names.in_file_of(item_key)
         };
         let label = |failure| signature_label(item, failure, site);
         let params = partial.finish(Some(site), unbound, false, file, &label)?;
 
         let name = item.name().value.clone();
-        let key = (name.clone(), params);
+        let key = (item_key.clone(), params);
         if let Some(&ty) = self.lowered.borrow().get(&key) {
             return Ok(ty);
         }
 
         let params = &key.1;
         let interface = matches!(item, TypeItem::Interface(_));
+        let written = |name: &Symbol| match interface {
+            true => params.interface_name(name, names.domains),
+            false => params.type_name(name, names.domains),
+        };
         let naming = Naming {
-            name: match interface {
-                true => params.interface_name(&name, names.domains),
-                false => params.type_name(&name, names.domains),
-            },
+            name: written(&name),
+            qualified: qualified(|| written(item_key)),
             // An interface is never part of a Verilog name.
             mangled: match interface {
                 true => name.clone(),
                 false => params.type_mangled(&name, names.domains),
             },
             origin: Origin {
-                item: name,
+                item: item_key.clone(),
                 params: params.clone(),
             },
         };
@@ -315,12 +333,9 @@ impl<'a> TypeItems<'a> {
             TypeItem::Struct(item) => lower_struct(item, naming.clone(), file),
             TypeItem::Enum(item, encoding) => lower_enum(item, encoding, naming.clone(), file),
             TypeItem::Alias(alias) => lower_type(&alias.ty, file),
-            TypeItem::Interface(item) => super::interface::lower_interface(
-                item,
-                naming.name.clone(),
-                naming.origin.clone(),
-                file,
-            ),
+            TypeItem::Interface(item) => {
+                super::interface::lower_interface(item, naming.clone(), file)
+            }
         }
         .map_err(trace)?;
 
@@ -337,12 +352,13 @@ fn signature_label(item: TypeItem, failure: ElabError, site: Span) -> ElabError 
     }
 }
 
-/// A struct or enum instance's names and origin.
+/// A struct, enum or interface instance's names and origin.
 #[derive(Clone)]
-struct Naming {
-    name: Symbol,
-    mangled: Symbol,
-    origin: Origin,
+pub(super) struct Naming {
+    pub(super) name: Symbol,
+    pub(super) qualified: Symbol,
+    pub(super) mangled: Symbol,
+    pub(super) origin: Origin,
 }
 
 fn lower_struct(item: &ast::StructItem, naming: Naming, names: Names) -> ElabResult<Ty> {
@@ -370,6 +386,7 @@ fn lower_struct(item: &ast::StructItem, naming: Naming, names: Names) -> ElabRes
 
     Ok(Ty::new_struct(Struct {
         name: naming.name,
+        qualified: naming.qualified,
         mangled: naming.mangled,
         origin: naming.origin,
         fields,
@@ -509,6 +526,7 @@ fn lower_enum(
         .collect();
     Ok(Ty::new_enum(Enum {
         name: naming.name,
+        qualified: naming.qualified,
         mangled: naming.mangled,
         origin: naming.origin,
         tag_width,
@@ -637,13 +655,49 @@ pub(super) fn named<'a>(
     types: &TypeItems<'a>,
     names: Names,
 ) -> ElabResult<Option<Named<'a>>> {
-    types.not_interface(name)?;
-    if names.params.ty(&name.value).is_none()
-        && let Some(generic) = types.generic(&name.value)
-    {
+    if names.params.ty(&name.value).is_some() {
+        return Ok(named_type(name, &[], name.span, names)?.map(Named::Type));
+    }
+    match names.item(name)? {
+        Some(key) => named_key(&key, name, types, names),
+        None => Ok(None),
+    }
+}
+
+/// `named` for the item `key`, named by `name`.
+fn named_key<'a>(
+    key: &Symbol,
+    name: &ast::Ident,
+    types: &TypeItems<'a>,
+    names: Names,
+) -> ElabResult<Option<Named<'a>>> {
+    types.not_interface(key, name)?;
+    if let Some(generic) = types.generic(key) {
         return Ok(Some(Named::Generic(generic)));
     }
-    Ok(named_type(name, &[], name.span, names)?.map(Named::Type))
+    Ok(types
+        .resolve(key, name, &[], name.span, names)?
+        .map(Named::Type))
+}
+
+/// `named` for the type a path names: a single name, or a qualified path
+/// to an item. Also returns the segments after the item, which name a
+/// variant. `None` if the path names no type.
+pub(super) fn named_path<'a, 'p>(
+    path: &'p ast::Path,
+    types: &TypeItems<'a>,
+    names: Names,
+) -> ElabResult<Option<(Named<'a>, &'p [ast::Ident])>> {
+    let first = &path.segments[0];
+    if names.params.ty(&first.value).is_some() || names.is_signal(&first.value) {
+        let named = named(first, types, names)?;
+        return Ok(named.map(|named| (named, &path.segments[1..])));
+    }
+    let Some(item) = names.path_item(path)? else {
+        return Ok(None);
+    };
+    let named = named_key(&item.key, item.name, types, names)?;
+    Ok(named.map(|named| (named, item.rest)))
 }
 
 /// The type `named` stands for in a value at `site` whose parts bind
@@ -659,9 +713,15 @@ pub(super) fn settle(
         Named::Type(ty) => return Ok(ty),
         Named::Generic(generic) => generic,
     };
-    let mut partial = Partial::explicit(generic.name(), generic.generics(), &[], names)?;
+    let mut partial = Partial::explicit(
+        generic.name(),
+        generic.key(),
+        generic.generics(),
+        &[],
+        names,
+    )?;
     if let Some((item, params)) = expected.and_then(Ty::origin)
-        && item == *generic.name()
+        && item == *generic.key()
     {
         partial.infer_all(&params);
     }
@@ -690,11 +750,11 @@ pub(super) fn enum_path<'p, 'a>(
     types: &TypeItems<'a>,
     names: Names,
 ) -> ElabResult<Option<(Named<'a>, &'p ast::Ident)>> {
-    let [ty, variant] = path.segments.as_slice() else {
+    if path.segments.len() < 2 {
         return Ok(None);
-    };
-    match named(ty, types, names)? {
-        Some(named) if named.is_enum() => Ok(Some((named, variant))),
+    }
+    match named_path(path, types, names)? {
+        Some((named, [variant])) if named.is_enum() => Ok(Some((named, variant))),
         _ => Ok(None),
     }
 }
@@ -826,22 +886,60 @@ pub(super) fn struct_inits<'i>(
 
 /// The struct `name` names, directly, through an alias or as a generic struct.
 pub(super) fn struct_named<'a>(
-    name: &ast::Ident,
+    path: &ast::Path,
     types: &TypeItems<'a>,
     names: Names,
 ) -> ElabResult<Named<'a>> {
-    match named(name, types, names)? {
-        Some(named @ Named::Type(Ty::Struct { .. })) => Ok(named),
-        Some(Named::Generic(generic)) if !generic.is_enum() => Ok(Named::Generic(generic)),
-        Some(_) => Err(
+    let name = path.segments.last().expect("a path has a segment");
+    match named_path(path, types, names)? {
+        Some((named @ Named::Type(Ty::Struct { .. }), [])) => Ok(named),
+        Some((Named::Generic(generic), [])) if !generic.is_enum() => Ok(Named::Generic(generic)),
+        Some((_, [])) => Err(
             error(ElabErrorKind::UnknownName(name.value.clone()), name.span)
                 .with_label(name.span, format!("`{}` is not a struct", name.value)),
         ),
-        None => Err(error(
-            ElabErrorKind::UnknownName(name.value.clone()),
-            name.span,
+        Some((_, [next, ..])) => Err(error(
+            ElabErrorKind::UnknownName(next.value.clone()),
+            next.span,
         )),
+        None => Err(unknown_path(path, names)),
     }
+}
+
+/// The error for `path`, which names nothing where it is written:
+/// `UnknownName` at its first segment that names nothing, labelled if a
+/// prefix names a package.
+pub(super) fn unknown_path(path: &ast::Path, names: Names) -> ElabError {
+    let unknown =
+        |name: &ast::Ident| error(ElabErrorKind::UnknownName(name.value.clone()), name.span);
+    let last = path.segments.last().expect("a path has a segment");
+    match names.path_item(path) {
+        Err(failure) => failure,
+        Ok(Some(item)) => match item.rest.first() {
+            Some(next) => unknown(next),
+            None => unknown(last),
+        },
+        Ok(None) => match names.is_package(path) {
+            Ok(true) => {
+                unknown(last).with_label(last.span, format!("`{}` is a package", last.value))
+            }
+            _ => unknown(&path.segments[0]),
+        },
+    }
+}
+
+/// The error for `path` where a value is expected and it names none:
+/// `NotAValue` for a package, else `UnknownName`.
+pub(super) fn not_a_value_path(path: &ast::Path, names: Names) -> ElabError {
+    if let Ok(true) = names.is_package(path) {
+        let last = path.segments.last().expect("a path has a segment");
+        let kind = ElabErrorKind::NotAValue {
+            name: last.value.clone(),
+            what: Valueless::Package,
+        };
+        return error(kind, path.span);
+    }
+    unknown_path(path, names)
 }
 
 /// Whether `ty` has bit patterns that are no value, or enum padding to clear.
@@ -988,10 +1086,16 @@ impl<'a> Lowerer<'a, '_> {
         expected: Option<Ty>,
         span: Span,
     ) -> ElabResult<Ty> {
-        let mut partial = Partial::explicit(generic.name(), generic.generics(), &[], self.names())?;
+        let mut partial = Partial::explicit(
+            generic.name(),
+            generic.key(),
+            generic.generics(),
+            &[],
+            self.names(),
+        )?;
         self.infer_parts(&mut partial, parts, false, |partial| {
             if let Some((item, params)) = expected.and_then(Ty::origin)
-                && item == *generic.name()
+                && item == *generic.key()
             {
                 partial.infer_all(&params);
             }
@@ -1101,7 +1205,12 @@ impl<'a> Lowerer<'a, '_> {
             if !port {
                 return Err(super::interface::not_a_value(interface.ty, expr.span));
             }
-            partial.infer(declared, interface.ty.flip(), expr.span)?;
+            partial.infer(
+                declared,
+                interface.ty.flip(),
+                expr.span,
+                self.elaborator.resolver,
+            )?;
             self.inferred_interfaces.push((expr, interface));
             return Ok(());
         }
@@ -1109,7 +1218,7 @@ impl<'a> Lowerer<'a, '_> {
             return Err(error(ElabErrorKind::NotAnInterface, expr.span));
         }
         let value = self.lower_expr(expr, None)?;
-        partial.infer(declared, value.ty, expr.span)?;
+        partial.infer(declared, value.ty, expr.span, self.elaborator.resolver)?;
         self.inferred.push((expr, value));
         Ok(())
     }
@@ -1191,14 +1300,11 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Struct { path, fields } => {
                 match generic_variant(path, Written::Struct(fields), types, names)? {
                     Some(variant) => Some(variant),
-                    None => match path.as_single() {
-                        Some(name) => match named(name, types, names)? {
-                            Some(Named::Generic(generic)) if !generic.is_enum() => {
-                                Some((generic, generic.struct_parts(fields)))
-                            }
-                            _ => None,
-                        },
-                        None => None,
+                    None => match named_path(path, types, names)? {
+                        Some((Named::Generic(generic), [])) if !generic.is_enum() => {
+                            Some((generic, generic.struct_parts(fields)))
+                        }
+                        _ => None,
                     },
                 }
             }
@@ -1207,7 +1313,13 @@ impl<'a> Lowerer<'a, '_> {
         let Some((generic, parts)) = generic else {
             return Ok(false);
         };
-        let partial = Partial::explicit(generic.name(), generic.generics(), &[], names)?;
+        let partial = Partial::explicit(
+            generic.name(),
+            generic.key(),
+            generic.generics(),
+            &[],
+            names,
+        )?;
         for (declared, part) in parts {
             if partial.binds(declared)
                 && !self.is_comptime_value(part)?

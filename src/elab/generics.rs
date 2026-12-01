@@ -15,6 +15,7 @@ use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error};
 use super::types::{Ty, lower_port_type, lower_type};
 use super::value::{self, ConstType, Declared, Function, admit, declared_type, to_constant};
+use crate::resolve::{Resolved, Resolver, Target};
 
 /// Mangled arguments longer than this are hashed.
 const MAX_MANGLED: usize = 64;
@@ -204,6 +205,19 @@ pub(super) fn argument_name(argument: &GenericArg) -> Option<&ast::Ident> {
     path.as_single()
 }
 
+/// The path of a type-shaped argument that is a qualified path without
+/// arguments: `pkg::Board`.
+fn qualified_argument(argument: &GenericArg) -> Option<&ast::Path> {
+    let GenericArg::Type(ast::Type {
+        kind: TypeKind::Path { path, arguments },
+        ..
+    }) = argument
+    else {
+        return None;
+    };
+    (arguments.is_empty() && path.segments.len() > 1).then_some(path)
+}
+
 /// The name an argument consists of, written as a type or as an expression.
 fn bare_name(argument: &GenericArg) -> Option<&ast::Ident> {
     match argument {
@@ -243,6 +257,8 @@ pub(super) enum Unbound {
 pub(super) struct Partial<'g> {
     /// The item's name.
     item: Symbol,
+    /// The item's key, which says which file its declared types are written in.
+    key: Symbol,
     generics: &'g [GenericParam],
     slots: Vec<Option<Bound>>,
     /// Where `_` was written for each parameter.
@@ -261,17 +277,19 @@ impl<'g> Partial<'g> {
     /// unbound. A const argument is converted to its parameter's type in `finish`.
     pub(super) fn explicit(
         item: &Symbol,
+        key: &Symbol,
         generics: &'g [GenericParam],
         arguments: &[GenericArg],
         caller: Names,
     ) -> ElabResult<Self> {
-        Self::explicit_with(item, generics, arguments, caller, false)
+        Self::explicit_with(item, key, generics, arguments, caller, false)
     }
 
     /// `explicit` for an interface, whose type arguments may be interfaces.
     /// Its domain parameters stay unbound: their arguments are read where the type is a port's.
     pub(super) fn explicit_interface(
         item: &Symbol,
+        key: &Symbol,
         generics: &'g [GenericParam],
         arguments: &[GenericArg],
         caller: Names,
@@ -285,11 +303,12 @@ impl<'g> Partial<'g> {
             })
             .chain(arguments.iter().skip(generics.len()).cloned())
             .collect();
-        Self::explicit_with(item, generics, &arguments, caller, true)
+        Self::explicit_with(item, key, generics, &arguments, caller, true)
     }
 
     fn explicit_with(
         item: &Symbol,
+        key: &Symbol,
         generics: &'g [GenericParam],
         arguments: &[GenericArg],
         caller: Names,
@@ -308,6 +327,7 @@ impl<'g> Partial<'g> {
 
         let mut partial = Self {
             item: item.clone(),
+            key: key.clone(),
             generics,
             slots: vec![None; generics.len()],
             holes: vec![None; generics.len()],
@@ -332,13 +352,24 @@ impl<'g> Partial<'g> {
                     Bound::Type(type_argument(&name.value, argument, caller, interfaces)?)
                 }
                 GenericParamKind::Domain { name } => {
+                    if let Some(path) = qualified_argument(argument) {
+                        let domain = match caller.path_item(path)? {
+                            Some(item) if item.rest.is_empty() => caller.domains.find(&item.key),
+                            _ => None,
+                        };
+                        let Some(domain) = domain else {
+                            return Err(wrong_kind(&name.value, "a domain", span));
+                        };
+                        partial.slots[index] = Some(Bound::Domain(domain));
+                        continue;
+                    }
                     let Some(domain) = argument_name(argument) else {
                         return Err(wrong_kind(&name.value, "a domain", span));
                     };
                     if caller.constant(domain)?.is_some() {
                         return Err(wrong_kind(&name.value, "a domain", span));
                     }
-                    Bound::Domain(caller.domains.resolve(domain, caller.params)?)
+                    Bound::Domain(caller.domain(domain)?)
                 }
             };
             partial.slots[index] = Some(bound);
@@ -350,13 +381,14 @@ impl<'g> Partial<'g> {
     /// written at a call through it are `InvalidGenericArgument`.
     pub(super) fn bound(
         item: &Symbol,
+        key: &Symbol,
         generics: &'g [GenericParam],
         function: &Function,
         arguments: &[GenericArg],
     ) -> ElabResult<Self> {
         if let Some(extra) = arguments.first() {
             let problem = GenericProblem::TooMany {
-                module: function.name.clone(),
+                module: Symbol::from(function.name()),
                 count: 0,
             };
             return Err(error(
@@ -366,6 +398,7 @@ impl<'g> Partial<'g> {
         }
         Ok(Self {
             item: item.clone(),
+            key: key.clone(),
             generics,
             slots: function.arguments.clone(),
             holes: vec![None; generics.len()],
@@ -415,11 +448,8 @@ impl<'g> Partial<'g> {
             }
             TypeKind::Tuple(elements) => elements.iter().any(|element| self.binds(element)),
             TypeKind::Path { path, arguments } => {
-                let Some(name) = path.as_single() else {
-                    return false;
-                };
                 if arguments.is_empty() {
-                    return self.is_open_type(name);
+                    return path.as_single().is_some_and(|name| self.is_open_type(name));
                 }
                 arguments.iter().any(|argument| {
                     bare_name(argument).is_some_and(|name| self.is_open_const(name))
@@ -443,16 +473,23 @@ impl<'g> Partial<'g> {
 
     /// Binds the unbound parameters standing alone in `declared` from
     /// `actual`, the type of a value written at `span`. Where the shapes
-    /// differ, nothing is bound: checking the value reports it.
-    pub(super) fn infer(&mut self, declared: &ast::Type, actual: Ty, span: Span) -> ElabResult<()> {
+    /// differ, nothing is bound: checking the value reports it. `resolver`
+    /// says which items the paths in `declared` name.
+    pub(super) fn infer(
+        &mut self,
+        declared: &ast::Type,
+        actual: Ty,
+        span: Span,
+        resolver: &Resolver,
+    ) -> ElabResult<()> {
         match &declared.kind {
-            TypeKind::Domain { ty, .. } => self.infer(ty, actual, span),
-            TypeKind::Flip(ty) => self.infer(ty, actual.flip(), span),
+            TypeKind::Domain { ty, .. } => self.infer(ty, actual, span, resolver),
+            TypeKind::Flip(ty) => self.infer(ty, actual.flip(), span, resolver),
             TypeKind::Array { element, length } => {
                 let Some(array) = actual.as_array() else {
                     return Ok(());
                 };
-                self.infer(element, array.element, span)?;
+                self.infer(element, array.element, span, resolver)?;
                 match expr_name(length) {
                     Some(name) => self.infer_value(name, BigInt::from(array.length), span),
                     None => Ok(()),
@@ -467,17 +504,15 @@ impl<'g> Partial<'g> {
                 };
                 if parts.len() == elements.len() {
                     for (element, part) in elements.iter().zip(parts) {
-                        self.infer(element, part.ty, span)?;
+                        self.infer(element, part.ty, span, resolver)?;
                     }
                 }
                 Ok(())
             }
             TypeKind::Path { path, arguments } => {
-                let Some(name) = path.as_single() else {
-                    return Ok(());
-                };
+                let name = path.segments.last().expect("a path has a segment");
                 if arguments.is_empty() {
-                    if self.is_open_type(name) {
+                    if path.as_single().is_some() && self.is_open_type(name) {
                         if actual.is_interface() {
                             let kind = ElabErrorKind::NotPackable(Symbol::from(
                                 actual.to_string().as_str(),
@@ -500,7 +535,7 @@ impl<'g> Partial<'g> {
                         let Some((item, origin)) = actual.origin() else {
                             return Ok(());
                         };
-                        if item != name.value {
+                        if !self.names_item(path, &item, resolver) {
                             return Ok(());
                         }
                         for (argument, bound) in arguments.iter().zip(origin.bounds()) {
@@ -511,7 +546,7 @@ impl<'g> Partial<'g> {
                                     }
                                 }
                                 (GenericArg::Type(ty), Bound::Type(bound)) => {
-                                    self.infer(ty, *bound, span)?;
+                                    self.infer(ty, *bound, span, resolver)?;
                                 }
                                 _ => {}
                             }
@@ -521,6 +556,20 @@ impl<'g> Partial<'g> {
                 }
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Whether `path`, written in the item's file, names the item `key`.
+    fn names_item(&self, path: &ast::Path, key: &Symbol, resolver: &Resolver) -> bool {
+        let Some(file) = resolver.file_of_key(&self.key) else {
+            return false;
+        };
+        match resolver.resolve(file, &path.segments) {
+            Ok(Some(Resolved {
+                target: Target::Item(item),
+                rest: [],
+            })) => resolver.item(item).key == *key,
+            _ => false,
         }
     }
 
@@ -560,21 +609,32 @@ impl<'g> Partial<'g> {
         declared: &ast::Type,
         expected: &Declared,
         span: Span,
+        resolver: &Resolver,
     ) -> ElabResult<()> {
         match (&declared.kind, expected) {
-            (_, Declared::Hardware(ty)) => self.infer(declared, *ty, span),
+            (_, Declared::Hardware(ty)) => self.infer(declared, *ty, span, resolver),
             (
                 TypeKind::Array { element, length },
                 Declared::Comptime(ConstType::Array(inner, n)),
             ) => {
                 self.infer_length(length, *n as usize, span)?;
-                self.infer_declared(element, &Declared::Comptime((**inner).clone()), span)
+                self.infer_declared(
+                    element,
+                    &Declared::Comptime((**inner).clone()),
+                    span,
+                    resolver,
+                )
             }
             (TypeKind::Tuple(types), Declared::Comptime(ConstType::Tuple(inner)))
                 if types.len() == inner.len() =>
             {
                 for (element, inner) in types.iter().zip(inner) {
-                    self.infer_declared(element, &Declared::Comptime(inner.clone()), span)?;
+                    self.infer_declared(
+                        element,
+                        &Declared::Comptime(inner.clone()),
+                        span,
+                        resolver,
+                    )?;
                 }
                 Ok(())
             }
@@ -592,17 +652,20 @@ impl<'g> Partial<'g> {
         value: &Comptime,
         ty: Option<Ty>,
         span: Span,
+        resolver: &Resolver,
     ) -> ElabResult<()> {
         if let Some(ty) = ty {
-            return self.infer(declared, ty, span);
+            return self.infer(declared, ty, span, resolver);
         }
         match (&declared.kind, value) {
-            (_, Comptime::Constant { ty, .. }) => self.infer(declared, *ty, span),
-            (TypeKind::Domain { ty, .. }, _) => self.infer_comptime(ty, value, None, span),
+            (_, Comptime::Constant { ty, .. }) => self.infer(declared, *ty, span, resolver),
+            (TypeKind::Domain { ty, .. }, _) => {
+                self.infer_comptime(ty, value, None, span, resolver)
+            }
             (TypeKind::Array { element, length }, Comptime::Array(elements)) => {
                 self.infer_length(length, elements.len(), span)?;
                 for element_value in elements {
-                    self.infer_comptime(element, element_value, None, span)?;
+                    self.infer_comptime(element, element_value, None, span, resolver)?;
                 }
                 Ok(())
             }
@@ -610,7 +673,7 @@ impl<'g> Partial<'g> {
                 if types.len() == elements.len() =>
             {
                 for (element, element_value) in types.iter().zip(elements) {
-                    self.infer_comptime(element, element_value, None, span)?;
+                    self.infer_comptime(element, element_value, None, span, resolver)?;
                 }
                 Ok(())
             }

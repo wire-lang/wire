@@ -7,6 +7,7 @@ use crate::ast::{self, Direction, ExprKind, GenericParamKind, TypeKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
+use super::aggregate::Naming;
 use super::comb::Target;
 use super::comptime::Names;
 use super::domain::Term;
@@ -14,7 +15,7 @@ use super::error::{
     DirectionProblem, ElabErrorKind, ElabResult, GenericProblem, error, unsupported,
 };
 use super::generics::{argument_name, argument_span, wrong_kind};
-use super::types::{DomainRef, Interface, InterfaceField, Origin, Ty, lower_port_type};
+use super::types::{DomainRef, Interface, InterfaceField, Ty, lower_port_type};
 use super::{Lowerer, SignaturePort, Value, check_reserved_word, duplicate};
 
 /// How a declared port maps to the flattened ports of its module.
@@ -79,8 +80,7 @@ pub(super) enum Member {
 /// named `name` in messages.
 pub(super) fn lower_interface(
     item: &ast::InterfaceItem,
-    name: Symbol,
-    origin: Origin,
+    naming: Naming,
     names: Names,
 ) -> ElabResult<Ty> {
     let domain_params: Vec<&Symbol> = item
@@ -94,7 +94,7 @@ pub(super) fn lower_interface(
         .position(|param| **param == written.value)
     {
         Some(index) => Ok(DomainRef::Param(index)),
-        None => names.domains.lookup(written).map(DomainRef::Domain),
+        None => names.domain(written).map(DomainRef::Domain),
     };
 
     let mut fields = Vec::new();
@@ -140,8 +140,9 @@ pub(super) fn lower_interface(
         ));
     }
     Ok(Ty::new_interface(Interface {
-        name,
-        origin,
+        name: naming.name,
+        qualified: naming.qualified,
+        origin: naming.origin,
         domain_params: domain_params.len(),
         fields,
     }))
@@ -167,11 +168,15 @@ pub(super) fn port_type<D>(
         written = inner;
     }
     let generics = match &written.kind {
-        TypeKind::Path { path, arguments } => path
-            .as_single()
-            .filter(|name| !names.params.contains(&name.value))
-            .and_then(|name| names.types.interface_generics(&name.value))
-            .map(|generics| (generics, arguments)),
+        TypeKind::Path { path, arguments } => {
+            let parameter = path
+                .as_single()
+                .is_some_and(|name| names.params.contains(&name.value));
+            (!parameter)
+                .then(|| names.interface_generics(path))
+                .flatten()
+                .map(|generics| (generics, arguments))
+        }
         _ => None,
     };
     let Some((generics, arguments)) = generics else {
@@ -359,7 +364,7 @@ impl<'a> Lowerer<'a, '_> {
         let Some(callee) = self.module_callee(call) else {
             return false;
         };
-        let item = self.elaborator.items[&callee.name.value];
+        let item = self.elaborator.items[callee.key];
         let outputs = super::item_outputs(item);
         let output = match port {
             Some(port) => outputs.iter().find(|output| output.name.value == *port),
@@ -376,10 +381,7 @@ impl<'a> Lowerer<'a, '_> {
         match &ty.kind {
             TypeKind::Flip(_) => true,
             TypeKind::Domain { ty, .. } => self.declares_interface(ty),
-            TypeKind::Path { path, .. } => path.as_single().is_some_and(|name| {
-                let types = &self.elaborator.types;
-                types.interface_generics(&name.value).is_some()
-            }),
+            TypeKind::Path { path, .. } => self.names().interface_generics(path).is_some(),
             _ => false,
         }
     }
@@ -521,7 +523,7 @@ impl<'a> Lowerer<'a, '_> {
             && !self.shadowed(name)
             && self.binding(&name.value).is_none()
             && !self.names().is_comptime(&name.value)
-            && self.elaborator.functions.get(&name.value).is_none()
+            && !self.names().is_function(&name.value)
         {
             return Err(error(
                 ElabErrorKind::UnknownName(name.value.clone()),

@@ -2,6 +2,9 @@
 pub struct SourceId(u32);
 
 impl SourceId {
+    /// The command line, for errors in its arguments, which have no location.
+    pub const COMMAND_LINE: SourceId = SourceId(u32::MAX);
+
     pub const fn new(value: u32) -> Self {
         Self(value)
     }
@@ -17,6 +20,11 @@ pub struct Span {
 impl Span {
     pub fn new(source: SourceId, start: u32, end: u32) -> Self {
         Self { source, start, end }
+    }
+
+    /// A span on the command line, which has no location.
+    pub fn command_line() -> Span {
+        Self::new(SourceId::COMMAND_LINE, 0, 0)
     }
 
     pub fn join(&self, other: &Span) -> Span {

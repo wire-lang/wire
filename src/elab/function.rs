@@ -26,25 +26,19 @@ use super::{
     single_name,
 };
 
-/// The file's `fn` items.
+/// The `fn` items of every file, by key.
 #[derive(Default)]
 pub(super) struct Functions<'a> {
     items: HashMap<Symbol, &'a ast::FunctionItem>,
 }
 
 impl<'a> Functions<'a> {
-    /// Adds `item`, unless the file has a function of that name. The caller reports the duplicate.
-    pub(super) fn insert(&mut self, item: &'a ast::FunctionItem) {
-        self.items.entry(item.name.value.clone()).or_insert(item);
+    pub(super) fn insert(&mut self, key: Symbol, item: &'a ast::FunctionItem) {
+        self.items.entry(key).or_insert(item);
     }
 
-    pub(super) fn get(&self, name: &Symbol) -> Option<&'a ast::FunctionItem> {
-        self.items.get(name).copied()
-    }
-
-    /// Where function `name` is defined.
-    pub(super) fn span(&self, name: &Symbol) -> Option<Span> {
-        self.items.get(name).map(|item| item.name.span)
+    pub(super) fn get(&self, key: &Symbol) -> Option<&'a ast::FunctionItem> {
+        self.items.get(key).copied()
     }
 }
 
@@ -69,18 +63,18 @@ pub(super) fn resolve_function(
     span: Span,
     names: Names,
 ) -> ElabResult<(Function, Signature)> {
-    let name = &function.name;
+    let name = &Symbol::from(function.name());
     let item = names
         .functions
-        .get(name)
+        .get(&function.key)
         .expect("a function value names a function");
-    let mut partial = Partial::bound(name, &item.generics, function, &[])?;
+    let mut partial = Partial::bound(name, &function.key, &item.generics, function, &[])?;
     if let Some(expected) = expected {
         for (param, declared) in item.parameters.iter().zip(&expected.params) {
-            partial.infer_declared(&param.ty, declared, span)?;
+            partial.infer_declared(&param.ty, declared, span, names.resolver)?;
         }
         if let (Some(returns), Some(declared)) = (&item.return_type, &expected.returns) {
-            partial.infer_declared(returns, declared, span)?;
+            partial.infer_declared(returns, declared, span, names.resolver)?;
         }
     }
 
@@ -91,7 +85,7 @@ pub(super) fn resolve_function(
         scope: BODY,
         locals: &[],
         block: None,
-        ..names
+        ..names.in_file_of(&function.key)
     };
     let params = partial.finish(Some(span), Unbound::Call, false, file, &|failure| failure)?;
     let signature_names = Names {
@@ -113,7 +107,7 @@ pub(super) fn resolve_function(
         },
     };
     let resolved = Function {
-        name: name.clone(),
+        key: function.key.clone(),
         arguments: params.bounds().cloned().map(Some).collect(),
     };
     Ok((resolved, signature))
@@ -243,18 +237,30 @@ pub(super) enum Flow {
     Return(Option<Value>),
 }
 
+/// The function a call names: its item, its key, and the function value
+/// it is called through, if any.
+pub(super) struct FunctionCallee<'a> {
+    pub(super) item: &'a ast::FunctionItem,
+    pub(super) key: Symbol,
+    pub(super) bound: Option<Function>,
+}
+
 impl<'a> Lowerer<'a, '_> {
     /// The function `callee` names, without generic arguments or with them,
     /// and the value it is if it is a function value.
     pub(super) fn function_callee(
         &self,
         callee: &ast::Expr,
-    ) -> ElabResult<Option<(&'a ast::FunctionItem, Option<Function>)>> {
-        let Some((name, bound)) = comptime::callee(split_callee(callee).0, self.names())? else {
+    ) -> ElabResult<Option<FunctionCallee<'a>>> {
+        let Some((key, bound)) = comptime::callee(split_callee(callee).0, self.names())? else {
             return Ok(None);
         };
-        let function = self.elaborator.functions.get(&name);
-        Ok(Some((function.expect("a callee names a function"), bound)))
+        let function = self.elaborator.functions.get(&key);
+        Ok(Some(FunctionCallee {
+            item: function.expect("a callee names a function"),
+            key,
+            bound,
+        }))
     }
 
     /// Whether `expr` calls a function that returns nothing.
@@ -264,7 +270,7 @@ impl<'a> Lowerer<'a, '_> {
         };
         matches!(
             self.function_callee(callee),
-            Ok(Some((function, _))) if function.return_type.is_none()
+            Ok(Some(function)) if function.item.return_type.is_none()
         )
     }
 
@@ -287,17 +293,22 @@ impl<'a> Lowerer<'a, '_> {
     /// constant of `expected`. Any other function's hardware is inlined.
     pub(super) fn lower_function_call(
         &mut self,
-        function: &'a ast::FunctionItem,
-        bound: Option<Function>,
+        called: FunctionCallee<'a>,
         callee: &ast::Expr,
         arguments: &[ast::Argument],
         span: Span,
         expected: Option<Ty>,
     ) -> ElabResult<Option<Value>> {
+        let FunctionCallee {
+            item: function,
+            key,
+            bound,
+        } = called;
         let (_, generic_arguments) = split_callee(callee);
         if is_compile_time(function) {
             let names = self.names();
             let value = call_function(
+                &key,
                 function,
                 bound.as_ref(),
                 generic_arguments,
@@ -314,8 +325,16 @@ impl<'a> Lowerer<'a, '_> {
         let name = &function.name.value;
         let label = |failure| call_label(failure, name, span);
         let mut partial = match &bound {
-            Some(bound) => Partial::bound(name, &function.generics, bound, generic_arguments)?,
-            None => Partial::explicit(name, &function.generics, generic_arguments, self.names())?,
+            Some(bound) => {
+                Partial::bound(name, &key, &function.generics, bound, generic_arguments)?
+            }
+            None => Partial::explicit(
+                name,
+                &key,
+                &function.generics,
+                generic_arguments,
+                self.names(),
+            )?,
         };
         let mut constants = Vec::new();
         for (param, argument) in function.parameters.iter().zip(&ordered) {
@@ -323,7 +342,13 @@ impl<'a> Lowerer<'a, '_> {
                 continue;
             }
             let (value, ty) = typed_argument(&argument.value, self.names())?;
-            partial.infer_comptime(&param.ty, &value, ty, argument.value.span)?;
+            partial.infer_comptime(
+                &param.ty,
+                &value,
+                ty,
+                argument.value.span,
+                self.elaborator.resolver,
+            )?;
             constants.push(value);
         }
         let mut constants = constants.into_iter();
@@ -336,13 +361,16 @@ impl<'a> Lowerer<'a, '_> {
             .collect();
         let params_and_locals = self.with_inferred(|lowerer| {
             let returns = &function.return_type;
+            let resolver = lowerer.elaborator.resolver;
             lowerer.infer_parts(&mut partial, &parts, false, |partial| {
                 match (expected, returns) {
-                    (Some(expected), Some(returns)) => partial.infer(returns, expected, span),
+                    (Some(expected), Some(returns)) => {
+                        partial.infer(returns, expected, span, resolver)
+                    }
                     _ => Ok(()),
                 }
             })?;
-            let file = lowerer.file_names();
+            let file = lowerer.file_names(&key);
             let params = partial.finish(Some(callee.span), Unbound::Call, false, file, &label)?;
             let written = params.written(name, &lowerer.elaborator.domains);
             let trace = |failure| call_label(failure, &written, span);
@@ -351,7 +379,7 @@ impl<'a> Lowerer<'a, '_> {
             for (param, argument) in function.parameters.iter().zip(ordered) {
                 let names = Names {
                     params: &params,
-                    ..lowerer.file_names()
+                    ..lowerer.file_names(&key)
                 };
                 let local = if param.is_const {
                     let value = constants.next().expect("a value per const parameter");
@@ -372,7 +400,7 @@ impl<'a> Lowerer<'a, '_> {
         let trace = |failure| call_label(failure, &written, span);
         let names = Names {
             params: &params,
-            ..self.file_names()
+            ..self.file_names(&key)
         };
         let returns = match &function.return_type {
             Some(ty) => Some(lower_type(ty, names).map_err(trace)?),
@@ -391,7 +419,10 @@ impl<'a> Lowerer<'a, '_> {
         let current = std::mem::replace(&mut self.current, BODY);
         let outer = self.function.replace(called);
         let loop_span = self.loop_span.take();
+        let file = self.file;
+        self.file = self.elaborator.resolver.file_of_key(&key).unwrap_or(file);
         let value = self.run_body(&function.body);
+        self.file = file;
         self.comb = comb;
         self.locals = locals;
         self.current = current;
@@ -410,15 +441,15 @@ impl<'a> Lowerer<'a, '_> {
         Ok(value)
     }
 
-    /// The names of the file alone, which a function's signature sees.
-    fn file_names(&self) -> Names<'_> {
+    /// The names of the file of function `key` alone, which its signature sees.
+    fn file_names(&self, key: &Symbol) -> Names<'_> {
         Names {
             params: &NO_PARAMS,
             module: None,
             comb: None,
             scope: BODY,
             locals: &[],
-            ..self.names()
+            ..self.names().in_file_of(key)
         }
     }
 
@@ -845,9 +876,9 @@ impl<'a> Lowerer<'a, '_> {
             return Ok(());
         }
         if let ExprKind::Call { callee, arguments } = &expr.kind
-            && let Some((function, bound)) = self.function_callee(callee)?
+            && let Some(called) = self.function_callee(callee)?
         {
-            self.lower_function_call(function, bound, callee, arguments, expr.span, None)?;
+            self.lower_function_call(called, callee, arguments, expr.span, None)?;
             return Ok(());
         }
         self.lower_expr(expr, None)?;

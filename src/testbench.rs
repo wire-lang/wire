@@ -285,8 +285,9 @@ mod tests {
     use num_bigint::{BigInt, BigUint};
 
     use super::*;
-    use crate::compile::compile;
+    use crate::compile::{Source, compile, compile_sources};
     use crate::ir::Limit;
+    use crate::lexer::Symbol;
     use crate::sim::Simulator;
     use crate::source::SourceId;
     use crate::verilog::emit_verilog;
@@ -348,6 +349,11 @@ mod tests {
     /// requires the emitted Verilog to produce the same outputs in Verilator.
     fn differential(source: &str, events: usize) {
         let design = compile(SourceId::new(0), source).expect("source compiles");
+        differential_design(design, events);
+    }
+
+    /// `differential` for a compiled `design`.
+    fn differential_design(design: Design, events: usize) {
         let design = design
             .simulation()
             .expect("every extern module has a model");
@@ -496,6 +502,45 @@ mod tests {
             out.contains("        if ((y & 8'hf) !== 8'ha) begin"),
             "{out}"
         );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn modules_of_the_same_name_in_packages_match_verilator() {
+        let a = "pub module Acc(x: in u<4>) -> (y: out u<4>) {
+            reg r: u<4> = 0;
+            r.next = r +% x;
+            y = r;
+        }";
+        let b = "pub module Acc(x: in u<4>) -> (y: out u<4>) {
+            reg r: u<4> = 1;
+            r.next = r ^ x;
+            y = r;
+        }";
+        let root = "#[top]
+            module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>) {
+                p = a::Acc(x: x);
+                q = root::b::Acc(x: x);
+            }";
+        let source = |index: u32, package: &str, text| Source {
+            package: package
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from)
+                .collect(),
+            id: SourceId::new(index),
+            text,
+            directory: std::path::PathBuf::new(),
+        };
+        let sources = [source(0, "", root), source(1, "a", a), source(2, "b", b)];
+        let design = compile_sources(&sources, None).expect("the program compiles");
+        let names: Vec<&str> = design
+            .modules
+            .iter()
+            .map(|module| module.name.as_str())
+            .collect();
+        assert_eq!(names, ["Acc", "Acc__2", "Top"]);
+        differential_design(design, 200);
     }
 
     #[test]

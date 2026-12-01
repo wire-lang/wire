@@ -20,7 +20,6 @@ mod types;
 mod value;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 use num_bigint::BigInt;
 
@@ -32,6 +31,7 @@ use crate::ir::{
     NodeId, NodeKind, Observed, ObservedKind, Output, Port, Signal as ClockSignal,
 };
 use crate::lexer::Symbol;
+use crate::resolve::{FileId, ItemId, Program, Resolver};
 use crate::source::Span;
 
 use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
@@ -40,9 +40,8 @@ use comb::{Comb, Local, Target};
 use comptime::{BODY, Budget, Constants, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
-use error::{
-    DirectionProblem, ElabErrorKind, ElabResult, Limit, TestProblem, error, loop_error, unsupported,
-};
+use error::{DirectionProblem, ElabResult, Limit, TestProblem, loop_error};
+pub(crate) use error::{ElabErrorKind, ImportProblem, error, unsupported};
 use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
 use instance::{DeferredInstance, DeferredState};
@@ -280,6 +279,7 @@ impl InstanceSlot {
 struct PendingInstance<'a> {
     /// Its index in `Lowerer::instances`.
     index: usize,
+    key: Symbol,
     item: &'a ast::ModuleItem,
     params: Params,
     variables: Vec<(Symbol, Var)>,
@@ -315,14 +315,18 @@ struct Elaborator<'a> {
     /// The clocks and resets each module in `modules` sources, itself or inside its instances.
     sourced: Vec<Vec<Clocking>>,
     ids: HashMap<(Symbol, Params), ModuleId>,
+    /// The Verilog names modules have taken, elaborated or still being elaborated.
+    taken: HashSet<Symbol>,
     /// The instances being elaborated, outermost first.
     active: Vec<(Symbol, Params)>,
-    /// The directory paths in the source are relative to.
-    directory: &'a Path,
+    program: &'a Program,
+    resolver: &'a Resolver,
 }
 
 struct Lowerer<'a, 'd> {
     elaborator: &'d mut Elaborator<'a>,
+    /// The file that declares the module.
+    file: FileId,
     domain: DomainId,
     /// Whether the module is marked `#[crossing]`.
     crossing: bool,
@@ -387,15 +391,18 @@ struct Lowerer<'a, 'd> {
 impl<'a, 'd> Lowerer<'a, 'd> {
     fn new(
         elaborator: &'d mut Elaborator<'a>,
+        key: &Symbol,
         domain: DomainId,
-        crossing: bool,
         params: Params,
         written: Symbol,
         module: ModuleNames<'a>,
         budget: Budget,
     ) -> Self {
+        let file = elaborator.file_of(key);
+        let crossing = elaborator.crossing.contains(key);
         Self {
             elaborator,
+            file,
             domain,
             crossing,
             params,
@@ -441,49 +448,99 @@ struct Value {
     ty: Ty,
 }
 
-/// Elaborates the file's top module and every module it instantiates.
-/// Paths in `file` are relative to `directory`.
-pub fn lower_design(file: &ast::SourceFile, directory: &Path) -> ElabResult<Design> {
-    let lowered = Types::scope(|| elaborate(file, directory, None).map_err(ElabError::rendered));
+/// The module `--top` or `top` in `wire.toml` names: its path from the
+/// root package, and where it is written. A span in
+/// `SourceId::COMMAND_LINE` stands for `--top`.
+pub struct TopRequest {
+    pub path: Vec<Symbol>,
+    pub span: Span,
+}
+
+/// Elaborates the program's top module and every module it instantiates.
+pub fn lower_design(
+    program: &Program,
+    resolver: &Resolver,
+    top: Option<&TopRequest>,
+) -> ElabResult<Design> {
+    let lowered = Types::scope(|| {
+        elaborate(program, resolver, Choice::Top(top)).map_err(ElabError::rendered)
+    });
     lowered.map(|(design, _)| design)
 }
 
-/// Elaborates test module `name` as the top module, with its settings.
+/// Elaborates test module `test` as the top module, with its settings.
 pub fn lower_test(
-    file: &ast::SourceFile,
-    directory: &Path,
-    name: &Symbol,
+    program: &Program,
+    resolver: &Resolver,
+    test: ItemId,
 ) -> ElabResult<(Design, TestSettings)> {
-    Types::scope(|| elaborate(file, directory, Some(name)).map_err(ElabError::rendered))
+    Types::scope(|| elaborate(program, resolver, Choice::Test(test)).map_err(ElabError::rendered))
 }
 
-/// The file's test modules, in declaration order.
-pub fn test_modules(file: &ast::SourceFile) -> Vec<&ast::ModuleItem> {
-    file.items
-        .iter()
-        .filter_map(|item| match &item.kind {
-            ast::ItemKind::Module(module) if is_test(item) => Some(module),
-            _ => None,
+/// The program's test modules, each with its path from the root package:
+/// package by package, the root package first, then in declaration order.
+pub fn test_modules(program: &Program, resolver: &Resolver) -> Vec<(ItemId, Symbol)> {
+    resolver
+        .declared_items()
+        .filter(|(_, info)| {
+            let (file, index) = info.declared().expect("a declared item");
+            is_test(&program.files[file.0 as usize].ast.items[index])
         })
+        .map(|(id, info)| (id, info.key.clone()))
         .collect()
+}
+
+/// Whether the program has a module that is not a test module.
+pub fn has_module(program: &Program) -> bool {
+    program.files.iter().any(|file| {
+        file.ast
+            .items
+            .iter()
+            .any(|item| matches!(item.kind, ast::ItemKind::Module(_)) && !is_test(item))
+    })
 }
 
 fn is_test(item: &ast::Item) -> bool {
     has_attribute(item, "test")
 }
 
-/// Elaborates `test`, or else the file's top module, as the top module.
-/// Returns the design and, for a test, its settings.
+/// Which module `elaborate` makes the top.
+#[derive(Clone, Copy)]
+enum Choice<'r> {
+    /// The one `--top` or `top` names, else the one `#[top]` marks, else the only one.
+    Top(Option<&'r TopRequest>),
+    Test(ItemId),
+}
+
+/// An item of the program, with the file that declares it and its key.
+struct Declared<'a> {
+    file: FileId,
+    item: &'a ast::Item,
+    key: &'a Symbol,
+}
+
+/// Elaborates the chosen top module. Returns the design and, for a test, its settings.
 fn elaborate(
-    file: &ast::SourceFile,
-    directory: &Path,
-    test: Option<&Symbol>,
+    program: &Program,
+    resolver: &Resolver,
+    choice: Choice,
 ) -> ElabResult<(Design, TestSettings)> {
-    let pipelines: Vec<(&ast::Item, &ast::PipelineItem)> = file
-        .items
+    let declared: Vec<Declared> = resolver
+        .declared_items()
+        .map(|(_, info)| {
+            let (file, index) = info.declared().expect("a declared item");
+            Declared {
+                file,
+                item: &program.files[file.0 as usize].ast.items[index],
+                key: &info.key,
+            }
+        })
+        .collect();
+
+    let pipelines: Vec<(&Declared, &ast::PipelineItem)> = declared
         .iter()
-        .filter_map(|item| match &item.kind {
-            ast::ItemKind::Pipeline(pipeline) => Some((item, pipeline)),
+        .filter_map(|declared| match &declared.item.kind {
+            ast::ItemKind::Pipeline(pipeline) => Some((declared, pipeline)),
             _ => None,
         })
         .collect();
@@ -493,12 +550,11 @@ fn elaborate(
         .collect();
 
     // An extern module is a module without a body.
-    let extern_modules: Vec<(&ast::Item, ast::ModuleItem)> = file
-        .items
+    let extern_modules: Vec<(&Declared, ast::ModuleItem)> = declared
         .iter()
-        .filter_map(|item| match &item.kind {
+        .filter_map(|declared| match &declared.item.kind {
             ast::ItemKind::ExternModule(signature) => Some((
-                item,
+                declared,
                 ast::ModuleItem {
                     signature: signature.clone(),
                     body: ast::Block {
@@ -518,13 +574,14 @@ fn elaborate(
     let mut tests = HashSet::new();
     let mut externs = HashMap::new();
 
-    for item in &file.items {
+    for declared in &declared {
+        let item = declared.item;
         let ast::ItemKind::Module(module) = &item.kind else {
             continue;
         };
         // `#[test]`'s arguments are checked once the file's constants are known.
         for attribute in &item.attributes {
-            let name = single_name(&attribute.path)?;
+            let name = attribute_name(attribute)?;
             if name.value.as_str() != "test" {
                 check_attributes(std::slice::from_ref(attribute), &["top", "crossing"], &[])?;
             }
@@ -536,75 +593,50 @@ fn elaborate(
         let name = &module.signature.name;
         if is_test(item) {
             check_test(item, module)?;
-            tests.insert(name.value.clone());
+            tests.insert(declared.key.clone());
         }
-        check_built_in(name)?;
         check_reserved(name)?;
-        if let Some(previous) = items.insert(name.value.clone(), module) {
-            return Err(
-                error(ElabErrorKind::DuplicateName(name.value.clone()), name.span)
-                    .with_label(previous.signature.name.span, "first defined here"),
-            );
-        }
-
+        items.insert(declared.key.clone(), module);
         if has_attribute(item, "crossing") {
-            crossing.insert(name.value.clone());
+            crossing.insert(declared.key.clone());
         }
     }
-    for ((item, pipeline), module) in pipelines.iter().zip(&pipeline_modules) {
-        check_attributes(&item.attributes, &[], &[])?;
-        let name = &pipeline.name;
-        check_built_in(name)?;
-        check_reserved(name)?;
-        if let Some(previous) = items.insert(name.value.clone(), module) {
-            return Err(duplicate(
-                &name.value,
-                previous.signature.name.span,
-                name.span,
-            ));
-        }
-        pipeline_items.insert(name.value.clone(), *pipeline);
+    for ((declared, pipeline), module) in pipelines.iter().zip(&pipeline_modules) {
+        check_attributes(&declared.item.attributes, &[], &[])?;
+        check_reserved(&pipeline.name)?;
+        items.insert(declared.key.clone(), module);
+        pipeline_items.insert(declared.key.clone(), *pipeline);
     }
-    for (item, module) in &extern_modules {
-        extern_module::check_extern_attributes(item, &module.signature)?;
-        let name = &module.signature.name;
-        check_built_in(name)?;
-        check_reserved(name)?;
-        if let Some(previous) = items.insert(name.value.clone(), module) {
-            return Err(duplicate(
-                &name.value,
-                previous.signature.name.span,
-                name.span,
-            ));
-        }
-        externs.insert(name.value.clone(), *item);
+    for (declared, module) in &extern_modules {
+        extern_module::check_extern_attributes(declared.item, &module.signature)?;
+        check_reserved(&module.signature.name)?;
+        items.insert(declared.key.clone(), module);
+        externs.insert(declared.key.clone(), declared.item);
     }
 
     let mut domains = Domains::new();
-    for item in &file.items {
-        let ast::ItemKind::Domain(domain) = &item.kind else {
+    for declared in &declared {
+        let ast::ItemKind::Domain(domain) = &declared.item.kind else {
             continue;
         };
-        check_built_in(&domain.name)?;
         check_reserved(&domain.name)?;
-        if let Some(module) = items.get(&domain.name.value) {
-            let module = module.signature.name.span;
-            return Err(duplicate(&domain.name.value, module, domain.name.span));
-        }
-        check_attributes(&item.attributes, &[], &[])?;
-        domains.declare(domain)?;
+        check_attributes(&declared.item.attributes, &[], &[])?;
+        domains.declare(declared.key, domain)?;
     }
 
     let mut constants = Constants::default();
     let mut types = TypeItems::default();
-    for item in &file.items {
-        let name = match &item.kind {
-            ast::ItemKind::Struct(definition) => &definition.name,
-            ast::ItemKind::Enum(definition) => &definition.name,
-            ast::ItemKind::TypeAlias(alias) => &alias.name,
-            ast::ItemKind::Interface(definition) => &definition.name,
-            _ => continue,
-        };
+    for declared in &declared {
+        let item = declared.item;
+        if !matches!(
+            item.kind,
+            ast::ItemKind::Struct(_)
+                | ast::ItemKind::Enum(_)
+                | ast::ItemKind::TypeAlias(_)
+                | ast::ItemKind::Interface(_)
+        ) {
+            continue;
+        }
         if let ast::ItemKind::Interface(definition) = &item.kind {
             for field in &definition.ports {
                 check_attributes(&field.attributes, &[], &[])?;
@@ -622,77 +654,59 @@ fn elaborate(
             }
         }
         check_unique(&item.attributes)?;
-        check_item_name(
-            name,
-            &items,
-            &domains,
-            &constants,
-            &types,
-            &Functions::default(),
-        )?;
+        let key = declared.key;
         match &item.kind {
-            ast::ItemKind::Struct(definition) => types.insert_struct(definition),
-            ast::ItemKind::Enum(definition) => types.insert_enum(definition, &item.attributes)?,
-            ast::ItemKind::TypeAlias(alias) => types.insert_alias(alias),
-            ast::ItemKind::Interface(definition) => types.insert_interface(definition),
+            ast::ItemKind::Struct(definition) => types.insert_struct(key, definition),
+            ast::ItemKind::Enum(definition) => {
+                types.insert_enum(key, definition, &item.attributes)?
+            }
+            ast::ItemKind::TypeAlias(alias) => types.insert_alias(key, alias),
+            ast::ItemKind::Interface(definition) => types.insert_interface(key, definition),
             _ => unreachable!("only structs, enums, aliases and interfaces are collected"),
         }
     }
 
     let mut functions = Functions::default();
-    for item in &file.items {
-        let ast::ItemKind::Function(function) = &item.kind else {
+    for declared in &declared {
+        let ast::ItemKind::Function(function) = &declared.item.kind else {
             continue;
         };
-        check_attributes(&item.attributes, &[], &[])?;
-        check_item_name(
-            &function.name,
-            &items,
-            &domains,
-            &constants,
-            &types,
-            &functions,
-        )?;
+        check_attributes(&declared.item.attributes, &[], &[])?;
         check_parameters(function)?;
-        functions.insert(function);
+        functions.insert(declared.key.clone(), function);
     }
 
-    for item in &file.items {
-        let ast::ItemKind::Const(constant) = &item.kind else {
+    for declared in &declared {
+        let ast::ItemKind::Const(constant) = &declared.item.kind else {
             continue;
         };
-        check_attributes(&item.attributes, &[], &[])?;
-        check_item_name(
-            &constant.name,
-            &items,
-            &domains,
-            &constants,
-            &types,
-            &functions,
-        )?;
-        constants.insert(constant);
+        check_attributes(&declared.item.attributes, &[], &[])?;
+        constants.insert_key(declared.key.clone(), constant);
     }
 
     // The file's constants have a budget of their own. Running out of it
     // names the top module.
-    let top = top_module(file);
-    let owner = match (test, &top) {
-        (Some(test), _) => test.clone(),
-        (None, Ok(Some(top))) => top.signature.name.value.clone(),
-        (None, _) => file
-            .items
+    let top = match choice {
+        Choice::Top(request) => select_top(program, resolver, request),
+        Choice::Test(test) => Ok(Some(test)),
+    };
+    let owner = match &top {
+        Ok(Some(top)) => resolver.item(*top).name.clone(),
+        _ => declared
             .iter()
-            .find_map(|item| match &item.kind {
+            .find_map(|declared| match &declared.item.kind {
                 ast::ItemKind::Module(module) => Some(module.signature.name.value.clone()),
                 _ => None,
             })
-            .expect("compile rejects files without modules"),
+            .expect("compile rejects programs without modules"),
     };
     let budget = Budget::default();
     let names = Names {
         params: &NO_PARAMS,
         domains: &domains,
-        file: &constants,
+        constants: &constants,
+        resolver,
+        file: FileId(0),
         types: &types,
         functions: &functions,
         module: None,
@@ -705,7 +719,8 @@ fn elaborate(
     };
     constants.evaluate_all(names)?;
 
-    for item in &file.items {
+    for declared in &declared {
+        let item = declared.item;
         let generics = match &item.kind {
             ast::ItemKind::Module(module) => &module.signature.generics,
             ast::ItemKind::ExternModule(signature) => &signature.generics,
@@ -729,7 +744,7 @@ fn elaborate(
         let mut seen: HashMap<&Symbol, Span> = HashMap::new();
         for generic in generics {
             let name = generic.name();
-            check_item_name(name, &items, &domains, &constants, &types, &functions)?;
+            check_item_name(name, resolver, declared.file)?;
             check_reserved(name)?;
             if let Some(first) = seen.insert(&name.value, name.span) {
                 return Err(duplicate(&name.value, first, name.span));
@@ -749,8 +764,9 @@ fn elaborate(
 
     // Every test's settings are checked, whichever module is the top.
     let mut settings = None;
-    for item in &file.items {
-        let ast::ItemKind::Module(module) = &item.kind else {
+    for declared in &declared {
+        let item = declared.item;
+        let ast::ItemKind::Module(_) = &item.kind else {
             continue;
         };
         let attribute = item.attributes.iter().find(|attribute| {
@@ -760,17 +776,20 @@ fn elaborate(
                 .is_some_and(|name| name.value.as_str() == "test")
         });
         if let Some(attribute) = attribute {
+            let names = Names {
+                file: declared.file,
+                ..names
+            };
             let evaluated = assertion::test_settings(attribute, names)?;
-            if test == Some(&module.signature.name.value) {
+            if matches!(choice, Choice::Test(test) if resolver.item(test).key == *declared.key) {
                 settings = Some(evaluated);
             }
         }
     }
 
-    let top = match test {
-        Some(name) => *items.get(name).expect("a test module of the file"),
-        None => top?.expect("compile rejects files without a module to be the top"),
-    };
+    let top = top?.expect("compile rejects programs without a module to be the top");
+    let top_key = resolver.item(top).key.clone();
+    let top_item = *items.get(&top_key).expect("the top is a module");
     let settings = settings.unwrap_or(TestSettings {
         cycles: 0,
         reset_cycles: 0,
@@ -791,10 +810,12 @@ fn elaborate(
         spans: Vec::new(),
         sourced: Vec::new(),
         ids: HashMap::new(),
+        taken: HashSet::new(),
         active: Vec::new(),
-        directory,
+        program,
+        resolver,
     };
-    let top = elaborator.instantiate_top(top)?;
+    let top = elaborator.instantiate_top(&top_key, top_item)?;
     elaborator.check_external_names(top)?;
 
     let design = Design {
@@ -829,70 +850,136 @@ fn check_test(item: &ast::Item, module: &ast::ModuleItem) -> ElabResult<()> {
     }
 }
 
-/// The single module marked `#[top]`, else the file's only module. Test
-/// modules are never the top. `None` if the file has only test modules.
-fn top_module(file: &ast::SourceFile) -> ElabResult<Option<&ast::ModuleItem>> {
-    let modules = || {
-        file.items.iter().filter_map(|item| match &item.kind {
-            ast::ItemKind::Module(module) if !is_test(item) => Some((item, module)),
-            _ => None,
-        })
+/// The top module: the one `request` names, else the single module marked
+/// `#[top]`, else the program's only module. Test modules are never the
+/// top. `None` if the program has only test modules.
+fn select_top(
+    program: &Program,
+    resolver: &Resolver,
+    request: Option<&TopRequest>,
+) -> ElabResult<Option<ItemId>> {
+    let item = |id: ItemId| {
+        let (file, index) = resolver.item(id).declared().expect("a declared item");
+        &program.files[file.0 as usize].ast.items[index]
     };
-    let marked: Vec<&ast::ModuleItem> = modules()
-        .filter(|(item, _)| has_attribute(item, "top"))
-        .map(|(_, module)| module)
+    let module_name = |id: ItemId| match &item(id).kind {
+        ast::ItemKind::Module(module) => Some(module.signature.name.span),
+        _ => None,
+    };
+
+    if let Some(request) = request {
+        let (name, packages) = request.path.split_last().expect("a path has a segment");
+        let root = resolver.package(&[]).expect("the root package");
+        let candidates: Vec<ItemId> = match (packages, resolver.declared(root, name)) {
+            ([], Some(id)) => vec![id],
+            // Test modules count only when no other module has the name.
+            ([], None) => {
+                let named: Vec<ItemId> = resolver
+                    .declared_items()
+                    .filter(|(id, info)| info.name == *name && module_name(*id).is_some())
+                    .map(|(id, _)| id)
+                    .collect();
+                let eligible: Vec<ItemId> = named
+                    .iter()
+                    .copied()
+                    .filter(|&id| !is_test(item(id)))
+                    .collect();
+                match eligible.is_empty() {
+                    true => named,
+                    false => eligible,
+                }
+            }
+            (packages, _) => {
+                let mut package = root;
+                for (index, segment) in packages.iter().enumerate() {
+                    package = match resolver.package(&packages[..=index]) {
+                        Some(child) => child,
+                        None => {
+                            // Past an item, the next segment is the unknown one.
+                            let missing = match resolver.declared(package, segment) {
+                                Some(_) => &request.path[index + 1],
+                                None => segment,
+                            };
+                            let kind = ElabErrorKind::UnknownName(missing.clone());
+                            return Err(error(kind, request.span));
+                        }
+                    };
+                }
+                resolver.declared(package, name).into_iter().collect()
+            }
+        };
+        let unknown = || error(ElabErrorKind::UnknownName(name.clone()), request.span);
+        return match candidates.as_slice() {
+            [] => Err(unknown()),
+            [id] => match module_name(*id) {
+                None => Err(unknown().with_label(
+                    resolver.item(*id).at.expect("a declared item").2,
+                    format!("`{name}` is not a module"),
+                )),
+                Some(_) if is_test(item(*id)) => Err(error(
+                    ElabErrorKind::InvalidTest(TestProblem::Top),
+                    request.span,
+                )),
+                Some(_) => Ok(Some(*id)),
+            },
+            ids => {
+                let example = resolver.item(candidates[0]).key.clone();
+                let kind = ElabErrorKind::AmbiguousTop(Some(example));
+                let mut ambiguous = error(kind, request.span);
+                for &id in ids {
+                    let span = module_name(id).expect("a candidate is a module");
+                    ambiguous = ambiguous.with_label(span, "a candidate");
+                }
+                Err(ambiguous)
+            }
+        };
+    }
+
+    let modules = || {
+        resolver
+            .declared_items()
+            .map(|(id, _)| id)
+            .filter(|&id| module_name(id).is_some() && !is_test(item(id)))
+    };
+    let marked: Vec<ItemId> = modules()
+        .filter(|&id| has_attribute(item(id), "top"))
         .collect();
     let candidates = if marked.is_empty() {
-        modules().map(|(_, module)| module).collect()
+        modules().collect()
     } else {
         marked
     };
 
     match candidates.as_slice() {
-        [top] => Ok(Some(top)),
+        [top] => Ok(Some(*top)),
         [] => Ok(None),
         [first, rest @ ..] => {
-            let mut ambiguous = error(ElabErrorKind::AmbiguousTop, first.signature.name.span);
-            for other in rest {
-                ambiguous = ambiguous.with_label(other.signature.name.span, "also a candidate");
+            let span = |id: ItemId| module_name(id).expect("a candidate is a module");
+            let mut ambiguous = error(ElabErrorKind::AmbiguousTop(None), span(*first));
+            for &other in rest {
+                ambiguous = ambiguous.with_label(span(other), "also a candidate");
             }
             Err(ambiguous)
         }
     }
 }
 
-/// `DuplicateName` if `name` is also the name of an item in the file.
-fn check_item_name(
-    name: &ast::Ident,
-    items: &HashMap<Symbol, &ast::ModuleItem>,
-    domains: &Domains,
-    constants: &Constants,
-    types: &TypeItems,
-    functions: &Functions,
-) -> ElabResult<()> {
+/// `DuplicateName` if `name` is also the name of an item of `file`, of a
+/// name it imports with `use p;` or `use p as n;`, or of a built-in item.
+fn check_item_name(name: &ast::Ident, resolver: &Resolver, file: FileId) -> ElabResult<()> {
     check_built_in(name)?;
-    let defined_at = if let Some(module) = items.get(&name.value) {
-        Some(module.signature.name.span)
-    } else if let Some(id) = domains.find(&name.value) {
-        domains.span(id)
-    } else if let Some(constant) = constants.get(&name.value) {
-        Some(constant.name.span)
-    } else if let Some(span) = types.span(&name.value) {
-        Some(span)
-    } else if let Some(span) = functions.span(&name.value) {
-        Some(span)
-    } else {
-        return Ok(());
-    };
-
-    Err(match defined_at {
-        Some(span) => duplicate(&name.value, span, name.span),
-        None => error(ElabErrorKind::DuplicateName(name.value.clone()), name.span),
-    })
+    match resolver.file_name(file, &name.value) {
+        Some(Some(first)) => Err(duplicate(&name.value, first, name.span)),
+        Some(None) => Err(error(
+            ElabErrorKind::DuplicateName(name.value.clone()),
+            name.span,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `DuplicateName` at whichever of `a` and `b` comes later, with the earlier labelled.
-fn duplicate(name: &Symbol, a: Span, b: Span) -> ElabError {
+pub(crate) fn duplicate(name: &Symbol, a: Span, b: Span) -> ElabError {
     let (first, second) = if a.start <= b.start { (a, b) } else { (b, a) };
     error(ElabErrorKind::DuplicateName(name.clone()), second)
         .with_label(first, "first defined here")
@@ -912,12 +999,9 @@ const BUILT_IN_TYPES: [&str; 9] = [
     "bool", "u", "s", "Index", "uint", "int", "str", "clock", "reset",
 ];
 
-/// Names no declaration may have: Verilator rejects them in Verilog.
-const RESERVED_WORDS: [&str; 2] = ["std", "this"];
-
-/// `ReservedName` if the declared `name` is `std` or `this`.
+/// `ReservedName` if the declared `name` is `std`, `this` or `root`.
 fn check_reserved_word(name: &ast::Ident) -> ElabResult<()> {
-    match RESERVED_WORDS.contains(&name.value.as_str()) {
+    match crate::spool::RESERVED_NAMES.contains(&name.value.as_str()) {
         true => Err(error(
             ElabErrorKind::ReservedName(name.value.clone()),
             name.span,
@@ -928,7 +1012,7 @@ fn check_reserved_word(name: &ast::Ident) -> ElabResult<()> {
 
 /// `DuplicateName` if item or generic parameter `name` is a built-in
 /// type's name, and `ReservedName` if it is a reserved word.
-fn check_built_in(name: &ast::Ident) -> ElabResult<()> {
+pub(crate) fn check_built_in(name: &ast::Ident) -> ElabResult<()> {
     check_reserved_word(name)?;
     if !BUILT_IN_TYPES.contains(&name.value.as_str()) {
         return Ok(());
@@ -964,7 +1048,7 @@ fn check_attributes(
     pending: &[(&str, &'static str)],
 ) -> ElabResult<()> {
     for attribute in attributes {
-        let name = single_name(&attribute.path)?;
+        let name = attribute_name(attribute)?;
         if implemented.contains(&name.value.as_str()) {
             if attribute.arguments.is_some() {
                 return Err(error(
@@ -987,11 +1071,20 @@ fn check_attributes(
     check_unique(attributes)
 }
 
+/// The name of `attribute`. No attribute has a qualified name: one is `UnknownName`.
+fn attribute_name(attribute: &ast::Attribute) -> ElabResult<&ast::Ident> {
+    let path = &attribute.path;
+    path.as_single().ok_or_else(|| {
+        let written = crate::resolve::path_text(&path.segments);
+        error(ElabErrorKind::UnknownName(written), path.span)
+    })
+}
+
 /// `DuplicateName` for an attribute given twice.
 fn check_unique(attributes: &[ast::Attribute]) -> ElabResult<()> {
     let mut seen: HashMap<&Symbol, Span> = HashMap::new();
     for attribute in attributes {
-        let name = single_name(&attribute.path)?;
+        let name = attribute_name(attribute)?;
         if let Some(first) = seen.insert(&name.value, attribute.span) {
             return Err(duplicate(&name.value, first, attribute.span));
         }
@@ -1048,20 +1141,27 @@ fn invalid_attribute_arguments(attribute: &ast::Attribute, expected: &'static st
 
 impl<'a> Elaborator<'a> {
     /// The top module, with every generic parameter at its default.
-    fn instantiate_top(&mut self, item: &'a ast::ModuleItem) -> ElabResult<ModuleId> {
+    fn instantiate_top(&mut self, key: &Symbol, item: &'a ast::ModuleItem) -> ElabResult<ModuleId> {
         let budget = Budget::default();
         let owner = item.signature.name.value.clone();
-        let caller = self.signature_names(&NO_PARAMS, &budget, &owner);
+        let caller = self.signature_names(key, &NO_PARAMS, &budget, &owner);
         let generics = &item.signature.generics;
-        let partial = Partial::explicit(&owner, generics, &[], caller)?;
+        let partial = Partial::explicit(&owner, key, generics, &[], caller)?;
         let params = partial.finish(None, Unbound::Missing, true, caller, &|failure| failure)?;
-        self.elaborate_instance(item, params, budget, None)
+        self.elaborate_instance(key.clone(), item, params, budget, None)
     }
 
-    /// The names generic arguments and defaults see: `params`, and the file's
-    /// items. `budget` is the instance's, which counts steps for `owner`.
+    /// The file that declares the item `key`.
+    fn file_of(&self, key: &Symbol) -> FileId {
+        self.resolver.file_of_key(key).unwrap_or(FileId(0))
+    }
+
+    /// The names the generic arguments and defaults of the item `key` see:
+    /// `params`, and the items of its file. `budget` is the instance's,
+    /// which counts steps for `owner`.
     fn signature_names<'n>(
         &'n self,
+        key: &Symbol,
         params: &'n Params,
         budget: &'n Budget,
         owner: &'n Symbol,
@@ -1069,7 +1169,9 @@ impl<'a> Elaborator<'a> {
         Names {
             params,
             domains: &self.domains,
-            file: &self.constants,
+            constants: &self.constants,
+            resolver: self.resolver,
+            file: self.file_of(key),
             types: &self.types,
             functions: &self.functions,
             module: None,
@@ -1087,18 +1189,19 @@ impl<'a> Elaborator<'a> {
     /// where it is instantiated, or `None` for the top module.
     fn elaborate_instance(
         &mut self,
+        item_key: Symbol,
         item: &'a ast::ModuleItem,
         params: Params,
         budget: Budget,
         site: Option<Span>,
     ) -> ElabResult<ModuleId> {
-        let key = (item.signature.name.value.clone(), params);
+        let key = (item_key, params);
 
         if let Some(&id) = self.ids.get(&key) {
             return Ok(id);
         }
 
-        let written = key.1.written(&key.0, &self.domains);
+        let written = key.1.written(&item.signature.name.value, &self.domains);
 
         if self.active.contains(&key) {
             return Err(error(
@@ -1113,14 +1216,32 @@ impl<'a> Elaborator<'a> {
             ));
         }
 
+        // Modules with a body take names as their elaboration starts. Hashed
+        // arguments and items of the same name in different packages can
+        // collide, and a later module then gets `__2`, `__3`, ... An extern
+        // module emits no module, so it takes no name.
+        let external = self.externs.contains_key(&key.0);
+        let name = (!external).then(|| {
+            let base = key.1.mangled(&item.signature.name.value, &self.domains);
+            let name = match self.taken.contains(&base) {
+                false => base,
+                true => (2..)
+                    .map(|count| Symbol::from(format!("{base}__{count}").as_str()))
+                    .find(|name| !self.taken.contains(name))
+                    .expect("some suffix is free"),
+            };
+            self.taken.insert(name.clone());
+            name
+        });
+
         self.active.push(key.clone());
         let lowered = match self.externs.get(&key.0).copied() {
             Some(definition) => {
                 let attributes = &definition.attributes;
-                extern_module::lower_extern(self, item, attributes, key.1.clone(), budget)
+                extern_module::lower_extern(self, &key.0, item, attributes, key.1.clone(), budget)
                     .map(|(module, signature)| (module, signature, Vec::new()))
             }
-            None => lower(self, item, key.1.clone(), budget),
+            None => lower(self, &key.0, item, key.1.clone(), budget),
         };
         self.active.pop();
 
@@ -1136,14 +1257,8 @@ impl<'a> Elaborator<'a> {
         };
         let (mut module, signature, sourced) = lowered.map_err(trace)?;
 
-        // Hashed arguments can collide: later modules get `__2`, `__3`, ...
-        let taken = |name: &Symbol| self.modules.iter().any(|other| other.name == *name);
-        if taken(&module.name) {
-            let base = module.name.clone();
-            module.name = (2..)
-                .map(|count| Symbol::from(format!("{base}__{count}").as_str()))
-                .find(|name| !taken(name))
-                .expect("some suffix is free");
+        if let Some(name) = name {
+            module.name = name;
         }
 
         let id = ModuleId(self.modules.len() as u32);
@@ -1211,6 +1326,7 @@ impl<'a> Elaborator<'a> {
 /// the clocks and resets it or its instances source.
 fn lower<'a>(
     elaborator: &mut Elaborator<'a>,
+    key: &Symbol,
     item: &'a ast::ModuleItem,
     params: Params,
     budget: Budget,
@@ -1221,25 +1337,21 @@ fn lower<'a>(
 
     // The `@D` after the signature, else `Sys`.
     let domain = match &signature.domain {
-        Some(domain) => elaborator.domains.resolve(domain, &params)?,
+        Some(domain) => {
+            let names = elaborator.signature_names(key, &params, &budget, &written);
+            names.domain(domain)?
+        }
         None => SYS,
     };
 
-    let crossing = elaborator.crossing.contains(&signature.name.value);
     let module = ModuleNames::new(item);
-    let mut lowerer = Lowerer::new(
-        elaborator, domain, crossing, params, written, module, budget,
-    );
+    let mut lowerer = Lowerer::new(elaborator, key, domain, params, written, module, budget);
     for generic in &signature.generics {
         lowerer.reserve(generic.name())?;
     }
     lowerer.declare_constants(&item.body)?;
 
-    let pipeline = lowerer
-        .elaborator
-        .pipelines
-        .get(&signature.name.value)
-        .copied();
+    let pipeline = lowerer.elaborator.pipelines.get(key).copied();
     let ports = module_ports(item, lowerer.names(), &[], pipeline, false)?;
 
     // Only the top module has `inout` ports.
@@ -1530,7 +1642,7 @@ fn module_ports(
         let variable = variables.iter().find(|(param, _)| *param == name.value);
         match variable {
             Some(&(_, var)) => Ok(Term::Var(var)),
-            None => names.domains.resolve(name, names.params).map(Term::Domain),
+            None => names.domain(name).map(Term::Domain),
         }
     };
     let default = match &item.signature.domain {
@@ -1678,9 +1790,13 @@ fn inout_type(port: &ast::Port, found: Symbol) -> ElabError {
     error(ElabErrorKind::InvalidDirection(problem), port.ty.span)
 }
 
+/// The name `path` is, where only a local name may be written, such as
+/// an assignment target. A qualified path is `NotAssignable`.
 fn single_name(path: &ast::Path) -> ElabResult<&ast::Ident> {
-    path.as_single()
-        .ok_or_else(|| unsupported("qualified names", path.span))
+    path.as_single().ok_or_else(|| {
+        let written = crate::resolve::path_text(&path.segments);
+        error(ElabErrorKind::NotAssignable(written), path.span)
+    })
 }
 
 fn is_next(field: &ast::FieldName) -> bool {
@@ -1758,7 +1874,9 @@ impl<'a> Lowerer<'a, '_> {
                 None => &self.params,
             },
             domains: &self.elaborator.domains,
-            file: &self.elaborator.constants,
+            constants: &self.elaborator.constants,
+            resolver: self.elaborator.resolver,
+            file: self.file,
             types: &self.elaborator.types,
             functions: &self.elaborator.functions,
             module: (!isolated).then_some(&self.module),
@@ -1823,15 +1941,7 @@ impl<'a> Lowerer<'a, '_> {
                 continue;
             };
             self.reserve(&constant.name)?;
-            let elaborator = &self.elaborator;
-            check_item_name(
-                &constant.name,
-                &elaborator.items,
-                &elaborator.domains,
-                &elaborator.constants,
-                &elaborator.types,
-                &elaborator.functions,
-            )?;
+            check_item_name(&constant.name, self.elaborator.resolver, self.file)?;
         }
         Ok(())
     }
@@ -2429,6 +2539,7 @@ mod tests {
     mod memory;
     mod methods;
     mod module;
+    mod packages;
     mod pipelines;
     mod poison;
     mod signed;

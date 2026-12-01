@@ -11,7 +11,7 @@ use crate::ir::{BinaryOp, NodeId, NodeKind, ObservedKind};
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
-use super::aggregate::named;
+use super::aggregate::named_path;
 use super::comb::Local;
 use super::comptime::{Budget, Comptime, Eval, Mode, Names, condition, evaluate};
 use super::error::{ElabErrorKind, ElabResult, error, unsupported};
@@ -209,20 +209,18 @@ impl<'a> Lowerer<'a, '_> {
                 path,
                 fields,
                 has_rest,
-            } if path.as_single().is_none() => {
-                let shape = Shape::Struct {
-                    fields,
-                    has_rest: *has_rest,
-                };
-                self.check_variant(pattern, path, shape, ty, lo, bindings)
-            }
-            PatternKind::Struct {
-                path,
-                fields,
-                has_rest,
             } => {
-                let name = path.as_single().expect("a qualified path is a variant");
-                if !matches!(ty, Ty::Struct { .. }) || !self.names_type(name, ty)? {
+                // `S { .. }` and `p::S { .. }` name a struct, `E::V { .. }` a variant.
+                let named = named_path(path, &self.elaborator.types, self.names())?;
+                if path.as_single().is_none() && !matches!(named, Some((_, []))) {
+                    let shape = Shape::Struct {
+                        fields,
+                        has_rest: *has_rest,
+                    };
+                    return self.check_variant(pattern, path, shape, ty, lo, bindings);
+                }
+                let names_ty = named.is_some_and(|(named, _)| named.names(ty));
+                if !matches!(ty, Ty::Struct { .. }) || !names_ty {
                     return Err(mismatch());
                 }
                 let parts = ty.parts().expect("a struct has parts");
@@ -331,12 +329,6 @@ impl<'a> Lowerer<'a, '_> {
         Ok(Pat::Wild)
     }
 
-    /// Whether `name` in a pattern names `ty`, or the generic item `ty` instantiates.
-    fn names_type(&self, name: &ast::Ident, ty: Ty) -> ElabResult<bool> {
-        let named = named(name, &self.elaborator.types, self.names())?;
-        Ok(named.is_some_and(|named| named.names(ty)))
-    }
-
     /// A pattern `E::V`, `E::V(...)` or `E::V { ... }` of shape `shape`, checked against `ty`.
     fn check_variant<'p>(
         &self,
@@ -355,10 +347,20 @@ impl<'a> Lowerer<'a, '_> {
                 pattern.span,
             )
         };
-        let [name, variant] = path.segments.as_slice() else {
-            return Err(unsupported("qualified names", path.span));
+        let Some((named, rest)) = named_path(path, &self.elaborator.types, self.names())? else {
+            return Err(mismatch());
         };
-        if !self.names_type(name, ty)? {
+        let variant = match rest {
+            [variant] => variant,
+            [] => return Err(mismatch()),
+            [_, extra, ..] => {
+                return Err(error(
+                    ElabErrorKind::UnknownName(extra.value.clone()),
+                    extra.span,
+                ));
+            }
+        };
+        if !named.names(ty) {
             return Err(mismatch());
         }
         let Some(definition) = ty.as_enum() else {
@@ -1076,7 +1078,7 @@ pub(super) fn type_name(value: &Comptime) -> Symbol {
             Some(first) => format!("[{}; {}]", part_name(first), elements.len()),
             None => "[_; 0]".to_owned(),
         },
-        Comptime::Function(function) => format!("fn {}", function.name),
+        Comptime::Function(function) => format!("fn {}", function.name()),
         Comptime::Constant { ty, .. } => ty.to_string(),
     };
     Symbol::from(name.as_str())
@@ -1256,23 +1258,15 @@ fn matches_value<'p>(
                 ..
             },
         ) => {
-            let [name] = path.segments.as_slice() else {
-                return matches_variant(
-                    pattern,
-                    path,
-                    Shape::Struct {
-                        fields,
-                        has_rest: *has_rest,
-                    },
-                    value,
-                    ty,
-                    names,
-                    site,
-                    bindings,
-                );
-            };
-            let named = named(name, names.types, names)?;
-            if !named.is_some_and(|named| named.names(*struct_ty)) {
+            let named = named_path(path, names.types, names)?;
+            if path.as_single().is_none() && !matches!(named, Some((_, []))) {
+                let shape = Shape::Struct {
+                    fields,
+                    has_rest: *has_rest,
+                };
+                return matches_variant(pattern, path, shape, value, ty, names, site, bindings);
+            }
+            if !named.is_some_and(|(named, _)| named.names(*struct_ty)) {
                 return Err(mismatch());
             }
             let parts = value::parts(value).expect("a struct has parts");
@@ -1392,9 +1386,6 @@ fn matches_variant<'p>(
             pattern.span,
         )
     };
-    let [name, variant] = path.segments.as_slice() else {
-        return Err(unsupported("qualified names", path.span));
-    };
     let Comptime::Constant {
         ty: enum_ty @ Ty::Enum { .. },
         bits,
@@ -1402,8 +1393,20 @@ fn matches_variant<'p>(
     else {
         return Err(mismatch());
     };
-    let named = named(name, names.types, names)?;
-    if !named.is_some_and(|named| named.names(*enum_ty)) {
+    let Some((named, rest)) = named_path(path, names.types, names)? else {
+        return Err(mismatch());
+    };
+    let variant = match rest {
+        [variant] => variant,
+        [] => return Err(mismatch()),
+        [_, extra, ..] => {
+            return Err(error(
+                ElabErrorKind::UnknownName(extra.value.clone()),
+                extra.span,
+            ));
+        }
+    };
+    if !named.names(*enum_ty) {
         return Err(mismatch());
     }
     let definition = enum_ty.as_enum().expect("an enum type");

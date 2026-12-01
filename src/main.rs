@@ -6,8 +6,10 @@ mod elab;
 mod ir;
 mod lexer;
 mod parser;
+mod resolve;
 mod sim;
 mod source;
+mod spool;
 mod testbench;
 mod testing;
 mod verilog;
@@ -24,17 +26,44 @@ use bpaf::Bpaf;
 use num_bigint::BigInt;
 
 use crate::bits::Bits;
-use crate::compile::{compile_in, compile_tests};
+use crate::compile::{CompileError, compile_spool, source_tests, spool_sources};
 use crate::diagnostics::Diagnostic;
+use crate::elab::TopRequest;
 use crate::ir::{Design, Port};
+use crate::lexer::Symbol;
 use crate::sim::{SimError, Value};
-use crate::source::{SourceId, SourceMap};
+use crate::source::{SourceMap, Span};
+use crate::spool::Spool;
 use crate::testing::{Failure as TestFailure, missing_model, run_test, sim_diagnostic};
 
 /// Compile and simulate wire designs
 #[derive(Debug, Clone, Bpaf)]
 #[bpaf(options, version)]
 enum Command {
+    /// Create a spool in a new directory
+    #[bpaf(command)]
+    New {
+        /// The spool's name, instead of the directory's
+        #[bpaf(long, argument("NAME"))]
+        name: Option<String>,
+
+        /// The directory to create
+        #[bpaf(positional("PATH"))]
+        path: PathBuf,
+    },
+
+    /// Create a spool in a directory, the current one by default
+    #[bpaf(command)]
+    Init {
+        /// The spool's name, instead of the directory's
+        #[bpaf(long, argument("NAME"))]
+        name: Option<String>,
+
+        /// The spool's directory
+        #[bpaf(positional("PATH"))]
+        path: Option<PathBuf>,
+    },
+
     /// Emit Verilog for the top module and everything it instantiates
     #[bpaf(command)]
     Verilog {
@@ -42,9 +71,12 @@ enum Command {
         #[bpaf(long, argument("DIR"))]
         out: Option<PathBuf>,
 
-        /// Source file
-        #[bpaf(positional("FILE"))]
-        file: PathBuf,
+        #[bpaf(external(sources))]
+        sources: Sources,
+
+        /// The top module's path from the root package
+        #[bpaf(long, argument("PATH"))]
+        top: Option<String>,
     },
 
     /// Simulate the top module with constant inputs
@@ -58,9 +90,12 @@ enum Command {
         #[bpaf(short, long, argument("PORT=VALUE"))]
         set: Vec<Assignment>,
 
-        /// Source file
-        #[bpaf(positional("FILE"))]
-        file: PathBuf,
+        #[bpaf(external(sources))]
+        sources: Sources,
+
+        /// The top module's path from the root package
+        #[bpaf(long, argument("PATH"))]
+        top: Option<String>,
     },
 
     /// Run the test modules
@@ -70,14 +105,26 @@ enum Command {
         #[bpaf(long)]
         verilator: bool,
 
-        /// Source file
-        #[bpaf(positional("FILE"))]
-        file: PathBuf,
+        #[bpaf(external(sources))]
+        sources: Sources,
 
         /// Run only the tests whose names contain FILTER
         #[bpaf(positional("FILTER"))]
         filter: Option<String>,
     },
+}
+
+/// Where the sources come from: the spool found from the current
+/// directory, the spool in `--spool`, or the single file `--file`.
+#[derive(Debug, Clone, Bpaf)]
+struct Sources {
+    /// The spool's directory, which contains wire.toml
+    #[bpaf(long, argument("DIR"))]
+    spool: Option<PathBuf>,
+
+    /// Compile this file alone, without a spool
+    #[bpaf(long, argument("FILE"))]
+    file: Option<PathBuf>,
 }
 
 /// A `--set PORT=VALUE` argument.
@@ -121,9 +168,27 @@ fn main() -> ExitCode {
 
 fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
     match command {
-        Command::Verilog { out, file } => emit(&load(&file)?.0, out.as_deref()),
-        Command::Sim { cycles, set, file } => {
-            let (design, sources) = load(&file)?;
+        Command::New { name, path } => {
+            let name = spool::scaffold::new(&path, name.as_deref())?;
+            println!("Created spool `{name}`");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Init { name, path } => {
+            let path = path.unwrap_or_else(|| PathBuf::from("."));
+            let name = spool::scaffold::init(&path, name.as_deref())?;
+            println!("Created spool `{name}`");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Verilog { out, sources, top } => {
+            emit(&load(&sources, top.as_deref())?.0, out.as_deref())
+        }
+        Command::Sim {
+            cycles,
+            set,
+            sources,
+            top,
+        } => {
+            let (design, sources) = load(&sources, top.as_deref())?;
             let design = design
                 .simulation()
                 .map_err(|missing| Rendered(missing_model(&missing).render(&sources)))?;
@@ -137,40 +202,81 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         }
         Command::Test {
             verilator,
-            file,
+            sources,
             filter,
-        } => test(&file, filter.as_deref().unwrap_or(""), verilator),
+        } => test(&sources, filter.as_deref().unwrap_or(""), verilator),
     }
 }
 
-/// Reads `path` into a source map, and returns it with the source's id.
-fn read(path: &Path) -> Result<(SourceMap, SourceId), Box<dyn Error>> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("cannot read `{}`: {error}", path.display()))?;
-
+/// Reads the sources `from` names into a source map.
+fn read(from: &Sources) -> Result<(Spool, SourceMap), Box<dyn Error>> {
     let mut sources = SourceMap::default();
-    let source_id = sources.add(path.display().to_string(), text);
-    Ok((sources, source_id))
+    let spool = match (&from.spool, &from.file) {
+        (Some(_), Some(_)) => return Err("`--spool` and `--file` cannot be combined".into()),
+        (None, Some(file)) => spool::load_file(file, &mut sources),
+        (Some(directory), None) => {
+            if !directory.join(spool::MANIFEST).is_file() {
+                let shown = directory.display();
+                return Err(format!("`{shown}` has no `{}`", spool::MANIFEST).into());
+            }
+            spool::load(directory, &mut sources)
+        }
+        (None, None) => {
+            let current = std::env::current_dir()
+                .map_err(|error| format!("cannot read the current directory: {error}"))?;
+            let Some(directory) = spool::find(&current) else {
+                return Err(format!(
+                    "no `{}` in the current directory or above it; use `--spool DIR` or `--file FILE`",
+                    spool::MANIFEST
+                )
+                .into());
+            };
+            spool::load(&directory, &mut sources)
+        }
+    };
+    let spool = spool.map_err(|error| rendered(error.into(), &sources))?;
+    Ok((spool, sources))
 }
 
-/// Reads and compiles the design in `path`, and returns it with its sources.
-fn load(path: &Path) -> Result<(Design, SourceMap), Box<dyn Error>> {
-    let (sources, source_id) = read(path)?;
+/// `--top PATH` as the path it holds.
+fn top_request(text: &str) -> Result<TopRequest, Box<dyn Error>> {
+    let path: Option<Vec<Symbol>> = text
+        .split("::")
+        .map(|segment| match spool::name_problem(segment) {
+            None => Some(Symbol::from(segment)),
+            Some(_) => None,
+        })
+        .collect();
+    match path {
+        Some(path) => Ok(TopRequest {
+            path,
+            span: Span::command_line(),
+        }),
+        None => Err(format!("`{text}` is not a path to a module").into()),
+    }
+}
 
-    let directory = path.parent().unwrap_or(Path::new(""));
-    let design = compile_in(source_id, &sources.file(source_id).text, directory)
-        .map_err(|error| Rendered(Diagnostic::from(error).render(&sources)))?;
-
+/// Reads and compiles the design `from` names, whose top module is `top`
+/// if given, and returns it with its sources.
+fn load(from: &Sources, top: Option<&str>) -> Result<(Design, SourceMap), Box<dyn Error>> {
+    let top = top.map(top_request).transpose()?;
+    let (spool, sources) = read(from)?;
+    let design =
+        compile_spool(&spool, &sources, top.as_ref()).map_err(|error| rendered(error, &sources))?;
     Ok((design, sources))
 }
 
-/// Runs the test modules in `path` whose names contain `filter`, and prints
-/// each one's result and a summary. Fails if a test fails.
-fn test(path: &Path, filter: &str, verilator: bool) -> Result<ExitCode, Box<dyn Error>> {
-    let (sources, source_id) = read(path)?;
-    let directory = path.parent().unwrap_or(Path::new(""));
-    let tests = compile_tests(source_id, &sources.file(source_id).text, directory, filter)
-        .map_err(|error| Rendered(Diagnostic::from(error).render(&sources)))?;
+/// `error`, rendered with its source location.
+fn rendered(error: CompileError, sources: &SourceMap) -> Box<dyn Error> {
+    Box::new(Rendered(Diagnostic::from(error).render(sources)))
+}
+
+/// Runs the test modules `from` names whose paths contain `filter`, and
+/// prints each one's result and a summary. Fails if a test fails.
+fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let (spool, sources) = read(from)?;
+    let tests = source_tests(&spool_sources(&spool, &sources), filter)
+        .map_err(|error| rendered(error, &sources))?;
 
     let mut passed = 0;
     let mut failed = 0;

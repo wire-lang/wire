@@ -1,0 +1,741 @@
+use super::*;
+use crate::compile::{Source, compile_sources, source_tests};
+use crate::elab::error::Valueless;
+
+/// The sources of a program, each its package's path (`""` for the root
+/// package, `"a::b"` for `src/a/b.wire`) and its text. Source `i` has id `i`.
+fn sources<'s>(files: &[(&str, &'s str)]) -> Vec<Source<'s>> {
+    files
+        .iter()
+        .enumerate()
+        .map(|(index, (package, text))| Source {
+            package: package
+                .split("::")
+                .filter(|segment| !segment.is_empty())
+                .map(Symbol::from)
+                .collect(),
+            id: SourceId::new(index as u32),
+            text,
+            directory: std::path::PathBuf::new(),
+        })
+        .collect()
+}
+
+/// Compiles the program `files`, whose top module `top` names, if given.
+fn compile_top(files: &[(&str, &str)], top: Option<&str>) -> Result<Design, CompileError> {
+    let top = top.map(|path| TopRequest {
+        path: path.split("::").map(Symbol::from).collect(),
+        span: Span::command_line(),
+    });
+    compile_sources(&sources(files), top.as_ref())
+}
+
+fn lower_program(files: &[(&str, &str)]) -> Design {
+    compile_top(files, None).unwrap_or_else(|error| panic!("the program should compile: {error}"))
+}
+
+/// The error of the program `files`: its kind, the text its span covers,
+/// and the index of the file it is in, or `None` for the command line.
+fn program_error(
+    files: &[(&str, &str)],
+    top: Option<&str>,
+) -> (ElabErrorKind, String, Option<usize>) {
+    let error = match compile_top(files, top) {
+        Err(CompileError::Elab(error)) => error,
+        other => panic!("the program should fail to elaborate: {other:?}"),
+    };
+    if error.span.source == SourceId::COMMAND_LINE {
+        return (error.kind, String::new(), None);
+    }
+    let index = (0..files.len())
+        .find(|&index| SourceId::new(index as u32) == error.span.source)
+        .expect("a source of the program");
+    let text = &files[index].1[error.span.start as usize..error.span.end as usize];
+    (error.kind, text.to_owned(), Some(index))
+}
+
+fn name(text: &str) -> Symbol {
+    Symbol::from(text)
+}
+
+fn outputs(design: &Design, inputs: &[u64]) -> Vec<u64> {
+    step_u64(&mut crate::sim::Simulator::new(design), inputs)
+}
+
+const ALU: &str = "
+pub const WIDTH: uint = 8;
+pub enum Op { Add, Sub }
+pub struct Pair { a: u<WIDTH>, b: u<WIDTH> }
+pub fn apply(op: Op, p: Pair) -> u<WIDTH> {
+    match op {
+        Op::Add => p.a +% p.b,
+        Op::Sub => p.a -% p.b,
+    }
+}
+pub module Twice(x: in u<WIDTH>) -> (y: out u<WIDTH>) { y = x +% x; }
+";
+
+#[test]
+fn qualified_paths_name_items_of_other_packages() {
+    let root = "#[top]
+        module Top(a: in u<8>, b: in u<8>) -> (sum: out u<8>, diff: out u<8>, two: out u<8>) {
+        let p: root::alu::Pair = root::alu::Pair { a: a, b: b };
+        sum = root::alu::apply(root::alu::Op::Add, p);
+        diff = root::alu::apply(root::alu::Op::Sub, p);
+        two = root::alu::Twice(x: a);
+    }";
+    let design = lower_program(&[("", root), ("alu", ALU)]);
+    assert_eq!(outputs(&design, &[5, 3]), [8, 2, 10]);
+}
+
+#[test]
+fn top_level_packages_are_in_every_files_scope() {
+    let root = "#[top]
+        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>, h: out u<4>, g: out u<4>) {
+            y = alu::Twice(x: a);
+            z = deep::inner::Width();
+            h = hides::K;
+            g = globs::K;
+        }";
+    let inner = "pub module Width() -> (y: out u<8>) { y = alu::WIDTH; }";
+    let hides = "const alu: uint = 3;\npub const K: uint = alu;";
+    let globs = "use root::other::*;\npub const K: uint = alu;";
+    let other = "pub const alu: uint = 5;";
+    let design = lower_program(&[
+        ("", root),
+        ("alu", ALU),
+        ("deep::inner", inner),
+        ("hides", hides),
+        ("globs", globs),
+        ("other", other),
+    ]);
+    assert_eq!(outputs(&design, &[5]), [10, 8, 3, 5]);
+}
+
+#[test]
+fn imports_bind_names_in_their_file() {
+    let root = "use root::alu;
+        use root::alu::{Op, Pair as P};
+        #[top]
+        module Top(a: in u<8>, b: in u<8>) -> (sum: out u<8>, two: out u<8>, w: out u<4>) {
+            sum = alu::apply(Op::Add, P { a: a, b: b });
+            two = alu::Twice(x: b);
+            w = alu::WIDTH;
+        }";
+    let design = lower_program(&[("", root), ("alu", ALU)]);
+    assert_eq!(outputs(&design, &[5, 3]), [8, 6, 8]);
+}
+
+#[test]
+fn glob_imports_bring_items_and_packages() {
+    let root = "use root::*;
+        use alu::*;
+        #[top]
+        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            y = apply(Op::Sub, Pair { a: a, b: 1 });
+            z = Twice(x: a);
+        }";
+    let design = lower_program(&[("", root), ("alu", ALU)]);
+    assert_eq!(outputs(&design, &[5]), [4, 10]);
+}
+
+#[test]
+fn qualified_paths_in_patterns_types_and_generic_arguments() {
+    let defs = "pub enum Mode { Off, On(u<4>) }
+        pub struct Point { x: u<4>, y: u<4> }
+        pub const N: uint = 4;
+        pub module Hold<T, const K: uint = 1>(a: in T) -> (y: out T) { y = a; }";
+    let root = "#[top]
+        module Top(a: in u<4>, on: in bool) -> (y: out u<4>, z: out u<4>, h: out u<4>) {
+        let m = if on { root::defs::Mode::On(a) } else { root::defs::Mode::Off };
+        y = match m {
+            root::defs::Mode::On(v) => v,
+            root::defs::Mode::Off => 0,
+        };
+        let p = root::defs::Point { x: a, y: 1 };
+        z = match p { root::defs::Point { x, .. } => x };
+        h = root::defs::Hold::<u<root::defs::N>, root::defs::N>(a: a);
+    }";
+    let design = lower_program(&[("", root), ("defs", defs)]);
+    assert_eq!(outputs(&design, &[7, 1]), [7, 7, 7]);
+    assert_eq!(outputs(&design, &[7, 0]), [0, 7, 7]);
+
+    let bits = "#[top]
+        module Top(a: in u<8>) -> (y: out u<4>) {
+        y = root::defs::Point::from_bits(a).x;
+    }";
+    let design = lower_program(&[("", bits), ("defs", defs)]);
+    assert_eq!(outputs(&design, &[0x35]), [3]);
+}
+
+#[test]
+fn definitions_see_the_scope_of_their_own_file() {
+    let low = "pub const K: uint = 3;
+        pub struct Word { v: u<K> }";
+    // `mid` imports what its items use. The root package imports none of it.
+    let mid = "use root::low::{K, Word};
+        pub const TWICE: uint = K * 2;
+        pub fn wrap(v: u<K>) -> Word { Word { v: v } }
+        pub module Pass(a: in u<K>) -> (y: out u<TWICE>) { y = wrap(a).v as u<TWICE>; }";
+    let root = "#[top]
+        module Top(a: in u<3>) -> (y: out u<6>, z: out u<3>) {
+        y = root::mid::Pass(a: a);
+        z = root::mid::wrap(a).v;
+    }";
+    let design = lower_program(&[("", root), ("low", low), ("mid", mid)]);
+    assert_eq!(outputs(&design, &[5]), [5, 5]);
+}
+
+#[test]
+fn imports_resolve_in_any_order() {
+    let a = "pub use root::b::Second as First;";
+    let b = "pub use root::c::Third as Second;";
+    let c = "pub const Third: uint = 6;";
+    let root = "use root::a::First;
+        module Top() -> (y: out u<4>) { y = First; }";
+    let design = lower_program(&[("", root), ("a", a), ("b", b), ("c", c)]);
+    assert_eq!(outputs(&design, &[]), [6]);
+}
+
+#[test]
+fn domains_are_imported_like_items() {
+    let clocks = "pub domain Fast { clock: fclk, reset: frst sync high }";
+    let root = "use root::clocks::Fast;
+        module Top(a: in bool @Fast) -> (y: out bool @Fast) @Fast {
+            reg r: bool = false;
+            r.next = a;
+            y = r;
+        }";
+    let design = lower_program(&[("", root), ("clocks", clocks)]);
+    assert_eq!(design.domains[1].name, name("Fast"));
+}
+
+#[test]
+fn private_items_are_visible_only_in_their_file() {
+    let hidden = "const SECRET: uint = 2;
+        pub const SHOWN: uint = SECRET;
+        module Inner() -> (y: out u<2>) { y = 0; }";
+
+    let (kind, text, file) = program_error(
+        &[
+            (
+                "",
+                "use root::p::SECRET;\n#[top]\nmodule T() -> (y: out u<2>) { y = 0; }",
+            ),
+            ("p", hidden),
+        ],
+        None,
+    );
+    assert_eq!(kind, ElabErrorKind::PrivateItem(name("SECRET")));
+    assert_eq!((text.as_str(), file), ("SECRET", Some(0)));
+
+    let (kind, text, _) = program_error(
+        &[
+            (
+                "",
+                "#[top]\nmodule T() -> (y: out u<2>) { y = root::p::SECRET; }",
+            ),
+            ("p", hidden),
+        ],
+        None,
+    );
+    assert_eq!(kind, ElabErrorKind::PrivateItem(name("SECRET")));
+    assert_eq!(text, "SECRET");
+
+    let (kind, text, _) = program_error(
+        &[
+            (
+                "",
+                "#[top]\nmodule T() -> (y: out u<2>) { y = root::p::Inner(); }",
+            ),
+            ("p", hidden),
+        ],
+        None,
+    );
+    assert_eq!(kind, ElabErrorKind::PrivateItem(name("Inner")));
+    assert_eq!(text, "Inner");
+
+    // A private item is visible in its own file, even through `root::`.
+    let own =
+        "const K: uint = 1;\n#[top]\nmodule T() -> (y: out u<2>) { y = root::K + root::p::SHOWN; }";
+    let design = lower_program(&[("", own), ("p", hidden)]);
+    assert_eq!(outputs(&design, &[]), [3]);
+}
+
+#[test]
+fn private_items_are_reported_with_their_definition() {
+    let error = match compile_top(
+        &[
+            (
+                "",
+                "use root::p::SECRET;\nmodule T() -> (y: out u<2>) { y = 0; }",
+            ),
+            ("p", "const SECRET: uint = 2;"),
+        ],
+        None,
+    ) {
+        Err(CompileError::Elab(error)) => error,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(error.to_string(), "`SECRET` is private to its file");
+    assert_eq!(error.labels.len(), 1);
+    assert_eq!(error.labels[0].0.source, SourceId::new(1));
+    assert_eq!(error.labels[0].1, "defined here without `pub`");
+}
+
+#[test]
+fn pub_use_re_exports_only_pub_items() {
+    let inner = "pub const K: uint = 5;\nconst SECRET: uint = 1;";
+    let outer = "pub use root::outer::inner::K;\nuse root::outer::inner::K as Private;";
+    let root = "module T() -> (y: out u<4>) { y = root::outer::K; }";
+    let design = lower_program(&[("", root), ("outer", outer), ("outer::inner", inner)]);
+    assert_eq!(outputs(&design, &[]), [5]);
+
+    // An import without `pub` is not visible outside its file.
+    let private = "module T() -> (y: out u<4>) { y = root::outer::Private; }";
+    let (kind, text, _) = program_error(
+        &[("", private), ("outer", outer), ("outer::inner", inner)],
+        None,
+    );
+    assert_eq!(kind, ElabErrorKind::UnknownName(name("Private")));
+    assert_eq!(text, "Private");
+
+    let leak = "pub use root::outer::inner::SECRET;";
+    let (kind, text, file) = program_error(
+        &[
+            ("", "module T() -> (y: out u<4>) { y = 0; }"),
+            ("outer", leak),
+            ("outer::inner", inner),
+        ],
+        None,
+    );
+    assert_eq!(kind, ElabErrorKind::PrivateItem(name("SECRET")));
+    assert_eq!((text.as_str(), file), ("SECRET", Some(1)));
+}
+
+#[test]
+fn unresolved_imports() {
+    let module = "module T() -> (y: out u<4>) { y = 0; }";
+    let error = |root: &str| {
+        let source = format!("{root}\n{module}");
+        let (kind, text, _) = program_error(&[("", &source), ("p", "pub enum E { A }")], None);
+        let ElabErrorKind::UnresolvedImport { path, problem } = kind else {
+            panic!("expected `UnresolvedImport`, got {kind:?}");
+        };
+        (path.to_string(), problem, text)
+    };
+
+    assert_eq!(
+        error("use nowhere::X;"),
+        (
+            "nowhere::X".to_owned(),
+            ImportProblem::Unknown(name("nowhere")),
+            "nowhere".to_owned()
+        )
+    );
+    assert_eq!(
+        error("use root::p::Nope;"),
+        (
+            "root::p::Nope".to_owned(),
+            ImportProblem::Unknown(name("Nope")),
+            "Nope".to_owned()
+        )
+    );
+    assert_eq!(
+        error("use root::p::E::A;"),
+        (
+            "root::p::E::A".to_owned(),
+            ImportProblem::NotAnItem(name("A")),
+            "A".to_owned()
+        )
+    );
+    assert_eq!(
+        error("use root::p::E::*;"),
+        (
+            "root::p::E::*".to_owned(),
+            ImportProblem::NotAPackage(name("E")),
+            "E".to_owned()
+        )
+    );
+    assert_eq!(
+        error("use q::*;"),
+        (
+            "q::*".to_owned(),
+            ImportProblem::Unknown(name("q")),
+            "q".to_owned()
+        )
+    );
+    assert_eq!(
+        error("use root::q::X as Y;\nuse Y as X;"),
+        (
+            "root::q::X".to_owned(),
+            ImportProblem::Unknown(name("q")),
+            "q".to_owned()
+        )
+    );
+
+    let (path, problem, text) = error("use B as A;\nuse A as B;");
+    assert_eq!((path.as_str(), problem), ("B", ImportProblem::Cycle));
+    assert_eq!(text, "A");
+    assert_eq!(
+        ElabErrorKind::UnresolvedImport {
+            path: name("B"),
+            problem: ImportProblem::Cycle
+        }
+        .to_string(),
+        "cannot import `B`: it can be resolved only through itself"
+    );
+}
+
+#[test]
+fn ambiguous_glob_imports() {
+    let a = "pub const K: uint = 1;\npub const ONLY_A: uint = 2;";
+    let b = "pub const K: uint = 3;";
+    let globs = "use root::a::*;\nuse root::b::*;\n";
+
+    let unused = format!("{globs}module T() -> (y: out u<4>) {{ y = ONLY_A; }}");
+    let design = lower_program(&[("", &unused), ("a", a), ("b", b)]);
+    assert_eq!(
+        outputs(&design, &[]),
+        [2],
+        "an ambiguous name is an error only where it is used"
+    );
+
+    let used = format!("{globs}module T() -> (y: out u<4>) {{ y = K; }}");
+    let (kind, text, _) = program_error(&[("", &used), ("a", a), ("b", b)], None);
+    assert_eq!(kind, ElabErrorKind::AmbiguousName(name("K")));
+    assert_eq!(text, "K");
+
+    // An item or an explicit import hides glob imports.
+    let item = format!("{globs}const K: uint = 7;\nmodule T() -> (y: out u<4>) {{ y = K; }}");
+    assert_eq!(
+        outputs(&lower_program(&[("", &item), ("a", a), ("b", b)]), &[]),
+        [7]
+    );
+    let import = format!("{globs}use root::b::K;\nmodule T() -> (y: out u<4>) {{ y = K; }}");
+    assert_eq!(
+        outputs(&lower_program(&[("", &import), ("a", a), ("b", b)]), &[]),
+        [3]
+    );
+
+    // Two globs that provide the same item are not ambiguous.
+    let same = "use root::a::*;\nuse root::c::*;\nmodule T() -> (y: out u<4>) { y = K; }";
+    let c = "pub use root::a::K;";
+    assert_eq!(
+        outputs(&lower_program(&[("", same), ("a", a), ("c", c)]), &[]),
+        [1]
+    );
+}
+
+#[test]
+fn duplicate_names_across_items_imports_and_packages() {
+    let p = "pub const K: uint = 1;";
+    let module = "module T() -> (y: out u<4>) { y = 0; }";
+
+    let item = format!("use root::p::K;\nconst K: uint = 2;\n{module}");
+    let (kind, text, _) = program_error(&[("", &item), ("p", p)], None);
+    assert_eq!(kind, ElabErrorKind::DuplicateName(name("K")));
+    assert_eq!(text, "K");
+
+    let imports = format!("use root::p::K;\nuse root::p::K as K;\n{module}");
+    let (kind, _, _) = program_error(&[("", &imports), ("p", p)], None);
+    assert_eq!(kind, ElabErrorKind::DuplicateName(name("K")));
+
+    // A generic parameter may not have the name of an import.
+    let generic =
+        "use root::p::K;\nmodule G<const K: uint = 1>() -> (y: out u<4>) { y = 0; }".to_owned();
+    let (kind, _, _) = program_error(&[("", &generic), ("p", p)], None);
+    assert_eq!(kind, ElabErrorKind::DuplicateName(name("K")));
+
+    // An item and a package with the same path.
+    let clash = format!("pub const p: uint = 1;\n{module}");
+    let (kind, text, _) = program_error(&[("", &clash), ("p", p)], None);
+    assert_eq!(kind, ElabErrorKind::DuplicateName(name("p")));
+    assert_eq!(text, "p");
+
+    // An import with the path of a package is one only if it names that package.
+    let alias = format!("use root::p::K as p;\n{module}");
+    let (kind, text, file) = program_error(&[("", &alias), ("p", p)], None);
+    assert_eq!(kind, ElabErrorKind::DuplicateName(name("p")));
+    assert_eq!((text.as_str(), file), ("p", Some(0)));
+    let package = format!("use root::p;\n{module}");
+    lower_program(&[("", &package), ("p", p)]);
+
+    // Each package has its own names.
+    let same = format!("const K: uint = 2;\n{module}");
+    lower_program(&[("", &same), ("p", p)]);
+}
+
+#[test]
+fn packages_are_not_values_or_types() {
+    let p = "pub const K: uint = 1;";
+
+    let (kind, text, _) = program_error(
+        &[
+            ("", "use root::p;\nmodule T() -> (y: out u<4>) { y = p; }"),
+            ("p", p),
+        ],
+        None,
+    );
+    assert_eq!(
+        kind,
+        ElabErrorKind::NotAValue {
+            name: name("p"),
+            what: Valueless::Package
+        }
+    );
+    assert_eq!(text, "p");
+    assert_eq!(kind.to_string(), "`p` is a package, not a value");
+
+    let (kind, text, _) = program_error(
+        &[
+            ("", "module T() -> (y: out u<4>) { y = root::p; }"),
+            ("p", p),
+        ],
+        None,
+    );
+    assert!(matches!(kind, ElabErrorKind::NotAValue { .. }), "{kind:?}");
+    assert_eq!(text, "root::p");
+
+    let (kind, text, _) = program_error(
+        &[
+            ("", "use root::p;\nmodule T() -> (y: out p) { y = 0; }"),
+            ("p", p),
+        ],
+        None,
+    );
+    assert_eq!(kind, ElabErrorKind::UnknownName(name("p")));
+    assert_eq!(text, "p");
+}
+
+#[test]
+fn std_paths_wait_for_the_standard_library() {
+    let module = "module T() -> (y: out u<4>) { y = std::delay(1); }";
+    let (kind, text, _) = program_error(&[("", module)], None);
+    assert_eq!(kind, ElabErrorKind::Unsupported("the standard library"));
+    assert_eq!(text, "delay");
+
+    // `std::Sys` is the built-in domain, which every file imports.
+    let import = "use std::Sys as Base;\nmodule T(a: in bool @Base) -> (y: out bool) { y = a; }";
+    lower_program(&[("", import)]);
+}
+
+#[test]
+fn root_is_reserved() {
+    let (kind, text, _) = program_error(
+        &[("", "module root() -> (y: out bool) { y = true; }")],
+        None,
+    );
+    assert_eq!(kind, ElabErrorKind::ReservedName(name("root")));
+    assert_eq!(text, "root");
+}
+
+const PASS: &str = "pub module Top(a: in u<4>) -> (y: out u<4>) { y = a; }";
+
+#[test]
+fn the_top_module_comes_from_top_requests_then_attributes() {
+    let root = "module Top(a: in u<4>) -> (y: out u<4>) { y = a +% 1; }";
+    let files = [("", root), ("sub", PASS)];
+
+    let ambiguous = compile_top(&files, None).unwrap_err();
+    assert!(
+        matches!(ambiguous, CompileError::Elab(ref error) if error.kind == ElabErrorKind::AmbiguousTop(None))
+    );
+
+    let root_top = compile_top(&files, Some("Top")).unwrap();
+    assert_eq!(
+        outputs(&root_top, &[1]),
+        [2],
+        "a single name is the root package's item first"
+    );
+    let sub_top = compile_top(&files, Some("sub::Top")).unwrap();
+    assert_eq!(outputs(&sub_top, &[1]), [1]);
+
+    // A single name not in the root package searches every package.
+    let files = [
+        ("", "module Root() -> (y: out bool) { y = true; }"),
+        ("a::b", PASS),
+    ];
+    let found = compile_top(&files, Some("Top")).unwrap();
+    assert_eq!(outputs(&found, &[3]), [3]);
+    let twice = [("", "pub const K: uint = 1;"), ("a", PASS), ("b", PASS)];
+    let (kind, _, file) = program_error(&twice, Some("Top"));
+    assert_eq!(
+        (kind.clone(), file),
+        (ElabErrorKind::AmbiguousTop(Some(name("a::Top"))), None)
+    );
+    assert_eq!(
+        kind.to_string(),
+        "more than one module has this name; give its path, such as `a::Top`"
+    );
+
+    // Test modules count only when no other module has the name.
+    let test = "#[test(cycles = 1)]\nmodule Top() { }";
+    let files = [("", ""), ("a", PASS), ("checks", test)];
+    assert_eq!(
+        outputs(&compile_top(&files, Some("Top")).unwrap(), &[3]),
+        [3]
+    );
+    let other = "module Other() -> (y: out bool) { y = true; }";
+    let files = [("", other), ("checks", test)];
+    let (kind, _, _) = program_error(&files, Some("Top"));
+    assert_eq!(kind, ElabErrorKind::InvalidTest(TestProblem::Top));
+
+    // `#[top]` in any package marks the top module.
+    let marked = "#[top]\npub module Top(a: in u<4>) -> (y: out u<4>) { y = a; }";
+    let files = [("", root), ("sub", marked)];
+    assert_eq!(outputs(&compile_top(&files, None).unwrap(), &[4]), [4]);
+
+    // The only module of a spool is its top module, in any package.
+    let files = [("", "pub const K: uint = 1;"), ("sub", PASS)];
+    assert_eq!(outputs(&compile_top(&files, None).unwrap(), &[4]), [4]);
+}
+
+#[test]
+fn top_requests_name_modules_with_bodies() {
+    let p = "pub const K: uint = 1;
+        pub extern module Ext() -> (y: out bool);
+        #[test(cycles = 1)]
+        module check() { }
+        module M() -> (y: out bool) { y = true; }";
+    let files = [("", ""), ("p", p)];
+
+    for (top, kind) in [
+        ("p::Nope", ElabErrorKind::UnknownName(name("Nope"))),
+        ("nope::M", ElabErrorKind::UnknownName(name("nope"))),
+        ("p::nope::M", ElabErrorKind::UnknownName(name("nope"))),
+        ("p::K::M", ElabErrorKind::UnknownName(name("M"))),
+        ("p::K", ElabErrorKind::UnknownName(name("K"))),
+        ("p::Ext", ElabErrorKind::UnknownName(name("Ext"))),
+        ("p", ElabErrorKind::UnknownName(name("p"))),
+        ("p::check", ElabErrorKind::InvalidTest(TestProblem::Top)),
+    ] {
+        let (found, _, file) = program_error(&files, Some(top));
+        assert_eq!((found, file), (kind, None), "--top {top}");
+    }
+    assert_eq!(
+        outputs(&compile_top(&files, Some("p::M")).unwrap(), &[]),
+        [1]
+    );
+}
+
+#[test]
+fn modules_of_the_same_name_get_distinct_verilog_names() {
+    let a = "pub module Inc(x: in u<4>) -> (y: out u<4>) { y = x +% 1; }";
+    let b = "pub module Inc(x: in u<4>) -> (y: out u<4>) { y = x +% 2; }";
+    let root = "#[top]
+        module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>) {
+        p = root::a::Inc(x: x);
+        q = root::b::Inc(x: x);
+    }";
+    let design = lower_program(&[("", root), ("a", a), ("b", b)]);
+    let names: Vec<&str> = design
+        .modules
+        .iter()
+        .map(|module| module.name.as_str())
+        .collect();
+    assert_eq!(names, ["Inc", "Inc__2", "Top"]);
+    assert_eq!(outputs(&design, &[1]), [2, 3]);
+
+    // The top module takes its name first, though its instances finish first.
+    let inner = "pub module Top(x: in u<4>) -> (y: out u<4>) { y = x +% 1; }";
+    let outer = "#[top]\nmodule Top(x: in u<4>) -> (y: out u<4>) { y = root::inner::Top(x: x); }";
+    let design = lower_program(&[("", outer), ("inner", inner)]);
+    assert_eq!(design.top().name.as_str(), "Top");
+    assert_eq!(design.modules[0].name.as_str(), "Top__2");
+
+    // An extern module emits no module, so it takes no name.
+    let ext = "#[name(\"SB_PLL\")]\npub extern module Pll(x: in u<4>) -> (y: out u<4>);";
+    let root = "#[top]
+        module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>) {
+        p = root::a::Pll(x: x);
+        q = root::b::Inc(x: x);
+    }";
+    let b = "pub module Inc(x: in u<4>) -> (y: out u<4>) { y = Pll(x: x); }
+        module Pll(x: in u<4>) -> (y: out u<4>) { y = x; }";
+    let design = lower_program(&[("", root), ("a", ext), ("b", b)]);
+    let mut names: Vec<&str> = design
+        .modules
+        .iter()
+        .filter(|module| module.as_extern().is_none())
+        .map(|module| module.name.as_str())
+        .collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Inc", "Pll", "Top"]);
+}
+
+#[test]
+fn tests_are_named_by_path_in_package_order() {
+    let test = |name: &str| format!("#[test(cycles = 1)]\nmodule {name}() {{ }}\n");
+    let root = test("first") + &test("second");
+    let deep = test("inner");
+    let other = test("first");
+    let files = [
+        ("", root.as_str()),
+        ("a", ""),
+        ("a::b", deep.as_str()),
+        ("c", other.as_str()),
+    ];
+
+    let names = |filter: &str| -> Vec<String> {
+        source_tests(&sources(&files), filter)
+            .unwrap()
+            .into_iter()
+            .map(|test| test.name.to_string())
+            .collect()
+    };
+    assert_eq!(names(""), ["first", "second", "a::b::inner", "c::first"]);
+    assert_eq!(names("c::"), ["c::first"]);
+}
+
+#[test]
+fn inference_matches_types_by_item() {
+    let p = "pub struct Pair<const N: uint> { a: u<N> }";
+    let q = "pub struct Pair<const N: uint> { a: u<N> }";
+
+    // An imported alias names the same item.
+    let root = "use root::p::Pair as P;
+        fn zero<const N: uint>(v: P<N>) -> bool { v.a == 0 }
+        #[top]
+        module Top(x: in u<4>) -> (y: out bool) {
+            let v: p::Pair<4> = p::Pair { a: x };
+            y = zero(v);
+        }";
+    let design = lower_program(&[("", root), ("p", p)]);
+    assert_eq!(outputs(&design, &[0]), [1]);
+
+    // A struct of the same name from another package binds nothing.
+    let other = root.replace("p::Pair<4> = p::Pair", "q::Pair<4> = q::Pair");
+    let (kind, text, _) = program_error(&[("", &other), ("p", p), ("q", q)], None);
+    assert!(
+        matches!(kind, ElabErrorKind::InvalidGenericArgument(_)),
+        "{kind:?}"
+    );
+    assert_eq!(text, "zero");
+}
+
+#[test]
+fn messages_write_paths_only_for_types_that_read_the_same() {
+    let defs = "pub struct Pair<const N: uint> { a: u<N> }\npub enum E { X, Y }";
+    let message = |root: &str| match compile_top(&[("", root), ("a", defs), ("b", defs)], None) {
+        Err(CompileError::Elab(error)) => error.message,
+        other => panic!("the program should fail to elaborate: {other:?}"),
+    };
+
+    let clash = "fn zero(p: a::Pair<4>) -> bool { p.a == 0 }
+        #[top]
+        module Top(x: in u<4>) -> (y: out bool) { y = zero(b::Pair { a: x }); }";
+    assert_eq!(message(clash), "expected a::Pair<4>, found b::Pair<4>");
+
+    let nested = "struct Box<T> { v: T }
+        fn zero(p: Box<a::E>) -> bool { p.v == a::E::X }
+        #[top]
+        module Top(x: in bool) -> (y: out bool) {
+            let p: Box<b::E> = Box { v: b::E::X };
+            y = zero(p);
+        }";
+    assert_eq!(message(nested), "expected Box<a::E>, found Box<b::E>");
+
+    let plain = "#[top]\nmodule Top(x: in u<4>) -> (y: out u<4>) { y = a::Pair { a: x }; }";
+    assert_eq!(message(plain), "expected u<4>, found Pair<4>");
+}

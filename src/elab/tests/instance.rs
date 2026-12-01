@@ -153,7 +153,7 @@ fn rejects_bad_connections_and_reads() {
 fn chooses_the_top_module() {
     let two = "module A() -> (y: out bool) { y = true; }
         module B() -> (y: out bool) { y = false; }";
-    assert_eq!(lower_error(two), ElabErrorKind::AmbiguousTop);
+    assert_eq!(lower_error(two), ElabErrorKind::AmbiguousTop(None));
 
     let marked = "module A() -> (y: out bool) { y = true; }
         #[top] module B() -> (y: out bool) { y = false; }";
@@ -163,7 +163,7 @@ fn chooses_the_top_module() {
 
     let both = "#[top] module A() -> (y: out bool) { y = true; }
         #[top] module B() -> (y: out bool) { y = false; }";
-    assert_eq!(lower_error(both), ElabErrorKind::AmbiguousTop);
+    assert_eq!(lower_error(both), ElabErrorKind::AmbiguousTop(None));
 }
 
 #[test]

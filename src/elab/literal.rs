@@ -13,7 +13,7 @@ use super::comptime::{Comptime, Names, require};
 use super::error::{ElabErrorKind, ElabResult, error};
 use super::types::{Part, Ty, integer};
 use super::value::{natural_type, to_bits};
-use super::{Lowerer, Value, single_name};
+use super::{Lowerer, Value};
 
 /// The bits of compile-time `expr` converted to `ty`, as a reset value or
 /// a typed constant. A literal of an array, tuple, struct or enum takes its
@@ -59,7 +59,7 @@ pub(super) fn literal_type(expr: &ast::Expr, names: Names) -> ElabResult<Option<
     let ExprKind::Struct { .. } = &expr.kind else {
         return Ok(None);
     };
-    let named = struct_named(single_name(path)?, names.types, names)?;
+    let named = struct_named(path, names.types, names)?;
     settle(named, None, expr.span, names).map(Some)
 }
 
@@ -70,7 +70,7 @@ fn aggregate_constant(expr: &ast::Expr, ty: Ty, parts: &[Part], names: Names) ->
             elements.iter().collect()
         }
         (ExprKind::Struct { path, fields }, Ty::Struct { .. }) => {
-            let named = struct_named(single_name(path)?, names.types, names)?;
+            let named = struct_named(path, names.types, names)?;
             let named = settle(named, Some(ty), expr.span, names)?;
             if named != ty {
                 return Err(error(

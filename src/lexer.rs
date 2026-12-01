@@ -3,7 +3,7 @@ use num_bigint::BigUint;
 
 use crate::source::{SourceId, Span, Spanned};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Symbol(Box<str>);
 
 impl Symbol {

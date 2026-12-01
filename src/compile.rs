@@ -1,11 +1,14 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::ast::ItemKind;
-use crate::elab::{ElabError, TestSettings, lower_design, lower_test, test_modules};
+use crate::elab::{
+    ElabError, TestSettings, TopRequest, has_module, lower_design, lower_test, test_modules,
+};
 use crate::ir::Design;
 use crate::lexer::{LexError, Symbol, lex};
 use crate::parser::{ParseError, parse_source_file};
-use crate::source::SourceId;
+use crate::resolve::{Program, ProgramFile, Resolver};
+use crate::source::{SourceId, SourceMap};
+use crate::spool::{Spool, SpoolError};
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum CompileError {
@@ -15,14 +18,27 @@ pub enum CompileError {
     Parse(#[from] ParseError),
     #[error(transparent)]
     Elab(#[from] ElabError),
-    #[error("no module in file that can be the top")]
-    NoModule(SourceId),
+    #[error(transparent)]
+    Spool(#[from] SpoolError),
+    #[error("no module can be the top module")]
+    NoModule,
 }
 
 /// A test module, elaborated as the top module.
 pub struct Test {
+    /// Its path from the root package.
     pub name: Symbol,
     pub result: Result<(Design, TestSettings), CompileError>,
+}
+
+/// A source file of a program: its package, and its text.
+pub struct Source<'s> {
+    /// The package's path from the root package: empty for the root package.
+    pub package: Vec<Symbol>,
+    pub id: SourceId,
+    pub text: &'s str,
+    /// The directory paths in the file are relative to.
+    pub directory: PathBuf,
 }
 
 /// The compiler thread's stack size, with room for `MAX_DEPTH` nested constants in debug builds.
@@ -36,37 +52,122 @@ pub fn compile(source_id: SourceId, source: &str) -> Result<Design, CompileError
 }
 
 /// `compile` for a source in `directory`, which its paths are relative to.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compile_in(
     source_id: SourceId,
     source: &str,
     directory: &Path,
 ) -> Result<Design, CompileError> {
-    on_compiler_thread(|| compile_here(source_id, source, directory))
+    let root = Source {
+        package: Vec::new(),
+        id: source_id,
+        text: source,
+        directory: directory.to_path_buf(),
+    };
+    compile_sources(&[root], None)
+}
+
+/// Lexes, parses and elaborates the program made of `sources`, whose top
+/// module `top` names, if given.
+pub fn compile_sources(
+    sources: &[Source],
+    top: Option<&TopRequest>,
+) -> Result<Design, CompileError> {
+    on_compiler_thread(|| {
+        let program = parse(sources)?;
+        let resolver = Resolver::new(&program).map_err(ElabError::rendered)?;
+        if !has_module(&program) {
+            return Err(CompileError::NoModule);
+        }
+        Ok(lower_design(&program, &resolver, top)?)
+    })
 }
 
 /// Lexes and parses `source`, then elaborates each test module whose name
 /// contains `filter`, in declaration order. Paths in `source` are relative
 /// to `directory`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compile_tests(
     source_id: SourceId,
     source: &str,
     directory: &Path,
     filter: &str,
 ) -> Result<Vec<Test>, CompileError> {
+    let root = Source {
+        package: Vec::new(),
+        id: source_id,
+        text: source,
+        directory: directory.to_path_buf(),
+    };
+    source_tests(&[root], filter)
+}
+
+/// Lexes and parses `sources`, then elaborates each test module whose
+/// path contains `filter`: package by package, then in declaration order.
+pub fn source_tests(sources: &[Source], filter: &str) -> Result<Vec<Test>, CompileError> {
     on_compiler_thread(|| {
-        let tokens = lex(source_id, source)?;
-        let file = parse_source_file(source_id, tokens)?;
-        let tests = test_modules(&file)
+        let program = parse(sources)?;
+        let resolver = Resolver::new(&program).map_err(ElabError::rendered)?;
+        let tests = test_modules(&program, &resolver)
             .into_iter()
-            .map(|module| &module.signature.name.value)
-            .filter(|name| name.as_str().contains(filter))
-            .map(|name| Test {
-                name: name.clone(),
-                result: lower_test(&file, directory, name).map_err(CompileError::from),
+            .filter(|(_, name)| name.as_str().contains(filter))
+            .map(|(test, name)| Test {
+                name,
+                result: lower_test(&program, &resolver, test).map_err(CompileError::from),
             })
             .collect();
         Ok(tests)
     })
+}
+
+/// The sources of `spool`, whose texts are in `sources`.
+pub fn spool_sources<'s>(spool: &Spool, sources: &'s SourceMap) -> Vec<Source<'s>> {
+    spool
+        .files
+        .iter()
+        .map(|file| Source {
+            package: file.package.clone(),
+            id: file.source,
+            text: &sources.file(file.source).text,
+            directory: file.directory.clone(),
+        })
+        .collect()
+}
+
+/// Compiles `spool`, whose top module is `top`, else the one `wire.toml` names.
+pub fn compile_spool(
+    spool: &Spool,
+    sources: &SourceMap,
+    top: Option<&TopRequest>,
+) -> Result<Design, CompileError> {
+    let manifest_top = spool
+        .manifest
+        .as_ref()
+        .and_then(|manifest| manifest.top.as_ref())
+        .map(|top| TopRequest {
+            path: top.value.clone(),
+            span: top.span,
+        });
+    compile_sources(
+        &spool_sources(spool, sources),
+        top.or(manifest_top.as_ref()),
+    )
+}
+
+/// The parsed files of `sources`.
+fn parse(sources: &[Source]) -> Result<Program, CompileError> {
+    let files = sources
+        .iter()
+        .map(|source| {
+            let tokens = lex(source.id, source.text)?;
+            Ok(ProgramFile {
+                package: source.package.clone(),
+                ast: parse_source_file(source.id, tokens)?,
+                directory: source.directory.clone(),
+            })
+        })
+        .collect::<Result<_, CompileError>>()?;
+    Ok(Program { files })
 }
 
 /// Runs `compile` on a thread with a large stack.
@@ -80,22 +181,4 @@ fn on_compiler_thread<T: Send>(compile: impl FnOnce() -> T + Send) -> T {
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
-}
-
-fn compile_here(
-    source_id: SourceId,
-    source: &str,
-    directory: &Path,
-) -> Result<Design, CompileError> {
-    let tokens = lex(source_id, source)?;
-    let file = parse_source_file(source_id, tokens)?;
-    let modules = file
-        .items
-        .iter()
-        .filter(|item| matches!(item.kind, ItemKind::Module(_)))
-        .count();
-    if modules == test_modules(&file).len() {
-        return Err(CompileError::NoModule(source_id));
-    }
-    Ok(lower_design(&file, directory)?)
 }

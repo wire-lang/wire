@@ -360,9 +360,12 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// The pipeline a call instantiates, if its callee names one.
-    pub(super) fn pipeline_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>> {
+    pub(super) fn pipeline_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>>
+    where
+        'a: 'e,
+    {
         self.item_callee(expr)
-            .filter(|callee| self.elaborator.pipelines.contains_key(&callee.name.value))
+            .filter(|callee| self.elaborator.pipelines.contains_key(callee.key))
     }
 
     /// A call to a pipeline: an instance, whose result is the call's value.
@@ -378,7 +381,7 @@ impl<'a> Lowerer<'a, '_> {
         if self.isolated() {
             return Err(error(ElabErrorKind::NotInFunction("call a pipeline"), span));
         }
-        let item = self.elaborator.pipelines[&callee.name.value];
+        let item = self.elaborator.pipelines[callee.key];
         order_arguments(&item.name.value, &item.parameters, arguments, span)?;
 
         let index = self.instantiate_call(callee, arguments, span, expected)?;

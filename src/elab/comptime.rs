@@ -30,6 +30,8 @@ use super::value::{
     self, Declared, Function, admit, convert, declared_type, describe, is_comptime_type, mismatch,
 };
 use super::{BLOCK_STATEMENT_ATTRIBUTES, check_attributes, duplicate};
+use crate::ir::DomainId;
+use crate::resolve::{FileId, Resolved, Resolver, Target};
 
 /// What an expression is at elaboration time.
 pub(super) enum Eval<'e> {
@@ -144,6 +146,8 @@ enum State {
 #[derive(Default)]
 pub(super) struct Constants<'a> {
     items: Vec<&'a ast::ConstItem>,
+    /// The key of each item.
+    keys: Vec<Symbol>,
     indices: HashMap<Symbol, usize>,
     states: RefCell<HashMap<Symbol, State>>,
 }
@@ -151,11 +155,16 @@ pub(super) struct Constants<'a> {
 impl<'a> Constants<'a> {
     /// Adds `item`, unless the scope has an item of that name. The caller reports the duplicate.
     pub(super) fn insert(&mut self, item: &'a ast::ConstItem) {
-        if self.contains(&item.name.value) {
+        self.insert_key(item.name.value.clone(), item);
+    }
+
+    /// Adds `item` under `key`, unless the scope has an item with that key.
+    pub(super) fn insert_key(&mut self, key: Symbol, item: &'a ast::ConstItem) {
+        if self.contains(&key) {
             return;
         }
-        self.indices
-            .insert(item.name.value.clone(), self.items.len());
+        self.indices.insert(key.clone(), self.items.len());
+        self.keys.push(key);
         self.items.push(item);
     }
 
@@ -169,19 +178,29 @@ impl<'a> Constants<'a> {
 
     /// Evaluates every item, so an unused one is still checked.
     pub(super) fn evaluate_all(&self, names: Names) -> ElabResult<()> {
-        for item in &self.items {
-            self.force(&item.name, names)?;
+        for (key, item) in self.keys.iter().zip(&self.items) {
+            self.force_key(key, &item.name, names.in_file_of(key))?;
         }
         Ok(())
     }
 
     /// The item `name` refers to, evaluated with this scope's `names`.
     fn force(&self, name: &ast::Ident, names: Names) -> ElabResult<Option<Constant>> {
-        let Some(item) = self.get(&name.value) else {
+        self.force_key(&name.value, name, names)
+    }
+
+    /// The item with `key`, named by `name`, evaluated with `names`.
+    pub(super) fn force_key(
+        &self,
+        key: &Symbol,
+        name: &ast::Ident,
+        names: Names,
+    ) -> ElabResult<Option<Constant>> {
+        let Some(item) = self.get(key) else {
             return Ok(None);
         };
 
-        match self.states.borrow().get(&name.value) {
+        match self.states.borrow().get(key) {
             Some(State::Done(constant)) => return Ok(Some(constant.clone())),
             Some(State::Evaluating) => {
                 let limit = Limit::Constant(name.value.clone());
@@ -193,14 +212,14 @@ impl<'a> Constants<'a> {
         names.budget.enter(name.span)?;
         self.states
             .borrow_mut()
-            .insert(name.value.clone(), State::Evaluating);
+            .insert(key.clone(), State::Evaluating);
         let constant = evaluate_constant(item, names);
         names.budget.leave();
 
         let constant = constant?;
         self.states
             .borrow_mut()
-            .insert(name.value.clone(), State::Done(constant.clone()));
+            .insert(key.clone(), State::Done(constant.clone()));
         Ok(Some(constant))
     }
 }
@@ -416,10 +435,15 @@ impl<'a> ModuleNames<'a> {
 pub(super) struct Names<'n> {
     pub(super) params: &'n Params,
     pub(super) domains: &'n Domains,
-    pub(super) file: &'n Constants<'n>,
-    /// The file's structs and type aliases.
+    /// The `const` items of every file, by key.
+    pub(super) constants: &'n Constants<'n>,
+    /// The packages, items and imports, which say what a name in a file's scope names.
+    pub(super) resolver: &'n Resolver,
+    /// The file whose scope names are looked up in.
+    pub(super) file: FileId,
+    /// The structs, enums, aliases and interfaces of every file, by key.
     pub(super) types: &'n TypeItems<'n>,
-    /// The file's `fn` items.
+    /// The `fn` items of every file, by key.
     pub(super) functions: &'n Functions<'n>,
     /// `None` for file constants, generic parameter defaults and function bodies.
     pub(super) module: Option<&'n ModuleNames<'n>>,
@@ -437,6 +461,14 @@ pub(super) struct Names<'n> {
     pub(super) budget: &'n Budget,
     /// Whose steps `budget` counts, as `Limit::Steps` names it.
     pub(super) owner: &'n Symbol,
+}
+
+/// What a path names: an item, by key, the segment naming it, and the
+/// segments after it, which name a variant or a function of the item.
+pub(super) struct PathItem<'p> {
+    pub(super) key: Symbol,
+    pub(super) name: &'p ast::Ident,
+    pub(super) rest: &'p [ast::Ident],
 }
 
 /// What `Names::find` finds.
@@ -499,11 +531,107 @@ impl<'n> Names<'n> {
                 || self
                     .module
                     .is_some_and(|module| module.is_comptime(self.scope, name))
-                || self.file.contains(name))
+                || self
+                    .item_key(name)
+                    .is_some_and(|key| self.constants.contains(&key)))
+    }
+
+    /// Whether `name` names a `fn` item in the file's scope.
+    pub(super) fn is_function(&self, name: &Symbol) -> bool {
+        self.item_key(name)
+            .is_some_and(|key| self.functions.get(&key).is_some())
+    }
+
+    /// The generic parameters of the interface `path` names, or `None` if
+    /// it names none. Generic parameters don't hide it here.
+    pub(super) fn interface_generics(&self, path: &ast::Path) -> Option<&'n [ast::GenericParam]> {
+        let item = self.path_item(path).ok()??;
+        if !item.rest.is_empty() {
+            return None;
+        }
+        self.types.interface_generics(&item.key)
     }
 
     pub(super) fn is_domain(&self, name: &Symbol) -> bool {
-        !self.is_signal(name) && (self.params.is_domain(name) || self.domains.find(name).is_some())
+        !self.is_signal(name)
+            && (self.params.is_domain(name)
+                || self
+                    .item_key(name)
+                    .is_some_and(|key| self.domains.find(&key).is_some()))
+    }
+
+    /// The domain `name` refers to: a domain parameter, else a domain item.
+    pub(super) fn domain(&self, name: &ast::Ident) -> ElabResult<DomainId> {
+        if let Some(id) = self.params.domain(&name.value) {
+            return Ok(id);
+        }
+        match self.item(name)? {
+            Some(key) => self.domains.find(&key),
+            None => None,
+        }
+        .ok_or_else(|| error(ElabErrorKind::UnknownName(name.value.clone()), name.span))
+    }
+
+    /// The key of the item `name` names in the file's scope, or `None` if it
+    /// names none. Locals, parameters and signals don't hide it here.
+    pub(super) fn item(&self, name: &ast::Ident) -> ElabResult<Option<Symbol>> {
+        match self.resolver.lookup(self.file, name)? {
+            Some(Target::Item(item)) => Ok(Some(self.resolver.item(item).key.clone())),
+            Some(Target::Package(_)) | None => Ok(None),
+        }
+    }
+
+    /// `item` without its errors: `None` where looking `name` up fails too.
+    fn item_key(&self, name: &Symbol) -> Option<Symbol> {
+        match self.resolver.find(self.file, name)? {
+            Target::Item(item) => Some(self.resolver.item(item).key.clone()),
+            Target::Package(_) => None,
+        }
+    }
+
+    /// The item `path` names: the key of the item, the segment that names
+    /// it, and the segments after it. `None` if its first segment names
+    /// nothing in the file's scope, or if the path names a package.
+    pub(super) fn path_item<'p>(&self, path: &'p ast::Path) -> ElabResult<Option<PathItem<'p>>> {
+        self.segments_item(&path.segments)
+    }
+
+    /// `path_item` for the path made of `segments`.
+    pub(super) fn segments_item<'p>(
+        &self,
+        segments: &'p [ast::Ident],
+    ) -> ElabResult<Option<PathItem<'p>>> {
+        let Some(resolved) = self.resolver.resolve(self.file, segments)? else {
+            return Ok(None);
+        };
+        let Target::Item(item) = resolved.target else {
+            return Ok(None);
+        };
+        let named = segments.len() - resolved.rest.len() - 1;
+        Ok(Some(PathItem {
+            key: self.resolver.item(item).key.clone(),
+            name: &segments[named],
+            rest: resolved.rest,
+        }))
+    }
+
+    /// Whether `path` names a package.
+    pub(super) fn is_package(&self, path: &ast::Path) -> ElabResult<bool> {
+        Ok(matches!(
+            self.resolver.resolve(self.file, &path.segments)?,
+            Some(Resolved {
+                target: Target::Package(_),
+                ..
+            })
+        ))
+    }
+
+    /// These names, looked up in the file that declares the item `key`.
+    pub(super) fn in_file_of(self, key: &Symbol) -> Self {
+        match self.resolver.file_of_key(key) {
+            Some(file) => Names { file, ..self },
+            None => self,
+        }
     }
 
     /// The constant `name` stands for: a generic parameter's value, a `const`
@@ -542,15 +670,37 @@ impl<'n> Names<'n> {
             }
         }
 
+        let Some(key) = self.item(name)? else {
+            return Ok(None);
+        };
         let scope = Names {
             params: &NO_PARAMS,
             module: None,
             comb: None,
             locals: &[],
             block: None,
-            ..self
+            ..self.in_file_of(&key)
         };
-        self.file.force(name, scope)
+        self.constants.force_key(&key, name, scope)
+    }
+
+    /// The constant a qualified `path` names, or `None` if it names no `const` item.
+    pub(super) fn path_constant(self, path: &ast::Path) -> ElabResult<Option<Constant>> {
+        let Some(named) = self.path_item(path)? else {
+            return Ok(None);
+        };
+        if !named.rest.is_empty() || !self.constants.contains(&named.key) {
+            return Ok(None);
+        }
+        let scope = Names {
+            params: &NO_PARAMS,
+            module: None,
+            comb: None,
+            locals: &[],
+            block: None,
+            ..self.in_file_of(&named.key)
+        };
+        self.constants.force_key(&named.key, named.name, scope)
     }
 }
 
@@ -599,6 +749,15 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
         }
         ExprKind::Path(path) => {
             let Some(name) = path.as_single() else {
+                if let Some(constant) = names.path_constant(path)? {
+                    if constant.ty.is_some() && mode == Mode::Hardware {
+                        return Ok(runtime);
+                    }
+                    return Ok(Eval::Value(constant.value));
+                }
+                if let Some(function) = path_function_value(path, &[], names)? {
+                    return Ok(Eval::Value(function));
+                }
                 return literal(expr, names, mode);
             };
             match names.constant(name)? {
@@ -618,7 +777,10 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
                 return Ok(runtime);
             };
             let Some(name) = path.as_single() else {
-                return Ok(runtime);
+                return match path_function_value(path, arguments, names)? {
+                    Some(function) => Ok(Eval::Value(function)),
+                    None => Ok(runtime),
+                };
             };
             if names.constant(name)?.is_some() || names.is_signal(&name.value) {
                 return Ok(runtime);
@@ -720,12 +882,40 @@ fn function_value(
     arguments: &[GenericArg],
     names: Names,
 ) -> ElabResult<Option<Comptime>> {
-    let Some(function) = names.functions.get(&name.value) else {
+    match names.item(name)? {
+        Some(key) => keyed_function_value(&key, name, arguments, names),
+        None => Ok(None),
+    }
+}
+
+/// The function a qualified `path` names as a value, with explicit generic
+/// `arguments`, or `None` if it names no function.
+fn path_function_value(
+    path: &ast::Path,
+    arguments: &[GenericArg],
+    names: Names,
+) -> ElabResult<Option<Comptime>> {
+    match names.path_item(path)? {
+        Some(item) if item.rest.is_empty() => {
+            keyed_function_value(&item.key, item.name, arguments, names)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Function `key`, named by `name`, as a value, or `None` if `key` is no function.
+fn keyed_function_value(
+    key: &Symbol,
+    name: &ast::Ident,
+    arguments: &[GenericArg],
+    names: Names,
+) -> ElabResult<Option<Comptime>> {
+    let Some(function) = names.functions.get(key) else {
         return Ok(None);
     };
-    let partial = Partial::explicit(&name.value, &function.generics, arguments, names)?;
+    let partial = Partial::explicit(&name.value, key, &function.generics, arguments, names)?;
     let function = Function {
-        name: name.value.clone(),
+        key: key.clone(),
         arguments: partial.slots(),
     };
     Ok(Some(Comptime::Function(Box::new(function))))
@@ -884,19 +1074,22 @@ pub(super) fn callee(
         return Ok(None);
     };
     let Some(name) = path.as_single() else {
-        return Ok(None);
+        return Ok(names
+            .path_item(path)?
+            .filter(|item| item.rest.is_empty() && names.functions.get(&item.key).is_some())
+            .map(|item| (item.key, None)));
     };
     match names.constant(name)? {
         Some(Constant {
             value: Comptime::Function(function),
             ..
-        }) => Ok(Some((function.name.clone(), Some(*function)))),
+        }) => Ok(Some((function.key.clone(), Some(*function)))),
         Some(_) => Ok(None),
         None if names.is_signal(&name.value) => Ok(None),
         None => Ok(names
-            .functions
-            .get(&name.value)
-            .map(|_| (name.value.clone(), None))),
+            .item(name)?
+            .filter(|key| names.functions.get(key).is_some())
+            .map(|key| (key, None))),
     }
 }
 
@@ -936,17 +1129,18 @@ fn call<'e>(
         return literal(expr, names, mode);
     }
 
-    let Some((function, bound)) = callee(target, names)? else {
+    let Some((key, bound)) = callee(target, names)? else {
         return Ok(runtime);
     };
     let function = names
         .functions
-        .get(&function)
+        .get(&key)
         .expect("a callee names a function");
     if !is_compile_time(function) {
         return Ok(runtime);
     }
     let value = call_function(
+        &key,
         function,
         bound.as_ref(),
         generic_arguments,
@@ -962,6 +1156,7 @@ fn call<'e>(
 /// caller's `names`. Its body runs at elaboration time, where everything
 /// must be compile-time.
 pub(super) fn call_function(
+    key: &Symbol,
     function: &ast::FunctionItem,
     bound: Option<&Function>,
     generic_arguments: &[GenericArg],
@@ -973,15 +1168,15 @@ pub(super) fn call_function(
     let name = &function.name.value;
     let label = |failure| call_label(failure, name, span);
     let mut partial = match bound {
-        Some(bound) => Partial::bound(name, &function.generics, bound, generic_arguments)?,
-        None => Partial::explicit(name, &function.generics, generic_arguments, names)?,
+        Some(bound) => Partial::bound(name, key, &function.generics, bound, generic_arguments)?,
+        None => Partial::explicit(name, key, &function.generics, generic_arguments, names)?,
     };
 
     // Each argument binds what its parameter's type leaves unbound.
     let mut values = Vec::new();
     for (param, argument) in function.parameters.iter().zip(&ordered) {
         let (value, ty) = typed_argument(&argument.value, names)?;
-        partial.infer_comptime(&param.ty, &value, ty, argument.value.span)?;
+        partial.infer_comptime(&param.ty, &value, ty, argument.value.span, names.resolver)?;
         values.push(value);
     }
 
@@ -992,7 +1187,7 @@ pub(super) fn call_function(
         scope: BODY,
         locals: &[],
         block: None,
-        ..names
+        ..names.in_file_of(key)
     };
     let params = partial.finish(Some(span), Unbound::Call, false, file, &label)?;
     let written = params.written(name, names.domains);
@@ -1049,9 +1244,11 @@ pub(super) fn typed_argument(expr: &ast::Expr, names: Names) -> ElabResult<(Comp
     match &expr.kind {
         ExprKind::Parenthesized(inner) => return typed_argument(inner, names),
         ExprKind::Path(path) => {
-            if let Some(name) = path.as_single()
-                && let Some(constant) = names.constant(name)?
-            {
+            let constant = match path.as_single() {
+                Some(name) => names.constant(name)?,
+                None => names.path_constant(path)?,
+            };
+            if let Some(constant) = constant {
                 return Ok((constant.value, constant.ty));
             }
         }
@@ -1547,8 +1744,17 @@ pub(super) fn require_argument(
     match argument {
         GenericArg::Const(expr) => require_value(expr, names),
         GenericArg::Infer(_) => Ok(None),
-        GenericArg::Type(_) => {
+        GenericArg::Type(ty) => {
             let Some(name) = argument_name(argument) else {
+                if let ast::TypeKind::Path { path, arguments } = &ty.kind
+                    && arguments.is_empty()
+                    && path.segments.len() > 1
+                {
+                    if let Some(constant) = names.path_constant(path)? {
+                        return Ok(Some(constant.value));
+                    }
+                    return path_function_value(path, &[], names);
+                }
                 return Ok(None);
             };
             if let Some(constant) = names.constant(name)? {
@@ -1572,7 +1778,7 @@ fn not_comptime(expr: &ast::Expr, names: Names) -> ElabError {
     };
     match path.as_single() {
         Some(name) => name_error(name, names),
-        None => unsupported("qualified names", path.span),
+        None => super::aggregate::not_a_value_path(path, names),
     }
 }
 

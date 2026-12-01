@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use crate::ast::{self, DomainFieldKind, ExprKind};
-use crate::elab::generics::Params;
 use crate::ir::{
     Clocking, Domain, DomainId, Edge, Init, Instance, InstanceId, NodeId, NodeKind, Output, Port,
     ReadKind, Reset, ResetKind, ResetPolarity, Signal, Source,
@@ -9,6 +8,7 @@ use crate::ir::{
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::{Span, Spanned};
 
+use super::comptime::Names;
 use super::error::{
     ClockClash, DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported,
 };
@@ -159,7 +159,7 @@ fn literal_u64(literal: &IntLiteral) -> Option<u64> {
     }
 }
 
-/// The file's domains, `Sys` first.
+/// The program's domains, `Sys` first, by item key.
 pub(super) struct Domains {
     pub(super) list: Vec<Domain>,
     ids: HashMap<Symbol, DomainId>,
@@ -195,8 +195,9 @@ impl Domains {
         &self.list[id.0 as usize]
     }
 
-    pub(super) fn find(&self, name: &Symbol) -> Option<DomainId> {
-        self.ids.get(name).copied()
+    /// The domain item `key`.
+    pub(super) fn find(&self, key: &Symbol) -> Option<DomainId> {
+        self.ids.get(key).copied()
     }
 
     /// Where domain `id` is defined, or `None` for `Sys`.
@@ -204,38 +205,12 @@ impl Domains {
         self.spans[id.0 as usize]
     }
 
-    /// The domain `name` refers to.
-    pub(super) fn lookup(&self, name: &ast::Ident) -> ElabResult<DomainId> {
-        self.ids
-            .get(&name.value)
-            .copied()
-            .ok_or_else(|| error(ElabErrorKind::UnknownName(name.value.clone()), name.span))
-    }
-
-    /// The domain `name` refers to: a domain parameter, else a domain item.
-    pub(super) fn resolve(&self, name: &ast::Ident, params: &Params) -> ElabResult<DomainId> {
-        match params.domain(&name.value) {
-            Some(id) => Ok(id),
-            None => self.lookup(name),
-        }
-    }
-
-    pub(super) fn declare(&mut self, item: &ast::DomainItem) -> ElabResult<()> {
-        let name = &item.name;
-
-        if let Some(&id) = self.ids.get(&name.value) {
-            let duplicate = error(ElabErrorKind::DuplicateName(name.value.clone()), name.span);
-            return Err(match self.spans[id.0 as usize] {
-                Some(first) => duplicate.with_label(first, "first defined here"),
-                None => duplicate,
-            });
-        }
-
+    /// Declares the domain item `key`.
+    pub(super) fn declare(&mut self, key: &Symbol, item: &ast::DomainItem) -> ElabResult<()> {
         let id = DomainId(self.list.len() as u32);
-
         self.list.push(lower_domain(item)?);
-        self.ids.insert(name.value.clone(), id);
-        self.spans.push(Some(name.span));
+        self.ids.insert(key.clone(), id);
+        self.spans.push(Some(item.name.span));
         Ok(())
     }
 }
@@ -405,7 +380,11 @@ impl Lowerer<'_, '_> {
         match &ty.kind {
             ast::TypeKind::Domain { ty, domain } => Ok((
                 lower_type(ty, self.names())?,
-                self.elaborator.domains.resolve(domain, &self.params)?,
+                Names {
+                    params: &self.params,
+                    ..self.names()
+                }
+                .domain(domain)?,
             )),
             _ => Ok((lower_type(ty, self.names())?, self.domain)),
         }

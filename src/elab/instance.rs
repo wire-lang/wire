@@ -4,6 +4,7 @@
 use crate::ast::{self, ExprKind};
 use crate::ir::{DomainId, InstanceId, NodeId, NodeKind, Signal as ClockSignal};
 use crate::lexer::Symbol;
+use crate::resolve::Resolver;
 use crate::source::{Span, Spanned};
 
 use super::comb::Target;
@@ -25,7 +26,10 @@ use super::{
 /// A call's module and its generic arguments.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Callee<'e> {
+    /// The segment that names the module.
     pub(super) name: &'e ast::Ident,
+    /// The module's item key.
+    pub(super) key: &'e Symbol,
     pub(super) arguments: &'e [ast::GenericArg],
     /// The whole callee expression: `Delay::<8>`.
     pub(super) span: Span,
@@ -34,13 +38,19 @@ pub(super) struct Callee<'e> {
 impl<'a> Lowerer<'a, '_> {
     /// The module a call instantiates, if its callee names one. A pipeline
     /// is not one: its call is a value.
-    pub(super) fn module_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>> {
+    pub(super) fn module_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>>
+    where
+        'a: 'e,
+    {
         self.item_callee(expr)
-            .filter(|callee| !self.elaborator.pipelines.contains_key(&callee.name.value))
+            .filter(|callee| !self.elaborator.pipelines.contains_key(callee.key))
     }
 
     /// The module or pipeline a call instantiates, if its callee names one.
-    pub(super) fn item_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>> {
+    pub(super) fn item_callee<'e>(&self, expr: &'e ast::Expr) -> Option<Callee<'e>>
+    where
+        'a: 'e,
+    {
         let ExprKind::Call { callee, .. } = &expr.kind else {
             return None;
         };
@@ -51,15 +61,22 @@ impl<'a> Lowerer<'a, '_> {
         let ExprKind::Path(path) = &target.kind else {
             return None;
         };
-        let name = path.as_single()?;
-        self.elaborator
-            .items
-            .contains_key(&name.value)
-            .then_some(Callee {
-                name,
-                arguments,
-                span: callee.span,
-            })
+        // A path that fails to resolve is reported where it is lowered as a value.
+        let found = self.names().path_item(path).ok()??;
+        if !found.rest.is_empty() {
+            return None;
+        }
+        let resolver: &'a Resolver = self.elaborator.resolver;
+        let key = resolver.key(&found.key)?;
+        if !self.elaborator.items.contains_key(key) {
+            return None;
+        }
+        Some(Callee {
+            name: found.name,
+            key,
+            arguments,
+            span: callee.span,
+        })
     }
 
     /// Whether `expr` names an instance. On an instance, `.next` is the
@@ -79,14 +96,15 @@ impl<'a> Lowerer<'a, '_> {
     /// The explicit generic arguments of `callee`'s module, or `InvalidTest`
     /// if it is a test module.
     pub(super) fn explicit_arguments(&self, callee: Callee<'_>) -> ElabResult<Partial<'a>> {
-        if self.elaborator.tests.contains(&callee.name.value) {
+        if self.elaborator.tests.contains(callee.key) {
             let problem = TestProblem::Instantiated(callee.name.value.clone());
             return Err(error(ElabErrorKind::InvalidTest(problem), callee.span));
         }
-        let item = self.elaborator.items[&callee.name.value];
+        let item = self.elaborator.items[callee.key];
         let module = &callee.name.value;
         Partial::explicit(
             module,
+            callee.key,
             &item.signature.generics,
             callee.arguments,
             self.names(),
@@ -95,8 +113,8 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Whether an instance of `callee` with `partial` has arguments to infer from its inputs.
     pub(super) fn infers_from_inputs(&self, callee: Callee<'_>, partial: &Partial) -> bool {
-        let item = self.elaborator.items[&callee.name.value];
-        let external = self.elaborator.externs.contains_key(&callee.name.value);
+        let item = self.elaborator.items[callee.key];
+        let external = self.elaborator.externs.contains_key(callee.key);
         partial.is_open()
             && item_inputs(item, external)
                 .iter()
@@ -134,17 +152,18 @@ impl<'a> Lowerer<'a, '_> {
         arguments: &[ast::Argument],
         expected: Option<Ty>,
     ) -> ElabResult<usize> {
-        let item = self.elaborator.items[&callee.name.value];
+        let item = self.elaborator.items[callee.key];
         let module = &callee.name.value;
-        let external = self.elaborator.externs.contains_key(module);
+        let external = self.elaborator.externs.contains_key(callee.key);
 
         if partial.is_open() {
             let parts = input_parts(item, external, arguments);
             let outputs = item_outputs(item);
+            let resolver = self.elaborator.resolver;
             self.infer_parts(&mut partial, &parts, true, |partial| {
                 match (expected, &outputs[..]) {
                     (Some(expected), [output]) if !external || clock_type(&output.ty).is_none() => {
-                        partial.infer(&output.ty, expected, span)
+                        partial.infer(&output.ty, expected, span, resolver)
                     }
                     _ => Ok(()),
                 }
@@ -154,7 +173,9 @@ impl<'a> Lowerer<'a, '_> {
         // The instance's budget covers its generic defaults, its ports and its body.
         let budget = Budget::default();
         let params = {
-            let base = self.elaborator.signature_names(&NO_PARAMS, &budget, module);
+            let base = self
+                .elaborator
+                .signature_names(callee.key, &NO_PARAMS, &budget, module);
             partial.finish(Some(callee.span), Unbound::Call, true, base, &|failure| {
                 signature_label(failure, module, callee.span)
             })?
@@ -172,9 +193,13 @@ impl<'a> Lowerer<'a, '_> {
         }
 
         let (module, module_name, signature) = if variables.is_empty() {
-            let id = self
-                .elaborator
-                .elaborate_instance(item, params, budget, Some(callee.span))?;
+            let id = self.elaborator.elaborate_instance(
+                callee.key.clone(),
+                item,
+                params,
+                budget,
+                Some(callee.span),
+            )?;
             let module_name = self.elaborator.written[id.0 as usize].clone();
             let signature = self.elaborator.signatures[id.0 as usize].clone();
             (Some(id), module_name, signature)
@@ -187,12 +212,12 @@ impl<'a> Lowerer<'a, '_> {
                 module: Some(&constants),
                 ..self
                     .elaborator
-                    .signature_names(&params, &budget, &module_name)
+                    .signature_names(callee.key, &params, &budget, &module_name)
             };
             // Elaborating the instance computes its ports again, so these
             // steps are given back.
             let steps = budget.steps();
-            let pipeline = self.elaborator.pipelines.get(&callee.name.value).copied();
+            let pipeline = self.elaborator.pipelines.get(callee.key).copied();
             let signature =
                 module_ports(item, names, &variables, pipeline, external).map_err(|failure| {
                     failure.with_label(
@@ -204,6 +229,7 @@ impl<'a> Lowerer<'a, '_> {
 
             self.pending.push(PendingInstance {
                 index,
+                key: callee.key.clone(),
                 item,
                 params,
                 variables,
@@ -297,6 +323,7 @@ impl<'a> Lowerer<'a, '_> {
             }
 
             let id = self.elaborator.elaborate_instance(
+                pending.key,
                 pending.item,
                 params,
                 pending.budget,

@@ -4,10 +4,12 @@ use crate::compile::CompileError;
 use crate::elab::ElabError;
 use crate::lexer::LexError;
 use crate::parser::ParseError;
-use crate::source::{SourceMap, Span};
+use crate::source::{SourceId, SourceMap, Span};
+use crate::spool::SpoolError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
+    /// The error kind, or empty for an error that has none.
     pub code: &'static str,
     pub message: String,
     pub span: Span,
@@ -24,9 +26,17 @@ impl Diagnostic {
         }
     }
 
+    /// An error without a kind or a location, such as a problem with a file.
+    pub fn plain(message: impl Into<String>) -> Self {
+        Self::new("", message, Span::command_line())
+    }
+
     pub fn render(&self, sources: &SourceMap) -> String {
         let mut out = String::new();
-        let header = format!("error[{}]: {}", self.code, self.message);
+        let header = match self.code {
+            "" => format!("error: {}", self.message),
+            code => format!("error[{code}]: {}", self.message),
+        };
         write_snippet(&mut out, sources, self.span, &header);
         for (span, label) in &self.labels {
             write_snippet(&mut out, sources, *span, &format!("note: {label}"));
@@ -37,7 +47,12 @@ impl Diagnostic {
 
 /// `file:line:column: header`, then the source line with the span underlined.
 /// A span that runs past its first line is underlined to the end of that line.
+/// A span on the command line is the header alone.
 fn write_snippet(out: &mut String, sources: &SourceMap, span: Span, header: &str) {
+    if span.source == SourceId::COMMAND_LINE {
+        writeln!(out, "{header}").unwrap();
+        return;
+    }
     let file = sources.file(span.source);
     let (line, column) = file.location(span.start);
     let text = file.line_text(line - 1);
@@ -98,9 +113,11 @@ impl From<CompileError> for Diagnostic {
             CompileError::Lex(error) => error.into(),
             CompileError::Parse(error) => error.into(),
             CompileError::Elab(error) => error.into(),
-            CompileError::NoModule(source) => {
-                Self::new("NoModule", "no module in file", Span::new(source, 0, 0))
+            CompileError::Spool(SpoolError::Command(message)) => Self::plain(message),
+            CompileError::Spool(SpoolError::Invalid { message, span }) => {
+                Self::new("InvalidSpool", message, span)
             }
+            CompileError::NoModule => Self::plain(CompileError::NoModule.to_string()),
         }
     }
 }
@@ -128,6 +145,24 @@ mod tests {
         assert_eq!(file.location(4), (2, 1));
         assert_eq!(file.location(text.find('x').unwrap() as u32), (2, 4));
         assert_eq!(file.line_text(0), "ab");
+    }
+
+    #[test]
+    fn renders_errors_without_a_location() {
+        let sources = SourceMap::default();
+        let plain = Diagnostic::plain("no module can be the top module");
+        assert_eq!(
+            plain.render(&sources),
+            "error: no module can be the top module\n"
+        );
+
+        let mut top = Diagnostic::new("UnknownName", "unknown name `Nope`", Span::command_line());
+        top.labels
+            .push((Span::command_line(), "a label".to_owned()));
+        assert_eq!(
+            top.render(&sources),
+            "error[UnknownName]: unknown name `Nope`\nnote: a label\n"
+        );
     }
 
     #[test]

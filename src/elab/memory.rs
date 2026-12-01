@@ -19,8 +19,8 @@ use super::literal::constant;
 use super::types::Ty;
 use super::value::{describe, mismatch};
 use super::{
-    Binding, Lowerer, Value, attribute_argument, attribute_word, check_attributes, duplicate,
-    single_name,
+    Binding, Lowerer, Value, attribute_argument, attribute_name, attribute_word, check_attributes,
+    duplicate,
 };
 
 /// A memory of the module being lowered.
@@ -116,7 +116,7 @@ impl<'a> Lowerer<'a, '_> {
     fn memory_settings<'s>(&self, attributes: &'s [ast::Attribute]) -> ElabResult<Settings<'s>> {
         let mut settings = Settings::default();
         for attribute in attributes {
-            let name = single_name(&attribute.path)?;
+            let name = attribute_name(attribute)?;
             if !MEMORY_ATTRIBUTES.contains(&name.value.as_str()) {
                 check_attributes(
                     std::slice::from_ref(attribute),
@@ -184,14 +184,17 @@ impl<'a> Lowerer<'a, '_> {
     ) -> ElabResult<Vec<Bits>> {
         let problem = |problem| error(ElabErrorKind::InvalidInitFile(Box::new(problem)), at);
         let shown = path.to_string();
-        let text = fs::read_to_string(self.elaborator.directory.join(path.as_str())).map_err(
-            |failure| {
-                problem(InitFileProblem::Unreadable {
-                    path: shown.clone(),
-                    reason: failure.to_string(),
-                })
-            },
-        )?;
+        let text = fs::read_to_string(
+            self.elaborator.program.files[self.file.0 as usize]
+                .directory
+                .join(path.as_str()),
+        )
+        .map_err(|failure| {
+            problem(InitFileProblem::Unreadable {
+                path: shown.clone(),
+                reason: failure.to_string(),
+            })
+        })?;
 
         let width = element.width();
         let mut words = Vec::new();
