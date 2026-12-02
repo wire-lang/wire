@@ -1626,6 +1626,7 @@ mod tests {
             span: Span::new(SourceId::new(0), 0, 0),
             name: None,
             generated: false,
+            pinned: false,
             domain: None,
             iteration: Vec::new(),
         }
@@ -1860,6 +1861,7 @@ mod tests {
                 depth: 5,
                 init: (0..3).map(|_| rng.bits(width)).collect(),
                 writes: Vec::new(),
+                pinned: false,
                 span: Span::new(SourceId::new(0), 0, 0),
                 iteration: Vec::new(),
             };

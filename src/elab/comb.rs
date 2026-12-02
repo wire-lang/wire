@@ -15,10 +15,7 @@ use super::generate::loop_range;
 use super::interface::Member;
 use super::matching::MatchKind;
 use super::types::Ty;
-use super::{
-    BLOCK_STATEMENT_ATTRIBUTES, Binding, Lowerer, Value, check_attributes, check_reserved_word,
-    is_next, single_name,
-};
+use super::{Binding, Lowerer, Value, check_attributes, check_reserved_word, is_next, single_name};
 
 /// Something a `comb` block assigns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,7 +543,7 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     fn lower_comb_statement(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
-        check_attributes(&statement.attributes, &[], BLOCK_STATEMENT_ATTRIBUTES)?;
+        check_attributes(&statement.attributes, &[], &[])?;
         match &statement.kind {
             // A block's constants are bound on entering it.
             StmtKind::Empty | StmtKind::Const(_) => Ok(()),

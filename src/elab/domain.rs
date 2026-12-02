@@ -407,7 +407,7 @@ impl Lowerer<'_, '_> {
         at: Span,
     ) -> Value {
         let wire = self.push_value(NodeKind::Wire { driver: value.node }, value.ty, name.span);
-        self.pins
+        self.domain_pins
             .insert(wire.node, Pin::new(domain, name, Some(at)));
         wire
     }
@@ -660,9 +660,10 @@ impl Lowerer<'_, '_> {
             })
         });
         for (memory, operand, at) in reads.chain(writes) {
-            let memory = &self.memories[memory].memory;
+            let slot = &self.memories[memory];
+            let memory = &slot.memory;
             let declared = Term::Domain(memory.domain);
-            let subject = (memory.span, |_: &mut Unifier| format!("`{}`", memory.name));
+            let subject = (memory.span, |_: &mut Unifier| format!("`{}`", slot.name));
             self.drive(&mut unifier, term(operand), declared, at, subject)?;
         }
 
@@ -819,7 +820,7 @@ impl Lowerer<'_, '_> {
         }
         let term = first.map_or(Term::None, |(_, term)| term);
 
-        let Some(pin) = self.pins.get(&NodeId(index as u32)) else {
+        let Some(pin) = self.domain_pins.get(&NodeId(index as u32)) else {
             return Ok(term);
         };
         let at = pin.at.unwrap_or_else(|| {
@@ -918,7 +919,9 @@ impl Lowerer<'_, '_> {
             let mut stack = vec![next.0 as usize];
             while let Some(at) = stack.pop() {
                 // A `let` declared in a domain is in that domain, so it is no choice.
-                if !is_choice(self.nodes[at].kind) || self.pins.contains_key(&NodeId(at as u32)) {
+                if !is_choice(self.nodes[at].kind)
+                    || self.domain_pins.contains_key(&NodeId(at as u32))
+                {
                     continue;
                 }
                 match choices.get(&at) {

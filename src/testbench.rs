@@ -1829,6 +1829,31 @@ mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn pinned_names_match_verilator() {
+        differential(
+            r#"module Inner(x: in u<4>) -> (y: out u<4>) {
+                reg acc: u<4> = 0;
+                acc.next = acc +% x;
+                y = acc;
+            }
+
+            #[top]
+            module Top(a: in u<4>, sel: in u<2>) -> (b: out u<4>, c: out u<4>) {
+                #[name("u_inner")] let i = Inner(a);
+                #[name("total_q")] reg total: u<4> = 0;
+                #[name("wire")] let s = i +% total;
+                #[name("store")] mem m: [u<4>; 4] = [1, 2, 3, 4];
+                let total_q = s ^ a;
+                total.next = s;
+                b = m.read(sel) +% total_q;
+                c = s;
+            }"#,
+            200,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn constant_orderings_pass_lint() {
         differential(
             "const TOP: u<4> = 15;

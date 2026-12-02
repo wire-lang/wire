@@ -27,7 +27,7 @@ use super::{
 };
 
 /// What `#[name]` takes.
-const NAME_ARGUMENTS: &str = "one name, a `str`";
+pub(super) const NAME_ARGUMENTS: &str = "one name, a `str`";
 
 /// What `#[params]` takes.
 const PARAMS_ARGUMENTS: &str = "parameter overrides, `NAME = value, ...`";
@@ -76,7 +76,7 @@ pub(super) fn check_extern_attributes(
 }
 
 /// `UnknownName` for an attribute other than `defined`, and `DuplicateName` for one given twice.
-fn check_names(attributes: &[ast::Attribute], defined: &[&str]) -> ElabResult<()> {
+pub(super) fn check_names(attributes: &[ast::Attribute], defined: &[&str]) -> ElabResult<()> {
     for attribute in attributes {
         let name = attribute_name(attribute)?;
         if !defined.contains(&name.value.as_str()) {
@@ -90,7 +90,7 @@ fn check_names(attributes: &[ast::Attribute], defined: &[&str]) -> ElabResult<()
 }
 
 /// The attribute of `attributes` called `name`.
-fn find<'s>(attributes: &'s [ast::Attribute], name: &str) -> Option<&'s ast::Attribute> {
+pub(super) fn find<'s>(attributes: &'s [ast::Attribute], name: &str) -> Option<&'s ast::Attribute> {
     attributes.iter().find(|attribute| {
         attribute
             .path
@@ -360,7 +360,7 @@ impl ExternalNames {
 impl<'a> Lowerer<'a, '_> {
     /// The external name `#[name("NAME")]` gives, a compile-time `str` that
     /// is a Verilog identifier, else `InvalidAttributeArguments`.
-    fn external_name(&self, attribute: &ast::Attribute) -> ElabResult<(Symbol, Span)> {
+    pub(super) fn external_name(&self, attribute: &ast::Attribute) -> ElabResult<(Symbol, Span)> {
         let expr = super::attribute_argument(attribute, NAME_ARGUMENTS)?;
         match super::comptime::require(expr, self.names())? {
             Comptime::Str(name) if is_verilog_identifier(name.as_str()) => Ok((name, expr.span)),

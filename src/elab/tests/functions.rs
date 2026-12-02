@@ -372,7 +372,10 @@ fn compile_time_bodies_check_statement_attributes() {
         "fn f(const n: uint) -> uint { #[name(\"k\")] let k = n; k }",
         "y = f(2);",
     );
-    assert_eq!(lower_error(&named), ElabErrorKind::Unsupported("`#[name]`"));
+    assert_eq!(
+        lower_error(&named),
+        ElabErrorKind::UnknownName(Symbol::from("name"))
+    );
 
     let unknown = program(
         "fn f(const n: uint) -> uint { #[bogus] let k = n; k }",

@@ -21,10 +21,7 @@ use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
 use super::value::{Function, Signature, convert, declared_type};
-use super::{
-    BLOCK_STATEMENT_ATTRIBUTES, Lowerer, Value, check_attributes, check_reserved_word, duplicate,
-    single_name,
-};
+use super::{Lowerer, Value, check_attributes, check_reserved_word, duplicate, single_name};
 
 /// The `fn` items of every file, by key.
 #[derive(Default)]
@@ -591,7 +588,7 @@ impl<'a> Lowerer<'a, '_> {
         self.bind_block_constants(block, false)?;
         for statement in &block.statements {
             self.step(statement.span)?;
-            check_attributes(&statement.attributes, &[], BLOCK_STATEMENT_ATTRIBUTES)?;
+            check_attributes(&statement.attributes, &[], &[])?;
             let flow = match &statement.kind {
                 // A block's constants are bound on entering it.
                 StmtKind::Empty | StmtKind::Const(_) => Flow::Next,

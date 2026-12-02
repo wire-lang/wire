@@ -299,6 +299,8 @@ pub struct Instance {
     /// The instantiating module's `inout` port for each of the module's.
     pub inouts: Vec<usize>,
     pub name: Option<Symbol>,
+    /// Whether `name` is pinned by `#[name]`, so it is used exactly.
+    pub pinned: bool,
     pub span: Span,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,
@@ -471,6 +473,8 @@ pub struct Memory {
     /// The contents of the first words. The words after them start as poison.
     pub init: Vec<Bits>,
     pub writes: Vec<WritePort>,
+    /// Whether `name` is pinned by `#[name]`, so it is used exactly.
+    pub pinned: bool,
     pub span: Span,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,
@@ -481,6 +485,17 @@ impl Memory {
     pub fn address_width(&self) -> u32 {
         address_width(self.depth)
     }
+}
+
+/// `_0`, `_1_2`, `_n1`: each enclosing loop's value, outermost first.
+pub fn loop_suffix(iteration: &[BigInt]) -> String {
+    iteration
+        .iter()
+        .map(|value| match value.sign() {
+            num_bigint::Sign::Minus => format!("_n{}", value.magnitude()),
+            _ => format!("_{value}"),
+        })
+        .collect()
 }
 
 /// The address width of a memory `depth` words deep.
@@ -687,6 +702,9 @@ pub struct Node {
     /// Whether `name` is generated, as a pipeline stage register's is.
     /// Written names are claimed first.
     pub generated: bool,
+    /// Whether `name` is pinned by `#[name]`, so it is used exactly.
+    /// Pinned names are claimed before all others.
+    pub pinned: bool,
     /// The domain of its value, or `None` for a value built only from constants.
     pub domain: Option<DomainId>,
     /// The values of the enclosing `for` loops, outermost first.

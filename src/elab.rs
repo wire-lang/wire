@@ -15,6 +15,7 @@ mod interface;
 mod literal;
 mod matching;
 mod memory;
+mod naming;
 mod pipeline;
 mod types;
 mod value;
@@ -44,6 +45,7 @@ use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
 use error::{DirectionProblem, ElabResult, GenericProblem, Limit, TestProblem, loop_error};
 pub(crate) use error::{ElabErrorKind, ImportProblem, error, unsupported};
+use extern_module::check_names;
 use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
 use instance::{DeferredInstance, DeferredState};
@@ -252,6 +254,8 @@ struct InstanceSlot {
     /// it, by declared port.
     interfaces: Vec<Option<InterfaceValue>>,
     name: Option<Symbol>,
+    /// The name `#[name]` pins for it, which replaces `name` in the netlist.
+    pinned: Option<Symbol>,
     span: Span,
     /// The values of the enclosing `for` loops, outermost first.
     iteration: Vec<BigInt>,
@@ -270,7 +274,8 @@ impl InstanceSlot {
                 .into_iter()
                 .map(|inout| inout.expect("every `inout` port is connected"))
                 .collect(),
-            name: self.name,
+            pinned: self.pinned.is_some(),
+            name: self.pinned.or(self.name),
             span: self.span,
             iteration: self.iteration,
         }
@@ -345,7 +350,9 @@ struct Lowerer<'a, 'd> {
     /// The value-less `let`s, and the instance inputs that interface fields drive.
     let_slots: Vec<Signal>,
     /// The wires of `let`s annotated `T @ D`, which are in `D`.
-    pins: HashMap<NodeId, domain::Pin>,
+    domain_pins: HashMap<NodeId, domain::Pin>,
+    /// The names `#[name]` pins.
+    pins: naming::Pins,
     /// For each register whose `.next` is read outside the block that
     /// assigns it, a wire carrying its final next value.
     next_wires: HashMap<NodeId, Value>,
@@ -423,7 +430,8 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             current: BODY,
             outputs: Vec::new(),
             let_slots: Vec::new(),
-            pins: HashMap::new(),
+            domain_pins: HashMap::new(),
+            pins: naming::Pins::default(),
             next_wires: HashMap::new(),
             next_parts: HashMap::new(),
             interfaces: Vec::new(),
@@ -1067,9 +1075,6 @@ fn check_reserved(name: &ast::Ident) -> ElabResult<()> {
     }
 }
 
-/// The attributes a statement in a block may have, none of which blocks support yet.
-const BLOCK_STATEMENT_ATTRIBUTES: &[(&str, &str)] = &[("name", "`#[name]`")];
-
 /// Rejects attributes that aren't defined where they are written.
 /// `implemented` take no arguments, and `pending` are defined but not
 /// implemented yet.
@@ -1599,6 +1604,9 @@ fn lower<'a>(
         .collect();
 
     let (needs, sources, sourced) = lowerer.clockings(&instances, &flattened_names)?;
+    let direct = sources.iter().map(|source| source.clocking);
+    let clockings: Vec<Clocking> = needs.iter().copied().chain(direct).collect();
+    lowerer.check_pins(&flattened_names, &clockings, &instances)?;
 
     let dependencies =
         schedule::dependencies(&lowerer.nodes, &instances, &lowerer.elaborator.modules);
@@ -1875,6 +1883,7 @@ impl<'a> Lowerer<'a, '_> {
             span,
             name: None,
             generated: false,
+            pinned: false,
             domain: None,
             iteration: Vec::new(),
         });
@@ -2052,11 +2061,14 @@ impl<'a> Lowerer<'a, '_> {
             .find_map(|scope| self.scopes[scope.0].definitions.get(name).copied())
     }
 
-    /// Gives `node` its source name and the values of the loops around the current scope.
+    /// Gives `node` its source name, or the name pinned for it, and the
+    /// values of the loops around the current scope.
     fn name_node(&mut self, node: NodeId, name: &Symbol) {
         let iteration = self.module.iteration(self.current);
+        let pinned = self.take_pin(name, None);
         let node = &mut self.nodes[node.0 as usize];
-        node.name = Some(name.clone());
+        node.pinned = pinned.is_some();
+        node.name = Some(pinned.unwrap_or_else(|| name.clone()));
         node.iteration = iteration;
     }
 
@@ -2099,19 +2111,28 @@ impl<'a> Lowerer<'a, '_> {
         if let StmtKind::Mem { name, ty, init } = &statement.kind {
             return self.declare_memory(statement, name, ty, init.as_ref());
         }
-        check_attributes(&statement.attributes, &[], BLOCK_STATEMENT_ATTRIBUTES)?;
+        let attributes = &statement.attributes;
         match &statement.kind {
-            StmtKind::Reg { name, ty, init } => self.declare_register(statement, name, ty, init),
+            StmtKind::Reg { .. } | StmtKind::Let { .. } => check_names(attributes, &["name"])?,
+            _ => check_attributes(attributes, &[], &[])?,
+        }
+        match &statement.kind {
+            StmtKind::Reg { name, ty, init } => {
+                self.request_pin(attributes, name)?;
+                self.declare_register(statement, name, ty, init)
+            }
             StmtKind::Let { pattern, ty, value } => {
                 let name = match &pattern.kind {
                     ast::PatternKind::Path(path) if path.as_single().is_some() => {
                         single_name(path)?
                     }
                     _ => {
+                        Lowerer::reject_destructured_pin(attributes, pattern)?;
                         let value = value.as_ref().expect("the parser requires a value");
                         return self.declare_destructured(pattern, ty.as_ref(), value);
                     }
                 };
+                self.request_pin(attributes, name)?;
 
                 let Some(value) = value else {
                     return self.declare_valueless(name, ty.as_ref());
@@ -2206,7 +2227,7 @@ impl<'a> Lowerer<'a, '_> {
         let wire = self.push_placeholder_wire(ty, name.span);
         self.name_node(wire.node, &name.value);
         if let Some(domain) = domain {
-            self.pins
+            self.domain_pins
                 .insert(wire.node, domain::Pin::new(domain, name, None));
         }
 
@@ -2464,7 +2485,7 @@ impl<'a> Lowerer<'a, '_> {
         self.name_node(wire.node, &pending.name.value);
         if let Some(domain) = domain {
             let pin = domain::Pin::new(domain, pending.name, Some(pending.value.span));
-            self.pins.insert(wire.node, pin);
+            self.domain_pins.insert(wire.node, pin);
         }
         self.lets[index].state = LetState::Done(wire);
         Ok(wire)
@@ -2682,6 +2703,7 @@ mod tests {
     mod memory;
     mod methods;
     mod module;
+    mod naming;
     mod next_values;
     mod packages;
     mod pipelines;

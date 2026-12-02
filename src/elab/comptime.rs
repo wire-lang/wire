@@ -30,7 +30,7 @@ pub(super) use super::value::Comptime;
 use super::value::{
     self, Declared, Function, admit, convert, declared_type, describe, is_comptime_type, mismatch,
 };
-use super::{BLOCK_STATEMENT_ATTRIBUTES, check_attributes, duplicate};
+use super::{check_attributes, duplicate};
 use crate::ir::DomainId;
 use crate::resolve::{FileId, Resolved, Resolver, Target};
 
@@ -1503,7 +1503,7 @@ impl Runner<'_> {
 
     fn statement<'b>(&mut self, statement: &'b ast::Stmt) -> ElabResult<Ran<'b>> {
         self.step(statement.span)?;
-        check_attributes(&statement.attributes, &[], BLOCK_STATEMENT_ATTRIBUTES)?;
+        check_attributes(&statement.attributes, &[], &[])?;
 
         // A hardware statement is an error in a function, and left to the hardware path elsewhere.
         let in_function = self.in_function;

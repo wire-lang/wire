@@ -297,6 +297,7 @@ impl<'a> Lowerer<'a, '_> {
             .collect();
 
         let inouts = vec![None; signature.inouts.len()];
+        let pinned = name.and_then(|name| self.take_pin(&name.value, Some(index)));
         self.instances.push(InstanceSlot {
             module,
             module_name,
@@ -306,6 +307,7 @@ impl<'a> Lowerer<'a, '_> {
             inouts,
             interfaces,
             name: name.map(|name| name.value.clone()),
+            pinned,
             span,
             iteration: self.iteration(),
         });

@@ -26,6 +26,8 @@ use super::{
 /// A memory of the module being lowered.
 pub(super) struct MemorySlot {
     pub(super) memory: ir::Memory,
+    /// Its name as written, which messages use.
+    pub(super) name: Symbol,
     /// Its type, `[element; depth]`.
     pub(super) ty: Ty,
     pub(super) element: Ty,
@@ -44,6 +46,8 @@ struct Settings<'s> {
     policy: Option<(ReadDuringWrite, &'s ast::Ident)>,
     /// The `#[init_file]` attribute and its path.
     file: Option<(Symbol, Span)>,
+    /// Where `#[name]` is.
+    name: Option<Span>,
 }
 
 impl<'a> Lowerer<'a, '_> {
@@ -94,9 +98,12 @@ impl<'a> Lowerer<'a, '_> {
 
         let index = self.memories.len();
         self.define(name, Binding::Memory(index))?;
+        self.request_pin(&statement.attributes, name)?;
+        let pinned = self.take_pin(&name.value, None);
         self.memories.push(MemorySlot {
             memory: ir::Memory {
-                name: name.value.clone(),
+                pinned: pinned.is_some(),
+                name: pinned.unwrap_or_else(|| name.value.clone()),
                 domain,
                 width,
                 depth,
@@ -105,6 +112,7 @@ impl<'a> Lowerer<'a, '_> {
                 span: statement.span,
                 iteration: self.module.iteration(self.current),
             },
+            name: name.value.clone(),
             ty: array_ty,
             element,
             kind,
@@ -112,17 +120,21 @@ impl<'a> Lowerer<'a, '_> {
         Ok(())
     }
 
-    /// Reads `#[read]`, `#[read_during_write]` and `#[init_file]`, and checks the other attributes.
+    /// Reads `#[read]`, `#[read_during_write]` and `#[init_file]`, and
+    /// checks the other attributes. `#[name]` is read when the memory is declared.
     fn memory_settings<'s>(&self, attributes: &'s [ast::Attribute]) -> ElabResult<Settings<'s>> {
         let mut settings = Settings::default();
         for attribute in attributes {
             let name = attribute_name(attribute)?;
+            if name.value.as_str() == "name" {
+                if let Some(first) = settings.name {
+                    return Err(duplicate(&name.value, first, attribute.span));
+                }
+                settings.name = Some(attribute.span);
+                continue;
+            }
             if !MEMORY_ATTRIBUTES.contains(&name.value.as_str()) {
-                check_attributes(
-                    std::slice::from_ref(attribute),
-                    &[],
-                    &[("name", "`#[name]`")],
-                )?;
+                check_attributes(std::slice::from_ref(attribute), &[], &[])?;
                 continue;
             }
 
@@ -243,7 +255,7 @@ impl<'a> Lowerer<'a, '_> {
     pub(super) fn memory_value(&self, index: usize, span: Span) -> ElabError {
         error(
             ElabErrorKind::NotAValue {
-                name: self.memories[index].memory.name.clone(),
+                name: self.memories[index].name.clone(),
                 what: Valueless::Memory,
             },
             span,
@@ -269,7 +281,7 @@ impl<'a> Lowerer<'a, '_> {
         if method.as_str() == "write" {
             return Err(error(
                 ElabErrorKind::NotAValue {
-                    name: self.memories[memory].memory.name.clone(),
+                    name: self.memories[memory].name.clone(),
                     what: Valueless::Write,
                 },
                 span,

@@ -8,7 +8,7 @@ use crate::bits::Bits;
 use crate::ir::{
     AssertionKind, BinaryOp, Clocking, Design, Domain, DomainId, Edge, Extern, Init, Memory,
     Module, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind,
-    ResetPolarity, ShiftKind, Signal,
+    ResetPolarity, ShiftKind, Signal, loop_suffix,
 };
 use crate::lexer::Symbol;
 
@@ -24,6 +24,18 @@ pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
             stack.extend(module.instances.iter().map(|instance| instance.module));
         }
     }
+    // The pinned names of each module's instances, which nothing inside the
+    // module may take.
+    let mut reserved: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
+    for module in &design.modules {
+        for instance in module.instances.iter().filter(|instance| instance.pinned) {
+            let name = instance
+                .name
+                .as_ref()
+                .expect("a pinned instance has a name");
+            reserved[instance.module.0 as usize].insert(name.to_string());
+        }
+    }
     // The names each emitted module declares, which its instances avoid.
     let mut declared: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
     let mut modules = Vec::new();
@@ -31,7 +43,7 @@ pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
         if let Some(definition) = module.as_extern() {
             declared[index] = extern_names(module, definition);
         } else if emitted[index] {
-            let (text, names) = emit_module(design, module, &declared);
+            let (text, names) = emit_module(design, module, &declared, &reserved[index]);
             declared[index] = names;
             modules.push((module.name.clone(), text));
         }
@@ -70,11 +82,13 @@ fn clocked(module: &Module) -> impl Iterator<Item = DomainId> + '_ {
 }
 
 /// The text of `module` and every name it declares. `declarations` holds
-/// the names of the modules before it in the design.
+/// the names of the modules before it in the design, and `reserved` the
+/// pinned names of the module's instances, which no name inside it takes.
 fn emit_module(
     design: &Design,
     module: &Module,
     declarations: &[HashSet<String>],
+    reserved: &HashSet<String>,
 ) -> (String, HashSet<String>) {
     let mut out = String::new();
 
@@ -84,6 +98,7 @@ fn emit_module(
         .map(|port| port.name.to_string())
         .chain(module.outputs.iter().map(|output| output.name.to_string()))
         .chain(module.inouts.iter().map(|inout| inout.name.to_string()))
+        .chain(reserved.iter().cloned())
         .collect();
 
     // The clocks and resets it needs are ports, or wires for those it sources.
@@ -638,9 +653,10 @@ fn emit_module(
     (out, taken)
 }
 
-/// Verilog names of nodes, instances and memories: written names first,
-/// then loop-suffixed ones, then generated ones, then numbered duplicates.
-/// Instance `i` also avoids the names `inside(i)` its module declares.
+/// Verilog names of nodes, instances and memories: pinned names first, then
+/// written names, then loop-suffixed ones, then generated ones, then
+/// numbered duplicates. Instance `i` also avoids the names `inside(i)` its
+/// module declares.
 fn node_names<'d>(
     module: &Module,
     taken: &mut HashSet<String>,
@@ -661,24 +677,48 @@ fn node_names<'d>(
         }
     }
 
+    // Elaboration has checked that pinned names are free.
+    let mut pin = |name: &Option<Symbol>| {
+        let name = name.as_ref().expect("a pinned name");
+        taken.insert(name.to_string());
+        Some(ident(name).into_owned())
+    };
+    for (index, node) in module.nodes.iter().enumerate() {
+        if node.pinned {
+            names[index] = pin(&node.name);
+        }
+    }
+    for (index, instance) in module.instances.iter().enumerate() {
+        if instance.pinned {
+            instances[index] = pin(&instance.name);
+        }
+    }
+    for (index, memory) in module.memories.iter().enumerate() {
+        if memory.pinned {
+            memories[index] = pin(&Some(memory.name.clone()));
+        }
+    }
+
     // The names of written nodes, or of generated ones if `generated`.
     let nodes = |generated: bool| {
-        module
-            .nodes
-            .iter()
-            .map(move |node| match node.generated == generated {
+        module.nodes.iter().map(
+            move |node| match node.generated == generated && !node.pinned {
                 true => (&node.name, node.iteration.as_slice()),
                 false => (&None, &[][..]),
-            })
+            },
+        )
     };
     let named = module
         .instances
         .iter()
-        .map(|instance| (&instance.name, instance.iteration.as_slice()));
+        .map(|instance| match instance.pinned {
+            true => (&None, &[][..]),
+            false => (&instance.name, instance.iteration.as_slice()),
+        });
     let memory_names: Vec<Option<Symbol>> = module
         .memories
         .iter()
-        .map(|memory| Some(memory.name.clone()))
+        .map(|memory| (!memory.pinned).then(|| memory.name.clone()))
         .collect();
     let stored = module
         .memories
@@ -774,17 +814,6 @@ impl Claim<'_> {
             }
         }
     }
-}
-
-/// `_0`, `_1_2`, `_n1`: each loop's value, outermost first.
-fn loop_suffix(iteration: &[BigInt]) -> String {
-    iteration
-        .iter()
-        .map(|value| match value.sign() {
-            Sign::Minus => format!("_n{}", value.magnitude()),
-            _ => format!("_{value}"),
-        })
-        .collect()
 }
 
 /// Whether a memory is declared: one without write ports or contents holds
