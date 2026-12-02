@@ -102,6 +102,11 @@ enum Command {
         #[bpaf(short, long, argument("PORT=VALUE"))]
         set: Vec<Assignment>,
 
+        /// Write a VCD trace to trace.vcd in the build directory, or next to
+        /// the file given with --file
+        #[bpaf(long)]
+        vcd: bool,
+
         #[bpaf(external(sources))]
         sources: Sources,
 
@@ -204,21 +209,20 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         Command::Sim {
             cycles,
             set,
+            vcd,
             sources,
             target,
         } => {
-            let Loaded {
-                design, sources, ..
-            } = load(&sources, target.as_deref())?;
-            let design = design
-                .simulation()
-                .map_err(|missing| Rendered(missing_model(&missing).render(&sources)))?;
-            simulate(&design, cycles, &set).map_err(|error| match error {
-                Failure::Sim(
-                    error @ (SimError::PoisonObserved { .. } | SimError::AssertionFailed { .. }),
-                ) => Box::new(Rendered(sim_diagnostic(&error).render(&sources))) as Box<dyn Error>,
-                error => error.into(),
-            })?;
+            let loaded = load(&sources, target.as_deref())?;
+            let trace = match vcd {
+                true => Some(trace_path(&loaded, &sources)?),
+                false => None,
+            };
+            let mut print = |stream, text: String| match stream {
+                Stream::Out => println!("{text}"),
+                Stream::Err => eprintln!("{text}"),
+            };
+            run_sim(&loaded, cycles, &set, trace.as_deref(), &mut print)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Test {
@@ -447,6 +451,50 @@ fn remove_verilog(directory: &Path, kept: &HashSet<PathBuf>) -> Result<(), Box<d
     Ok(())
 }
 
+/// Where `wire sim --vcd` writes its trace: `trace.vcd` in the build
+/// directory, which it creates, or the `--file` source with the extension
+/// `.vcd`.
+fn trace_path(loaded: &Loaded, from: &Sources) -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(build) = &loaded.build {
+        fs::create_dir_all(build)
+            .map_err(|error| format!("cannot create `{}`: {error}", build.display()))?;
+        return Ok(build.join("trace.vcd"));
+    }
+    match &from.file {
+        Some(file) => Ok(file.with_extension("vcd")),
+        None => Err("the design has no build directory to write the trace to".into()),
+    }
+}
+
+/// Where `wire sim` prints a line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stream {
+    Out,
+    Err,
+}
+
+/// `wire sim` on a loaded design: simulates it, printing each line with
+/// `print`, and renders the errors that point into the sources.
+fn run_sim(
+    loaded: &Loaded,
+    cycles: usize,
+    set: &[Assignment],
+    vcd: Option<&Path>,
+    print: &mut dyn FnMut(Stream, String),
+) -> Result<(), Box<dyn Error>> {
+    let sources = &loaded.sources;
+    let design = loaded
+        .design
+        .simulation()
+        .map_err(|missing| Rendered(missing_model(&missing).render(sources)))?;
+    simulate(&design, cycles, set, vcd, print).map_err(|error| match error {
+        Failure::Sim(
+            error @ (SimError::PoisonObserved { .. } | SimError::AssertionFailed { .. }),
+        ) => Box::new(Rendered(sim_diagnostic(&error).render(sources))) as Box<dyn Error>,
+        error => error.into(),
+    })
+}
+
 /// Why `simulate` stopped early: an error of the simulator, which may need
 /// the sources to render, or any other.
 #[derive(Debug, thiserror::Error)]
@@ -457,7 +505,16 @@ enum Failure {
     Other(String),
 }
 
-fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Failure> {
+/// Simulates `design` for `cycles` edge times with the inputs `set` gives,
+/// printing the outputs before each with `print`. With `vcd`, writes a
+/// trace there up to the first edge not simulated.
+fn simulate(
+    design: &Design,
+    cycles: usize,
+    set: &[Assignment],
+    vcd: Option<&Path>,
+    print: &mut dyn FnMut(Stream, String),
+) -> Result<(), Failure> {
     let module = design.top();
     let mut simulator = sim::Simulator::new(design);
 
@@ -485,15 +542,51 @@ fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Fa
         let (bits, fits) = input_bits(port, value);
 
         if !fits {
-            eprintln!(
-                "warning: `{name}={value}` does not fit in {}, using {}",
-                port_type(port),
-                shown(&Value::defined(bits.clone()), port.signed)
+            let shown = shown(&Value::defined(bits.clone()), port.signed);
+            print(
+                Stream::Err,
+                format!(
+                    "warning: `{name}={value}` does not fit in {}, using {shown}",
+                    port_type(port),
+                ),
             );
         }
         simulator.set(name, bits)?;
     }
 
+    let cannot_write =
+        |path: &Path, error| Failure::Other(format!("cannot write `{}`: {error}", path.display()));
+    if let Some(path) = vcd {
+        simulator
+            .vcd(design, path)
+            .map_err(|error| cannot_write(path, error))?;
+    }
+
+    let ran = run_cycles(&mut simulator, design, cycles, vcd.is_some(), print);
+    let closed = match vcd {
+        Some(path) => simulator
+            .close_vcd()
+            .map_err(|error| cannot_write(path, error)),
+        None => Ok(()),
+    };
+    // A failed run returns its own failure, so a write error is printed.
+    if let (Err(_), Err(failure)) = (&ran, &closed) {
+        print(Stream::Err, format!("error: {failure}"));
+    }
+    ran.and(closed)
+}
+
+/// Prints the outputs of `design`'s top module before each of `cycles`
+/// edge times and commits the edges. With `trace`, then runs up to the
+/// first edge not simulated, where the trace ends.
+fn run_cycles(
+    simulator: &mut sim::Simulator,
+    design: &Design,
+    cycles: usize,
+    trace: bool,
+    print: &mut dyn FnMut(Stream, String),
+) -> Result<(), Failure> {
+    let module = design.top();
     let mut warned = vec![false; module.outputs.len()];
 
     for _ in 0..cycles {
@@ -502,7 +595,10 @@ fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Fa
         for (index, output) in module.outputs.iter().enumerate() {
             let value = simulator.peek(output.name.as_str())?;
             if !value.is_defined() && !warned[index] {
-                eprintln!("warning: output `{}` holds poison", output.name);
+                print(
+                    Stream::Err,
+                    format!("warning: output `{}` holds poison", output.name),
+                );
                 warned[index] = true;
             }
             values.push(format!("{}={}", output.name, shown(&value, output.signed)));
@@ -511,18 +607,24 @@ fn simulate(design: &Design, cycles: usize, set: &[Assignment]) -> Result<(), Fa
         let values = values.join(" ");
 
         let Some((time, domains)) = simulator.next_edge() else {
-            println!("{values}");
-            return Ok(());
+            print(Stream::Out, values);
+            break;
         };
 
         let ticking: Vec<&str> = domains
             .iter()
             .map(|&id| design.domain(id).name.as_str())
             .collect();
-        println!("{time:>9} ps [{}]: {values}", ticking.join(", "));
+        print(
+            Stream::Out,
+            format!("{time:>9} ps [{}]: {values}", ticking.join(", ")),
+        );
         simulator.step(domains[0])?;
     }
 
+    if trace && let Some((time, _)) = simulator.next_edge() {
+        simulator.run_for(time - simulator.time())?;
+    }
     Ok(())
 }
 
@@ -618,6 +720,43 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn traces_go_to_the_build_directory_or_next_to_the_file() {
+        let root = scratch("trace_path");
+        let manifest = "[spool]
+name = \"chip\"
+
+[target.fast]
+top = \"Top\"
+";
+        let source = "#[top]
+module Top(x: in bool) -> (y: out bool) { y = x; }
+";
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(spool::MANIFEST), manifest).unwrap();
+        fs::write(root.join("src/root.wire"), source).unwrap();
+        let spool = Sources {
+            spool: Some(root.clone()),
+            file: None,
+        };
+        let loaded = load(&spool, None).unwrap();
+        let path = trace_path(&loaded, &spool).unwrap();
+        assert_eq!(path, root.join("build/fast/trace.vcd"));
+        assert!(root.join("build/fast").is_dir());
+
+        let file = root.join("src/root.wire");
+        let single = Sources {
+            spool: None,
+            file: Some(file.clone()),
+        };
+        let loaded = load(&single, None).unwrap();
+        assert_eq!(
+            trace_path(&loaded, &single).unwrap(),
+            root.join("src/root.vcd")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -783,6 +922,47 @@ module uses_top() { let t = Top(x: 1); }
         fs::remove_file(build.join("Top.v")).unwrap();
         emit(&design, Some(Path::new("-")), Some(&build)).unwrap();
         assert!(!build.join("Top.v").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_failed_run_still_ends_its_trace() {
+        let root = scratch("vcd_failure");
+        let path = root.join("trace.vcd");
+        let design = crate::compile::compile(
+            crate::source::SourceId::new(0),
+            "domain D { clock: clk, period_ps: 10 }
+            module Top() -> (q: out u<2>) @D {
+                reg r: u<2> = 0;
+                r.next = r +% 1;
+                assert r != 2;
+                q = r;
+            }",
+        )
+        .unwrap();
+        let ran = simulate(&design, 5, &[], Some(&path), &mut |_, _| {});
+        assert!(
+            matches!(ran, Err(Failure::Sim(SimError::AssertionFailed { .. }))),
+            "{ran:?}"
+        );
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("#20\n"), "{text}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sim_traces_up_to_the_first_edge_it_does_not_simulate() {
+        let root = scratch("vcd");
+        let path = root.join("trace.vcd");
+        let design = crate::compile::compile(
+            crate::source::SourceId::new(0),
+            "domain D { clock: clk, period_ps: 10 }
+            module Top() -> (q: out bool) @D { reg r: bool = false; r.next = !r; q = r; }",
+        )
+        .unwrap();
+        simulate(&design, 2, &[], Some(&path), &mut |_, _| {}).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with("#10\n1!\n0\"\n0#\n#15\n0!\n#20\n"), "{text}");
         let _ = fs::remove_dir_all(&root);
     }
 

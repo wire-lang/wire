@@ -131,8 +131,10 @@ impl Design {
 
     /// The design as one module without instances: every instance's
     /// nodes copied in, its ports replaced by wires. The design has no
-    /// extern instances: see `simulation`.
-    pub fn flatten(&self) -> Module {
+    /// extern instances: see `simulation`. Also returns where each module
+    /// instance's nodes are, the top module first, each instance before
+    /// the instances inside it.
+    pub fn flatten(&self) -> (Module, Vec<Placement>) {
         let top = self.top();
         let mut flat = Module {
             name: top.name.clone(),
@@ -151,7 +153,13 @@ impl Design {
             needs: top.needs.clone(),
             sources: Vec::new(),
         };
-        let base = self.inline(&mut flat, top, None, &[]);
+        let mut placements = Vec::new();
+        let at = Placement {
+            module: self.top,
+            base: 0,
+            parent: None,
+        };
+        let base = self.inline(&mut flat, &mut placements, at, None, &[]);
         flat.outputs = top
             .outputs
             .iter()
@@ -162,21 +170,26 @@ impl Design {
             .collect();
         let dependencies = schedule::dependencies(&flat.nodes, &[], &[]);
         flat.order = schedule::schedule(&dependencies).expect("each module was checked for loops");
-        flat
+        (flat, placements)
     }
 
-    /// Appends `module`'s nodes to `flat`, then its instances' recursively,
-    /// and returns the index of its first node. `inputs` replace its `Input`
-    /// nodes. The top has none and keeps its `Input` nodes. `instances` leads
-    /// from the top to `module`.
+    /// Appends the nodes of the module `placement` places to `flat`, then
+    /// its instances' recursively, and returns the index of its first node.
+    /// Records each placement in `placements`. `inputs` replace its `Input`
+    /// nodes. The top has none and keeps its `Input` nodes. `instances`
+    /// leads from the top to the module.
     fn inline(
         &self,
         flat: &mut Module,
-        module: &Module,
+        placements: &mut Vec<Placement>,
+        placement: Placement,
         inputs: Option<&[NodeId]>,
         instances: &[(Option<Symbol>, Span)],
     ) -> u32 {
+        let module = self.module(placement.module);
         let base = flat.nodes.len() as u32;
+        let placed = placements.len();
+        placements.push(Placement { base, ..placement });
         let constants = flat.constants.len() as u32;
         flat.constants.extend(module.constants.iter().cloned());
         let memories = flat.memories.len() as u32;
@@ -256,7 +269,8 @@ impl Design {
         let bases: Vec<u32> = module
             .instances
             .iter()
-            .map(|instance| {
+            .enumerate()
+            .map(|(index, instance)| {
                 let submodule = self.module(instance.module);
                 assert!(
                     submodule.as_extern().is_none(),
@@ -265,7 +279,12 @@ impl Design {
                 let inputs: Vec<NodeId> = instance.inputs.iter().map(|&input| at(input)).collect();
                 let mut nested = instances.to_vec();
                 nested.push((instance.name.clone(), instance.span));
-                self.inline(flat, submodule, Some(&inputs), &nested)
+                let child = Placement {
+                    module: instance.module,
+                    base: 0,
+                    parent: Some((placed, InstanceId(index as u32))),
+                };
+                self.inline(flat, placements, child, Some(&inputs), &nested)
             })
             .collect();
 
@@ -279,6 +298,17 @@ impl Design {
 
         base
     }
+}
+
+/// Where a module instance's nodes are in a flattened design.
+#[derive(Debug, Clone, Copy)]
+pub struct Placement {
+    pub module: ModuleId,
+    /// The flattened index of its first node.
+    pub base: u32,
+    /// The placement of the instantiating module, and the instance there,
+    /// or `None` for the top module.
+    pub parent: Option<(usize, InstanceId)>,
 }
 
 /// An extern instance without a model, in a design being simulated.

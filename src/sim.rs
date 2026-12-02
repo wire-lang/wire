@@ -1,14 +1,19 @@
 mod engine;
 mod limbs;
+mod vcd;
+
+use std::io;
+use std::path::Path;
 
 use crate::bits::Bits;
 use crate::ir::{
-    Assertion, AssertionKind, Design, Domain, DomainId, Module, NodeId, ObservedKind, Reset,
-    ResetKind, ResetPolarity,
+    Assertion, AssertionKind, Design, Domain, DomainId, Module, NodeId, ObservedKind, Placement,
+    Reset, ResetKind, ResetPolarity,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
 use engine::Engine;
+use vcd::Tracer;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SimError {
@@ -165,13 +170,26 @@ pub struct Simulator {
     cycles: Vec<u64>,
     /// How often each assertion was a hit, by index: only covers count.
     hits: Vec<u64>,
+    /// Where each module instance's nodes are in `module`.
+    placements: Vec<Placement>,
+    trace: Option<Tracer>,
+    /// Whether an input or reset changed since the trace's last sample.
+    retrace: bool,
+}
+
+impl Drop for Simulator {
+    /// Ends the trace, if one is written. Errors writing it are lost: use
+    /// `close_vcd` to see them.
+    fn drop(&mut self) {
+        let _ = self.close_vcd();
+    }
 }
 
 impl Simulator {
     /// A simulator at time 0 in the power-on state, with every input 0.
     /// `design` has no extern instances: see `Design::simulation`.
     pub fn new(design: &Design) -> Self {
-        let module = design.flatten();
+        let (module, placements) = design.flatten();
         let engine = Engine::new(&module, &design.domains);
 
         let next_edges = module
@@ -190,6 +208,49 @@ impl Simulator {
             time: 0,
             next_edges,
             cycles: vec![0; design.domains.len()],
+            placements,
+            trace: None,
+            retrace: false,
+        }
+    }
+
+    /// Writes a VCD trace to `path` from now on, until the simulator is
+    /// dropped or `close_vcd` ends it. Ends any trace already written.
+    /// `design` is the design the simulator was created from, which names
+    /// the trace's scopes and signals.
+    pub fn vcd(&mut self, design: &Design, path: &Path) -> io::Result<()> {
+        assert!(
+            self.placements[0].module == design.top && design.top().name == self.module.name,
+            "the design the simulator was created from"
+        );
+        self.close_vcd()?;
+        self.trace = Some(Tracer::create(path, design, &self.placements)?);
+        self.sample();
+        Ok(())
+    }
+
+    /// Ends the trace at the current time, if one is written, and returns
+    /// the first error writing it.
+    pub fn close_vcd(&mut self) -> io::Result<()> {
+        if self.retrace {
+            self.sample();
+        }
+        match self.trace.take() {
+            Some(trace) => trace.finish(self.time),
+            None => Ok(()),
+        }
+    }
+
+    /// Writes the values that changed to the trace, if one is written.
+    fn sample(&mut self) {
+        self.retrace = false;
+        if self.trace.is_none() {
+            return;
+        }
+        self.settle();
+        let (engine, resets) = (&self.engine, &self.resets);
+        if let Some(trace) = &mut self.trace {
+            trace.sample(self.time, |node| engine.value(node), resets);
         }
     }
 
@@ -219,6 +280,7 @@ impl Simulator {
             return Err(SimError::UnknownInput(port.to_string()));
         }
         self.settled = false;
+        self.retrace = true;
         Ok(())
     }
 
@@ -267,11 +329,18 @@ impl Simulator {
         Ok(())
     }
 
+    /// The current time in picoseconds.
+    pub fn time(&self) -> u64 {
+        self.time
+    }
+
     /// Advances time by `ps`, committing every edge before the new time.
     /// Stops at the first poison observed.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn run_for(&mut self, ps: u64) -> Result<(), SimError> {
         let end = self.time + ps;
+        if self.retrace {
+            self.sample();
+        }
 
         while self.next_edge().is_some_and(|(time, _)| time < end) {
             self.advance()?;
@@ -305,6 +374,7 @@ impl Simulator {
 
         self.resets[domain.0 as usize] = true;
         self.settled = false;
+        self.retrace = true;
 
         for _ in 0..cycles {
             self.step(domain)?;
@@ -312,6 +382,7 @@ impl Simulator {
 
         self.resets[domain.0 as usize] = false;
         self.settled = false;
+        self.retrace = true;
         Ok(())
     }
 
@@ -319,6 +390,11 @@ impl Simulator {
     /// every domain with an edge then. Returns those domains.
     fn advance(&mut self) -> Result<Vec<DomainId>, SimError> {
         let (time, edges) = self.next_edge().expect("the top uses a domain");
+
+        // Inputs set since the last edge changed values before this one.
+        if self.retrace {
+            self.sample();
+        }
 
         self.time = time;
         self.settle();
@@ -330,6 +406,11 @@ impl Simulator {
                 *next += self.domains[domain.0 as usize].period_ps;
                 self.cycles[domain.0 as usize] += 1;
             }
+        }
+
+        if let Some(trace) = &mut self.trace {
+            trace.edges(time, &edges);
+            self.sample();
         }
         Ok(edges)
     }

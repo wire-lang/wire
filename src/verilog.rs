@@ -16,6 +16,24 @@ use crate::lexer::Symbol;
 /// top module reaches through instances, other than extern modules. A
 /// module comes after every module it instantiates.
 pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
+    emit(design).0
+}
+
+/// The names of a module's nodes and instances in its Verilog, as
+/// identifiers: an escaped one is `\name ` with its terminating space.
+pub struct SignalNames {
+    pub nodes: Vec<String>,
+    pub instances: Vec<String>,
+}
+
+/// The names in the Verilog of each emitted module of `design`, by module
+/// id, or `None` for a module that is not emitted.
+pub fn signal_names(design: &Design) -> Vec<Option<SignalNames>> {
+    emit(design).1
+}
+
+/// The emitted modules, and the names in each, by module id.
+fn emit(design: &Design) -> (Vec<(Symbol, String)>, Vec<Option<SignalNames>>) {
     let mut emitted = vec![false; design.modules.len()];
     let mut stack = vec![design.top];
     while let Some(id) = stack.pop() {
@@ -39,16 +57,18 @@ pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
     // The names each emitted module declares, which its instances avoid.
     let mut declared: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
     let mut modules = Vec::new();
+    let mut signals: Vec<Option<SignalNames>> = (0..design.modules.len()).map(|_| None).collect();
     for (index, module) in design.modules.iter().enumerate() {
         if let Some(definition) = module.as_extern() {
             declared[index] = extern_names(module, definition);
         } else if emitted[index] {
-            let (text, names) = emit_module(design, module, &declared, &reserved[index]);
+            let (text, names, signal) = emit_module(design, module, &declared, &reserved[index]);
             declared[index] = names;
+            signals[index] = Some(signal);
             modules.push((module.name.clone(), text));
         }
     }
-    modules
+    (modules, signals)
 }
 
 /// The names an extern module declares: its ports, by external name.
@@ -81,15 +101,16 @@ fn clocked(module: &Module) -> impl Iterator<Item = DomainId> + '_ {
         .map(|clocking| clocking.domain)
 }
 
-/// The text of `module` and every name it declares. `declarations` holds
-/// the names of the modules before it in the design, and `reserved` the
-/// pinned names of the module's instances, which no name inside it takes.
+/// The text of `module`, every name it declares, and the names of its
+/// nodes and instances. `declarations` holds the names of the modules
+/// before it in the design, and `reserved` the pinned names of the
+/// module's instances, which no name inside it takes.
 fn emit_module(
     design: &Design,
     module: &Module,
     declarations: &[HashSet<String>],
     reserved: &HashSet<String>,
-) -> (String, HashSet<String>) {
+) -> (String, HashSet<String>, SignalNames) {
     let mut out = String::new();
 
     let mut taken: HashSet<String> = module
@@ -650,7 +671,11 @@ fn emit_module(
         writeln!(out, "    /* verilator lint_on CMPCONST */").unwrap();
     }
     writeln!(out, "endmodule").unwrap();
-    (out, taken)
+    let signals = SignalNames {
+        nodes: names,
+        instances: instance_names,
+    };
+    (out, taken, signals)
 }
 
 /// Verilog names of nodes, instances and memories: pinned names first, then
