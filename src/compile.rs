@@ -75,11 +75,20 @@ pub fn compile_sources(
     on_compiler_thread(|| {
         let program = parse(sources)?;
         let resolver = Resolver::new(&program).map_err(ElabError::rendered)?;
-        if !has_module(&program) {
-            return Err(CompileError::NoModule);
-        }
-        Ok(lower_design(&program, &resolver, top)?)
+        elaborate(&program, &resolver, top)
     })
+}
+
+/// Elaborates the top module of `program` that `top` names, if given.
+pub fn elaborate(
+    program: &Program,
+    resolver: &Resolver,
+    top: Option<&TopRequest>,
+) -> Result<Design, CompileError> {
+    if !has_module(program) {
+        return Err(CompileError::NoModule);
+    }
+    Ok(lower_design(program, resolver, top)?)
 }
 
 /// Lexes and parses `source`, then elaborates each test module whose name
@@ -107,16 +116,20 @@ pub fn source_tests(sources: &[Source], filter: &str) -> Result<Vec<Test>, Compi
     on_compiler_thread(|| {
         let program = parse(sources)?;
         let resolver = Resolver::new(&program).map_err(ElabError::rendered)?;
-        let tests = test_modules(&program, &resolver)
-            .into_iter()
-            .filter(|(_, name)| name.as_str().contains(filter))
-            .map(|(test, name)| Test {
-                name,
-                result: lower_test(&program, &resolver, test).map_err(CompileError::from),
-            })
-            .collect();
-        Ok(tests)
+        Ok(elaborate_tests(&program, &resolver, filter))
     })
+}
+
+/// Elaborates each test module of `program` whose path contains `filter`.
+pub fn elaborate_tests(program: &Program, resolver: &Resolver, filter: &str) -> Vec<Test> {
+    test_modules(program, resolver)
+        .into_iter()
+        .filter(|(_, name)| name.as_str().contains(filter))
+        .map(|(test, name)| Test {
+            name,
+            result: lower_test(program, resolver, test).map_err(CompileError::from),
+        })
+        .collect()
 }
 
 /// The sources of `spool`, whose texts are in `sources`.
@@ -145,7 +158,32 @@ pub fn compile_spool(
 /// The parsed files of `sources`, after an empty file for the root
 /// package if `sources` has none, and then the standard library's files.
 fn parse(sources: &[Source]) -> Result<Program, CompileError> {
-    let root = match sources.iter().any(|source| source.package.is_empty()) {
+    let files = sources
+        .iter()
+        .map(parse_file)
+        .collect::<Result<Vec<_>, CompileError>>()?;
+    Ok(program(files))
+}
+
+/// Lexes and parses `source`.
+pub fn parse_file(source: &Source) -> Result<ProgramFile, CompileError> {
+    let tokens = lex(source.id, source.text)?;
+    let ast = parse_source_file(source.id, tokens)?;
+    #[cfg(test)]
+    if source.id.std_index().is_none() {
+        crate::grammar::record(source.text);
+    }
+    Ok(ProgramFile {
+        package: source.package.clone(),
+        ast,
+        directory: source.directory.clone(),
+    })
+}
+
+/// The program of `files`: an empty file for the root package if `files`
+/// has none, then `files`, then the standard library's files.
+pub fn program(files: Vec<ProgramFile>) -> Program {
+    let root = match files.iter().any(|file| file.package.is_empty()) {
         true => None,
         false => Some(ProgramFile {
             package: Vec::new(),
@@ -156,24 +194,16 @@ fn parse(sources: &[Source]) -> Result<Program, CompileError> {
             directory: PathBuf::new(),
         }),
     };
-    let parsed = sources
+    let std = crate::stdlib::sources()
         .iter()
-        .chain(&crate::stdlib::sources())
-        .map(|source| {
-            let tokens = lex(source.id, source.text)?;
-            Ok(ProgramFile {
-                package: source.package.clone(),
-                ast: parse_source_file(source.id, tokens)?,
-                directory: source.directory.clone(),
-            })
-        })
-        .collect::<Result<Vec<_>, CompileError>>()?;
-    let files = root.into_iter().chain(parsed).collect();
-    Ok(Program { files })
+        .map(|source| parse_file(source).expect("the standard library parses"))
+        .collect::<Vec<_>>();
+    let files = root.into_iter().chain(files).chain(std).collect();
+    Program { files }
 }
 
 /// Runs `compile` on a thread with a large stack.
-fn on_compiler_thread<T: Send>(compile: impl FnOnce() -> T + Send) -> T {
+pub fn on_compiler_thread<T: Send>(compile: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         let compiling = std::thread::Builder::new()
             .stack_size(STACK_SIZE)

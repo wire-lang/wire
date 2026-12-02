@@ -46,6 +46,7 @@ pub(super) fn pipeline_module(item: &ast::PipelineItem) -> ast::ModuleItem {
         .parameters
         .iter()
         .map(|param| ast::Port {
+            docs: param.docs.clone(),
             attributes: Vec::new(),
             name: param.name.clone(),
             direction: None,
@@ -65,6 +66,7 @@ pub(super) fn pipeline_module(item: &ast::PipelineItem) -> ast::ModuleItem {
         .expect("some name is free");
     let ty = &item.return_type;
     let output = ast::Port {
+        docs: None,
         attributes: Vec::new(),
         name: ast::Ident {
             value: Symbol::from(output.as_str()),

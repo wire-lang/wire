@@ -404,7 +404,9 @@ impl<'a> Lowerer<'a, '_> {
                     Local::Variable(convert(value, &declared, name, span, names)?)
                 } else {
                     let ty = lower_type(&param.ty, names).map_err(trace)?;
-                    Local::Value(lowerer.lower_part(&argument.value, ty)?)
+                    let value = lowerer.lower_part(&argument.value, ty)?;
+                    lowerer.read_local(param.name.span, value);
+                    Local::Value(value)
                 };
                 locals.push((param.name.value.clone(), local));
             }
@@ -723,6 +725,7 @@ impl<'a> Lowerer<'a, '_> {
             if named {
                 part = self.name_in_pipeline(part, &name.value, name.span);
             }
+            self.read_local(name.span, part);
             self.bind_local(name.value.clone(), Local::Value(part));
         }
         Ok(())

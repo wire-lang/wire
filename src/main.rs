@@ -6,8 +6,11 @@ mod elab;
 mod formal;
 #[cfg(test)]
 mod golden;
+#[cfg(test)]
+mod grammar;
 mod ir;
 mod lexer;
+mod lsp;
 mod parser;
 mod resolve;
 mod schedule;
@@ -144,6 +147,10 @@ enum Command {
         target: Option<String>,
     },
 
+    /// Serve the Language Server Protocol on standard input and output
+    #[bpaf(command)]
+    Lsp,
+
     /// Run the test modules
     #[bpaf(command)]
     Test {
@@ -226,6 +233,10 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Check { sources, target } => check(&sources, target.as_deref()),
+        Command::Lsp => {
+            lsp::run().map_err(|error| error.to_string())?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Verilog {
             out,
             sources,

@@ -797,9 +797,13 @@ impl<'a> Lowerer<'a, '_> {
                 if let Some(domain) = domain {
                     lowered = self.pinned_wire(lowered, domain, name, value.span);
                 }
+                self.read_local(name.span, lowered);
                 Local::Value(lowered)
             }
             (Some(ty), None) => {
+                if super::facts::recording() {
+                    self.slot_types.push((name.span, ty));
+                }
                 let comb = self.comb();
                 comb.slots.push(Slot {
                     target: Target::Local,
@@ -845,6 +849,7 @@ impl<'a> Lowerer<'a, '_> {
             if let Some(domain) = domain {
                 part = self.pinned_wire(part, domain, name, value.span);
             }
+            self.read_local(name.span, part);
             self.comb()
                 .scopes
                 .last_mut()

@@ -117,6 +117,16 @@ pub enum Token {
     #[token("\"", lex_string)]
     String(Box<str>),
 
+    /// `/// text`: the text after `///`, without one leading space. `////`
+    /// starts a line comment, which the longer skip pattern matches.
+    #[regex(
+        r"///([^/\r\n][^\r\n]*)?",
+        lex_doc_comment,
+        priority = 10,
+        allow_greedy = true
+    )]
+    DocComment(Box<str>),
+
     #[token("use")]
     Use,
     #[token("pub")]
@@ -273,6 +283,7 @@ impl TokenKind {
             TokenKind::Ident => "identifier",
             TokenKind::Int => "integer",
             TokenKind::BitPattern => "bit pattern",
+            TokenKind::DocComment => "doc comment",
             TokenKind::String => "string",
             TokenKind::Use => "`use`",
             TokenKind::Pub => "`pub`",
@@ -358,6 +369,7 @@ impl std::fmt::Display for TokenKind {
             Self::Int => "an integer",
             Self::BitPattern => "a bit pattern",
             Self::String => "a string",
+            Self::DocComment => "a doc comment",
             Self::Use => "`use`",
             Self::Pub => "`pub`",
             Self::Const => "`const`",
@@ -481,6 +493,11 @@ pub fn lex(source_id: SourceId, source: &str) -> LexResult<Vec<Spanned<Token>>> 
         span: Span::new(source_id, source_len, source_len),
     });
     Ok(tokens)
+}
+
+fn lex_doc_comment(lexer: &mut LogosLexer<'_, Token>) -> Box<str> {
+    let text = &lexer.slice()[3..];
+    text.strip_prefix(' ').unwrap_or(text).into()
 }
 
 /// True when `right` starts exactly where `left` ends. `>` `>` glued is a
@@ -1045,9 +1062,23 @@ mod tests {
     }
 
     #[test]
-    fn skips_line_doc_and_nested_block_comments() {
+    fn keeps_doc_comments() {
         assert_eq!(
-            tokens("a // line\n/* outer /* inner */ still */ b /// doc\nc"),
+            tokens("/// one\n///two\n///\n////x\na"),
+            vec![
+                Token::DocComment("one".into()),
+                Token::DocComment("two".into()),
+                Token::DocComment("".into()),
+                ident("a"),
+                Token::Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn skips_line_and_nested_block_comments() {
+        assert_eq!(
+            tokens("a // line\n/* outer /* inner */ still */ b //// rule\nc"),
             vec![ident("a"), ident("b"), ident("c"), Token::Eof]
         );
 

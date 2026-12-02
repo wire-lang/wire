@@ -1,0 +1,617 @@
+//! `wire lsp`: the language server.
+
+mod analysis;
+mod features;
+mod index;
+#[cfg(test)]
+mod tests;
+mod text;
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use lsp_server::{Connection, Message, Notification, Request, RequestId, Response};
+use lsp_types::notification::{
+    DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Notification as _,
+    PublishDiagnostics,
+};
+use lsp_types::request::{Completion, GotoDefinition, HoverRequest, References, Request as _};
+use lsp_types::{
+    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
+    Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
+    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
+    HoverProviderCapability, InitializeParams, InsertTextFormat, InsertTextMode, Location,
+    MarkupContent, MarkupKind, NumberOrString, OneOf, Position, PositionEncodingKind,
+    PublishDiagnosticsParams, Range, ReferenceParams, ServerCapabilities,
+    TextDocumentSyncCapability, TextDocumentSyncKind, Url,
+};
+
+use crate::source::{SourceId, Span};
+
+use analysis::{Analysis, Model, Root};
+use features::Completed;
+use index::Kind;
+use text::{Edit, Encoding, Lines};
+
+/// How long the server waits after a change for another before it analyzes.
+const DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Serves the protocol on standard input and output until the client exits.
+pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (connection, threads) = Connection::stdio();
+    let (id, params) = connection.initialize_start()?;
+    let params: InitializeParams = serde_json::from_value(params)?;
+    let utf8 = params
+        .capabilities
+        .general
+        .and_then(|general| general.position_encodings)
+        .is_some_and(|encodings| encodings.contains(&PositionEncodingKind::UTF8));
+    let encoding = match utf8 {
+        true => Encoding::Utf8,
+        false => Encoding::Utf16,
+    };
+    let snippets = params
+        .capabilities
+        .text_document
+        .and_then(|document| document.completion)
+        .and_then(|completion| completion.completion_item)
+        .and_then(|item| item.snippet_support)
+        .unwrap_or(false);
+    let capabilities = ServerCapabilities {
+        position_encoding: Some(match encoding {
+            Encoding::Utf8 => PositionEncodingKind::UTF8,
+            Encoding::Utf16 => PositionEncodingKind::UTF16,
+        }),
+        text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
+        hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        completion_provider: Some(CompletionOptions {
+            trigger_characters: Some(vec![".".to_owned(), ":".to_owned(), "(".to_owned()]),
+            ..CompletionOptions::default()
+        }),
+        ..ServerCapabilities::default()
+    };
+    connection.initialize_finish(
+        id,
+        serde_json::json!({
+            "capabilities": capabilities,
+            "serverInfo": { "name": "wire", "version": env!("CARGO_PKG_VERSION") },
+        }),
+    )?;
+
+    crate::compile::on_compiler_thread(|| Server::new(&connection, encoding, snippets).serve())?;
+    drop(connection);
+    threads.join()?;
+    Ok(())
+}
+
+/// A program's latest analysis, and the latest in which every file parsed
+/// and resolved if the latest is not one.
+struct State {
+    latest: Analysis,
+    usable: Option<Analysis>,
+}
+
+impl State {
+    fn usable(&self) -> Option<&Analysis> {
+        match self.latest.model {
+            Some(_) => Some(&self.latest),
+            None => self.usable.as_ref(),
+        }
+    }
+}
+
+struct Server<'c> {
+    connection: &'c Connection,
+    encoding: Encoding,
+    /// Whether the client expands snippets.
+    snippets: bool,
+    /// The text of each open document.
+    documents: HashMap<PathBuf, String>,
+    /// The program each open document belongs to.
+    roots: HashMap<PathBuf, Root>,
+    /// The programs of the documents changed so far, the last changed last.
+    recent: Vec<Root>,
+    programs: HashMap<Root, State>,
+    /// The programs changed since they were last analyzed.
+    dirty: HashSet<Root>,
+    /// The files each program last published diagnostics for.
+    published: HashMap<Root, HashSet<PathBuf>>,
+    /// Where the copy of each standard library file is.
+    library: Vec<PathBuf>,
+}
+
+impl<'c> Server<'c> {
+    fn new(connection: &'c Connection, encoding: Encoding, snippets: bool) -> Self {
+        Self {
+            connection,
+            encoding,
+            snippets,
+            documents: HashMap::new(),
+            roots: HashMap::new(),
+            recent: Vec::new(),
+            programs: HashMap::new(),
+            dirty: HashSet::new(),
+            published: HashMap::new(),
+            library: write_library(),
+        }
+    }
+
+    fn serve(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        loop {
+            let message = match self.dirty.is_empty() {
+                true => match self.connection.receiver.recv() {
+                    Ok(message) => message,
+                    Err(_) => return Ok(()),
+                },
+                false => match self.connection.receiver.recv_timeout(DEBOUNCE) {
+                    Ok(message) => message,
+                    Err(error) if error.is_timeout() => {
+                        self.analyze()?;
+                        continue;
+                    }
+                    Err(_) => return Ok(()),
+                },
+            };
+            match message {
+                Message::Request(request) => {
+                    if self.connection.handle_shutdown(&request)? {
+                        return Ok(());
+                    }
+                    self.analyze()?;
+                    let response = self.respond(request);
+                    self.connection.sender.send(response.into())?;
+                }
+                Message::Notification(notification) => self.notified(notification),
+                Message::Response(_) => {}
+            }
+        }
+    }
+
+    fn notified(&mut self, notification: Notification) {
+        match notification.method.as_str() {
+            DidOpenTextDocument::METHOD => {
+                let Ok(params) = serde_json::from_value::<lsp_types::DidOpenTextDocumentParams>(
+                    notification.params,
+                ) else {
+                    return;
+                };
+                if let Some(path) = file_path(&params.text_document.uri) {
+                    self.changed(path, Some(params.text_document.text));
+                }
+            }
+            DidChangeTextDocument::METHOD => {
+                let Ok(params) = serde_json::from_value::<lsp_types::DidChangeTextDocumentParams>(
+                    notification.params,
+                ) else {
+                    return;
+                };
+                let text = params
+                    .content_changes
+                    .into_iter()
+                    .last()
+                    .map(|change| change.text);
+                if let (Some(path), Some(text)) = (file_path(&params.text_document.uri), text) {
+                    self.changed(path, Some(text));
+                }
+            }
+            DidCloseTextDocument::METHOD => {
+                let Ok(params) = serde_json::from_value::<lsp_types::DidCloseTextDocumentParams>(
+                    notification.params,
+                ) else {
+                    return;
+                };
+                if let Some(path) = file_path(&params.text_document.uri) {
+                    self.changed(path, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records the text of the document at `path`, or that it was closed.
+    fn changed(&mut self, path: PathBuf, text: Option<String>) {
+        if self.in_library(&path).is_some() {
+            return;
+        }
+        let root = Root::of(&path);
+        match text {
+            Some(text) => {
+                self.documents.insert(path.clone(), text);
+                self.dirty.insert(root.clone());
+                self.recent.retain(|recent| *recent != root);
+                self.recent.push(root.clone());
+                if let Some(old) = self.roots.insert(path, root.clone())
+                    && old != root
+                {
+                    self.release(old);
+                }
+            }
+            None => {
+                self.documents.remove(&path);
+                self.roots.remove(&path);
+                self.release(root);
+            }
+        }
+        self.rehome();
+    }
+
+    /// Moves each open document whose program changed, such as when a
+    /// `wire.toml` appeared above it, and releases the program it left.
+    fn rehome(&mut self) {
+        let mut moved: Vec<(PathBuf, Root, Root)> = self
+            .roots
+            .iter()
+            .filter_map(|(path, old)| {
+                let new = Root::of(path);
+                (new != *old).then(|| (path.clone(), old.clone(), new))
+            })
+            .collect();
+        moved.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, old, new) in moved {
+            self.roots.insert(path, new.clone());
+            self.dirty.insert(new.clone());
+            if !self.recent.contains(&new) {
+                let at = self
+                    .recent
+                    .iter()
+                    .position(|recent| *recent == old)
+                    .map_or(self.recent.len(), |at| at + 1);
+                self.recent.insert(at, new);
+            }
+            self.release(old);
+        }
+    }
+
+    /// Analyzes `root` again. A program of one file that no open document
+    /// belongs to any more is dropped instead, and its diagnostics cleared.
+    fn release(&mut self, root: Root) {
+        match &root {
+            Root::File(_) if !self.roots.values().any(|open| *open == root) => {
+                self.dirty.remove(&root);
+                self.programs.remove(&root);
+                self.recent.retain(|recent| *recent != root);
+                self.publish(&root, Vec::new());
+            }
+            Root::File(_) => {}
+            Root::Spool(_) => {
+                self.dirty.insert(root);
+            }
+        }
+    }
+
+    /// Analyzes each changed program and publishes its diagnostics.
+    fn analyze(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
+        for root in std::mem::take(&mut self.dirty) {
+            let latest = Analysis::new(root.clone(), &self.documents);
+            let mut by_file: HashMap<PathBuf, Vec<LspDiagnostic>> = HashMap::new();
+            for diagnostic in &latest.diagnostics {
+                let Some(location) = self.location(&latest, diagnostic.span) else {
+                    continue;
+                };
+                let related = diagnostic
+                    .labels
+                    .iter()
+                    .filter_map(|(span, message)| {
+                        Some(DiagnosticRelatedInformation {
+                            location: self.location(&latest, *span)?,
+                            message: message.clone(),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                let path = location.uri.to_file_path().unwrap_or_default();
+                by_file.entry(path).or_default().push(LspDiagnostic {
+                    range: location.range,
+                    severity: Some(DiagnosticSeverity::ERROR),
+                    code: (!diagnostic.code.is_empty())
+                        .then(|| NumberOrString::String(diagnostic.code.to_owned())),
+                    source: Some("wire".to_owned()),
+                    message: diagnostic.message.clone(),
+                    related_information: (!related.is_empty()).then_some(related),
+                    ..LspDiagnostic::default()
+                });
+            }
+            self.publish(&root, by_file.into_iter().collect());
+
+            let previous = self.programs.remove(&root);
+            let usable = match latest.model {
+                Some(_) => None,
+                None => previous.and_then(|state| match state.latest.model {
+                    Some(_) => Some(state.latest),
+                    None => state.usable,
+                }),
+            };
+            self.programs.insert(root, State { latest, usable });
+        }
+        Ok(())
+    }
+
+    /// Publishes `diagnostics` for `root`'s files, and clears them in the
+    /// files that had some before and have none now.
+    fn publish(&mut self, root: &Root, diagnostics: Vec<(PathBuf, Vec<LspDiagnostic>)>) {
+        let before = self.published.remove(root).unwrap_or_default();
+        let now: HashSet<PathBuf> = diagnostics.iter().map(|(path, _)| path.clone()).collect();
+        let cleared = before
+            .difference(&now)
+            .map(|path| (path.clone(), Vec::new()))
+            .collect::<Vec<_>>();
+        for (path, diagnostics) in diagnostics.into_iter().chain(cleared) {
+            let Ok(uri) = Url::from_file_path(&path) else {
+                continue;
+            };
+            let params = PublishDiagnosticsParams::new(uri, diagnostics, None);
+            let notification = Notification::new(PublishDiagnostics::METHOD.to_owned(), params);
+            let _ = self.connection.sender.send(notification.into());
+        }
+        self.published.insert(root.clone(), now);
+    }
+
+    fn respond(&self, request: Request) -> Response {
+        let id = request.id.clone();
+        match request.method.as_str() {
+            HoverRequest::METHOD => self.reply::<HoverRequest>(request, Self::hover),
+            GotoDefinition::METHOD => self.reply::<GotoDefinition>(request, Self::definition),
+            References::METHOD => self.reply::<References>(request, Self::references),
+            Completion::METHOD => self.reply::<Completion>(request, Self::complete),
+            method => Response::new_err(
+                id,
+                lsp_server::ErrorCode::MethodNotFound as i32,
+                format!("unknown method `{method}`"),
+            ),
+        }
+    }
+
+    fn reply<R: lsp_types::request::Request>(
+        &self,
+        request: Request,
+        handle: fn(&Self, R::Params) -> R::Result,
+    ) -> Response {
+        let id: RequestId = request.id;
+        match serde_json::from_value::<R::Params>(request.params) {
+            Ok(params) => Response::new_ok(id, handle(self, params)),
+            Err(error) => Response::new_err(
+                id,
+                lsp_server::ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            ),
+        }
+    }
+
+    fn hover(&self, params: HoverParams) -> Option<Hover> {
+        let position = params.text_document_position_params;
+        let view = self.view(&position.text_document.uri, position.position)?;
+        let (span, text) = features::hover(view.model, view.source, view.offset)?;
+        let range = self
+            .location(view.analysis, span)
+            .map(|location| location.range);
+        Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: text,
+            }),
+            range,
+        })
+    }
+
+    fn definition(&self, params: GotoDefinitionParams) -> Option<GotoDefinitionResponse> {
+        let position = params.text_document_position_params;
+        let view = self.view(&position.text_document.uri, position.position)?;
+        let span = features::definition(view.model, view.source, view.offset)?;
+        self.location(view.analysis, span)
+            .map(GotoDefinitionResponse::Scalar)
+    }
+
+    fn references(&self, params: ReferenceParams) -> Option<Vec<Location>> {
+        let position = params.text_document_position;
+        let view = self.view(&position.text_document.uri, position.position)?;
+        let spans = features::references(
+            view.model,
+            view.source,
+            view.offset,
+            params.context.include_declaration,
+        );
+        Some(
+            spans
+                .into_iter()
+                .filter_map(|span| self.location(view.analysis, span))
+                .collect(),
+        )
+    }
+
+    fn complete(&self, params: CompletionParams) -> Option<CompletionResponse> {
+        let position = params.text_document_position;
+        let view = self.view(&position.text_document.uri, position.position)?;
+        let (start, context) = features::context(&view.text, view.cursor as usize);
+        let found = features::complete(
+            view.model,
+            view.source,
+            view.offset,
+            &view.text,
+            start,
+            &context,
+            self.snippets,
+        );
+        let items = found
+            .into_iter()
+            .map(|completion| {
+                let snippet = completion.kind == Completed::Snippet;
+                CompletionItem {
+                    kind: Some(completion_kind(completion.kind)),
+                    detail: completion.detail,
+                    sort_text: Some(format!("{}{}", completion.rank, completion.label)),
+                    insert_text: completion.insert,
+                    insert_text_format: snippet.then_some(InsertTextFormat::SNIPPET),
+                    insert_text_mode: snippet.then_some(InsertTextMode::ADJUST_INDENTATION),
+                    label: completion.label,
+                    ..CompletionItem::default()
+                }
+            })
+            .collect();
+        Some(CompletionResponse::Array(items))
+    }
+
+    /// The analysis that answers a request at `position` in the document
+    /// `uri`, and the position in its text.
+    fn view(&self, uri: &Url, position: Position) -> Option<View<'_>> {
+        let path = file_path(uri)?;
+        if let Some(index) = self.in_library(&path) {
+            let analysis = self
+                .recent
+                .iter()
+                .rev()
+                .find_map(|root| self.programs.get(root)?.usable())?;
+            let text = crate::stdlib::file(index).text.clone();
+            let offset = Lines::new(&text).offset(position, self.encoding);
+            return Some(View {
+                analysis,
+                model: analysis.model.as_ref()?,
+                source: SourceId::std_file(index as u32),
+                offset,
+                cursor: offset,
+                text,
+            });
+        }
+        let analysis = self.programs.get(&Root::of(&path))?.usable()?;
+        let source = *analysis.ids.get(&path)?;
+        let analyzed = &analysis.sources.file(source).text;
+        let text = self.documents.get(&path).unwrap_or(analyzed).clone();
+        let cursor = Lines::new(&text).offset(position, self.encoding);
+        let offset = Edit::new(analyzed, &text).to_old(cursor);
+        Some(View {
+            analysis,
+            model: analysis.model.as_ref()?,
+            source,
+            offset,
+            cursor,
+            text,
+        })
+    }
+
+    /// Where `span` of `analysis` is now: in the document's current text if
+    /// it is open, mapped through the edits made since.
+    fn location(&self, analysis: &Analysis, span: Span) -> Option<Location> {
+        let (path, analyzed) = match span.source.std_index() {
+            Some(index) => (
+                self.library.get(index)?.clone(),
+                &crate::stdlib::file(index).text,
+            ),
+            None => (
+                analysis.paths.get(&span.source)?.clone(),
+                &analysis.sources.file(span.source).text,
+            ),
+        };
+        let current = self.documents.get(&path).unwrap_or(analyzed);
+        let (start, end) = match current == analyzed {
+            true => (span.start, span.end),
+            false => {
+                let edit = Edit::new(analyzed, current);
+                (edit.to_new(span.start)?, edit.to_new(span.end)?)
+            }
+        };
+        let lines = Lines::new(current);
+        Some(Location {
+            uri: Url::from_file_path(&path).ok()?,
+            range: Range::new(
+                lines.position(start, self.encoding),
+                lines.position(end, self.encoding),
+            ),
+        })
+    }
+
+    /// The index of the standard library file `path` is the copy of.
+    fn in_library(&self, path: &Path) -> Option<usize> {
+        self.library.iter().position(|copy| copy == path)
+    }
+}
+
+/// Writes copies of the standard library's files, read-only, to a
+/// directory named by the compiler's version and a hash of the files, and
+/// returns their paths.
+fn write_library() -> Vec<PathBuf> {
+    let mut hasher = DefaultHasher::new();
+    let files: Vec<_> = (0..crate::stdlib::FILE_COUNT)
+        .map(crate::stdlib::file)
+        .collect();
+    for file in &files {
+        file.name.hash(&mut hasher);
+        file.text.hash(&mut hasher);
+    }
+    let directory = std::env::temp_dir().join(format!(
+        "wire-std-{}-{:016x}",
+        env!("CARGO_PKG_VERSION"),
+        hasher.finish()
+    ));
+    let mut paths = Vec::new();
+    for file in files {
+        let name = file.name.strip_prefix("<std>/").unwrap_or(&file.name);
+        let path = directory.join(name);
+        if !path.is_file() {
+            let written = path
+                .parent()
+                .map_or(Ok(()), fs::create_dir_all)
+                .and_then(|()| fs::write(&path, &file.text));
+            if written.is_ok()
+                && let Ok(metadata) = fs::metadata(&path)
+            {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(true);
+                let _ = fs::set_permissions(&path, permissions);
+            }
+        }
+        paths.push(path);
+    }
+    paths
+}
+
+/// An analysis to answer a request from, and where the request is.
+struct View<'a> {
+    analysis: &'a Analysis,
+    model: &'a Model,
+    source: SourceId,
+    /// The request's position in the analysis's text.
+    offset: u32,
+    /// The request's position in the document's current text.
+    cursor: u32,
+    text: String,
+}
+
+fn file_path(uri: &Url) -> Option<PathBuf> {
+    (uri.scheme() == "file")
+        .then(|| uri.to_file_path().ok())
+        .flatten()
+}
+
+fn completion_kind(completed: Completed) -> CompletionItemKind {
+    let kind = match completed {
+        Completed::Declared(kind) => kind,
+        Completed::Method => return CompletionItemKind::METHOD,
+        Completed::Snippet => return CompletionItemKind::SNIPPET,
+    };
+    match kind {
+        Kind::Module | Kind::ExternModule => CompletionItemKind::CLASS,
+        Kind::Pipeline | Kind::Function => CompletionItemKind::FUNCTION,
+        Kind::Struct => CompletionItemKind::STRUCT,
+        Kind::Enum => CompletionItemKind::ENUM,
+        Kind::Interface => CompletionItemKind::INTERFACE,
+        Kind::Domain => CompletionItemKind::EVENT,
+        Kind::Const | Kind::ConstParam => CompletionItemKind::CONSTANT,
+        Kind::TypeAlias | Kind::TypeParam | Kind::DomainParam => CompletionItemKind::TYPE_PARAMETER,
+        Kind::Variant => CompletionItemKind::ENUM_MEMBER,
+        Kind::Field | Kind::InterfacePort => CompletionItemKind::FIELD,
+        Kind::Input | Kind::Output | Kind::Inout => CompletionItemKind::PROPERTY,
+        Kind::Package => CompletionItemKind::MODULE,
+        Kind::Param
+        | Kind::Let
+        | Kind::Reg
+        | Kind::Mem
+        | Kind::Instance
+        | Kind::LoopVariable
+        | Kind::Binding => CompletionItemKind::VARIABLE,
+    }
+}

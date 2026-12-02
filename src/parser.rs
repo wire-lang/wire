@@ -47,6 +47,10 @@ pub enum ParseErrorKind {
     InvalidResetSetting { setting: Symbol },
     #[error("`..` must be the last field in a struct pattern")]
     FieldAfterRest,
+    #[error(
+        "a doc comment must come before an item, field, variant, port, parameter or declaration"
+    )]
+    MisplacedDocComment,
 }
 
 pub type ParseResult<T> = Result<T, ParseError>;
@@ -107,7 +111,14 @@ impl Restrictions {
 }
 
 struct Parser {
+    /// The tokens not consumed yet, without doc comments.
     tokens: VecDeque<Spanned<Token>>,
+    /// The doc comments not taken yet, each with the index of the token it precedes.
+    docs: VecDeque<(usize, Spanned<Box<str>>)>,
+    /// The number of tokens consumed.
+    consumed: usize,
+    /// The first doc comment that preceded a token consumed without taking it.
+    misplaced: Option<Span>,
     source_id: SourceId,
     source_end: u32,
     /// Span of the most recently consumed token.
@@ -115,29 +126,92 @@ struct Parser {
 }
 
 impl Parser {
-    fn new(source_id: SourceId, tokens: Vec<Spanned<Token>>) -> Self {
-        let source_end = tokens.last().map_or(0, |token| token.span.end);
+    fn new(source_id: SourceId, all: Vec<Spanned<Token>>) -> Self {
+        let source_end = all.last().map_or(0, |token| token.span.end);
+        let mut tokens = VecDeque::with_capacity(all.len());
+        let mut docs = VecDeque::new();
+        for token in all {
+            match token.value {
+                Token::DocComment(text) => docs.push_back((
+                    tokens.len(),
+                    Spanned {
+                        value: text,
+                        span: token.span,
+                    },
+                )),
+                _ => tokens.push_back(token),
+            }
+        }
         Self {
-            tokens: tokens.into(),
+            tokens,
+            docs,
+            consumed: 0,
+            misplaced: None,
             source_id,
             source_end,
             previous: Span::new(source_id, 0, 0),
         }
     }
 
+    /// The items, or the first error: a doc comment that precedes no
+    /// declaration counts where it is written.
     fn parse_source_file(mut self) -> ParseResult<SourceFile> {
+        let parsed = self.parse_items();
+        let misplaced = |span| ParseError {
+            kind: ParseErrorKind::MisplacedDocComment,
+            span,
+        };
+        match (parsed, self.misplaced) {
+            (Err(error), Some(span)) if span.start < error.span.start => Err(misplaced(span)),
+            (Err(error), _) => Err(error),
+            (Ok(_), Some(span)) => Err(misplaced(span)),
+            (Ok(items), None) => match self.docs.front() {
+                Some((_, doc)) => Err(misplaced(doc.span)),
+                None => Ok(SourceFile {
+                    items,
+                    span: Span::new(self.source_id, 0, self.source_end),
+                }),
+            },
+        }
+    }
+
+    fn parse_items(&mut self) -> ParseResult<Vec<Item>> {
         let mut items = Vec::new();
         while !self.at_eof() {
             items.push(self.parse_item()?);
         }
+        Ok(items)
+    }
 
-        Ok(SourceFile {
-            items,
-            span: Span::new(self.source_id, 0, self.source_end),
+    /// The doc comments right before the current token, joined.
+    fn take_docs(&mut self) -> Option<Spanned<Box<str>>> {
+        let mut taken: Option<Spanned<String>> = None;
+        while let Some((index, _)) = self.docs.front()
+            && *index == self.consumed
+        {
+            let (_, doc) = self.docs.pop_front().unwrap();
+            match &mut taken {
+                Some(text) => {
+                    text.value.push('\n');
+                    text.value.push_str(&doc.value);
+                    text.span = text.span.join(&doc.span);
+                }
+                None => {
+                    taken = Some(Spanned {
+                        value: doc.value.into(),
+                        span: doc.span,
+                    })
+                }
+            }
+        }
+        taken.map(|text| Spanned {
+            value: text.value.into(),
+            span: text.span,
         })
     }
 
     fn parse_item(&mut self) -> ParseResult<Item> {
+        let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
         let attributes = self.parse_attributes()?;
         let visibility = match self.eat(TokenKind::Pub) {
@@ -166,6 +240,7 @@ impl Parser {
         };
 
         Ok(Item {
+            docs,
             attributes,
             visibility,
             kind,
@@ -426,6 +501,7 @@ impl Parser {
     }
 
     fn parse_field_decl(&mut self) -> ParseResult<FieldDecl> {
+        let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
         let attributes = self.parse_attributes()?;
         let name = self.expect_ident()?;
@@ -433,6 +509,7 @@ impl Parser {
         let ty = self.parse_type()?;
 
         Ok(FieldDecl {
+            docs,
             attributes,
             name,
             ty,
@@ -464,6 +541,7 @@ impl Parser {
     }
 
     fn parse_variant(&mut self) -> ParseResult<Variant> {
+        let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
         let attributes = self.parse_attributes()?;
         let name = self.expect_ident()?;
@@ -483,6 +561,7 @@ impl Parser {
         };
 
         Ok(Variant {
+            docs,
             attributes,
             name,
             fields,
@@ -544,6 +623,7 @@ impl Parser {
     }
 
     fn parse_port(&mut self) -> ParseResult<Port> {
+        let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
         let attributes = self.parse_attributes()?;
         let name = self.expect_ident()?;
@@ -552,6 +632,7 @@ impl Parser {
         let ty = self.parse_type()?;
 
         Ok(Port {
+            docs,
             attributes,
             name,
             direction,
@@ -650,6 +731,7 @@ impl Parser {
     }
 
     fn parse_param(&mut self) -> ParseResult<Param> {
+        let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
         let is_const = self.eat(TokenKind::Const).is_some();
         let name = self.expect_ident()?;
@@ -657,6 +739,7 @@ impl Parser {
         let ty = self.parse_type()?;
 
         Ok(Param {
+            docs,
             is_const,
             name,
             ty,
@@ -666,12 +749,14 @@ impl Parser {
 
     /// A pipeline parameter, which is never `const`.
     fn parse_pipeline_param(&mut self) -> ParseResult<Param> {
+        let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
         let name = self.expect_ident()?;
         self.expect(TokenKind::Colon)?;
         let ty = self.parse_type()?;
 
         Ok(Param {
+            docs,
             is_const: false,
             name,
             ty,
@@ -692,6 +777,7 @@ impl Parser {
     }
 
     fn parse_generic_param(&mut self) -> ParseResult<GenericParam> {
+        let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
         let kind = match self.kind() {
             Some(TokenKind::Const) => {
@@ -724,6 +810,7 @@ impl Parser {
         };
 
         Ok(GenericParam {
+            docs,
             kind,
             span: self.span_from(start),
         })
@@ -901,8 +988,18 @@ impl Parser {
                 return Err(self.expected(TokenKind::RightBrace));
             }
 
+            let docs = self.take_docs();
             let statement_start = self.span();
             let attributes = self.parse_attributes()?;
+            let declaration = matches!(
+                self.kind(),
+                Some(TokenKind::Let | TokenKind::Reg | TokenKind::Mem | TokenKind::Const)
+            );
+            if let Some(docs) = &docs
+                && !declaration
+            {
+                return Err(self.error_at(ParseErrorKind::MisplacedDocComment, docs.span));
+            }
 
             let kind = match self.kind() {
                 Some(TokenKind::Semicolon) => {
@@ -974,6 +1071,7 @@ impl Parser {
             };
 
             statements.push(Stmt {
+                docs: docs.map(|docs| docs.value),
                 attributes,
                 kind,
                 span: self.span_from(statement_start),
@@ -1825,8 +1923,17 @@ impl Parser {
         self.current().is_none() || self.at(TokenKind::Eof)
     }
 
+    /// Consumes the current token. A doc comment before it that no
+    /// declaration took is misplaced.
     fn advance(&mut self) -> Option<Spanned<Token>> {
         let token = self.tokens.pop_front()?;
+        while let Some((index, doc)) = self.docs.front()
+            && *index == self.consumed
+        {
+            self.misplaced.get_or_insert(doc.span);
+            self.docs.pop_front();
+        }
+        self.consumed += 1;
         self.previous = token.span;
         Some(token)
     }
@@ -1929,7 +2036,9 @@ mod tests {
 
     fn parse(source: &str) -> SourceFile {
         let tokens = lex(SOURCE_ID, source).expect("source should lex");
-        parse_source_file(SOURCE_ID, tokens).expect("source should parse")
+        let file = parse_source_file(SOURCE_ID, tokens).expect("source should parse");
+        crate::grammar::record(source);
+        file
     }
 
     fn parse_error(source: &str) -> ParseError {
@@ -2509,5 +2618,68 @@ mod tests {
                 actual: Some(TokenKind::Semicolon)
             }
         );
+    }
+
+    #[test]
+    fn attaches_doc_comments_to_declarations() {
+        let file = parse(
+            "/// A counter.\n/// It wraps.\n#[top]\nmodule Count<\n    /// The width.\n    const W: uint,\n>(\n    /// Counts when set.\n    en: bool,\n) -> (y: u<W>) {\n    /// The count.\n    reg count: u<W> = 0;\n    y = count;\n}\nstruct P {\n    /// Red.\n    r: u<8>,\n}\nenum E {\n    /// First.\n    A,\n}\nfn f(\n    /// The value.\n    x: u<4>,\n) -> u<4> { x }\n",
+        );
+        let ItemKind::Module(module) = &file.items[0].kind else {
+            panic!("a module");
+        };
+        assert_eq!(file.items[0].docs.as_deref(), Some("A counter.\nIt wraps."));
+        assert_eq!(
+            module.signature.generics[0].docs.as_deref(),
+            Some("The width.")
+        );
+        assert_eq!(
+            module.signature.inputs[0].docs.as_deref(),
+            Some("Counts when set.")
+        );
+        assert_eq!(module.signature.outputs[0].docs, None);
+        assert_eq!(
+            module.body.statements[0].docs.as_deref(),
+            Some("The count.")
+        );
+        assert_eq!(module.body.statements[1].docs, None);
+        let ItemKind::Struct(item) = &file.items[1].kind else {
+            panic!("a struct");
+        };
+        assert_eq!(item.fields[0].docs.as_deref(), Some("Red."));
+        let ItemKind::Enum(item) = &file.items[2].kind else {
+            panic!("an enum");
+        };
+        assert_eq!(item.variants[0].docs.as_deref(), Some("First."));
+        let ItemKind::Function(item) = &file.items[3].kind else {
+            panic!("a function");
+        };
+        assert_eq!(item.parameters[0].docs.as_deref(), Some("The value."));
+    }
+
+    #[test]
+    fn rejects_misplaced_doc_comments() {
+        let cases = [
+            ("module M() { /// x\n    a = b; }", "/// x"),
+            ("#[top]\n/// after\nmodule M() {}", "/// after"),
+            ("module M() {}\n/// trailing", "/// trailing"),
+            ("module M() { let a = b; /// end\n}", "/// end"),
+            ("struct S { a: bool, /// end\n}", "/// end"),
+            ("fn f() -> bool { /// tail\n true }", "/// tail"),
+        ];
+        for (source, covered) in cases {
+            let error = parse_error(source);
+            assert_eq!(error.kind, ParseErrorKind::MisplacedDocComment, "{source}");
+            let span = error.span.start as usize..error.span.end as usize;
+            assert_eq!(&source[span], covered, "{source}");
+        }
+    }
+
+    #[test]
+    fn reports_the_earlier_of_a_misplaced_doc_comment_and_a_syntax_error() {
+        let error = parse_error("module M() { a = b; /// x\n c = d; }\nmodule N( {}");
+        assert_eq!(error.kind, ParseErrorKind::MisplacedDocComment);
+        let error = parse_error("module N( {}\nmodule M() { /// x\n c = d; }");
+        assert!(matches!(error.kind, ParseErrorKind::ExpectedToken { .. }));
     }
 }

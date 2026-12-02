@@ -118,6 +118,17 @@ impl<'a> Lowerer<'a, '_> {
         expr: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<Value> {
+        let ExprKind::Field { field, .. } = &expr.kind else {
+            return self.lower_value(expr, expected);
+        };
+        let value = self.lower_value(expr, expected)?;
+        if super::facts::recording() {
+            self.read_values.push((field.span, value));
+        }
+        Ok(value)
+    }
+
+    fn lower_value(&mut self, expr: &ast::Expr, expected: Option<Ty>) -> ElabResult<Value> {
         if let Some(value) = self.inferred_value(expr) {
             return Ok(value);
         }

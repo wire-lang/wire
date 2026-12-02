@@ -957,6 +957,10 @@ fn top_module_paths_are_parsed_with_the_parser() {
             "Core::</* w */ 8>",
             "`Core::</* w */ 8>` is not a top module path: it contains a comment",
         ),
+        (
+            "Top /// x",
+            "`Top /// x` is not a top module path: it contains a comment",
+        ),
     ] {
         assert_eq!(parse(text).unwrap_err(), message, "{text}");
     }

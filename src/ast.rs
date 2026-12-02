@@ -3,6 +3,9 @@ use crate::source::{Span, Spanned};
 
 pub type Ident = Spanned<Symbol>;
 
+/// The doc comments before a declaration, one line each, joined by newlines.
+pub type Docs = Option<Box<str>>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
     pub items: Vec<Item>,
@@ -43,6 +46,7 @@ pub struct AttributeArgument {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
+    pub docs: Docs,
     pub attributes: Vec<Attribute>,
     pub visibility: Visibility,
     pub kind: ItemKind,
@@ -147,6 +151,7 @@ pub struct StructItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldDecl {
+    pub docs: Docs,
     pub attributes: Vec<Attribute>,
     pub name: Ident,
     pub ty: Type,
@@ -163,6 +168,7 @@ pub struct EnumItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Variant {
+    pub docs: Docs,
     pub attributes: Vec<Attribute>,
     pub name: Ident,
     pub fields: VariantFields,
@@ -186,6 +192,7 @@ pub struct InterfaceItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Port {
+    pub docs: Docs,
     pub attributes: Vec<Attribute>,
     pub name: Ident,
     pub direction: Option<Spanned<Direction>>,
@@ -238,6 +245,7 @@ pub struct FunctionItem {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
+    pub docs: Docs,
     pub is_const: bool,
     pub name: Ident,
     pub ty: Type,
@@ -246,6 +254,7 @@ pub struct Param {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GenericParam {
+    pub docs: Docs,
     pub kind: GenericParamKind,
     pub span: Span,
 }
@@ -323,6 +332,8 @@ pub struct Block {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stmt {
+    /// Only on `let`, `reg`, `mem` and `const`.
+    pub docs: Docs,
     pub attributes: Vec<Attribute>,
     pub kind: StmtKind,
     pub span: Span,

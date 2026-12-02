@@ -88,11 +88,12 @@ impl TopRequest {
     pub fn parse(text: &str, span: Span, offset: Option<u32>) -> Result<Self, String> {
         let invalid = |detail: String| format!("`{text}` is not a top module path: {detail}");
         let mut tokens = lex(span.source, text).map_err(|error| invalid(error.to_string()))?;
-        // The lexer skips comments, so text between tokens must be whitespace.
+        // The lexer skips comments other than doc comments, so text between
+        // tokens must be whitespace and no token may be a doc comment.
         let mut end = 0;
         for token in &tokens {
             let gap = &text[end..token.span.start as usize];
-            if !gap.trim().is_empty() {
+            if !gap.trim().is_empty() || matches!(token.value, Token::DocComment(_)) {
                 return Err(invalid("it contains a comment".to_owned()));
             }
             end = token.span.end as usize;
@@ -158,6 +159,19 @@ pub fn find(start: &Path) -> Option<PathBuf> {
 
 /// Reads the spool in `directory`: its `wire.toml` and every source under `src/`.
 pub fn load(directory: &Path, sources: &mut SourceMap) -> Result<Spool, SpoolError> {
+    load_with(directory, sources, &HashMap::new())
+}
+
+/// `load`, with the texts in `overlay` in place of the files at their paths.
+pub fn load_with(
+    directory: &Path,
+    sources: &mut SourceMap,
+    overlay: &HashMap<PathBuf, String>,
+) -> Result<Spool, SpoolError> {
+    let read = |path: &Path| match overlay.get(path) {
+        Some(text) => Ok(text.clone()),
+        None => read(path),
+    };
     let path = directory.join(MANIFEST);
     let manifest_source = sources.add(path.display().to_string(), read(&path)?);
     let manifest = manifest(manifest_source, &sources.file(manifest_source).text)?;
@@ -166,6 +180,14 @@ pub fn load(directory: &Path, sources: &mut SourceMap) -> Result<Spool, SpoolErr
     let root = directory.join("src");
     if root.is_dir() {
         collect(&root, &mut Vec::new(), &mut HashMap::new(), &mut found)?;
+    }
+    for path in overlay.keys() {
+        if found.iter().any(|(_, known)| known == path) {
+            continue;
+        }
+        if let Some(package) = unlisted_package(&root, path)? {
+            found.push((package, path.clone()));
+        }
     }
     // The root package first, then by path.
     found.sort_by(|(a, _), (b, _)| (!a.is_empty(), a).cmp(&(!b.is_empty(), b)));
@@ -277,6 +299,41 @@ fn collect(
     Ok(())
 }
 
+/// The package of `path`, a source under `root` that is not on disk, or
+/// `None` if `path` is no such source.
+fn unlisted_package(root: &Path, path: &Path) -> Result<Option<Vec<Symbol>>, SpoolError> {
+    let Ok(relative) = path.strip_prefix(root) else {
+        return Ok(None);
+    };
+    let Some(parts) = relative
+        .iter()
+        .map(|part| part.to_str())
+        .collect::<Option<Vec<&str>>>()
+    else {
+        return Ok(None);
+    };
+    let Some((file, directories)) = parts.split_last() else {
+        return Ok(None);
+    };
+    let Some(stem) = file.strip_suffix(".wire") else {
+        return Ok(None);
+    };
+    if parts.iter().any(|part| part.starts_with('.')) {
+        return Ok(None);
+    }
+    if directories.is_empty() && stem == "root" {
+        return Ok(Some(Vec::new()));
+    }
+    let mut package = Vec::new();
+    let mut at = root.to_path_buf();
+    for directory in directories {
+        at.push(directory);
+        package.push(package_name(directory, &at)?);
+    }
+    package.push(package_name(stem, path)?);
+    Ok(Some(package))
+}
+
 /// The package name `stem`, the name of the file or directory at `path`.
 fn package_name(stem: &str, path: &Path) -> Result<Symbol, SpoolError> {
     match name_problem(stem) {
@@ -299,12 +356,14 @@ fn bad_name(path: &Path, problem: &str) -> SpoolError {
 /// Why `text` cannot name a package or spool, or `None` if it can: it
 /// is an identifier that is neither a keyword nor a reserved name.
 pub fn name_problem(text: &str) -> Option<&'static str> {
+    let word = text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
     let identifier = match lex(SourceId::new(0), text) {
         Ok(tokens) => match tokens.as_slice() {
             [token, end] if end.value == Token::Eof => match &token.value {
                 Token::Ident(_) => token.span.start == 0 && token.span.end as usize == text.len(),
-                _ if text == "_" => false,
-                _ => return Some("is a keyword"),
+                _ if word && text != "_" => return Some("is a keyword"),
+                _ => false,
             },
             _ => false,
         },
@@ -799,6 +858,8 @@ top = 'Top'
         assert_eq!(name_problem("my-file"), Some("is not an identifier"));
         assert_eq!(name_problem("_"), Some("is not an identifier"));
         assert_eq!(name_problem("fn"), Some("is a keyword"));
+        assert_eq!(name_problem("/// x"), Some("is not an identifier"));
+        assert_eq!(name_problem("5"), Some("is not an identifier"));
         assert_eq!(name_problem("root"), Some("is reserved"));
         assert_eq!(name_problem(""), Some("is not an identifier"));
     }

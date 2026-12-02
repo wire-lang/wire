@@ -218,10 +218,26 @@ impl<'a> Constants<'a> {
         names.budget.leave();
 
         let constant = constant?;
+        if super::facts::recording() {
+            super::facts::record(item.name.span, constant_fact(&constant, names));
+        }
         self.states
             .borrow_mut()
             .insert(key.clone(), State::Done(constant.clone()));
         Ok(Some(constant))
+    }
+}
+
+/// What hover shows of a constant: its hardware type, if it has one, and its value.
+fn constant_fact(constant: &Constant, names: Names) -> super::facts::Fact {
+    super::facts::Fact {
+        instance: names.owner.clone(),
+        ty: constant.ty.map(|ty| ty.to_string()).unwrap_or_default(),
+        width: constant.ty.map(Ty::width),
+        domain: None,
+        item: None,
+        methods: &[],
+        value: Some(super::value::written(&constant.value, names.domains)),
     }
 }
 

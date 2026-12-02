@@ -7,6 +7,7 @@ mod domain;
 mod error;
 mod expr;
 mod extern_module;
+pub mod facts;
 mod function;
 mod generate;
 mod generics;
@@ -403,6 +404,13 @@ struct Lowerer<'a, 'd> {
     assertions: Vec<ir::Assertion>,
     /// The pipeline whose body is being lowered.
     pipeline: Option<Pipeline>,
+    /// While facts are recorded, the values recorded once the instance is
+    /// lowered: each field read, by its field's span, and each block local,
+    /// by its name's span.
+    read_values: Vec<(Span, Value)>,
+    /// While facts are recorded, each block local declared without a value,
+    /// by its name's span, and its type.
+    slot_types: Vec<(Span, Ty)>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -459,6 +467,8 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             locals: Vec::new(),
             function: None,
             pipeline: None,
+            read_values: Vec::new(),
+            slot_types: Vec::new(),
         }
     }
 }
@@ -1610,6 +1620,9 @@ fn lower<'a>(
     }
     lowerer.resolve_assertion_domains();
     lowerer.elaborate_pending(&inferred)?;
+    if facts::recording() {
+        lowerer.record_facts();
+    }
 
     let instances: Vec<Instance> = std::mem::take(&mut lowerer.instances)
         .into_iter()
@@ -1989,6 +2002,13 @@ impl<'a> Lowerer<'a, '_> {
         match &mut self.comb {
             Some(comb) => comb.scopes.truncate(mark - 1),
             None => self.locals.truncate(mark),
+        }
+    }
+
+    /// Records that the block local declared at `name` holds `value`.
+    fn read_local(&mut self, name: Span, value: Value) {
+        if facts::recording() {
+            self.read_values.push((name, value));
         }
     }
 
@@ -2423,6 +2443,107 @@ impl<'a> Lowerer<'a, '_> {
                 Err(not_a_value(self.interfaces[index].ty, name.span))
             }
             Some(Binding::Inout(_)) => Err(inout_value(name)),
+        }
+    }
+
+    /// Records the facts of each name the module declares and each field
+    /// it reads, once domains are inferred and instances elaborated.
+    fn record_facts(&self) {
+        for scope in &self.scopes {
+            for (name, binding) in &scope.bindings {
+                if let Some(&span) = scope.definitions.get(name)
+                    && let Some(fact) = self.binding_fact(name, *binding)
+                {
+                    facts::record(span, fact);
+                }
+            }
+        }
+        for &(span, value) in &self.read_values {
+            facts::record(span, self.value_fact(value));
+        }
+        for &(span, ty) in &self.slot_types {
+            let fact = self.type_fact(ty, Some(ty.width()), None, facts::methods(ty, false));
+            facts::record(span, fact);
+        }
+    }
+
+    /// The fact of the value `name` is bound to.
+    fn binding_fact(&self, name: &Symbol, binding: Binding) -> Option<facts::Fact> {
+        let value = match binding {
+            Binding::Value(value) => value,
+            Binding::Let(index) => match self.lets[index].state {
+                LetState::Done(value) => value,
+                _ => return None,
+            },
+            Binding::Slot(index) => self.let_slots[index].wire,
+            Binding::Part(index) => match &self.destructured[index].state {
+                PatternState::Done(values) => *values.get(name)?,
+                _ => return None,
+            },
+            Binding::Instance(index) => return Some(self.instance_fact(index)),
+            Binding::Deferred(index) => match self.deferred[index].state {
+                DeferredState::Done(instance) => return Some(self.instance_fact(instance)),
+                _ => return None,
+            },
+            Binding::Memory(index) => {
+                let ty = self.memories[index].ty;
+                return Some(self.type_fact(ty, None, None, &facts::MEMORY));
+            }
+            Binding::Interface(index) => {
+                let ty = self.interfaces[index].ty;
+                return Some(self.type_fact(ty, None, None, &[]));
+            }
+            Binding::Inout(index) => {
+                let ty = self.inouts[index].0;
+                return Some(self.type_fact(ty, Some(ty.width()), None, &[]));
+            }
+        };
+        Some(self.value_fact(value))
+    }
+
+    fn value_fact(&self, value: Value) -> facts::Fact {
+        let node = &self.nodes[value.node.0 as usize];
+        let register = matches!(node.kind, NodeKind::Reg { .. });
+        let width = (!value.ty.is_interface()).then(|| value.ty.width());
+        let methods = facts::methods(value.ty, register);
+        self.type_fact(value.ty, width, node.domain, methods)
+    }
+
+    fn type_fact(
+        &self,
+        ty: Ty,
+        width: Option<u32>,
+        domain: Option<DomainId>,
+        methods: &'static [&'static str],
+    ) -> facts::Fact {
+        let resolver = self.elaborator.resolver;
+        let item = ty
+            .origin()
+            .and_then(|(key, _)| resolver.by_key(&key))
+            .map(|item| resolver.item(item).at.2);
+        facts::Fact {
+            instance: self.written.clone(),
+            ty: ty.to_string(),
+            width,
+            domain: domain.map(|domain| self.elaborator.domains.get(domain).name.clone()),
+            item,
+            methods,
+            value: None,
+        }
+    }
+
+    fn instance_fact(&self, index: usize) -> facts::Fact {
+        let slot = &self.instances[index];
+        facts::Fact {
+            instance: self.written.clone(),
+            ty: slot.module_name.to_string(),
+            width: None,
+            domain: None,
+            item: slot
+                .module
+                .map(|module| self.elaborator.spans[module.0 as usize]),
+            methods: &[],
+            value: None,
         }
     }
 

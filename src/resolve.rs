@@ -220,6 +220,97 @@ impl Resolver {
         self.keys.get(key).map(|&item| &self.item(item).key)
     }
 
+    /// The names visible in the scope of `file`, each with what it names:
+    /// its items and imports, its glob imports, the root package's
+    /// packages, then the prelude. A name hidden by an earlier one is left out.
+    pub fn scope_names(&self, file: FileId) -> Vec<(Symbol, Target)> {
+        let package = self.files[file.0 as usize];
+        let scope = &self.packages[package.0 as usize];
+        let mut names: Vec<(Symbol, Target)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut add = |name: &Symbol, target: Target| {
+            if seen.insert(name.clone()) {
+                names.push((name.clone(), target));
+            }
+        };
+        for (name, &item) in &scope.items {
+            add(name, Target::Item(item));
+        }
+        for (name, import) in &scope.imports {
+            if let Some(target) = import.target {
+                add(name, target);
+            }
+        }
+        for glob in &scope.globs {
+            if let Some(from) = glob.package {
+                for (name, target) in self.members(from, package) {
+                    add(&name, target);
+                }
+            }
+        }
+        if !self.in_std(package) {
+            for (name, &child) in &self.packages[ROOT.0 as usize].children {
+                add(name, Target::Package(child));
+            }
+        }
+        let prelude = self.packages[STD.0 as usize].children[&Symbol::from("prelude")];
+        for (name, target) in self.members(prelude, package) {
+            add(&name, target);
+        }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        names
+    }
+
+    /// The names `package` provides to the file of `from`: its items and
+    /// packages, and the names it re-exports.
+    pub fn members(&self, package: PackageId, from: PackageId) -> Vec<(Symbol, Target)> {
+        let scope = &self.packages[package.0 as usize];
+        let mut names = Vec::new();
+        for name in scope.items.keys().chain(scope.children.keys()) {
+            names.push(name.clone());
+        }
+        for (name, import) in &scope.imports {
+            if import.public || package == from {
+                names.push(name.clone());
+            }
+        }
+        for glob in scope
+            .globs
+            .iter()
+            .filter(|glob| glob.public || package == from)
+        {
+            if let Some(source) = glob.package {
+                names.extend(self.members(source, from).into_iter().map(|(name, _)| name));
+            }
+        }
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(
+                |name| match self.member(package, &name, from, &mut HashSet::new()) {
+                    Lookup::Found(target) => Some((name, target)),
+                    _ => None,
+                },
+            )
+            .collect()
+    }
+
+    /// The package of `file`.
+    pub fn file_package(&self, file: FileId) -> PackageId {
+        self.files[file.0 as usize]
+    }
+
+    /// The file of `package`, if it has one.
+    pub fn package_file(&self, package: PackageId) -> Option<FileId> {
+        self.packages[package.0 as usize].file
+    }
+
+    /// The item whose key is `key`.
+    pub fn by_key(&self, key: &Symbol) -> Option<ItemId> {
+        self.keys.get(key).copied()
+    }
+
     /// The file that declares the item `key`, or `None` if no item has that key.
     pub fn file_of_key(&self, key: &Symbol) -> Option<FileId> {
         let item = *self.keys.get(key)?;

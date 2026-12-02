@@ -112,6 +112,11 @@ impl SourceMap {
         id
     }
 
+    /// The ids of the files added to the map, in order.
+    pub fn ids(&self) -> impl Iterator<Item = SourceId> + use<> {
+        (0..self.files.len() as u32).map(SourceId::new)
+    }
+
     /// The file `id` names: one added to the map, or a file of the standard library.
     pub fn file(&self, id: SourceId) -> &SourceFile {
         match id.std_index() {
