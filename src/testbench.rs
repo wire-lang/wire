@@ -282,6 +282,9 @@ pub fn run(
 }
 
 #[cfg(test)]
+mod random;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
 
@@ -295,10 +298,10 @@ mod tests {
     use crate::source::SourceId;
     use crate::verilog::emit_verilog;
 
-    struct Rng(u64);
+    pub(super) struct Rng(pub(super) u64);
 
     impl Rng {
-        fn next(&mut self) -> u64 {
+        pub(super) fn next(&mut self) -> u64 {
             let mut x = self.0;
             x ^= x << 13;
             x ^= x >> 7;
@@ -310,7 +313,7 @@ mod tests {
         /// Random `width`-bit values, half of them edge values: uniform
         /// random values almost never hit 0, all ones or the sign bit.
         /// `value` with each part that `limits` covers replaced by a random value of its type.
-        fn within(&mut self, limits: &[Limit], value: Bits) -> Bits {
+        pub(super) fn within(&mut self, limits: &[Limit], value: Bits) -> Bits {
             limits.iter().fold(value, |value, limit| match limit {
                 Limit::Index { lo, width, bound } => {
                     let index = self.next() % u64::from(*bound);
@@ -324,7 +327,7 @@ mod tests {
             })
         }
 
-        fn bits(&mut self, width: u32) -> Bits {
+        pub(super) fn bits(&mut self, width: u32) -> Bits {
             match self.next() % 8 {
                 0 => Bits::zero(width),
                 1 => Bits::from_u64(1, width),
@@ -357,11 +360,20 @@ mod tests {
 
     /// `differential` for a compiled `design`.
     fn differential_design(design: Design, events: usize) {
+        if let Err(failure) = differential_run(design, events, 0x9E37_79B9_7F4A_7C15) {
+            panic!("{failure}");
+        }
+    }
+
+    /// Runs `design` for `events` edge times with stimuli from `seed` in
+    /// the simulator and in Verilator. Returns Verilator's output and where
+    /// the files are kept if they differ.
+    pub(super) fn differential_run(design: Design, events: usize, seed: u64) -> Result<(), String> {
         let design = design
             .simulation()
             .expect("every extern module has a model");
         let top = design.top();
-        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        let mut rng = Rng(seed);
         let mut simulator = Simulator::new(&design);
 
         let events: Vec<Event> = (0..events)
@@ -424,9 +436,10 @@ mod tests {
         match result {
             Ok(output) if output.lines().any(|line| line == "PASS") => {
                 let _ = fs::remove_dir_all(&directory);
+                Ok(())
             }
-            Ok(output) => panic!("{output}\nfiles kept in {}", directory.display()),
-            Err(error) => panic!("{error}\nfiles kept in {}", directory.display()),
+            Ok(output) => Err(format!("{output}\nfiles kept in {}", directory.display())),
+            Err(error) => Err(format!("{error}\nfiles kept in {}", directory.display())),
         }
     }
 
