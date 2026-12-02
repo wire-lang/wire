@@ -3,6 +3,7 @@ mod bits;
 mod compile;
 mod diagnostics;
 mod elab;
+mod formal;
 #[cfg(test)]
 mod golden;
 mod ir;
@@ -32,9 +33,9 @@ use num_bigint::BigInt;
 
 use crate::bits::Bits;
 use crate::compile::{CompileError, compile_spool, source_tests, spool_sources};
-use crate::diagnostics::Diagnostic;
+use crate::diagnostics::{Diagnostic, located};
 use crate::ir::{Design, Port};
-use crate::sim::{SimError, Value};
+use crate::sim::{SimError, Value, shown};
 use crate::source::SourceMap;
 use crate::spool::{Spool, TopRequest};
 use crate::testing::{Failure as TestFailure, missing_model, run_test, sim_diagnostic};
@@ -113,6 +114,32 @@ enum Command {
         sources: Sources,
 
         /// The target to build, instead of the spool's default
+        #[bpaf(long, argument("NAME"))]
+        target: Option<String>,
+    },
+
+    /// Check the top module by bounded model checking with Pono
+    #[bpaf(command)]
+    Formal {
+        /// Cycles to check after the reset cycles
+        #[bpaf(
+            long,
+            argument("N"),
+            guard(at_least_one, "N must be at least 1"),
+            fallback(20),
+            display_fallback
+        )]
+        depth: u64,
+
+        /// Write a counterexample's VCD trace to formal.vcd in the build
+        /// directory, or next to the file given with --file
+        #[bpaf(long)]
+        vcd: bool,
+
+        #[bpaf(external(sources))]
+        sources: Sources,
+
+        /// The target to check, instead of the spool's default
         #[bpaf(long, argument("NAME"))]
         target: Option<String>,
     },
@@ -227,12 +254,25 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             run_sim(&loaded, cycles, &set, trace.as_deref(), &mut print)?;
             Ok(ExitCode::SUCCESS)
         }
+        Command::Formal {
+            depth,
+            vcd,
+            sources,
+            target,
+        } => {
+            let loaded = load(&sources, target.as_deref())?;
+            formal(&loaded, &sources, depth, vcd)
+        }
         Command::Test {
             verilator,
             sources,
             filter,
         } => test(&sources, filter.as_deref().unwrap_or(""), verilator),
     }
+}
+
+fn at_least_one(value: &u64) -> bool {
+    *value >= 1
 }
 
 /// Reads the sources `from` names into a source map.
@@ -468,6 +508,54 @@ fn trace_path(loaded: &Loaded, from: &Sources) -> Result<PathBuf, Box<dyn Error>
     }
 }
 
+/// `wire formal` on a loaded design: checks it `depth` cycles past its
+/// reset, prints the report, and fails if the report does.
+fn formal(
+    loaded: &Loaded,
+    from: &Sources,
+    depth: u64,
+    vcd: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let sources = &loaded.sources;
+    let (btor2, trace) = formal_paths(loaded, from)?;
+    let settings = formal::Settings {
+        depth,
+        btor2: &btor2,
+        vcd: vcd.then_some(trace.as_path()),
+    };
+    let report = formal::check(&loaded.design, &settings)
+        .map_err(|diagnostic| Rendered(diagnostic.render(sources)))?;
+    for line in &report.lines {
+        match line {
+            formal::Line::Text(text) => println!("{text}"),
+            formal::Line::Diagnostic(diagnostic) => print!("{}", diagnostic.render(sources)),
+            formal::Line::At(span, text) => println!("{}", located(sources, *span, text)),
+        }
+    }
+    match report.passed {
+        true => Ok(ExitCode::SUCCESS),
+        false => Ok(ExitCode::FAILURE),
+    }
+}
+
+/// Where `wire formal` writes its model and its trace: `formal.btor2` and
+/// `formal.vcd` in the build directory, which it creates, or the `--file`
+/// source with the extensions `.btor2` and `.formal.vcd`.
+fn formal_paths(loaded: &Loaded, from: &Sources) -> Result<(PathBuf, PathBuf), Box<dyn Error>> {
+    if let Some(build) = &loaded.build {
+        fs::create_dir_all(build)
+            .map_err(|error| format!("cannot create `{}`: {error}", build.display()))?;
+        return Ok((build.join("formal.btor2"), build.join("formal.vcd")));
+    }
+    match &from.file {
+        Some(file) => Ok((
+            file.with_extension("btor2"),
+            file.with_extension("formal.vcd"),
+        )),
+        None => Err("the design has no build directory to write the model to".into()),
+    }
+}
+
 /// Where `wire sim` prints a line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stream {
@@ -641,27 +729,6 @@ fn input_bits(port: &Port, value: &BigInt) -> (Bits, bool) {
 fn port_type(port: &Port) -> String {
     let prefix = if port.signed { 's' } else { 'u' };
     format!("{prefix}<{}>", port.width)
-}
-
-/// `value` in decimal if it is defined, else `x` if it is all poison, else binary with an `x` per poisoned bit.
-fn shown(value: &Value, signed: bool) -> String {
-    if value.is_defined() {
-        return value.bits.to_bigint(signed).to_string();
-    }
-    if value.is_poison() {
-        return "x".to_string();
-    }
-    let digits: String = (0..value.width())
-        .rev()
-        .map(
-            |index| match (value.poison.bit(index), value.bits.bit(index)) {
-                (true, _) => 'x',
-                (false, true) => '1',
-                (false, false) => '0',
-            },
-        )
-        .collect();
-    format!("0b{digits}")
 }
 
 #[derive(Debug, thiserror::Error)]

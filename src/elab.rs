@@ -596,10 +596,11 @@ fn elaborate(
         let ast::ItemKind::Module(module) = &item.kind else {
             continue;
         };
-        // `#[test]`'s arguments are checked once the file's constants are known.
+        // `#[test]`'s and `#[formal]`'s arguments are checked once the file's
+        // constants are known.
         for attribute in &item.attributes {
             let name = attribute_name(attribute)?;
-            if name.value.as_str() != "test" {
+            if !matches!(name.value.as_str(), "test" | "formal") {
                 check_attributes(std::slice::from_ref(attribute), &["top", "crossing"], &[])?;
             }
         }
@@ -799,27 +800,33 @@ fn elaborate(
         }
     }
 
-    // Every test's settings are checked, whichever module is the top.
+    // Every test's and `#[formal]`'s settings are checked, whichever module
+    // is the top.
     let mut settings = None;
+    let mut reset_cycles = 1;
+    let top_key = match &top {
+        Ok(Some(top)) => Some(&resolver.item(*top).key),
+        _ => None,
+    };
     for declared in &declared {
         let item = declared.item;
         let ast::ItemKind::Module(_) = &item.kind else {
             continue;
         };
-        let attribute = item.attributes.iter().find(|attribute| {
-            attribute
-                .path
-                .as_single()
-                .is_some_and(|name| name.value.as_str() == "test")
-        });
-        if let Some(attribute) = attribute {
-            let names = Names {
-                file: declared.file,
-                ..names
-            };
+        let names = Names {
+            file: declared.file,
+            ..names
+        };
+        if let Some(attribute) = find_attribute(item, "test") {
             let evaluated = assertion::test_settings(attribute, names)?;
             if matches!(choice, Choice::Test(test) if resolver.item(test).key == *declared.key) {
                 settings = Some(evaluated);
+            }
+        }
+        if let Some(attribute) = find_attribute(item, "formal") {
+            let evaluated = assertion::formal_reset_cycles(attribute, names)?;
+            if top_key == Some(declared.key) {
+                reset_cycles = evaluated;
             }
         }
     }
@@ -866,11 +873,12 @@ fn elaborate(
         modules: elaborator.modules,
         domains: elaborator.domains.list,
         top,
+        reset_cycles,
     };
     Ok((design, settings))
 }
 
-/// `InvalidTest` for a test module with ports or marked `#[top]`.
+/// `InvalidTest` for a test module with ports or marked `#[top]` or `#[formal]`.
 fn check_test(item: &ast::Item, module: &ast::ModuleItem) -> ElabResult<()> {
     let signature = &module.signature;
     if let Some(port) = signature.inputs.iter().chain(&signature.outputs).next() {
@@ -879,16 +887,16 @@ fn check_test(item: &ast::Item, module: &ast::ModuleItem) -> ElabResult<()> {
             port.name.span,
         ));
     }
-    let top = item.attributes.iter().find(|attribute| {
-        attribute
-            .path
-            .as_single()
-            .is_some_and(|name| name.value.as_str() == "top")
-    });
-    match top {
-        Some(top) => Err(error(
+    if let Some(top) = find_attribute(item, "top") {
+        return Err(error(
             ElabErrorKind::InvalidTest(TestProblem::Top),
             top.span,
+        ));
+    }
+    match find_attribute(item, "formal") {
+        Some(formal) => Err(error(
+            ElabErrorKind::InvalidTest(TestProblem::Formal),
+            formal.span,
         )),
         None => Ok(()),
     }
@@ -1025,7 +1033,12 @@ pub(crate) fn duplicate(name: &Symbol, a: Span, b: Span) -> ElabError {
 }
 
 fn has_attribute(item: &ast::Item, name: &str) -> bool {
-    item.attributes.iter().any(|attribute| {
+    find_attribute(item, name).is_some()
+}
+
+/// The attribute of `item` named `name`, if it has one.
+fn find_attribute<'i>(item: &'i ast::Item, name: &str) -> Option<&'i ast::Attribute> {
+    item.attributes.iter().find(|attribute| {
         attribute
             .path
             .as_single()

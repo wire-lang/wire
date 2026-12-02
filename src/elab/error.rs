@@ -294,6 +294,8 @@ pub enum TestProblem {
     Ports,
     #[error("a test module cannot be the top module")]
     Top,
+    #[error("a test module is never checked by `wire formal`, so it takes no `#[formal]`")]
+    Formal,
     #[error("`{0}` is a test module, which cannot be instantiated")]
     Instantiated(Symbol),
 }

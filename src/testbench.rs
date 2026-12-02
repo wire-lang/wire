@@ -282,10 +282,10 @@ pub fn run(
 }
 
 #[cfg(test)]
-mod random;
+pub(crate) mod random;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
 
     use num_bigint::{BigInt, BigUint};
@@ -298,10 +298,10 @@ mod tests {
     use crate::source::SourceId;
     use crate::verilog::emit_verilog;
 
-    pub(super) struct Rng(pub(super) u64);
+    pub(crate) struct Rng(pub(crate) u64);
 
     impl Rng {
-        pub(super) fn next(&mut self) -> u64 {
+        pub(crate) fn next(&mut self) -> u64 {
             let mut x = self.0;
             x ^= x << 13;
             x ^= x >> 7;
@@ -327,7 +327,7 @@ mod tests {
             })
         }
 
-        pub(super) fn bits(&mut self, width: u32) -> Bits {
+        pub(crate) fn bits(&mut self, width: u32) -> Bits {
             match self.next() % 8 {
                 0 => Bits::zero(width),
                 1 => Bits::from_u64(1, width),

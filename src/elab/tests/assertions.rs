@@ -415,3 +415,61 @@ fn test_settings_are_checked() {
     );
     assert!(lower_source(&computed).is_ok());
 }
+
+#[test]
+fn formal_reset_cycles_come_from_the_top_module() {
+    let body = "reg n: u<4> = 0; n.next = n +% 1; y = n;";
+    let marked = format!(
+        "const K: uint = 3; #[formal(reset_cycles = K)] module T() -> (y: out u<4>) {{ {body} }}"
+    );
+    assert_eq!(lower_source(&marked).unwrap().reset_cycles, 3);
+
+    let plain = format!("module T() -> (y: out u<4>) {{ {body} }}");
+    assert_eq!(lower_source(&plain).unwrap().reset_cycles, 1);
+
+    let elsewhere = format!(
+        "#[formal(reset_cycles = 5)] module M() -> (y: out u<4>) {{ {body} }}
+        #[top] module T() -> (y: out u<4>) {{ {body} }}"
+    );
+    assert_eq!(lower_source(&elsewhere).unwrap().reset_cycles, 1);
+}
+
+#[test]
+fn formal_settings_are_checked() {
+    for attribute in [
+        "#[formal]",
+        "#[formal(depth = 4)]",
+        "#[formal(2)]",
+        "#[formal(reset_cycles = -1)]",
+        "#[formal(reset_cycles = 1, reset_cycles = 2)]",
+    ] {
+        let source = format!("{attribute} module T(a: in u<4>) -> (y: out u<4>) {{ y = a; }}");
+        assert!(
+            matches!(
+                lower_error(&source),
+                ElabErrorKind::InvalidAttributeArguments { .. }
+            ),
+            "{attribute}"
+        );
+    }
+
+    let duplicate = "#[formal(reset_cycles = 1)] #[formal(reset_cycles = 2)]
+        module T(a: in u<4>) -> (y: out u<4>) { y = a; }";
+    assert_eq!(
+        lower_error(duplicate),
+        ElabErrorKind::DuplicateName("formal".into())
+    );
+}
+
+#[test]
+fn a_test_module_takes_no_formal_settings() {
+    let source = "#[test(cycles = 4)]
+        #[formal(reset_cycles = 2)]
+        module t() {}
+        module M(a: in u<4>) -> (y: out u<4>) { y = a; }";
+    assert_eq!(
+        lower_error(source),
+        ElabErrorKind::InvalidTest(TestProblem::Formal)
+    );
+    assert_eq!(error_text(source), "formal(reset_cycles = 2)");
+}

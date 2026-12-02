@@ -1,6 +1,6 @@
 mod engine;
 mod limbs;
-mod vcd;
+pub(crate) mod vcd;
 
 use std::io;
 use std::path::Path;
@@ -66,6 +66,18 @@ pub fn failed(
         AssertionKind::Cover => "was never hit",
         AssertionKind::Assert | AssertionKind::Assume => "failed",
     };
+    reported(kind, verb, message, instances, when)
+}
+
+/// What an assertion did, in the words of `failed`: `` `cover` hit at 20 ps,
+/// in cycle 2 of `Sys`, in `dut`: message `` for the verb `hit`.
+pub fn reported(
+    kind: AssertionKind,
+    verb: &str,
+    message: Option<&str>,
+    instances: &[(Option<Symbol>, Span)],
+    when: &str,
+) -> String {
     let mut text = format!("`{}` {verb}", kind.keyword());
     if !when.is_empty() {
         text = format!("{text} {when}");
@@ -151,6 +163,27 @@ impl Value {
     pub fn is_poison(&self) -> bool {
         self.poison.not().is_zero()
     }
+}
+
+/// `value` in decimal if it is defined, else `x` if it is all poison, else binary with an `x` per poisoned bit.
+pub fn shown(value: &Value, signed: bool) -> String {
+    if value.is_defined() {
+        return value.bits.to_bigint(signed).to_string();
+    }
+    if value.is_poison() {
+        return "x".to_string();
+    }
+    let digits: String = (0..value.width())
+        .rev()
+        .map(
+            |index| match (value.poison.bit(index), value.bits.bit(index)) {
+                (true, _) => 'x',
+                (false, true) => '1',
+                (false, false) => '0',
+            },
+        )
+        .collect();
+    format!("0b{digits}")
 }
 
 pub struct Simulator {
@@ -296,6 +329,14 @@ impl Simulator {
         self.settle();
 
         Ok(self.engine.value(self.module.outputs[output].node()))
+    }
+
+    /// The value of `node`, a node of the flattened design, computed from
+    /// the current inputs and state.
+    #[cfg(test)]
+    pub fn node(&mut self, node: NodeId) -> Value {
+        self.settle();
+        self.engine.value(node)
     }
 
     /// The time of the next active edge and the domains with an edge then,

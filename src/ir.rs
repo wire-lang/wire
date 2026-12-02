@@ -28,6 +28,8 @@ pub struct Design {
     pub modules: Vec<Module>,
     pub domains: Vec<Domain>,
     pub top: ModuleId,
+    /// The top module's `#[formal(reset_cycles)]`, 1 without it.
+    pub reset_cycles: u64,
 }
 
 impl Design {
@@ -126,6 +128,7 @@ impl Design {
             modules,
             domains: self.domains.clone(),
             top: self.top,
+            reset_cycles: self.reset_cycles,
         })
     }
 

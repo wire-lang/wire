@@ -658,7 +658,7 @@ impl Generator {
 
 /// A random design: up to two modules, each instantiating those before
 /// it, then a top module.
-fn random_design(seed: u64) -> Design {
+pub(crate) fn random_design(seed: u64) -> Design {
     let mut generator = Generator::new(seed);
     let submodules = generator.rng.below(3);
     for index in 0..=submodules {
@@ -681,6 +681,7 @@ fn random_design(seed: u64) -> Design {
         top: ModuleId(submodules as u32),
         modules: generator.modules,
         domains: generator.domains,
+        reset_cycles: 1,
     }
 }
 

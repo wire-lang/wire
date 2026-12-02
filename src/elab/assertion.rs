@@ -52,6 +52,26 @@ pub(super) fn test_settings(attribute: &ast::Attribute, names: Names) -> ElabRes
     })
 }
 
+const FORMAL_ARGUMENTS: &str = "`reset_cycles = K`";
+
+/// The reset cycles `#[formal(reset_cycles = K)]` gives, evaluated with `names`.
+pub(super) fn formal_reset_cycles(attribute: &ast::Attribute, names: Names) -> ElabResult<u64> {
+    let invalid = || invalid_attribute_arguments(attribute, FORMAL_ARGUMENTS);
+    let Some([argument]) = attribute.arguments.as_deref() else {
+        return Err(invalid());
+    };
+    if argument
+        .name
+        .as_ref()
+        .is_none_or(|name| name.value.as_str() != "reset_cycles")
+    {
+        return Err(invalid());
+    }
+    let value = &argument.value;
+    let count = integer(require(value, names)?, value)?;
+    u64::try_from(&count).map_err(|_| invalid())
+}
+
 pub(super) fn assertion_kind(kind: ast::AssertionKind) -> AssertionKind {
     match kind {
         ast::AssertionKind::Assert => AssertionKind::Assert,

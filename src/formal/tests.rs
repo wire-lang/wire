@@ -1,0 +1,601 @@
+use std::fs;
+
+use super::*;
+use crate::bits::Bits;
+use crate::compile::compile;
+use crate::sim::Simulator;
+use crate::source::SourceId;
+use crate::testbench::random::random_design;
+use crate::testbench::scratch_directory;
+use crate::testbench::tests::Rng;
+use eval::Data;
+use system::Term;
+
+/// `source` compiled, with its extern modules replaced.
+fn design(source: &str) -> Design {
+    compile(SourceId::new(0), source)
+        .expect("source compiles")
+        .simulation()
+        .expect("every extern module has a model")
+}
+
+/// The flattened top module of `design`, which uses one domain, and its model.
+fn built(design: &Design) -> (Module, Model) {
+    let (module, _) = design.flatten();
+    let [(domain, _)] = used_domains(&module)[..] else {
+        panic!("the design uses one domain");
+    };
+    let model = model::build(design, &module, domain);
+    (module, model)
+}
+
+/// The position of the input or state `term` among the model's inputs or states.
+fn position(model: &Model, term: TermId) -> usize {
+    match model.system.terms[term.0 as usize] {
+        Term::Input(index) | Term::State(index) => index,
+        ref term => panic!("{term:?} is neither an input nor a state"),
+    }
+}
+
+/// A run in which the reset is asserted at each step where `resets` holds 1.
+fn with_resets(model: &Model, resets: &[u64]) -> Witness {
+    let mut witness = Witness::default();
+    let reset = position(model, model.reset.expect("the domain has a reset"));
+    for (step, &level) in resets.iter().enumerate() {
+        witness.set_input(step, reset, Data::Bits(Bits::from_u64(level, 1)));
+    }
+    witness
+}
+
+/// The steps of `witness` at which `term` holds.
+fn holding(model: &Model, witness: &Witness, term: TermId) -> Vec<usize> {
+    let mut replay = Replay::start(&model.system, witness);
+    let mut steps = Vec::new();
+    loop {
+        if replay.holds(term) {
+            steps.push(replay.step());
+        }
+        if replay.step() + 1 == witness.steps() {
+            return steps;
+        }
+        replay.advance();
+    }
+}
+
+/// The steps of `witness` at which a constraint is broken.
+fn broken(model: &Model, witness: &Witness) -> Vec<usize> {
+    let mut replay = Replay::start(&model.system, witness);
+    let mut steps = Vec::new();
+    loop {
+        let constraints = &model.system.constraints;
+        if !constraints.iter().all(|&term| replay.holds(term)) {
+            steps.push(replay.step());
+        }
+        if replay.step() + 1 == witness.steps() {
+            return steps;
+        }
+        replay.advance();
+    }
+}
+
+/// The value state of the register named `name`.
+fn register(module: &Module, model: &Model, name: &str) -> TermId {
+    let node = module
+        .nodes
+        .iter()
+        .position(|node| {
+            matches!(node.kind, NodeKind::Reg { .. })
+                && node
+                    .name
+                    .as_ref()
+                    .is_some_and(|named| named.as_str() == name)
+        })
+        .expect("the register exists");
+    model.values[node].expect("a register has a value")
+}
+
+#[test]
+fn an_assert_fails_where_its_condition_is_false_outside_reset() {
+    let design = design(
+        "module T() -> (y: out u<4>) {
+            reg n: u<4> = 0;
+            n.next = n +% 1;
+            y = n;
+            assert n < 3;
+        }",
+    );
+    let (_, model) = built(&design);
+    let [(Failure::Assert(0), fails)] = model.failures[..] else {
+        panic!("one assert");
+    };
+    let released = with_resets(&model, &[1, 0, 0, 0, 0, 0]);
+    assert_eq!(holding(&model, &released, fails), [4, 5]);
+    let again = with_resets(&model, &[1, 0, 0, 0, 1, 0]);
+    assert_eq!(holding(&model, &again, fails), [] as [usize; 0]);
+}
+
+#[test]
+fn asserts_use_chosen_values_and_covers_need_defined_ones() {
+    let design = design(
+        "module T() -> (y: out bool) {
+            reg r: bool;
+            r.next = r;
+            y = r;
+            assert r;
+            cover r;
+        }",
+    );
+    let (module, model) = built(&design);
+    let [(Failure::Assert(0), fails)] = model.failures[..] else {
+        panic!("one assert");
+    };
+    let [(1, hit)] = model.covers[..] else {
+        panic!("one cover");
+    };
+    let state = position(&model, register(&module, &model, "r"));
+    for (chosen, failing) in [(0, vec![1, 2]), (1, vec![])] {
+        let mut witness = with_resets(&model, &[1, 0, 0]);
+        witness.set_state(0, state, Data::Bits(Bits::from_u64(chosen, 1)));
+        assert_eq!(holding(&model, &witness, fails), failing, "r = {chosen}");
+        assert_eq!(
+            holding(&model, &witness, hit),
+            [] as [usize; 0],
+            "r = {chosen}"
+        );
+    }
+}
+
+#[test]
+fn assumptions_constrain_only_defined_conditions() {
+    let design = design(
+        "module T(a: in u<4>) -> (y: out u<4>) {
+            reg r: u<4>;
+            r.next = r;
+            y = r;
+            assume a != 3;
+            assume r != 5;
+        }",
+    );
+    let (module, model) = built(&design);
+    let input = position(&model, model.ports[0]);
+    let state = position(&model, register(&module, &model, "r"));
+    let mut witness = with_resets(&model, &[1, 0, 0, 0]);
+    witness.set_state(0, state, Data::Bits(Bits::from_u64(5, 4)));
+    for (step, value) in [3, 1, 3, 2].into_iter().enumerate() {
+        witness.set_input(step, input, Data::Bits(Bits::from_u64(value, 4)));
+    }
+    assert_eq!(broken(&model, &witness), [2]);
+}
+
+#[test]
+fn poison_at_an_observed_value_fails() {
+    let design = design(
+        "module T() -> (y: out u<4>) {
+            reg r: bool;
+            r.next = r;
+            reg n: u<4> = 0;
+            comb { n.next = n; if r { n.next = 1; } }
+            y = n;
+        }",
+    );
+    let (_, model) = built(&design);
+    let [(Failure::Observed(0), fails)] = model.failures[..] else {
+        panic!("one observed value");
+    };
+    let witness = with_resets(&model, &[1, 0, 0]);
+    assert_eq!(holding(&model, &witness, fails), [1, 2]);
+}
+
+#[test]
+fn the_reset_is_held_for_its_cycles() {
+    let design = design(
+        "#[formal(reset_cycles = 2)]
+        module T() -> (y: out bool) {
+            reg r: bool = false;
+            r.next = !r;
+            y = r;
+        }",
+    );
+    let (_, model) = built(&design);
+    let none: Vec<usize> = Vec::new();
+    for (resets, steps) in [
+        (vec![1, 1, 0, 0], none.clone()),
+        (vec![1, 1, 1, 1, 0], none.clone()),
+        (vec![1, 1, 0, 1, 1, 0], none.clone()),
+        (vec![1, 0, 0], vec![1]),
+        (vec![0, 1], vec![0]),
+        (vec![1, 1, 0, 1, 0], vec![4]),
+    ] {
+        let witness = with_resets(&model, &resets);
+        assert_eq!(broken(&model, &witness), steps, "{resets:?}");
+    }
+}
+
+/// `check` on `source`, `depth` cycles past the reset, writing its files
+/// to a scratch directory. Returns the report's lines, each diagnostic as
+/// its kind and message, whether it passed, and the trace's path.
+fn formal(source: &str, depth: u64, vcd: bool) -> (Vec<String>, bool, std::path::PathBuf) {
+    let directory = scratch_directory();
+    let btor2 = directory.join("formal.btor2");
+    let trace = directory.join("formal.vcd");
+    let settings = Settings {
+        depth,
+        btor2: &btor2,
+        vcd: vcd.then_some(trace.as_path()),
+    };
+    let design = compile(SourceId::new(0), source).expect("source compiles");
+    let report = check(&design, &settings).unwrap_or_else(|error| panic!("{}", error.message));
+    let lines = report
+        .lines
+        .iter()
+        .map(|line| match line {
+            Line::Text(text) | Line::At(_, text) => text.clone(),
+            Line::Diagnostic(diagnostic) => format!("{}: {}", diagnostic.code, diagnostic.message),
+        })
+        .collect();
+    (lines, report.passed, trace)
+}
+
+#[test]
+fn a_design_without_a_domain_has_nothing_to_check() {
+    let source = "module T(a: in u<4>) -> (y: out u<4>) { y = a; }";
+    let (lines, passed, _) = formal(source, 4, false);
+    assert_eq!(lines, ["formal result: ok. nothing to check"]);
+    assert!(passed);
+}
+
+#[test]
+fn a_design_with_two_domains_is_rejected() {
+    let source = "domain Fast { clock: fclk, period_ps: 3000 }
+        module T() -> (y: out bool) {
+            reg a: bool = false;
+            a.next = !a;
+            reg b: bool @Fast = false;
+            b.next = !b;
+            y = a;
+        }";
+    let design = compile(SourceId::new(0), source).expect("source compiles");
+    let directory = scratch_directory();
+    let btor2 = directory.join("formal.btor2");
+    let settings = Settings {
+        depth: 4,
+        btor2: &btor2,
+        vcd: None,
+    };
+    let Err(error) = check(&design, &settings) else {
+        panic!("two domains are rejected");
+    };
+    assert_eq!(error.code, "FormalMultipleDomains");
+    assert_eq!(
+        error.message,
+        "`wire formal` checks a design with one domain, but this one uses `Sys` and `Fast`"
+    );
+    let text = |span: Span| &source[span.start as usize..span.end as usize];
+    assert_eq!(text(error.span), "reg b: bool @Fast = false;");
+    let [(label, note)] = &error.labels[..] else {
+        panic!("one label");
+    };
+    assert_eq!(text(*label), "reg a: bool = false;");
+    assert_eq!(note, "`Sys` is used here");
+    assert!(!btor2.exists());
+}
+
+/// A PLL without a model: it takes `Sys`'s clock and sources `Pix`'s.
+const PLL: &str = "domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }
+    extern module Pll(clk_in: in clock @Sys) -> (clk_out: out clock @Pix, rst_out: out reset @Pix);";
+
+#[test]
+fn a_clock_that_only_feeds_an_extern_module_is_not_a_domain_in_use() {
+    let source = format!(
+        "{PLL}
+        module T() -> (count: out u<4> @Pix) {{
+            let pll = Pll();
+            reg c: u<4> @Pix = 0;
+            c.next = c +% 1;
+            count = c;
+            assert c < 3;
+        }}"
+    );
+    let design = design(&source);
+    let (module, _) = design.flatten();
+    assert_eq!(module.clocked_domains().len(), 2);
+    let domains: Vec<DomainId> = used_domains(&module)
+        .iter()
+        .map(|&(domain, _)| domain)
+        .collect();
+    let pix = design
+        .domains
+        .iter()
+        .position(|domain| domain.name.as_str() == "Pix")
+        .expect("`Pix` is declared");
+    assert_eq!(domains, [DomainId(pix as u32)]);
+
+    let source = format!("{PLL} module T() -> (y: out bool) {{ let pll = Pll(); y = true; }}");
+    let (lines, passed, _) = formal(&source, 4, false);
+    assert_eq!(lines, ["formal result: ok. nothing to check"]);
+    assert!(passed);
+}
+
+#[test]
+fn a_memory_uses_its_domain_with_a_write_port_or_contents_read_in_sync() {
+    let uses = |memory: &str| {
+        let source = format!(
+            "domain Fast {{ clock: fclk, period_ps: 3000 }}
+            module T(a: in u<2> @Fast) -> (y: out u<4> @Fast) {{
+                {memory}
+            }}"
+        );
+        let design = design(&source);
+        let (module, _) = design.flatten();
+        used_domains(&module).len()
+    };
+    let read = "y = ram.read(a);";
+    assert_eq!(
+        uses(&format!("#[read(sync)] mem ram: [u<4>; 4] @Fast; {read}")),
+        0
+    );
+    assert_eq!(
+        uses(&format!(
+            "#[read(async)] mem ram: [u<4>; 4] @Fast = [1, 2, 3, 4]; {read}"
+        )),
+        0
+    );
+    let contents = "mem ram: [u<4>; 4] @Fast = [1, 2, 3, 4];";
+    assert_eq!(uses(&format!("#[read(sync)] {contents} {read}")), 1);
+    let written = "ram.write(a, 0);";
+    assert_eq!(
+        uses(&format!(
+            "#[read(async)] mem ram: [u<4>; 4] @Fast; {read} {written}"
+        )),
+        1
+    );
+}
+
+/// Runs `design` in the simulator and in its model with the same random
+/// inputs and resets. Every node's poison mask, and every bit of its value
+/// that is not poison, must agree at each step.
+fn compare(design: &Design, module: &Module, domain: DomainId, seed: u64) {
+    const STEPS: usize = 16;
+    let model = model::build(design, module, domain);
+    let mut rng = Rng(seed.wrapping_mul(0x2545_F491_4F6C_DD1D) | 1);
+    let mut simulator = Simulator::new(design);
+    let reset = design.domain(domain).reset.as_ref();
+    let reset_port = reset.filter(|reset| simulator.is_reset_port(reset.name.as_str()));
+
+    let mut witness = Witness::default();
+    let mut stimuli = Vec::new();
+    for step in 0..STEPS {
+        let inputs: Vec<Bits> = module
+            .inputs
+            .iter()
+            .map(|port| rng.bits(port.width))
+            .collect();
+        for (&term, bits) in model.ports.iter().zip(&inputs) {
+            witness.set_input(step, position(&model, term), Data::Bits(bits.clone()));
+        }
+        let asserted = reset_port.is_some() && (step == 0 || rng.next().is_multiple_of(4));
+        if let Some(term) = model.reset {
+            let level = Data::Bits(Bits::from_bool(asserted));
+            witness.set_input(step, position(&model, term), level);
+        }
+        stimuli.push((inputs, asserted));
+    }
+
+    let mut replay = Replay::start(&model.system, &witness);
+    for (step, (inputs, asserted)) in stimuli.into_iter().enumerate() {
+        for (port, bits) in module.inputs.iter().zip(inputs) {
+            simulator.set(port.name.as_str(), bits).unwrap();
+        }
+        if let Some(reset) = reset_port {
+            let level = asserted == (reset.polarity == ResetPolarity::High);
+            simulator
+                .set(reset.name.as_str(), Bits::from_bool(level))
+                .unwrap();
+        }
+        for (index, node) in module.nodes.iter().enumerate() {
+            let simulated = simulator.node(NodeId(index as u32));
+            let mask = replay.bits(model.masks[index]);
+            let at = format!("seed {seed}, step {step}, node {index}: {:?}", node.kind);
+            assert_eq!(mask, &simulated.poison, "poison of {at}");
+            if let Some(term) = model.values[index] {
+                let defined = replay.bits(term).and(&mask.not());
+                assert_eq!(defined, simulated.bits, "value of {at}");
+            }
+        }
+        simulator.step(domain).unwrap();
+        if step + 1 < STEPS {
+            replay.advance();
+        }
+    }
+}
+
+#[test]
+fn the_model_computes_what_the_simulator_does() {
+    let mut compared = 0;
+    for seed in 0..300 {
+        let design = random_design(seed).simulation().unwrap();
+        let (module, _) = design.flatten();
+        let [(domain, _)] = used_domains(&module)[..] else {
+            continue;
+        };
+        compare(&design, &module, domain, seed);
+        compared += 1;
+    }
+    assert!(compared >= 30, "only {compared} designs with one domain");
+}
+
+const COUNTER: &str = "module T(up: in bool) -> (y: out u<4>) {
+        reg n: u<4> = 0;
+        n.next = if up { n +% 1 } else { n };
+        y = n;";
+
+#[test]
+#[ignore = "needs Pono"]
+fn a_failing_assert_gives_a_shortest_counterexample() {
+    let source = format!("{COUNTER} assert n < 3, \"stays small\"; }}");
+    let (lines, passed, trace) = formal(&source, 10, true);
+    assert!(!passed);
+    assert_eq!(lines.len(), 7, "{lines:#?}");
+    assert!(lines[0].starts_with("        0 ps [Sys]: rst=1 up="));
+    for (step, line) in lines[1..4].iter().enumerate() {
+        let time = 10_000 * (step + 1);
+        assert_eq!(line, &format!("{time:>9} ps [Sys]: rst=0 up=1"));
+    }
+    assert!(lines[4].starts_with("    40000 ps [Sys]: rst=0 up="));
+    assert_eq!(
+        lines[5],
+        "AssertionFailed: `assert` failed at 40000 ps, in cycle 4 of `Sys`: stays small"
+    );
+    assert_eq!(lines[6], "formal result: FAILED. counterexample in cycle 4");
+
+    let trace = fs::read_to_string(trace).expect("the trace is written");
+    assert!(trace.contains("$enddefinitions $end"));
+    assert!(trace.trim_end().ends_with("#40000"), "{trace}");
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn reset_cycles_delay_the_counterexample() {
+    let source = format!("#[formal(reset_cycles = 3)] {COUNTER} assert n < 3; }}");
+    let (lines, passed, _) = formal(&source, 10, false);
+    assert!(!passed);
+    assert_eq!(
+        lines.last().unwrap(),
+        "formal result: FAILED. counterexample in cycle 6"
+    );
+    for line in &lines[..3] {
+        assert!(line.contains("rst=1"), "{line}");
+    }
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn a_property_that_reads_an_input_is_checked_up_to_the_last_step() {
+    let source = format!("{COUNTER} assert !(up && n == 2), \"no third step\"; }}");
+    let (lines, passed, _) = formal(&source, 3, false);
+    assert!(!passed);
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            "AssertionFailed: `assert` failed at 30000 ps, in cycle 3 of `Sys`: no third step",
+            "formal result: FAILED. counterexample in cycle 3",
+        ]
+    );
+    let (lines, passed, _) = formal(&source, 2, false);
+    assert!(passed);
+    assert_eq!(lines, ["formal result: ok. no failure within 2 cycles"]);
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn a_design_with_a_pll_is_checked_in_the_domain_it_uses() {
+    let source = format!(
+        "{PLL}
+        module T() -> (count: out u<4> @Pix) {{
+            let pll = Pll();
+            reg c: u<4> @Pix = 0;
+            c.next = c +% 1;
+            count = c;
+            assert c < 3, \"small\";
+        }}"
+    );
+    let (lines, passed, _) = formal(&source, 6, false);
+    assert!(!passed);
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            "AssertionFailed: `assert` failed at 160000 ps, in cycle 4 of `Pix`: small",
+            "formal result: FAILED. counterexample in cycle 4",
+        ]
+    );
+}
+
+/// A memory without contents, written at `a` when `we` holds.
+const MEMORY: &str = "module T(a: in u<2>, we: in bool, d: in u<4>) -> (q: out u<4>) {
+        #[read(async)]
+        mem ram: [u<4>; 4];
+        q = ram.read(a);
+        comb { if we { ram.write(a, d); } }";
+
+#[test]
+#[ignore = "needs Pono"]
+fn a_counterexample_can_start_from_any_memory_contents() {
+    let source = format!(
+        "{MEMORY}
+        let b = a +% 1;
+        assert !(ram.read(a) == 5 && ram.read(b) == 6), \"not both\";
+    }}"
+    );
+    let (lines, passed, _) = formal(&source, 2, false);
+    assert!(!passed);
+    assert_eq!(
+        lines[lines.len() - 2..],
+        [
+            "AssertionFailed: `assert` failed at 10000 ps, in cycle 1 of `Sys`: not both",
+            "formal result: FAILED. counterexample in cycle 1",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn a_cover_is_hit_through_a_memory_write() {
+    let source = format!("{MEMORY} cover q == 9, \"reads a 9\"; }}");
+    let (lines, passed, _) = formal(&source, 4, false);
+    assert!(passed);
+    assert_eq!(
+        lines,
+        [
+            "`cover` hit at 10000 ps, in cycle 1 of `Sys`: reads a 9",
+            "formal result: ok. no failure within 4 cycles; 1 of 1 covers hit",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn covers_are_hit_within_the_depth_or_not_at_all() {
+    let source = format!("{COUNTER} cover n == 2, \"reaches 2\"; cover n == 9; }}");
+    let (lines, passed, _) = formal(&source, 5, false);
+    assert!(!passed);
+    assert_eq!(
+        lines,
+        [
+            "`cover` hit at 30000 ps, in cycle 3 of `Sys`: reaches 2",
+            "CoverNotHit: `cover` was never hit",
+            "formal result: FAILED. no failure within 5 cycles; 1 of 2 covers hit",
+        ]
+    );
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn assumptions_exclude_runs() {
+    let source = format!("{COUNTER} assume !up; assert n == 0; }}");
+    let (lines, passed, _) = formal(&source, 8, false);
+    assert!(passed);
+    assert_eq!(lines, ["formal result: ok. no failure within 8 cycles"]);
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn observed_poison_is_a_counterexample() {
+    let source = "module T() -> (y: out u<4>) {
+            reg r: bool;
+            r.next = r;
+            reg n: u<4> = 0;
+            comb { n.next = n; if r { n.next = 1; } }
+            y = n;
+        }";
+    let (lines, passed, _) = formal(source, 4, false);
+    assert!(!passed);
+    assert_eq!(
+        lines,
+        [
+            "        0 ps [Sys]: rst=1",
+            "    10000 ps [Sys]: rst=0",
+            "PoisonObserved: the condition is poison at 10000 ps, in cycle 1 of `Sys`",
+            "formal result: FAILED. counterexample in cycle 1",
+        ]
+    );
+}

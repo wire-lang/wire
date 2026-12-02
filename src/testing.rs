@@ -158,7 +158,8 @@ pub fn sim_diagnostic(error: &SimError) -> Diagnostic {
     }
 }
 
-fn never_hit(cover: &Assertion) -> Diagnostic {
+/// `CoverNotHit` for `cover`.
+pub fn never_hit(cover: &Assertion) -> Diagnostic {
     let message = failed(
         AssertionKind::Cover,
         cover.message.as_deref(),

@@ -45,6 +45,17 @@ impl Diagnostic {
     }
 }
 
+/// `file:line:column: text`, at the start of `span`, or `text` alone for a
+/// span on the command line.
+pub fn located(sources: &SourceMap, span: Span, text: &str) -> String {
+    if span.source == SourceId::COMMAND_LINE {
+        return text.to_string();
+    }
+    let file = sources.file(span.source);
+    let (line, column) = file.location(span.start);
+    format!("{}:{line}:{column}: {text}", file.name)
+}
+
 /// `file:line:column: header`, then the source line with the span underlined.
 /// A span that runs past its first line is underlined to the end of that line.
 /// A span on the command line is the header alone.

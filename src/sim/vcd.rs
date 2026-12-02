@@ -14,7 +14,7 @@ use crate::verilog::{SignalNames, signal_names};
 use super::Value;
 
 /// A trace being written: each traced value with its last written value.
-pub(super) struct Tracer {
+pub(crate) struct Tracer {
     out: BufWriter<File>,
     signals: Vec<Traced>,
     clocks: Vec<ClockTrace>,
@@ -77,7 +77,7 @@ enum Source {
 impl Tracer {
     /// Creates the trace file at `path` and writes its declarations: one
     /// scope per placement of a module instance in the flattened `design`.
-    pub(super) fn create(
+    pub(crate) fn create(
         path: &Path,
         design: &Design,
         placements: &[Placement],
@@ -185,7 +185,7 @@ impl Tracer {
     /// `value` gives a node's value now and `resets` whether each domain's
     /// reset is asserted, by id. The first sample starts the trace, whose
     /// initial dump is written once time moves on.
-    pub(super) fn sample(&mut self, time: u64, value: impl Fn(NodeId) -> Value, resets: &[bool]) {
+    pub(crate) fn sample(&mut self, time: u64, value: impl Fn(NodeId) -> Value, resets: &[bool]) {
         if self.written.is_none() && self.start.is_none() {
             self.start = Some(time);
         }
@@ -217,7 +217,7 @@ impl Tracer {
     }
 
     /// Writes the active edges of `domains` at `time`.
-    pub(super) fn edges(&mut self, time: u64, domains: &[DomainId]) {
+    pub(crate) fn edges(&mut self, time: u64, domains: &[DomainId]) {
         self.dump_before(time);
         let dumping = self.start.is_some();
         if !dumping {
@@ -277,7 +277,7 @@ impl Tracer {
 
     /// Ends the trace at `time` and flushes it. Returns the first error
     /// writing it.
-    pub(super) fn finish(mut self, time: u64) -> io::Result<()> {
+    pub(crate) fn finish(mut self, time: u64) -> io::Result<()> {
         self.dump();
         self.fall_until(time);
         self.stamp(time);
