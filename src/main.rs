@@ -34,7 +34,7 @@ use crate::diagnostics::Diagnostic;
 use crate::ir::{Design, Port};
 use crate::sim::{SimError, Value};
 use crate::source::SourceMap;
-use crate::spool::Spool;
+use crate::spool::{Spool, TopRequest};
 use crate::testing::{Failure as TestFailure, missing_model, run_test, sim_diagnostic};
 
 /// Compile and simulate wire designs
@@ -63,6 +63,17 @@ enum Command {
         /// The spool's directory
         #[bpaf(positional("PATH"))]
         path: Option<PathBuf>,
+    },
+
+    /// Elaborate the top module and the test modules, and report their errors
+    #[bpaf(command)]
+    Check {
+        #[bpaf(external(sources))]
+        sources: Sources,
+
+        /// The target to check, instead of the spool's default
+        #[bpaf(long, argument("NAME"))]
+        target: Option<String>,
     },
 
     /// Emit Verilog for the top module and everything it instantiates
@@ -180,6 +191,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             println!("Created spool `{name}`");
             Ok(ExitCode::SUCCESS)
         }
+        Command::Check { sources, target } => check(&sources, target.as_deref()),
         Command::Verilog {
             out,
             sources,
@@ -256,10 +268,17 @@ struct Loaded {
     build: Option<PathBuf>,
 }
 
-/// Reads and compiles the design `from` names, whose top module is the
-/// top of the target `target` names, else of the spool's default target.
-fn load(from: &Sources, target: Option<&str>) -> Result<Loaded, Box<dyn Error>> {
-    let (spool, sources) = read(from)?;
+/// What a target selects in a spool.
+struct Selection<'s> {
+    /// The target's top module, if the spool has targets.
+    top: Option<&'s TopRequest>,
+    /// The build directory, if the spool has one.
+    build: Option<PathBuf>,
+}
+
+/// What the target `target` names selects, else the spool's default
+/// target.
+fn select<'s>(spool: &'s Spool, target: Option<&str>) -> Result<Selection<'s>, Box<dyn Error>> {
     if target.is_some() && spool.manifest.is_none() {
         return Err("`--target` cannot be combined with `--file`, which has no targets".into());
     }
@@ -272,7 +291,17 @@ fn load(from: &Sources, target: Option<&str>) -> Result<Loaded, Box<dyn Error>> 
         }
         _ => (None, None),
     };
-    let top = target.map(|target| &target.top);
+    Ok(Selection {
+        top: target.map(|target| &target.top),
+        build,
+    })
+}
+
+/// Reads and compiles the design `from` names, whose top module is the
+/// top of the target `target` names, else of the spool's default target.
+fn load(from: &Sources, target: Option<&str>) -> Result<Loaded, Box<dyn Error>> {
+    let (spool, sources) = read(from)?;
+    let Selection { top, build } = select(&spool, target)?;
 
     let design = compile_spool(&spool, &sources, top).map_err(|error| rendered(error, &sources))?;
     Ok(Loaded {
@@ -285,6 +314,47 @@ fn load(from: &Sources, target: Option<&str>) -> Result<Loaded, Box<dyn Error>> 
 /// `error`, rendered with its source location.
 fn rendered(error: CompileError, sources: &SourceMap) -> Box<dyn Error> {
     Box::new(Rendered(Diagnostic::from(error).render(sources)))
+}
+
+/// Elaborates the top module of `from` that `target` selects and every
+/// test module. Prints the diagnostics of those that fail, and fails if
+/// one does.
+fn check(from: &Sources, target: Option<&str>) -> Result<ExitCode, Box<dyn Error>> {
+    let diagnostics = check_diagnostics(from, target)?;
+    for text in &diagnostics {
+        eprint!("{text}");
+    }
+    match diagnostics.is_empty() {
+        true => Ok(ExitCode::SUCCESS),
+        false => Ok(ExitCode::FAILURE),
+    }
+}
+
+/// Each distinct rendered diagnostic of `check`, in the order found: the
+/// top module's first, then the test modules' in order.
+fn check_diagnostics(from: &Sources, target: Option<&str>) -> Result<Vec<String>, Box<dyn Error>> {
+    let (spool, sources) = read(from)?;
+    let top = select(&spool, target)?.top;
+
+    let mut errors = Vec::new();
+    if let Err(error) = compile_spool(&spool, &sources, top) {
+        errors.push(error);
+    }
+    match source_tests(&spool_sources(&spool, &sources), "") {
+        Ok(tests) => errors.extend(tests.into_iter().filter_map(|test| test.result.err())),
+        Err(error) => errors.push(error),
+    }
+
+    // An error in a module that a test instantiates is found again there,
+    // with other instantiation notes.
+    let mut seen = HashSet::new();
+    let diagnostics = errors
+        .into_iter()
+        .map(Diagnostic::from)
+        .filter(|diagnostic| seen.insert((diagnostic.span, diagnostic.message.clone())))
+        .map(|diagnostic| diagnostic.render(&sources))
+        .collect();
+    Ok(diagnostics)
 }
 
 /// Runs the test modules `from` names whose paths contain `filter`, and
@@ -616,6 +686,67 @@ module Other(x: in bool) -> (y: out bool) { y = x; }
         assert_eq!(
             error.to_string(),
             "`--spool` and `--file` cannot be combined"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn check_reports_the_top_module_and_the_tests() {
+        let root = scratch("check");
+        let file = root.join("check.wire");
+        let sources = Sources {
+            spool: None,
+            file: Some(file.clone()),
+        };
+        let top = "#[top]
+module Top(x: in u<4>) -> (y: out u<4>) { y = x; }
+";
+        fs::write(&file, top).unwrap();
+        assert!(check_diagnostics(&sources, None).unwrap().is_empty());
+
+        // A test that fails to elaborate is reported though the top elaborates.
+        let broken_test = "#[test(cycles = 2)]
+module bad() { let x: u<4> = 300; }
+";
+        fs::write(&file, format!("{top}{broken_test}")).unwrap();
+        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert!(
+            diagnostics[0].contains("error[ValueOutOfRange]"),
+            "{}",
+            diagnostics[0]
+        );
+
+        // An error both find is reported once.
+        let shared = "use nowhere::Thing;
+#[top]
+module Top() -> (y: out u<4>) { y = 1; }
+#[test(cycles = 2)]
+module counts() {}
+";
+        fs::write(&file, shared).unwrap();
+        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].contains("error[UnresolvedImport]"),
+            "{}",
+            diagnostics[0]
+        );
+
+        // An error in the top module that a test instantiates is reported
+        // once, as the top module's.
+        let instantiated = "#[top]
+module Top(x: in u<4>) -> (y: out u<4>) { let z: u<4> = 300; y = x ^ z; }
+#[test(cycles = 2)]
+module uses_top() { let t = Top(x: 1); }
+";
+        fs::write(&file, instantiated).unwrap();
+        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            !diagnostics[0].contains("instantiated here"),
+            "{}",
+            diagnostics[0]
         );
         let _ = fs::remove_dir_all(&root);
     }
