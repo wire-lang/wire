@@ -205,6 +205,21 @@ fn emit_module(
     }
     writeln!(out, ");").unwrap();
 
+    // Verilator reports orderings it proves constant.
+    let ordering = module.nodes.iter().any(|node| {
+        matches!(
+            node.kind,
+            NodeKind::Binary(
+                BinaryOp::LtU | BinaryOp::LeU | BinaryOp::LtS | BinaryOp::LeS,
+                ..
+            )
+        )
+    });
+    if ordering {
+        writeln!(out, "    /* verilator lint_off CMPCONST */").unwrap();
+        writeln!(out, "    /* verilator lint_off UNSIGNED */").unwrap();
+    }
+
     // The clocks and resets the module sources and needs.
     for &clocking in &module.needs {
         if module
@@ -256,7 +271,7 @@ fn emit_module(
         {
             match policy {
                 ReadDuringWrite::Old => {
-                    let declaration = format!("reg {}{};", range(node.width), name(id).trim_end());
+                    let declaration = format!("reg {}{};", range(node.width), name(id));
                     declare(&mut out, unused[index], &declaration);
                 }
                 ReadDuringWrite::New => {
@@ -309,11 +324,7 @@ fn emit_module(
             } => {
                 let address = registered.get(&id).map_or(name(address), String::as_str);
                 // An escaped name keeps its terminating space before `[`.
-                format!(
-                    "{}[{}]",
-                    memory_names[memory.0 as usize],
-                    address.trim_end()
-                )
+                format!("{}[{address}]", memory_names[memory.0 as usize])
             }
             NodeKind::Const(constant) => constant_literal(module.constant(constant)),
             NodeKind::Poison => format!("{{{}{{1'bx}}}}", node.width),
@@ -345,11 +356,12 @@ fn emit_module(
                 value,
                 amount,
             } => {
-                let value = name(value).trim_end();
-                let amount = name(amount);
+                // An escaped name keeps its terminating space before `)`.
+                let (value, amount) = (name(value), name(amount));
+                let bare = value.trim_end();
                 match kind {
-                    ShiftKind::Left => format!("{value} << {amount}"),
-                    ShiftKind::RightLogical => format!("{value} >> {amount}"),
+                    ShiftKind::Left => format!("{bare} << {amount}"),
+                    ShiftKind::RightLogical => format!("{bare} >> {amount}"),
                     ShiftKind::RightArithmetic => {
                         format!("$unsigned($signed({value}) >>> {amount})")
                     }
@@ -358,6 +370,7 @@ fn emit_module(
             NodeKind::Concat { high, low } => {
                 format!("{{{}, {}}}", name(high), name(low))
             }
+            NodeKind::Reverse(value) if node.width == 1 => name(value).to_string(),
             NodeKind::Reverse(value) => {
                 let bits: Vec<String> = (0..node.width)
                     .map(|index| format!("{}[{index}]", name(value)))
@@ -405,7 +418,7 @@ fn emit_module(
                     format!("$unsigned({signed})")
                 }
                 None => {
-                    let declaration = format!("wire {}{};", range(node.width), name(id).trim_end());
+                    let declaration = format!("wire {}{};", range(node.width), name(id));
                     declare(&mut out, unused[id.0 as usize], &declaration);
                     continue;
                 }
@@ -489,10 +502,10 @@ fn emit_module(
         for port in &memory.writes {
             let write = format!(
                 "{memory_name}[{}] <= {};",
-                name(port.address).trim_end(),
+                name(port.address),
                 name(port.data)
             );
-            lines.push(format!("if ({}) {write}", name(port.enable).trim_end()));
+            lines.push(format!("if ({}) {write}", name(port.enable)));
         }
         for (id, node) in module.nodes.iter().enumerate() {
             let id = NodeId(id as u32);
@@ -505,7 +518,7 @@ fn emit_module(
                     ReadDuringWrite::Old => format!(
                         "{} <= {memory_name}[{}];",
                         name(id).trim_end(),
-                        name(address).trim_end()
+                        name(address)
                     ),
                     ReadDuringWrite::New => format!("{} <= {};", registered[&id], name(address)),
                 }),
@@ -617,6 +630,10 @@ fn emit_module(
         .unwrap();
     }
 
+    if ordering {
+        writeln!(out, "    /* verilator lint_on UNSIGNED */").unwrap();
+        writeln!(out, "    /* verilator lint_on CMPCONST */").unwrap();
+    }
     writeln!(out, "endmodule").unwrap();
     (out, taken)
 }
@@ -1228,6 +1245,60 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn a_module_with_an_ordering_waives_constant_comparisons() {
+        let out = verilog(
+            "module M(a: in u<4>, b: in u<4>) -> (y: out bool, z: out u<4>) {
+                y = a < b;
+                z = a ^ b;
+            }",
+        );
+        let lines: Vec<&str> = out.lines().map(str::trim).collect();
+        let header = lines.iter().position(|line| *line == ");").unwrap();
+        assert_eq!(
+            lines[header + 1..header + 3],
+            [
+                "/* verilator lint_off CMPCONST */",
+                "/* verilator lint_off UNSIGNED */"
+            ],
+            "{out}"
+        );
+        let end = lines.len() - 1;
+        assert_eq!(
+            lines[end - 2..],
+            [
+                "/* verilator lint_on UNSIGNED */",
+                "/* verilator lint_on CMPCONST */",
+                "endmodule"
+            ],
+            "{out}"
+        );
+
+        let plain = verilog("module M(a: in u<4>, b: in u<4>) -> (y: out bool) { y = a == b; }");
+        assert!(!plain.contains("CMPCONST"), "{plain}");
+    }
+
+    #[test]
+    fn a_one_bit_reverse_is_its_operand() {
+        let mut design = compile(
+            SourceId::new(0),
+            "module M(a: in bool) -> (y: out bool) { y = a; }",
+        )
+        .unwrap();
+        let module = design.modules.last_mut().unwrap();
+        let driver = module.outputs[0].driver.unwrap();
+        let mut node = module.nodes[driver.0 as usize].clone();
+        node.kind = NodeKind::Reverse(driver);
+        node.name = None;
+        module.nodes.push(node);
+        module.outputs[0].driver = Some(NodeId(module.nodes.len() as u32 - 1));
+        let out: String = emit_verilog(&design)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert!(!out.contains("[0]"), "{out}");
+    }
+
     /// Whether a line starting with `declaration` sits between UNUSEDSIGNAL
     /// waivers.
     fn waived(out: &str, declaration: &str) -> bool {
@@ -1379,6 +1450,36 @@ mod tests {
         assert!(out.contains("input wire [3:0] at,"), "{out}");
         assert!(out.contains("output wire [3:0] ahead\n"), "{out}");
         assert!(out.contains("= 4'd10;"), "{out}");
+    }
+
+    #[test]
+    fn an_escaped_name_keeps_its_space_in_an_arithmetic_shift() {
+        let out = verilog(
+            "module Top(a: in s<8>, b: in u<3>) -> (y: out s<8>) {
+                let new = a +% 1;
+                y = new >> b;
+            }",
+        );
+        assert!(out.contains("$signed(\\new ) >>> b"), "{out}");
+    }
+
+    #[test]
+    fn escaped_memory_addresses_keep_their_space() {
+        let out = verilog(
+            "module Top(a: in u<2>, d: in u<8>) -> (y: out u<8>, z: out u<8>) {
+                let new = a;
+                mem m: [u<8>; 4];
+                #[read(async)] mem n: [u<8>; 4];
+                m.write(new, d);
+                n.write(new, d);
+                y = m.read(new);
+                z = n.read(new);
+            }",
+        );
+        assert!(out.contains("= n[\\new ];"), "{out}");
+        assert!(out.contains("m[\\new ] <= d;"), "{out}");
+        assert!(out.contains("<= m[\\new ];"), "{out}");
+        assert!(!out.contains("\\new]"), "{out}");
     }
 
     #[test]

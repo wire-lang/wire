@@ -1826,4 +1826,18 @@ mod tests {
             panic!("{error}\n{}", text.join("\n"));
         }
     }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn constant_orderings_pass_lint() {
+        differential(
+            "const TOP: u<4> = 15;
+            module M(b: in u<4>, x: in u<2>, y: in u<2>) -> (z: out bool, w: out bool, v: out bool) {
+                z = TOP < b;
+                w = b <= TOP;
+                v = (x | 3) < y;
+            }",
+            50,
+        );
+    }
 }
