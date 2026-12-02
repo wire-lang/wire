@@ -1,0 +1,38 @@
+// sim: --cycles 10 --set go=1 --set words_ready=1
+use std::cdc::{AsyncFifo, GrayCount, PulseSync};
+use std::fsm::Mealy;
+use std::stream::{Fifo, Skid, Stream};
+
+domain Pix { clock: pclk, reset: prst sync high, period_ps: 4_000 }
+
+enum Mode { Idle, Send }
+
+/// Starts sending on `go` and stops after a word ending in 7.
+fn mode_step(mode: Mode, input: (bool, bool)) -> (Mode, bool) {
+    let (go, last) = input;
+    match mode {
+        Mode::Idle => if go { (Mode::Send, true) } else { (Mode::Idle, false) },
+        Mode::Send => if last { (Mode::Idle, true) } else { (Mode::Send, true) },
+    }
+}
+
+/// Offers 0, 1, 2, ... while `en`. `last` is whether the word offered ends in 7.
+module Counter(en: in bool) -> (out: Stream<u<8>>, last: out bool) {
+    reg n: u<8> = 0;
+    out.valid = en;
+    out.data = n;
+    n.next = if en && out.ready { n +% 1 } else { n };
+    last = n[2:0] == 7 && out.ready;
+}
+
+#[top]
+module Top(go: in bool) -> (words: Stream<u<8>> @Pix, ticks: out u<4> @Pix, started: out bool @Pix) {
+    let source = Counter(sending);
+    let sending: bool = Mealy::<_, _, _, mode_step, Mode::Idle>((go, source.last));
+    words <> AsyncFifo::<_, 4, Sys, Pix>(Skid(Fifo::<_, 3>(source.out)));
+
+    reg n: u<4> = 0;
+    n.next = n +% 1;
+    ticks = GrayCount(n);
+    started = PulseSync(go && n == 0);
+}

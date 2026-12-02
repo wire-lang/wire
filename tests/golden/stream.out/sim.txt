@@ -1,0 +1,8 @@
+        0 ps [Sys]: dst_valid=1 dst_data=0 taken=1
+    10000 ps [Sys]: dst_valid=1 dst_data=1 taken=1
+    20000 ps [Sys]: dst_valid=1 dst_data=2 taken=1
+    30000 ps [Sys]: dst_valid=1 dst_data=3 taken=1
+    40000 ps [Sys]: dst_valid=1 dst_data=4 taken=1
+    50000 ps [Sys]: dst_valid=1 dst_data=5 taken=1
+    60000 ps [Sys]: dst_valid=1 dst_data=6 taken=1
+    70000 ps [Sys]: dst_valid=1 dst_data=7 taken=1

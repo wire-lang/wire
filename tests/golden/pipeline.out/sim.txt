@@ -1,0 +1,9 @@
+warning: output `sum` holds poison
+warning: output `neg` holds poison
+warning: output `d` holds poison
+        0 ps [Sys]: sum=x neg=x d=x
+    10000 ps [Sys]: sum=x neg=x d=x
+    20000 ps [Sys]: sum=x neg=x d=3
+    30000 ps [Sys]: sum=17 neg=1 d=3
+    40000 ps [Sys]: sum=17 neg=1 d=3
+    50000 ps [Sys]: sum=17 neg=1 d=3

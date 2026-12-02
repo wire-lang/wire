@@ -1,0 +1,4 @@
+tests/golden/consolidation_chained.wire:3:9: error[ChainedComparison]: comparisons cannot be chained; use `&&` or parentheses
+  |
+3 |     y = lo < a < hi;
+  |         ^^^^^^^^^^^

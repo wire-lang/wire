@@ -1,0 +1,4 @@
+tests/golden/stream_error.wire:32:30: error[TypeMismatch]: expected flip Stream<u<8>>, found Stream<u<8>>
+   |
+32 |     dst <> Skid::<u<8>>(src: dst);
+   |                              ^^^

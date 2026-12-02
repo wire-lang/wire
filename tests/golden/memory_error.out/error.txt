@@ -1,0 +1,4 @@
+tests/golden/memory_error.wire:14:20: error[InvalidInitFile]: cannot read `missing.hex`: No such file or directory (os error 2)
+   |
+14 |     #[read(async), init_file("missing.hex")]
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^

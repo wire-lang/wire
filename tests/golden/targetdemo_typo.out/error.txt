@@ -1,0 +1,4 @@
+tests/golden/targetdemo_typo/wire.toml:5:18: error[UnknownName]: unknown name `WIDHT`
+  |
+5 | top = "Counter::<WIDHT, 3>"
+  |                  ^^^^^

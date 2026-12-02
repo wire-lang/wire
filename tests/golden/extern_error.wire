@@ -1,0 +1,19 @@
+domain Pix { clock: clk_pix, period_ps: 40_000 }
+
+extern module Osc() -> (clk: out clock @Pix);
+
+// `Video` sources Pix's clock, so the clock exists only inside it.
+module Video() -> (line: out u<8> @Pix) {
+    let osc = Osc();
+    reg x: u<8> @Pix = 0;
+    x.next = x +% 1;
+    line = x;
+}
+
+#[top]
+module Top() -> (line: out u<8> @Pix, frame: out u<8> @Pix) {
+    line = Video();
+    reg f: u<8> @Pix = 0;
+    f.next = f +% 1;
+    frame = f;
+}

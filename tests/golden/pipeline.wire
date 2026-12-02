@@ -1,0 +1,30 @@
+// sim: --cycles 6 --set a=3 --set b=4 --set c=-2
+struct Sample { sum: u<17>, neg: bool }
+
+pipeline inc<T>(x: T) -> T latency 1 {
+  stage;
+    x +% 1
+}
+
+pipeline delay<const N: uint>(x: u<8>) -> u<8> latency N {
+    for i in 0..N { stage; }
+    x
+}
+
+pipeline mul_add(a: u<8>, b: u<8>, c: s<4>) -> Sample latency 3 {
+    let p = a * b;
+    let n = inc(a);
+  stage;
+    let s = p + (n as u<16>);
+  stage;
+    let r = inc(s);
+  stage;
+    Sample { sum: r, neg: c < 0 }
+}
+
+module Top(a: in u<8>, b: in u<8>, c: in s<4>) -> (sum: out u<17>, neg: out bool, d: out u<8>) {
+    let s = mul_add(a, b, c);
+    sum = s.sum;
+    neg = s.neg;
+    d = delay::<2>(a);
+}

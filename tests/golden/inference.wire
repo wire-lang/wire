@@ -1,0 +1,37 @@
+domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
+
+module Inv<domain D>(a: in bool @D) -> (y: out bool @D) { y = !a; }
+
+module Delay<const W: uint, domain D>(d: in u<W>) -> (q: out u<W>) @D {
+    reg r: u<W> = 0;
+    r.next = d;
+    q = r;
+}
+
+module Lfsr<domain D>() -> (state: out u<8>) @D {
+    reg s: u<8> = 1;
+    s.next = (s << 1) | ((s[7] ^ s[5] ^ s[4] ^ s[3]) as u<8>);
+    state = s;
+}
+
+#[crossing]
+module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {
+    reg s1: bool @Dst = false;
+    reg s2: bool @Dst = false;
+    s1.next = a;
+    s2.next = s1;
+    y = s2;
+}
+
+#[top]
+module Top(go: in bool, x: in u<4> @Fast) -> (
+    noise: out u<8> @Fast,
+    late: out u<4> @Fast,
+    stop: out bool,
+    seen: out bool @Fast,
+) {
+    noise = Lfsr();
+    late = Delay::<4>(x);
+    stop = Inv(go);
+    seen = Sync2(Inv::<Fast>(go));
+}

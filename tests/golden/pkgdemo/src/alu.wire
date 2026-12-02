@@ -1,0 +1,9 @@
+pub enum Op { Add, Sub, Xor }
+
+pub fn apply(op: Op, a: u<8>, b: u<8>) -> u<8> {
+    match op {
+        Op::Add => a +% b,
+        Op::Sub => a -% b,
+        Op::Xor => a ^ b,
+    }
+}

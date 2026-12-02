@@ -1,0 +1,43 @@
+// sim: --cycles 6 --set a=9 --set b=1
+const HALF_PS: uint = 10_000;
+
+domain Half { clock: clk_half, reset: rst_half sync high, period_ps: 2 * HALF_PS }
+
+module Pass<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+
+module Slow(a: in bool) -> (y: out bool) @Half {
+    reg r: bool = false;
+    r.next = a;
+    y = r;
+}
+
+module Pick<const K: uint>(a: in u<8>) -> (y: out u<4>) {
+    match K {
+        0 => if K == 0 { y = a.trunc(); },
+        _ => { y = 0; }
+    }
+}
+
+#[top]
+module Top(a: in u<8>, b: in bool @Half) -> (
+    now: out u<4>,
+    soon: out u<4>,
+    pair: out [u<4>; 2],
+    low: out u<4>,
+    slow: out bool @Half,
+) {
+    reg c: u<4> = 0;
+    c.next = c +% 1;
+    now = c;
+    soon = c.next;
+
+    reg p: [u<4>; 2] = [0, 0];
+    p.next[1] = c.next;
+    pair = p;
+
+    let picked: u<4> = Pass(Pick::<0>(a));
+    low = picked;
+
+    let held: bool @Half = !b;
+    slow = Slow(held);
+}

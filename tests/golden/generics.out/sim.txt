@@ -1,0 +1,8 @@
+warning: output `d` holds poison
+warning: output `e` holds poison
+        0 ps [Sys]: s=2309 w=5 m=5 d=x e=x
+    10000 ps [Sys]: s=2309 w=5 m=5 d=x e=1
+    20000 ps [Sys]: s=2309 w=5 m=5 d=14 e=1
+    30000 ps [Sys]: s=2309 w=5 m=5 d=14 e=1
+    40000 ps [Sys]: s=2309 w=5 m=5 d=14 e=1
+    50000 ps [Sys]: s=2309 w=5 m=5 d=14 e=1

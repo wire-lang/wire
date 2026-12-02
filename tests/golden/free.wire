@@ -1,0 +1,6 @@
+// sim: --cycles 6
+module Free() -> (count: out u<8>) {
+    reg c: u<8> = 0;
+    c.next = c +% 1;
+    count = c;
+}

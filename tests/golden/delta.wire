@@ -1,0 +1,6 @@
+// sim: --set a=10 --set b=250
+module Delta(a: in u<8>, b: in u<8>) -> (diff: out s<9>, a_bigger: out bool, clamped: out s<9>) {
+    diff = a - b;
+    a_bigger = diff > 0;
+    clamped = if diff < -100 { -100 } else { diff };
+}

@@ -1,0 +1,17 @@
+// sim: --cycles 6 --set d=42 --set sel=1
+domain Cold { clock: cclk, reset: crst sync high, init: unknown, period_ps: 20_000 }
+
+module Top(d: in u<8>, sel: in bool) -> (
+    held: out u<8>, joined: out u<16>, low: out u<8>, picked: out u<8>, warm: out u<4> @Cold
+) {
+    reg free: u<8>;
+    free.next = d;
+    held = free;
+    joined = free ++ d;
+    low = joined[7:0];
+    picked = if sel { d } else { dontcare };
+
+    reg w: u<4> @Cold = 9;
+    w.next = w +% 1;
+    warm = w;
+}

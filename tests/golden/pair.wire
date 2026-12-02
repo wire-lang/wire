@@ -1,0 +1,11 @@
+// sim: --cycles 6 --set a=1 --set b=1
+domain Fast { clock: fclk, reset: frst sync high }
+
+module Pair(a: in bool, b: in bool @Fast) -> (x: out bool, y: out bool @Fast) {
+    reg slow: bool = false;
+    reg fast: bool @Fast = false;
+    slow.next = a;
+    fast.next = b;
+    x = slow;
+    y = fast;
+}

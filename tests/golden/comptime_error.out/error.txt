@@ -1,0 +1,4 @@
+tests/golden/comptime_error.wire:36:16: error[ComptimeTypeMismatch]: `F` must be a `fn(u<8>) -> u<8>`, found function `shrink` of type `fn(u<8>) -> u<4>`
+   |
+36 |     w = Step::<shrink, 100>(a);
+   |                ^^^^^^

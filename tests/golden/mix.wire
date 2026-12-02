@@ -1,0 +1,5 @@
+// sim: --set a=9 --set b=6
+module Mix(a: in u<4>, b: in u<4>) -> (y: out u<4>, same: out bool) {
+    y = (a ^ b) +% 1;
+    same = a == b;
+}

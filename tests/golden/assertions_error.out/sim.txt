@@ -1,0 +1,6 @@
+        0 ps [Sys]: n=0
+    10000 ps [Sys]: n=1
+    20000 ps [Sys]: n=2
+    30000 ps [Sys]: n=3
+    40000 ps [Sys]: n=4
+    50000 ps [Sys]: n=5

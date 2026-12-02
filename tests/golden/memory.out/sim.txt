@@ -1,0 +1,9 @@
+warning: output `old` holds poison
+warning: output `latest` holds poison
+warning: output `picked` holds poison
+        0 ps [Sys]: square=9 old=x latest=x glyph=60 count=0 picked=x
+    10000 ps [Sys]: square=9 old=0 latest=77 glyph=66 count=1 picked=77
+    20000 ps [Sys]: square=9 old=77 latest=77 glyph=126 count=2 picked=77
+    30000 ps [Sys]: square=9 old=77 latest=77 glyph=66 count=3 picked=77
+    40000 ps [Sys]: square=9 old=77 latest=77 glyph=60 count=4 picked=77
+    50000 ps [Sys]: square=9 old=77 latest=77 glyph=66 count=5 picked=77

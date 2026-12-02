@@ -1,0 +1,4 @@
+tests/golden/type_params_error.wire:2:15: error[InvalidDomainParameter]: only modules, pipelines and interfaces take domain parameters
+  |
+2 | struct Tagged<domain D> { v: u<8> }
+  |               ^^^^^^^^

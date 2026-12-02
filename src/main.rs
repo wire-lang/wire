@@ -3,6 +3,8 @@ mod bits;
 mod compile;
 mod diagnostics;
 mod elab;
+#[cfg(test)]
+mod golden;
 mod ir;
 mod lexer;
 mod parser;

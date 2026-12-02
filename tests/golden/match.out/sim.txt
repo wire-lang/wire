@@ -1,0 +1,6 @@
+        0 ps [Sys]: busy=0 left=0 result=18 kind=1 op=2
+    10000 ps [Sys]: busy=1 left=3 result=18 kind=1 op=2
+    20000 ps [Sys]: busy=1 left=2 result=18 kind=1 op=2
+    30000 ps [Sys]: busy=1 left=1 result=18 kind=1 op=2
+    40000 ps [Sys]: busy=1 left=0 result=18 kind=1 op=2
+    50000 ps [Sys]: busy=0 left=0 result=18 kind=1 op=2

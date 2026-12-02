@@ -1,0 +1,5 @@
+warning: output `picked` holds poison
+        0 ps [Sys]: total=0 picked=x
+    10000 ps [Sys]: total=3 picked=3
+    20000 ps [Sys]: total=3 picked=3
+    30000 ps [Sys]: total=11 picked=3

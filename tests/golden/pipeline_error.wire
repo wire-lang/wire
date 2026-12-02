@@ -1,0 +1,14 @@
+pipeline inc(x: u<8>) -> u<8> latency 1 {
+  stage;
+    x +% 1
+}
+
+pipeline twice(x: u<8>) -> u<8> latency 2 {
+    let y = inc(x);
+  stage;
+    inc(y)
+}
+
+module Top(a: in u<8>) -> (y: out u<8>) {
+    y = twice(a);
+}

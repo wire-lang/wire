@@ -1,0 +1,8 @@
+tests/golden/pipeline_error.wire:6:41: error[LatencyMismatch]: `twice` has latency 2, but 1 `stage;` runs
+  |
+6 | pipeline twice(x: u<8>) -> u<8> latency 2 {
+  |                                         ^
+tests/golden/pipeline_error.wire:13:9: note: in `twice`, instantiated here
+   |
+13 |     y = twice(a);
+   |         ^^^^^

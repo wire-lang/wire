@@ -1,0 +1,7 @@
+pub const STEP: uint = 3;
+
+pub module Counter<const S: uint = 1>() -> (n: out u<4>) {
+    reg c: u<4> = 0;
+    c.next = c +% (S as u<4>);
+    n = c;
+}

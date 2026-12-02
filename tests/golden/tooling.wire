@@ -1,0 +1,23 @@
+// sim: --cycles 4 --set a=3 --set sel=2
+module Accumulate(x: in u<4>) -> (y: out u<4>) {
+    reg acc: u<4> = 0;
+    acc.next = acc +% x;
+    y = acc;
+}
+
+#[top]
+module Top(a: in u<4>, sel: in u<2>) -> (total: out u<4>, picked: out u<4>) {
+    #[name("u_acc")] let inner = Accumulate(a);
+    #[name("sum_q")] reg sum: u<4> = 0;
+    #[name("store")] mem table: [u<4>; 4] = [1, 2, 3, 4];
+    let sum_q = inner ^ a;
+    sum.next = inner +% sum_q;
+    total = sum;
+    picked = table.read(sel);
+}
+
+#[test(cycles = 2)]
+module CheckTop() {
+    let t = Top(a: 1, sel: 2);
+    assert t.picked == 3;
+}

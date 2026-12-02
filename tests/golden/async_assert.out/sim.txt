@@ -1,0 +1,6 @@
+        0 ps [Pix]: y=0
+    40000 ps [Pix]: y=1
+    80000 ps [Pix]: y=2
+   120000 ps [Pix]: y=3
+   160000 ps [Pix]: y=4
+   200000 ps [Pix]: y=5

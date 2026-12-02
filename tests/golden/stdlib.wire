@@ -1,0 +1,33 @@
+// sim: --cycles 8 --set x=5 --set start=1
+fn add<const W: uint>(a: u<W>, b: u<W>) -> u<W> {
+    a +% b
+}
+
+/// The sum of the last `N` samples of `x`.
+module WindowSum<const N: uint>(x: in u<8>) -> (sum: out u<{8 + clog2(N)}>) {
+    const W: uint = 8 + clog2(N);
+    let taps: [u<W>; N];
+    for i in 0..N {
+        taps[i] = delay::<i>(x as u<W>);
+    }
+    sum = std::reduce::tree(taps, add::<W>);
+}
+
+#[top]
+module Top(x: in u<8>, start: in bool) -> (sum: out u<10>, started: out bool) {
+    sum = WindowSum::<4>(x);
+    started = rose(start);
+}
+
+#[test(cycles = 6, reset_cycles = 0)]
+module window_sums() {
+    let top = Top(
+        x: std::test::stimuli([10, 20, 30, 40, 50, 60]),
+        start: std::test::stimuli([false, true]),
+    );
+    // The window is full from edge 3 on. Before that the sum is poison, and
+    // the simulator skips those checks. Verilator, whose registers start at
+    // 0, sees the sum of the samples so far.
+    std::test::expect(top.sum, [10, 30, 60, 100, 140, 180]);
+    std::test::expect(top.started, [false, true, false, false, false, false]);
+}

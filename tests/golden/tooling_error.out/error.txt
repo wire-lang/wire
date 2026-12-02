@@ -1,0 +1,8 @@
+tests/golden/tooling_error.wire:10:12: error[DuplicateName]: `acc` is defined more than once
+   |
+10 |     #[name("acc")] let inner = Accumulate(a);
+   |            ^^^^^
+tests/golden/tooling_error.wire:10:32: note: the instance's module declares `acc`
+   |
+10 |     #[name("acc")] let inner = Accumulate(a);
+   |                                ^^^^^^^^^^^^^

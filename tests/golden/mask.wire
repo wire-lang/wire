@@ -1,0 +1,6 @@
+// sim: --set a=12 --set b=10
+module Mask(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+    y = sum ^ mask;
+    let sum = a +% b;
+    let mask: u<4> = 0b1010;
+}

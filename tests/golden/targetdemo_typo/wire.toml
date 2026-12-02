@@ -1,0 +1,5 @@
+[spool]
+name = "targetdemo_typo"
+
+[target.wide]
+top = "Counter::<WIDHT, 3>"

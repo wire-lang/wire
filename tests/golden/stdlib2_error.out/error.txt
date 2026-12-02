@@ -1,0 +1,16 @@
+tests/golden/stdlib2_error.wire:7:17: error[DomainMismatch]: this combines values in domains `Pix` and `Sys`
+  |
+7 |     held.next = if take { d } else { held };
+  |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/golden/stdlib2_error.wire:5:33: note: this chooses in domain `Sys`
+  |
+5 | module Capture(d: in u<8> @Sys, take: in bool @Sys) -> (y: out u<8>) @Pix {
+  |                                 ^^^^^^^^^^^^^^^^^^
+tests/golden/stdlib2_error.wire:6:5: note: the register is in domain `Pix`
+  |
+6 |     reg held: u<8> = 0;
+  |     ^^^^^^^^^^^^^^^^^^^
+tests/golden/stdlib2_error.wire:13:9: note: in `Capture`, instantiated here
+   |
+13 |     y = Capture(d, take);
+   |         ^^^^^^^

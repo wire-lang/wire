@@ -1,0 +1,11 @@
+// sim: --set a=3 --set b=4
+struct Pair<T> { hi: T, lo: T }
+struct Pair_u8 { hi: u<8>, lo: u<8> }
+
+module Hold<T>(x: in T) -> (y: out T) { y = x; }
+
+#[top]
+module Top(a: in u<8>, b: in u<8>) -> (p: out Pair<u<8>>, q: out Pair_u8) {
+    p = Hold(Pair { hi: a, lo: b });
+    q = Hold(Pair_u8 { hi: b, lo: a });
+}

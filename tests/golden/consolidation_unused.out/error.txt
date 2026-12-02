@@ -1,0 +1,4 @@
+tests/golden/consolidation_unused.wire:3:5: error[UnusedValue]: this value is unused; only calls and expressions without a value can be statements
+  |
+3 |     a +% 1;
+  |     ^^^^^^

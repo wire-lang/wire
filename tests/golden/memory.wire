@@ -1,0 +1,46 @@
+// sim: --cycles 6 --set we=1 --set wa=3 --set wd=77 --set ra=3 --set sel=3
+const SQUARES: [u<8>; 8] = [0, 1, 4, 9, 16, 25, 36, 49];
+
+module Top(we: in bool, wa: in u<3>, wd: in u<8>, ra: in u<3>, sel: in Index<6>) -> (
+    square: out u<8>, old: out u<8>, latest: out u<8>, glyph: out u<8>, count: out u<4>,
+    picked: out u<8>,
+) {
+    #[read(async)]
+    mem squares: [u<8>; 8] = SQUARES;
+
+    mem ram: [u<8>; 8] = [0; 8];
+
+    #[read_during_write(new)]
+    mem shadow: [u<8>; 8];
+
+    #[read(async), init_file("memory.hex")]
+    mem font: [u<8>; 4];
+
+    reg n: u<4> = 0;
+    n.next = n +% 1;
+
+    comb {
+        if we {
+            ram.write(wa, wd);
+            shadow.write(wa, wd);
+        } else {
+            ram.write(n[2:0], squares.read(n[2:0]));
+        }
+    }
+
+    square = squares.read(ra);
+    old = ram.read(ra);
+    latest = shadow.read(ra);
+    glyph = font.read(n[1:0]);
+    count = n;
+
+    // A read port that nothing reads.
+    squares.read(0);
+
+    // `shadow` holds poison until written, so only the arms that run read it.
+    picked = match sel {
+        0 => square,
+        s if s < 3 => old,
+        _ => if we { latest } else { 0 },
+    };
+}

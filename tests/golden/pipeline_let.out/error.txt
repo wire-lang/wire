@@ -1,0 +1,8 @@
+tests/golden/pipeline_let.wire:2:5: error[NotInPipeline]: a pipeline cannot declare a `let` without a value
+  |
+2 |     let x: u<8>;
+  |     ^^^^^^^^^^^^
+tests/golden/pipeline_let.wire:6:47: note: in `p`, instantiated here
+  |
+6 | module Top(a: in u<8>) -> (y: out u<8>) { y = p(a); }
+  |                                               ^

@@ -1,0 +1,18 @@
+// sim: --set word=165 --set sel=3 --set sample=-5
+module Bits(
+    word: in u<8>, sel: in u<3>, sample: in s<8>
+) -> (
+    top: out bool,
+    picked: out bool,
+    nibble: out u<4>,
+    swapped: out u<8>,
+    scaled: out u<8>,
+    halved: out s<8>
+) {
+    top = word[7];
+    picked = word[sel];
+    nibble = word[7:4];
+    swapped = word[3:0] ++ word[7:4];
+    scaled = word << 2;
+    halved = sample >> 1;
+}

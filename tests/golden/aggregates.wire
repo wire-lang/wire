@@ -1,0 +1,26 @@
+// sim: --cycles 6 --set p=1234 --set raw=2748 --set code=5 --set valid=1
+struct Pixel { r: u<4>, g: u<4>, b: u<4> }
+struct Cmd { slot: Index<10>, data: u<4> }
+type Tagged = (Pixel, bool);
+
+module Top(p: in Pixel, raw: in u<12>, code: in u<8>, valid: in bool) -> (
+    gray: out u<6>, swapped: out Pixel, decoded: out Pixel, same: out bool,
+    tagged: out Tagged, cmd: out Cmd, count: out u<4>
+) {
+    let Pixel { r, g, b } = p;
+    gray = r + g + b;
+    swapped = Pixel { r: b, g: g, b: r };
+    decoded = Pixel::from_bits(raw);
+    same = decoded == p;
+
+    tagged.0 = swapped;
+    tagged.1 = valid;
+
+    cmd = Cmd::from_bits(code);
+
+    reg acc: Pixel = Pixel { r: 0, g: 0, b: 0 };
+    comb {
+        if valid { acc.next.r = acc.r +% 1; }
+    }
+    count = acc.r;
+}

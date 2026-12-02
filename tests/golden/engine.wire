@@ -1,0 +1,33 @@
+// sim: --cycles 4 --set k=1234567890123456789012
+// Narrow and wide values side by side: an 8-bit counter, a 128-bit
+// xorshift, a 72-bit multiply-accumulate, a memory of 100-bit words, and
+// a register without a reset value, poison until its first edge.
+#[top]
+module Engine(k: in u<72>) -> (
+    count: out u<8>,
+    noise: out u<128>,
+    mac: out u<72>,
+    word: out u<100>,
+    late: out u<8>,
+) {
+    reg c: u<8> = 0;
+    c.next = c +% 1;
+    count = c;
+
+    reg x: u<128> = 0x9e3779b97f4a7c15f39cc0605cedc834;
+    let t = x ^ (x << 23);
+    x.next = t ^ (t >> 17) ^ (x >> 26);
+    noise = x;
+
+    reg acc: u<72> = 1;
+    acc.next = acc *% k +% (c as u<72>);
+    mac = acc;
+
+    #[read(async)]
+    mem table: [u<100>; 4] = [1, 1 << 64, 1 << 99, 12345];
+    word = table.read(c[1:0]);
+
+    reg l: u<8>;
+    l.next = c;
+    late = l;
+}

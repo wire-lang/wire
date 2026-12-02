@@ -1,0 +1,12 @@
+[spool]
+name = "targetdemo"
+default = "narrow"
+
+[target.narrow]
+top = "Counter::<4>"
+
+[target.wide]
+top = "Counter::<WIDE, 3>"
+
+[target.board]
+top = "board::Top"

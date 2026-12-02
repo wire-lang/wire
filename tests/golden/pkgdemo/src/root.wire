@@ -1,0 +1,15 @@
+// sim: --cycles 4 --set a=9 --set b=3
+use alu::{Op, apply as run};
+use root::count::*;
+
+#[top]
+module Top(a: in u<8>, b: in u<8>) -> (sum: out u<8>, diff: out u<8>, fast: out u<4>, slow: out u<4>) {
+    sum = run(Op::Add, a, b);
+    let op = if a > b { alu::Op::Sub } else { Op::Xor };
+    diff = match op {
+        alu::Op::Sub => run(op, a, b),
+        _ => 0,
+    };
+    fast = Counter::<STEP>();
+    slow = slow::Counter();
+}

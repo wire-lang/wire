@@ -1,0 +1,26 @@
+// sim: --cycles 6 --set en=1
+domain Board {
+    clock: clk_n,
+    reset: rst_n async low,
+    edge: falling,
+    period_ps: 20_000,
+}
+
+module Counter(en: in bool) -> (count: out u<4>, wrap: out bool) @Board {
+    reg c: u<4> = 0;
+    comb {
+        wrap = false;
+        if en {
+            c.next = c +% 1;
+            if c == 15 { wrap = true; }
+        }
+    }
+    count = c;
+}
+
+#[top]
+module Blink(en: in bool) -> (leds: out u<4>, tick: out bool) @Board {
+    let ctr = Counter(en);
+    leds = ctr.count;
+    tick = ctr.wrap;
+}

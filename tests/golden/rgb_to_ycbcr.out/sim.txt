@@ -1,0 +1,10 @@
+warning: output `out_pixel` holds poison
+warning: output `out_valid` holds poison
+warning: output `out_hsync` holds poison
+warning: output `out_vsync` holds poison
+        0 ps [Pixel]: out_pixel=x out_valid=x out_hsync=x out_vsync=x
+     6734 ps [Pixel]: out_pixel=x out_valid=x out_hsync=x out_vsync=x
+    13468 ps [Pixel]: out_pixel=10448312 out_valid=1 out_hsync=0 out_vsync=0
+    20202 ps [Pixel]: out_pixel=10448312 out_valid=1 out_hsync=0 out_vsync=0
+    26936 ps [Pixel]: out_pixel=10448312 out_valid=1 out_hsync=0 out_vsync=0
+    33670 ps [Pixel]: out_pixel=10448312 out_valid=1 out_hsync=0 out_vsync=0

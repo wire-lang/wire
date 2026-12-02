@@ -1,0 +1,8 @@
+tests/golden/extern_error.wire:16:5: error[MultipleClockSources]: the clock of `Pix` is sourced inside an instance, so it can't come from a port here
+   |
+16 |     reg f: u<8> @Pix = 0;
+   |     ^^^^^^^^^^^^^^^^^^^^^
+tests/golden/extern_error.wire:15:12: note: sourced inside this instance
+   |
+15 |     line = Video();
+   |            ^^^^^^^

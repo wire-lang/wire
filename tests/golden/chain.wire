@@ -1,0 +1,15 @@
+// sim: --cycles 6 --set en=1
+module Counter(en: in bool) -> (count: out u<4>, wrap: out bool) {
+    reg c: u<4> = 0;
+    c.next = if en { c +% 1 } else { c };
+    count = c;
+    wrap = en && c == 15;
+}
+
+#[top]
+module Chain(en: in bool) -> (low: out u<4>, high: out u<4>) {
+    let first = Counter(en: en);
+    let second = Counter(en: first.wrap);
+    low = first.count;
+    high = second.count;
+}

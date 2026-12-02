@@ -1,0 +1,6 @@
+        0 ps [Sys]: shifted=0 chained=0 ones=2 odd=0 spread=460293
+    10000 ps [Sys]: shifted=0 chained=0 ones=2 odd=0 spread=460293
+    20000 ps [Sys]: shifted=0 chained=5 ones=2 odd=0 spread=460293
+    30000 ps [Sys]: shifted=5 chained=5 ones=2 odd=0 spread=460293
+    40000 ps [Sys]: shifted=5 chained=5 ones=2 odd=0 spread=460293
+    50000 ps [Sys]: shifted=5 chained=5 ones=2 odd=0 spread=460293

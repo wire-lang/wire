@@ -1,0 +1,34 @@
+// sim: --cycles 6 --set pixel=16744576 --set valid=1
+struct Rgb   { r: u<8>, g: u<8>, b: u<8> }
+struct YCbCr { y: u<8>, cb: u<8>, cr: u<8> }
+
+pipeline rgb_to_ycbcr<domain D>(p: Rgb) -> YCbCr latency 2 @D {
+    // Stage 0: nine constant multiplies, mapped to DSP blocks.
+    let yr = 66 * p.r;   let yg = 129 * p.g;  let yb = 25 * p.b;
+    let ur = 38 * p.r;   let ug = 74 * p.g;   let ub = 112 * p.b;
+    let vr = 112 * p.r;  let vg = 94 * p.g;   let vb = 18 * p.b;
+  stage;
+    // Stage 1: sums with rounding and offset. Every true result lies in
+    // 0..65536, so wrapping 17-bit arithmetic is exact.
+    let y  = (yr as u<17>) +% (yg as u<17>) +% (yb as u<17>) +% 4224;
+    let cb = (ub as u<17>) +% 32896 -% (ur as u<17>) -% (ug as u<17>);
+    let cr = (vr as u<17>) +% 32896 -% (vg as u<17>) -% (vb as u<17>);
+  stage;
+    // Output: the high byte of each sum. Slicing costs no logic.
+    YCbCr { y: y[15:8], cb: cb[15:8], cr: cr[15:8] }
+}
+
+domain Pixel { clock: pix_clk, reset: pix_rst sync high, period_ps: 6_734 }
+
+pipeline delay<const N: uint, T, domain D>(x: T) -> T latency N @D {
+    for i in 0..N { stage; }
+    x
+}
+
+module ColorConvert(pixel: Rgb, valid: bool, hsync: bool, vsync: bool)
+    -> (out_pixel: YCbCr, out_valid: bool, out_hsync: bool, out_vsync: bool) @Pixel {
+    out_pixel = rgb_to_ycbcr(pixel);          // D inferred as Pixel
+    out_valid = delay::<2>(valid);
+    out_hsync = delay::<2>(hsync);
+    out_vsync = delay::<2>(vsync);
+}

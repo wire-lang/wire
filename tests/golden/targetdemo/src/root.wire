@@ -1,0 +1,9 @@
+// sim: --cycles 4 --set en=1 --target wide
+pub const WIDE: uint = 12;
+
+/// Counts up by `STEP` while `en` is high.
+pub module Counter<const W: uint, const STEP: uint = 1>(en: in bool) -> (count: out u<W>) {
+    reg c: u<W> = 0;
+    c.next = if en { c +% STEP } else { c };
+    count = c;
+}

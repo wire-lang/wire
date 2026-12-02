@@ -1,0 +1,8 @@
+tests/golden/inference.wire:36:30: error[DomainMismatch]: expected a value in domain `Fast`, found one in `Sys`
+   |
+36 |     seen = Sync2(Inv::<Fast>(go));
+   |                              ^^
+tests/golden/inference.wire:36:18: note: `Inv::<Fast>.a` is in domain `Fast`
+   |
+36 |     seen = Sync2(Inv::<Fast>(go));
+   |                  ^^^^^^^^^^^^^^^

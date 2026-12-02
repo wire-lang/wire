@@ -1,0 +1,1 @@
+top=1 picked=0 nibble=10 swapped=90 scaled=148 halved=-3

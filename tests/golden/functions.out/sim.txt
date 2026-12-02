@@ -1,0 +1,1 @@
+big=34 ones=2 bits=10 mean=23

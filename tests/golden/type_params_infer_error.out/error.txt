@@ -1,0 +1,4 @@
+tests/golden/type_params_infer_error.wire:5:13: error[InvalidGenericArgument]: cannot infer `T` of `Maybe`; give the value a type
+  |
+5 |     let m = Maybe::None;
+  |             ^^^^^^^^^^^

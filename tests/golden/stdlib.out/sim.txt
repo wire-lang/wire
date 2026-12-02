@@ -1,0 +1,10 @@
+warning: output `sum` holds poison
+warning: output `started` holds poison
+        0 ps [Sys]: sum=x started=x
+    10000 ps [Sys]: sum=x started=0
+    20000 ps [Sys]: sum=x started=0
+    30000 ps [Sys]: sum=20 started=0
+    40000 ps [Sys]: sum=20 started=0
+    50000 ps [Sys]: sum=20 started=0
+    60000 ps [Sys]: sum=20 started=0
+    70000 ps [Sys]: sum=20 started=0

@@ -1,0 +1,6 @@
+        0 ps [Sys, Pix, Fb]: p=0 locked=1 frame=0
+    10000 ps [Sys, Fb]: p=-21 locked=1 frame=1
+    20000 ps [Sys, Fb]: p=-42 locked=1 frame=1
+    30000 ps [Sys, Fb]: p=-63 locked=1 frame=1
+    40000 ps [Sys, Pix, Fb]: p=-84 locked=1 frame=1
+    50000 ps [Sys, Fb]: p=-105 locked=1 frame=2

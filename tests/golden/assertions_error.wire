@@ -1,0 +1,32 @@
+// sim: --cycles 6 --set en=1
+// Each test fails in a different way.
+
+module Count(en: bool) -> (n: u<4>) {
+    reg c: u<4> = 0;
+    c.next = if en { c +% 1 } else { c };
+    n = c;
+}
+
+#[test(cycles = 12)]
+module overflows() {
+    let count = Count(en: true);
+    assert count.n < 9, "stays below 9";
+}
+
+#[test(cycles = 3)]
+module too_short() {
+    let count = Count(en: true);
+    cover count.n == 5, "reaches 5";
+}
+
+const WIDTH: uint = 3;
+
+#[test(cycles = 1)]
+module wide_enough() {
+    assert WIDTH >= 4, "needs 4 bits";
+}
+
+#[top]
+module Top(en: bool) -> (n: u<4>) {
+    n = Count(en: en);
+}

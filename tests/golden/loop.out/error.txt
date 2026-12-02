@@ -1,0 +1,16 @@
+tests/golden/loop.wire:1:42: error[CombinationalLoop]: combinational loop through 4 nodes
+  |
+1 | module Loop(a: in bool) -> (x: out bool, y: out bool) {
+  |                                          ^^^^^^^^^^^
+tests/golden/loop.wire:2:9: note: step 2 of the loop
+  |
+2 |     x = y ^ a;
+  |         ^^^^^
+tests/golden/loop.wire:1:29: note: step 3 of the loop
+  |
+1 | module Loop(a: in bool) -> (x: out bool, y: out bool) {
+  |                             ^^^^^^^^^^^
+tests/golden/loop.wire:3:9: note: step 4 of the loop
+  |
+3 |     y = !x;
+  |         ^^

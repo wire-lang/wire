@@ -1,0 +1,8 @@
+tests/golden/stdlib_error.wire:1:8: error[DuplicateName]: `Sys` is defined more than once
+  |
+1 | domain Sys {
+  |        ^^^
+tests/golden/stdlib_error.wire:1:8: note: `Sys` is the default domain `std::Sys`
+  |
+1 | domain Sys {
+  |        ^^^

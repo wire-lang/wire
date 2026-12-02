@@ -1,0 +1,44 @@
+// sim: --cycles 6 --set up=1
+// A saturating up/down counter checked by assertions, and two tests.
+
+fn step(c: u<4>, up: bool) -> u<4> {
+    assert up || c != 0, "never below 0";
+    if up { c +% 1 } else { c -% 1 }
+}
+
+module Updown(up: bool, down: bool) -> (count: u<4>, full: bool) {
+    reg c: u<4> = 0;
+    comb {
+        c.next = c;
+        if up && c != 15 {
+            c.next = step(c, true);
+        } else if down && c != 0 {
+            c.next = step(c, false);
+            assert c.next < 15, "steps down";
+        }
+    }
+    count = c;
+    full = c == 15;
+    assume !(up && down), "one direction at a time";
+}
+
+#[top]
+module Top(up: bool, down: bool) -> (count: u<4>, full: bool) {
+    let counter = Updown(up: up, down: down);
+    count = counter.count;
+    full = counter.full;
+}
+
+#[test(cycles = 20, reset_cycles = 2)]
+module fills() {
+    let counter = Updown(up: true, down: false);
+    assert counter.count < 15 || counter.full;
+    cover counter.count == 7, "passes 7";
+    cover counter.full, "fills";
+}
+
+#[test(cycles = 4)]
+module stays_empty() {
+    let counter = Updown(up: false, down: true);
+    assert counter.count == 0, "stays at 0";
+}

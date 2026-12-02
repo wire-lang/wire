@@ -1,0 +1,41 @@
+// sim: --cycles 6 --set a=-3 --set b=7
+// A PLL that sources a pixel clock, a DSP block with a simulation model,
+// and a bidirectional pad.
+domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }
+domain Fb { clock: clk_fb, period_ps: 10_000 }
+
+module PllModel() -> (locked: out bool) { locked = true; }
+
+#[name("PLLE2_BASE"), params(CLKFBOUT_MULT = 10, CLKOUT0_DIVIDE = 40, BANDWIDTH = "OPTIMIZED")]
+#[sim(PllModel)]
+extern module Pll(
+    #[name("CLKIN1")] clk_in: in clock @Sys,
+    #[name("CLKFBIN")] fb_in: in clock @Fb,
+) -> (
+    #[name("CLKOUT0")] clk_out: out clock @Pix,
+    #[name("CLKFBOUT")] fb_out: out clock @Fb,
+    #[name("LOCKED")] locked: out bool,
+);
+
+module MacModel<const W: uint>(a: in s<W>, b: in s<W>) -> (p: out s<32>) {
+    reg acc: s<32> = 0;
+    acc.next = acc +% (a as s<32>) *% (b as s<32>);
+    p = acc;
+}
+
+#[name("dsp_mac"), params(WIDTH = W), sim(MacModel::<W>)]
+extern module Mac<const W: uint>(clk: in clock, rst: in reset, a: in s<W>, b: in s<W>) -> (p: out s<32>);
+
+extern module Pad(o: in bool, io: inout bool) -> () @Pix;
+
+#[top]
+module Top(a: in s<8>, b: in s<8>, led: inout bool) -> (p: out s<32>, locked: out bool, frame: out u<8> @Pix) {
+    let pll = Pll();
+    locked = pll.locked;
+    p = Mac(a, b);
+
+    reg count: u<8> @Pix = 0;
+    count.next = count +% 1;
+    frame = count;
+    Pad(count[7], led);
+}

@@ -1,0 +1,6 @@
+        0 ps [Board]: leds=0 tick=0
+    20000 ps [Board]: leds=1 tick=0
+    40000 ps [Board]: leds=2 tick=0
+    60000 ps [Board]: leds=3 tick=0
+    80000 ps [Board]: leds=4 tick=0
+   100000 ps [Board]: leds=5 tick=0

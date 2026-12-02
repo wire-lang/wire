@@ -1,0 +1,34 @@
+const SQUARES: [u<8>; 8] = [0, 1, 4, 9, 16, 25, 36, 49];
+
+module Top(we: in bool, wa: in u<3>, wd: in u<8>, ra: in u<3>) -> (
+    square: out u<8>, old: out u<8>, latest: out u<8>, glyph: out u<8>, count: out u<4>,
+) {
+    #[read(async)]
+    mem squares: [u<8>; 8] = SQUARES;
+
+    mem ram: [u<8>; 8] = [0; 8];
+
+    #[read_during_write(new)]
+    mem shadow: [u<8>; 8];
+
+    #[read(async), init_file("missing.hex")]
+    mem font: [u<8>; 4];
+
+    reg n: u<4> = 0;
+    n.next = n +% 1;
+
+    comb {
+        if we {
+            ram.write(wa, wd);
+            shadow.write(wa, wd);
+        } else {
+            ram.write(n[2:0], squares.read(n[2:0]));
+        }
+    }
+
+    square = squares.read(ra);
+    old = ram.read(ra);
+    latest = shadow.read(ra);
+    glyph = font.read(n[1:0]);
+    count = n;
+}

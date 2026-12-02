@@ -1,0 +1,19 @@
+// sim: --cycles 8 --set a=1
+domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
+
+#[crossing]
+module Sync2(a: in bool) -> (y: out bool @Fast) {
+    reg s1: bool @Fast = false;
+    reg s2: bool @Fast = false;
+    s1.next = a;
+    s2.next = s1;
+    y = s2;
+}
+
+#[top]
+module Top(a: in bool) -> (x: out bool, y: out bool @Fast) {
+    reg slow: bool = false;
+    slow.next = a;
+    x = slow;
+    y = Sync2(slow);
+}

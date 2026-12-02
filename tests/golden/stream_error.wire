@@ -1,0 +1,34 @@
+interface Stream<T> { valid: out bool, ready: in bool, data: out T }
+
+// Registers the handshake in both directions.
+module Skid<T>(src: Stream<T>) -> (dst: Stream<T>) {
+    reg full: bool = false;
+    reg held: T;
+    src.ready = !full;
+    dst.valid = full || src.valid;
+    dst.data = if full { held } else { src.data };
+    comb {
+        if full {
+            if dst.ready { full.next = false; }
+        } else if src.valid && !dst.ready {
+            full.next = true;
+            held.next = src.data;
+        }
+    }
+}
+
+// Sends 0, 1, 2, ... one word per accepted transfer.
+module Counter() -> (out: Stream<u<8>>) {
+    reg n: u<8> = 0;
+    out.valid = true;
+    out.data = n;
+    comb {
+        if out.ready { n.next = n +% 1; }
+    }
+}
+
+#[top]
+module Top() -> (dst: Stream<u<8>>, taken: bool) {
+    dst <> Skid::<u<8>>(src: dst);
+    taken = dst.valid && dst.ready;
+}

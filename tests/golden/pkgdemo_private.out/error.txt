@@ -1,0 +1,8 @@
+tests/golden/pkgdemo_private/src/root.wire:3:21: error[PrivateItem]: `KEY` is private to its file
+  |
+3 |     y = a ^ secret::KEY;
+  |                     ^^^
+tests/golden/pkgdemo_private/src/secret.wire:1:7: note: defined here without `pub`
+  |
+1 | const KEY: u<8> = 42;
+  |       ^^^
