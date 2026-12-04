@@ -1,0 +1,210 @@
+name: Release
+
+# A v* tag builds the archives for every platform and publishes them as a
+# GitHub release. Tags with a "-" (v0.2.0-rc.1) become prereleases. Running
+# it by hand is a dry run that only uploads the archives as an artifact.
+#
+# Every target is cross-compiled on Linux, macOS included, so no job waits
+# for a macOS runner.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: version
+        name: Check the tag against the Cargo version
+        run: |
+          pkgid="$(cargo pkgid -p wire)"
+          version="${pkgid##*[#@]}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the Cargo version $version"
+            exit 1
+          fi
+      # A release's macOS executables are signed and notarized, so a tag
+      # without the secrets stops here instead of after the build.
+      - name: Check the signing secrets
+        if: github.ref_type == 'tag'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          missing=0
+          for name in MACOS_CERT_P12 MACOS_CERT_PASSWORD APPLE_API_KEY APPLE_API_KEY_ID APPLE_API_ISSUER; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::The secret $name is not set"
+              missing=1
+            fi
+          done
+          exit "$missing"
+      # The build job skips the tests, so a tag needs a green CI run on its
+      # commit. A tag pushed together with its commit waits for that run.
+      - name: Wait for CI on the tagged commit
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # GitHub's commit and event filters can lag by hours behind new runs,
+          # so this filters the latest runs here instead.
+          for _ in 1 2 3 4 5 6; do
+            run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow ci.yml --limit 100 \
+              --json databaseId,headSha,event \
+              --jq 'map(select(.headSha == env.GITHUB_SHA and .event == "push")) | .[0].databaseId // empty')"
+            [[ -n "$run_id" ]] && break
+            sleep 10
+          done
+          if [[ -z "$run_id" ]]; then
+            echo "::error::No CI run for $GITHUB_SHA. Tag a commit that was pushed to main."
+            exit 1
+          fi
+          if ! gh run watch "$run_id" -R "$GITHUB_REPOSITORY" --exit-status --interval 30 > /dev/null; then
+            echo "::error::CI run $run_id did not pass for $GITHUB_SHA"
+            exit 1
+          fi
+
+  build:
+    needs: version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Tag caches are only visible to the same tag, so only dry runs on
+          # main save one.
+          save-if: ${{ github.ref_type != 'tag' }}
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+      - name: Install cargo-zigbuild, rcodesign and qemu
+        run: |
+          downloads="$RUNNER_TEMP/downloads"
+          tools="$RUNNER_TEMP/tools"
+          mkdir -p "$downloads" "$tools"
+          fetch() {
+            local file="$downloads/${1##*/}"
+            curl -fsSL -o "$file" "$1"
+            echo "$2  $file" | sha256sum -c -
+            tar -xf "$file" -C "$downloads"
+          }
+          fetch https://github.com/rust-cross/cargo-zigbuild/releases/download/v0.24.1/cargo-zigbuild-x86_64-unknown-linux-musl.tar.xz \
+            f09b180a517af0e4dd4bffc921bb88e5ab705452a9dd948c61e489b3020c68c2
+          fetch https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F0.29.0/apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz \
+            dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+          find "$downloads" -type f \( -name cargo-zigbuild -o -name rcodesign \) -exec install -m755 {} "$tools/" \;
+          echo "$tools" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-user-static
+      - name: Build, sign and notarize
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          if [[ -z "$MACOS_CERT_P12" ]]; then
+            echo "::warning::MACOS_CERT_P12 is not set, so the macOS executables are not signed"
+          fi
+          packaging/package.sh target/dist
+      - name: Smoke test
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          SIGNED: ${{ secrets.MACOS_CERT_P12 != '' }}
+        run: |
+          cd "$RUNNER_TEMP"
+          for archive in "$GITHUB_WORKSPACE"/target/dist/wire-*.tar.gz; do
+            tar -tzf "$archive"
+            tar -xzf "$archive"
+          done
+          file wire-*/wire
+          check() {
+            local printed
+            printed="$("$@" --version)"
+            if [[ "$printed" != "wire $VERSION" ]]; then
+              echo "::error::$* --version printed '$printed'"
+              exit 1
+            fi
+          }
+          check wire-x86_64-unknown-linux-musl/wire
+          check qemu-aarch64-static wire-aarch64-unknown-linux-musl/wire
+          if [[ "$SIGNED" == true ]]; then
+            rcodesign verify wire-aarch64-apple-darwin/wire
+            rcodesign verify wire-x86_64-apple-darwin/wire
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wire-archives
+          path: target/dist/wire-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: [version, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          path: src
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wire-archives
+          path: dist
+      # The notes are the tag's CHANGELOG.md section.
+      - name: Extract the release notes
+        run: |
+          awk -v heading="## [$GITHUB_REF_NAME]" '
+            /^## \[/ { if (found) exit; found = index($0, heading) == 1; next }
+            found
+          ' src/CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          cat "$RUNNER_TEMP/notes.md"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          if grep -q '[^[:space:]]' "$RUNNER_TEMP/notes.md"; then
+            flags+=(--notes-file "$RUNNER_TEMP/notes.md")
+          else
+            echo "::warning::CHANGELOG.md has no section for $GITHUB_REF_NAME, so GitHub writes the notes"
+            flags+=(--generate-notes)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Wire $VERSION" "${flags[@]}" -- *
