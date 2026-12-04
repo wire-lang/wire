@@ -1,0 +1,37 @@
+# Wire
+
+Wire is a hardware description language. A design elaborates to a typed synchronous netlist, and the
+simulator, the Verilog backend and formal verification all read that one netlist, so they cannot disagree
+about what a design does.
+
+## Install
+
+On macOS or Linux, with the install script:
+
+```sh
+curl -fsSL https://github.com/wire-lang/wire/releases/latest/download/install.sh | sh
+```
+
+It installs `wire` into `~/.local/bin`, and if that directory is not on your `PATH`, it prints the command
+that adds it. Set `WIRE_INSTALL_DIR` to install somewhere else, or `WIRE_VERSION` to install another
+release, as in `WIRE_VERSION=0.1.0`. Run it again to update.
+
+With Homebrew:
+
+```sh
+brew install wire-lang/tap/wire
+```
+
+Always include the tap: `brew install wire` on its own installs an unrelated app.
+
+Or download the archive for your platform from the [releases page](https://github.com/wire-lang/wire/releases)
+and check it against `SHA256SUMS`. There are builds for macOS 11 or later on Apple silicon and Intel, and
+statically linked builds for Linux on x86-64 and 64-bit Arm. The macOS builds are signed and notarized.
+
+`wire test --verilator` needs [Verilator](https://verilator.org) 5, and `wire formal` needs
+[Pono](https://github.com/stanford-centaur/pono). Neither comes with `wire`.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at
+your option.
