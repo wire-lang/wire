@@ -1,0 +1,162 @@
+name: Install
+
+# Installs the latest release on every platform, with the install script and
+# with Homebrew, and checks what `wire --version` prints.
+#
+# The release workflow calls it after each stable release with `published`,
+# which uses the install script and formula that release published. So does
+# the weekly run. Every other run uses the checkout's install script, and its
+# formula template filled in for the latest release.
+on:
+  workflow_call:
+    inputs:
+      published:
+        type: boolean
+        default: false
+      version:
+        description: The version the latest release must have.
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      published:
+        description: Use the published install script and formula
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - packaging/install.sh
+      - packaging/homebrew/**
+      - .github/workflows/install.yml
+  pull_request:
+    paths:
+      - packaging/install.sh
+      - packaging/homebrew/**
+      - .github/workflows/install.yml
+  schedule:
+    - cron: "17 6 * * 1"
+
+permissions:
+  contents: read
+
+env:
+  PUBLISHED: ${{ inputs.published || github.event_name == 'schedule' }}
+
+jobs:
+  latest:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.latest.outputs.version }}
+    steps:
+      - id: latest
+        name: Find the latest release
+        env:
+          EXPECTED: ${{ inputs.version }}
+        run: |
+          location="$(curl -sS -o /dev/null -w '%{redirect_url}' https://github.com/wire-lang/wire/releases/latest)"
+          if [[ "$location" != */releases/tag/v?* ]]; then
+            echo "::error::https://github.com/wire-lang/wire/releases/latest redirects to '$location', not to a release"
+            exit 1
+          fi
+          version="${location##*/releases/tag/v}"
+          echo "The latest release is $version"
+          if [[ -n "$EXPECTED" && "$version" != "$EXPECTED" ]]; then
+            echo "::error::The latest release is $version, not $EXPECTED"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  script:
+    needs: latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.latest.outputs.version }}
+    steps:
+      - if: env.PUBLISHED != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: packaging
+          persist-credentials: false
+      # sh is dash on Ubuntu and bash in POSIX mode on macOS.
+      - name: Install with the script
+        run: |
+          if [[ "$PUBLISHED" == true ]]; then
+            curl -fsSL https://github.com/wire-lang/wire/releases/latest/download/install.sh | sh
+          else
+            sh packaging/install.sh
+          fi
+      - name: Check the version
+        run: |
+          printed="$("$HOME/.local/bin/wire" --version)"
+          echo "$printed"
+          if [[ "$printed" != "wire $VERSION" ]]; then
+            echo "::error::wire --version printed '$printed', not 'wire $VERSION'"
+            exit 1
+          fi
+
+  homebrew:
+    needs: latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.latest.outputs.version }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+    steps:
+      # The x86-64 Ubuntu runners have Homebrew in /home/linuxbrew but not on
+      # PATH. The Arm ones may lack it.
+      - name: Set up Homebrew on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if [[ ! -x /home/linuxbrew/.linuxbrew/bin/brew ]]; then
+            installer="$RUNNER_TEMP/install-homebrew.sh"
+            curl -fsSL -o "$installer" \
+              https://raw.githubusercontent.com/Homebrew/install/1ab2a262b99a9ad41ad610719358647902ede66a/install.sh
+            NONINTERACTIVE=1 bash "$installer"
+          fi
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - if: env.PUBLISHED != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: packaging
+          persist-credentials: false
+      - name: Pick the formula
+        run: |
+          if [[ "$PUBLISHED" == true ]]; then
+            echo "FORMULA=wire-lang/tap/wire" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          curl -fsSL -o "$RUNNER_TEMP/SHA256SUMS" \
+            "https://github.com/wire-lang/wire/releases/download/v$VERSION/SHA256SUMS"
+          brew tap-new --no-git wire-lang/ci
+          tap="$(brew --repository wire-lang/ci)"
+          mkdir -p "$tap/Formula"
+          packaging/homebrew/render.sh "$VERSION" "$RUNNER_TEMP/SHA256SUMS" > "$tap/Formula/wire.rb"
+          cat "$tap/Formula/wire.rb"
+          echo "FORMULA=wire-lang/ci/wire" >> "$GITHUB_ENV"
+      - name: Install with Homebrew
+        run: brew install "$FORMULA"
+      - name: Test the formula
+        run: brew test "$FORMULA"
+      # The audit reads only the formula, so one platform is enough. brew
+      # install has already checked every platform's URL and sum.
+      - name: Audit the formula
+        if: matrix.os == 'macos-15'
+        run: brew audit --strict --online --formula "$FORMULA"
+      - name: Check the version
+        run: |
+          printed="$("$(brew --prefix)/bin/wire" --version)"
+          echo "$printed"
+          if [[ "$printed" != "wire $VERSION" ]]; then
+            echo "::error::wire --version printed '$printed', not 'wire $VERSION'"
+            exit 1
+          fi
