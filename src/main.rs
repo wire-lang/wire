@@ -45,7 +45,7 @@ use crate::testing::{Failure as TestFailure, missing_model, run_test, sim_diagno
 
 /// Compile and simulate wire designs
 #[derive(Debug, Clone, Bpaf)]
-#[bpaf(options, version)]
+#[bpaf(options)]
 enum Command {
     /// Create a spool in a new directory
     #[bpaf(command)]
@@ -165,6 +165,10 @@ enum Command {
         #[bpaf(positional("FILTER"))]
         filter: Option<String>,
     },
+
+    /// Prints version information
+    #[bpaf(short('V'), long("version"))]
+    Version,
 }
 
 /// Where the sources come from: the spool found from the current
@@ -233,6 +237,10 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Check { sources, target } => check(&sources, target.as_deref()),
+        Command::Version => {
+            println!("wire {}", env!("CARGO_PKG_VERSION"));
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Lsp => {
             lsp::run().map_err(|error| error.to_string())?;
             Ok(ExitCode::SUCCESS)
@@ -1058,5 +1066,14 @@ module uses_top() { let t = Top(x: 1); }
             shown(&Value::defined(Bits::from_u64(0b1111, 4)), true),
             "-1"
         );
+    }
+
+    #[test]
+    fn version_is_a_flag_of_its_own() {
+        let long = command().run_inner(&["--version"]).unwrap();
+        assert!(matches!(long, Command::Version));
+        let short = command().run_inner(&["-V"]).unwrap();
+        assert!(matches!(short, Command::Version));
+        assert!(command().run_inner(&["sim", "--version"]).is_err());
     }
 }
