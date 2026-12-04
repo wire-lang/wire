@@ -248,6 +248,10 @@ pub fn run(
     verilator(directory, &lint)?;
 
     // Registers without an initial value start at 0 in every run.
+    //
+    // Only the C++ build runs in parallel. `-j` would also verilate with a
+    // thread pool, and before Verilator 5.026 that pool can abort at exit
+    // with "attempted to destroy locked Thread Pool" (verilator#5040).
     let mut build = vec![
         "--binary",
         "--x-initial",
@@ -256,7 +260,7 @@ pub fn run(
         "--timescale",
         "1ns/1ns",
         "-Wno-fatal",
-        "-j",
+        "--build-jobs",
         "0",
         "--top-module",
         "wire_testbench",
