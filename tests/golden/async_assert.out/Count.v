@@ -3,6 +3,7 @@ module Count (
     input wire rst_n,
     output wire [3:0] y
 );
+    /* verilator lint_off SYNCASYNCNET */
     /* verilator lint_off CMPCONST */
     /* verilator lint_off UNSIGNED */
     reg [3:0] c;
@@ -24,7 +25,6 @@ module Count (
 `ifndef SYNTHESIS
     reg _cover0;
     initial _cover0 = 1'b0;
-    /* verilator lint_off SYNCASYNCNET */
     always @(posedge clk_pix) begin
         if (!(!rst_n)) begin
             if (!_t5) $error("bounded");
@@ -34,9 +34,9 @@ module Count (
             end
         end
     end
-    /* verilator lint_on SYNCASYNCNET */
 `endif
     assign y = _t0;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
+    /* verilator lint_on SYNCASYNCNET */
 endmodule

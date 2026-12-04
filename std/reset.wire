@@ -1,0 +1,38 @@
+/// `D`'s reset from `raw`, which is true while a raw reset is asserted.
+/// The reset is released in step with `D`, `STAGES` edges of `D` after
+/// `raw` is released. With an async reset in `D` it is asserted as soon as
+/// `raw` is, and with a sync one at the `STAGES`-th edge of `D` after.
+#[crossing]
+pub module Synchronizer<domain D, domain S, const STAGES: uint = 2>(raw: in bool @S) -> (
+    rst: out reset @D,
+) {
+    const DEEP: bool = STAGES >= 2;
+    assert DEEP, "a `Synchronizer` has at least 2 stages";
+    if DEEP {
+        if D.async_reset {
+            #[reset(raw)]
+            reg stages: [bool; STAGES] @D = [true; STAGES];
+            comb {
+                stages.next[0] = false;
+                for i in 1..STAGES {
+                    stages.next[i] = stages[i - 1];
+                }
+            }
+            rst = stages[STAGES - 1];
+        } else {
+            // Never reset, since they make the reset.
+            #[reset(false)]
+            reg first: bool @D = true;
+            #[reset(false)]
+            reg rest: [bool; STAGES - 1] @D = [true; STAGES - 1];
+            first.next = raw;
+            comb {
+                rest.next[0] = first;
+                for i in 1..STAGES - 1 {
+                    rest.next[i] = rest[i - 1];
+                }
+            }
+            rst = rest[STAGES - 2];
+        }
+    }
+}

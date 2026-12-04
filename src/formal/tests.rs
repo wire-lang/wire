@@ -424,6 +424,94 @@ fn the_model_computes_what_the_simulator_does() {
     assert!(compared >= 30, "only {compared} designs with one domain");
 }
 
+#[test]
+fn the_model_computes_what_the_simulator_does_with_reset_sources() {
+    let sources = [
+        // Own resets in a sync domain.
+        "module T(go: in bool, d: in u<4>) -> (a: out u<4>, b: out u<4>, c: out u<4>, n: out u<4>) {
+            reg r: [bool; 2] = [false, true];
+            r.next = [!r[1], r[0]];
+            #[reset(go)]
+            reg x: u<4> = 3;
+            x.next = x +% d;
+            #[reset(r[1] || !go)]
+            reg y: u<4> = 5;
+            y.next = y +% 1;
+            #[reset(false)]
+            reg z: u<4> = 9;
+            z.next = z ^ d;
+            #[reset(true)]
+            reg w: u<4> = 6;
+            w.next = d;
+            a = x;
+            b = y;
+            c = z;
+            n = w;
+        }",
+        // Own resets in an async domain, with unknown init.
+        "domain A { clock: aclk, reset: arst_n async low, init: unknown }
+        module T(go: in bool @A, d: in u<4> @A) -> (a: out u<4> @A, b: out u<4> @A) {
+            reg tick: u<2> @A = 0;
+            tick.next = tick +% 1;
+            #[reset(!tick[1] || go)]
+            reg x: u<4> @A = 3;
+            x.next = x +% d;
+            reg y: u<4> @A = 7;
+            y.next = y ^ d;
+            a = x;
+            b = y;
+        }",
+        // A driven sync reset.
+        "module Watchdog(kick: in bool) -> (expired: out reset @Sys) {
+            reg idle: u<2> = 0;
+            idle.next = if kick { 0 } else { idle.sat_add(1) };
+            expired = idle == 3;
+        }
+        #[top]
+        module T(kick: in bool) -> (c: out u<4>) {
+            let w = Watchdog(kick);
+            reg count: u<4> = 0;
+            count.next = count +% 1;
+            c = count;
+        }",
+        // Driven async resets from a synchronizer, defined and unknown at power-on.
+        "domain A { clock: aclk, reset: arst async high }
+        #[top]
+        module T(raw: in bool) -> (c: out u<4> @A) {
+            let sync = std::reset::Synchronizer::<A>(raw);
+            reg count: u<4> @A = 0;
+            count.next = count +% 1;
+            c = count;
+        }",
+        "domain A { clock: aclk, reset: arst async high, init: unknown }
+        #[top]
+        module T(raw: in bool) -> (c: out u<4> @A) {
+            let sync = std::reset::Synchronizer::<A, Sys, 3>(raw);
+            reg count: u<4> @A = 0;
+            count.next = count +% 1;
+            c = count;
+        }",
+        "domain S { clock: sclk, reset: srst_n sync low, init: unknown }
+        #[top]
+        module T(raw: in bool) -> (c: out u<4> @S) {
+            let sync = std::reset::Synchronizer::<S>(raw);
+            reg count: u<4> @S = 0;
+            count.next = count +% 1;
+            c = count;
+        }",
+    ];
+    for source in sources {
+        let design = design(source);
+        let (module, _) = design.flatten();
+        let [(domain, _)] = used_domains(&module)[..] else {
+            panic!("the design uses one domain: {source}");
+        };
+        for seed in 0..8 {
+            compare(&design, &module, domain, seed);
+        }
+    }
+}
+
 const COUNTER: &str = "module T(up: in bool) -> (y: out u<4>) {
         reg n: u<4> = 0;
         n.next = if up { n +% 1 } else { n };

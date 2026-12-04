@@ -5,6 +5,7 @@ module Counter (
     output wire [3:0] count,
     output wire wrap
 );
+    /* verilator lint_off SYNCASYNCNET */
     reg [3:0] c;
     initial c = 4'd0;
     wire [3:0] _t1 = c;
@@ -27,4 +28,5 @@ module Counter (
     end
     assign count = _t1;
     assign wrap = _t2;
+    /* verilator lint_on SYNCASYNCNET */
 endmodule

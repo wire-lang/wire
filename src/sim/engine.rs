@@ -11,7 +11,7 @@ use super::limbs::{self, words};
 use crate::bits::Bits;
 use crate::ir::{
     BinaryOp, ConstId, Domain, DomainId, Init, Module, NodeId, NodeKind, ReadDuringWrite, ReadKind,
-    ReduceOp, ShiftKind,
+    ReduceOp, ResetKind, ResetPolarity, ShiftKind,
 };
 
 pub struct Engine {
@@ -204,6 +204,15 @@ enum Instr {
         address: u32,
         width: u32,
     },
+    /// Loads the register at `dst` with its reset value at `init` while
+    /// the 1-bit `reset` is `active`, and with poison while it is poison.
+    Reset {
+        dst: u32,
+        init: u32,
+        width: u32,
+        reset: u32,
+        active: bool,
+    },
     Wide(Box<Wide>),
 }
 
@@ -257,6 +266,12 @@ struct Register {
     /// The slot of its reset value.
     init: Option<u32>,
     width: u32,
+    /// Whether its domain's reset loads it: it has a reset value and no
+    /// reset of its own.
+    domain_reset: bool,
+    /// The slot of the 1-bit node that holds its async reset, its own or
+    /// its domain's, if a node does, and the level that asserts it.
+    async_reset: Option<(u32, bool)>,
 }
 
 /// A memory's write ports and sync reads.
@@ -298,7 +313,8 @@ impl Engine {
     /// Compiles `module`, a flattened module, and puts it in the power-on
     /// state: registers with a reset value start at it in an `init: defined`
     /// domain, and every other register and every sync read as poison.
-    /// Every input is 0.
+    /// Every input is 0. A register whose async reset a node drives, its
+    /// own or its domain's, is loaded by an instruction after that node.
     pub fn new(module: &Module, domains: &[Domain]) -> Self {
         let mut state = Vec::new();
         let mut slots = vec![u32::MAX; module.nodes.len()];
@@ -309,6 +325,9 @@ impl Engine {
             state.resize(slot + 2 * words(width), 0);
             u32::try_from(slot).expect("every slot is below 2^32 words")
         };
+        // The slot of each register's reset value, and its async reset if a node drives it.
+        let mut inits: Vec<Option<u32>> = vec![None; module.nodes.len()];
+        let mut async_resets: Vec<Option<(u32, bool)>> = vec![None; module.nodes.len()];
 
         for &id in &module.order {
             let node = module.node(id);
@@ -335,6 +354,39 @@ impl Engine {
                     store(&mut state, slot, &defined(module, constant, node.width))
                 }
                 NodeKind::Poison => store(&mut state, slot, &Value::poison(node.width)),
+                NodeKind::Reg {
+                    domain,
+                    init: Some(init),
+                    reset,
+                    ..
+                } => {
+                    let at = allocate(&mut state, node.width);
+                    store(&mut state, at, &defined(module, init, node.width));
+                    inits[index] = Some(at);
+                    let settings = &domains[domain.0 as usize];
+                    let reset = match reset {
+                        Some(reset) => Some((reset, true)),
+                        None => settings
+                            .reset
+                            .as_ref()
+                            .filter(|reset| reset.kind == ResetKind::Async)
+                            .and_then(|reset| {
+                                let node = module.driver(domain)?;
+                                Some((node, reset.polarity == ResetPolarity::High))
+                            }),
+                    };
+                    if let Some((reset, active)) = reset {
+                        let reset = slots[reset.0 as usize];
+                        async_resets[index] = Some((reset, active));
+                        program.push(Instr::Reset {
+                            dst: slot,
+                            init: at,
+                            width: node.width,
+                            reset,
+                            active,
+                        });
+                    }
+                }
                 NodeKind::Reg { .. }
                 | NodeKind::MemRead {
                     kind: ReadKind::Sync(_),
@@ -350,17 +402,20 @@ impl Engine {
         let width = |id: NodeId| module.node(id).width;
         for (index, node) in module.nodes.iter().enumerate() {
             match node.kind {
-                NodeKind::Reg { domain, init, next } => {
-                    let init = init.map(|init| {
-                        let at = allocate(&mut state, node.width);
-                        store(&mut state, at, &defined(module, init, node.width));
-                        at
-                    });
+                NodeKind::Reg {
+                    domain,
+                    next,
+                    reset,
+                    ..
+                } => {
+                    let init = inits[index];
                     let register = Register {
                         slot: slots[index],
                         next: slot(next),
                         init,
                         width: node.width,
+                        domain_reset: init.is_some() && reset.is_none(),
+                        async_reset: async_resets[index],
                     };
                     let value = match init {
                         Some(init) if domains[domain.0 as usize].init == Init::Defined => {
@@ -472,10 +527,10 @@ impl Engine {
         self.is_defined(node).then(|| self.state[slot] & 1 == 1)
     }
 
-    /// Holds every register of `domain` with a reset value at it.
+    /// Holds every register that `domain`'s reset loads at its reset value.
     pub fn hold(&mut self, domain: DomainId) {
         for register in &self.registers[domain.0 as usize] {
-            if let Some(init) = register.init {
+            if let Some(init) = register.init.filter(|_| register.domain_reset) {
                 let len = 2 * words(register.width);
                 let from = init as usize;
                 self.state
@@ -492,11 +547,13 @@ impl Engine {
         }
     }
 
-    /// Loads every register of `domains` with its next value, or with its
-    /// reset value, if it has one, while `in_reset` holds for its domain.
-    /// Samples the sync reads and performs the writes of the memories of
-    /// `domains`. Every new value is gathered before any is stored.
-    pub fn commit(&mut self, domains: &[DomainId], in_reset: impl Fn(DomainId) -> bool) {
+    /// Loads every register of `domains` with its next value, or, if its
+    /// domain's reset loads it, with its reset value where `in_reset` is
+    /// true for the domain and with poison where it is `None`. A register
+    /// whose async reset a node drives follows that node instead. Samples
+    /// the sync reads and performs the writes of the memories of `domains`.
+    /// Every new value is gathered before any is stored.
+    pub fn commit(&mut self, domains: &[DomainId], in_reset: impl Fn(DomainId) -> Option<bool>) {
         self.staging.clear();
         self.stores.clear();
 
@@ -507,19 +564,33 @@ impl Engine {
         }
 
         for &domain in domains {
-            let reset = in_reset(domain);
+            let in_domain = in_reset(domain);
             for register in &self.registers[domain.0 as usize] {
-                // A register without a reset value ignores reset.
-                let from = match (register.init, reset) {
-                    (Some(init), true) => init,
-                    _ => register.next,
-                } as usize;
+                let reset = match register.async_reset {
+                    Some((slot, active)) => {
+                        let (level, poisoned) = get(&self.state, slot);
+                        (poisoned & 1 == 0).then_some((level & 1 == 1) == active)
+                    }
+                    None if register.domain_reset => in_domain,
+                    None => Some(false),
+                };
                 let len = 2 * words(register.width);
                 self.stores.push(Store::State {
                     slot: register.slot,
                     from: self.staging.len(),
                     len,
                 });
+                // A register without a reset value ignores reset.
+                let from = match (register.init, reset) {
+                    (Some(init), Some(true)) => init,
+                    (Some(_), None) => {
+                        let from = self.staging.len();
+                        self.staging.resize(from + len, 0);
+                        poison(&mut self.staging[from..], register.width);
+                        continue;
+                    }
+                    _ => register.next,
+                } as usize;
                 self.staging
                     .extend_from_slice(&self.state[from..from + len]);
             }
@@ -875,6 +946,22 @@ fn signed(value: u64, width: u32) -> i64 {
 
 fn execute(s: &mut [u64], memories: &[Contents], instruction: &Instr) {
     match *instruction {
+        Instr::Reset {
+            dst,
+            init,
+            width,
+            reset,
+            active,
+        } => {
+            let (level, poisoned) = get(s, reset);
+            let len = 2 * words(width);
+            let dst = dst as usize;
+            if poisoned & 1 == 1 {
+                poison(&mut s[dst..dst + len], width);
+            } else if (level & 1 == 1) == active {
+                s.copy_within(init as usize..init as usize + len, dst);
+            }
+        }
         Instr::Not { dst, a, width } => {
             let (x, p) = get(s, a);
             put(s, dst, !x & !p & mask(width), p);
@@ -1685,6 +1772,8 @@ mod tests {
                 summary: Vec::new(),
                 needs: Vec::new(),
                 sources: Vec::new(),
+                driven: Vec::new(),
+                reset_summary: Vec::new(),
             };
             Self {
                 engine: Engine::new(&module, &[]),

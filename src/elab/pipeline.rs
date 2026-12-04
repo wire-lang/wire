@@ -279,6 +279,7 @@ impl<'a> Lowerer<'a, '_> {
                 domain: self.domain,
                 init: None,
                 next: previous,
+                reset: None,
             },
             width,
             span,

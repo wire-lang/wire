@@ -36,6 +36,12 @@ pub fn run_test(design: &Design, settings: TestSettings, verilator: bool) -> Vec
     if let Some(error) = error {
         failures.push(Failure::Diagnostic(sim_diagnostic(&error)));
     }
+    if failures.is_empty() {
+        for (domain, span) in simulator.unreleased() {
+            let name = &design.domain(domain).name;
+            failures.push(Failure::Diagnostic(not_released(name, span)));
+        }
+    }
     let covers = simulator.covers();
     if failures.is_empty() {
         for (cover, _) in covers.iter().filter(|(_, hits)| *hits == 0) {
@@ -156,6 +162,15 @@ pub fn sim_diagnostic(error: &SimError) -> Diagnostic {
         ),
         _ => unreachable!("a test drives only reset ports, with their own values"),
     }
+}
+
+/// `ResetNotReleased` for the reset of `domain` that the instance at `span`
+/// drives, which held its domain at every edge of the run.
+pub fn not_released(domain: &Symbol, span: Span) -> Diagnostic {
+    let message = format!(
+        "this instance drives the reset of `{domain}`, which is never released at an edge of `{domain}`, so nothing in `{domain}` was checked"
+    );
+    Diagnostic::new("ResetNotReleased", message, span)
 }
 
 /// `CoverNotHit` for `cover`.
@@ -350,6 +365,45 @@ mod tests {
                 comb { n.next = n; if r { n.next = 1; } }
             }";
         assert_eq!(failures(source), ["PoisonObserved"]);
+    }
+
+    #[test]
+    fn a_driven_reset_must_be_released_at_an_edge() {
+        let held = "module Hold() -> (r: out reset @Sys) { r = true; }
+            #[test(cycles = 3)]
+            module t() {
+                let hold = Hold();
+                reg n: u<4> = 0;
+                n.next = n +% 1;
+                assert n == 0;
+            }";
+        assert_eq!(failures(held), ["ResetNotReleased"]);
+        let (design, settings) = test(held);
+        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+            panic!("the simulator reports it");
+        };
+        assert_eq!(
+            diagnostic.message,
+            "this instance drives the reset of `Sys`, which is never released at an edge of `Sys`, so nothing in `Sys` was checked"
+        );
+        let span = diagnostic.span;
+        assert_eq!(&held[span.start as usize..span.end as usize], "Hold()");
+
+        // Released at the third edge, where `n` is checked and fails.
+        let released = "module Hold() -> (r: out reset @Sys) {
+                #[reset(false)]
+                reg k: u<2> = 0;
+                k.next = if k == 2 { 2 } else { k +% 1 };
+                r = k != 2;
+            }
+            #[test(cycles = 4)]
+            module t() {
+                let hold = Hold();
+                reg n: u<4> = 0;
+                n.next = n +% 1;
+                assert n == 0;
+            }";
+        assert_eq!(failures(released), ["AssertionFailed"]);
     }
 
     #[test]

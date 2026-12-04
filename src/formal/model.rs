@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use crate::bits::Bits;
 use crate::ir::{
     AssertionKind, BinaryOp, Design, DomainId, Init, Limit, Module, NodeId, NodeKind,
-    ReadDuringWrite, ReadKind, ReduceOp, ResetKind, ShiftKind,
+    ReadDuringWrite, ReadKind, ReduceOp, ResetKind, ResetPolarity, ShiftKind,
 };
 
 use super::system::{Binary, Sort, System, TermId, Unary};
@@ -29,7 +29,8 @@ pub struct Model {
     pub system: System,
     /// The input of each top-level input port.
     pub ports: Vec<TermId>,
-    /// The input that holds 1 while the domain's reset is asserted, if it has one.
+    /// The input that holds 1 while the domain's reset is asserted, if it
+    /// has one and the design doesn't drive it.
     pub reset: Option<TermId>,
     /// Each node's value, by flattened node id. A node that passes on bits
     /// of a `Poison` node has none, since each reader chooses its own.
@@ -78,6 +79,14 @@ pub fn build(design: &Design, module: &Module, domain: DomainId) -> Model {
         failures: builder.failures,
         covers: builder.covers,
     }
+}
+
+/// A reset as the model sees it: whether the hardware sees it asserted,
+/// and whether the simulator sees it poison.
+#[derive(Clone, Copy)]
+struct Reset {
+    asserted: TermId,
+    poisoned: TermId,
 }
 
 /// The array states of a memory: its words and their poison masks.
@@ -150,7 +159,9 @@ impl<'m> Builder<'m> {
             }
             self.ports.push(input);
         }
-        if let Some(reset) = &self.design.domain(self.domain).reset {
+        if let Some(reset) = &self.design.domain(self.domain).reset
+            && self.module.driver(self.domain).is_none()
+        {
             let name = format!("reset.{}", reset.name);
             self.reset = Some(self.system.input(Sort::Bits(1), Some(name)));
         }
@@ -445,19 +456,26 @@ impl<'m> Builder<'m> {
                 let ones = s.ones(width);
                 (value, s.ite(unknown, ones, chosen))
             }
-            NodeKind::Reg { init, .. } => {
+            NodeKind::Reg {
+                init: Some(init),
+                reset,
+                ..
+            } => {
                 let (value, mask) = self.registers[index].expect("every register has a state");
-                match (self.async_reset(), init) {
-                    (Some(asserted), Some(init)) => {
-                        let s = &mut self.system;
-                        let init = s.constant(self.module.constant(init).clone());
-                        let zero = s.zero(width);
-                        let value = s.ite(asserted, init, value);
-                        (value, s.ite(asserted, zero, mask))
+                let reset = match reset {
+                    Some(own) => Some(self.own_reset(own)),
+                    None => self.async_reset(),
+                };
+                match reset {
+                    Some(reset) => {
+                        let init = self.module.constant(init).clone();
+                        let init = self.system.constant(init);
+                        self.reset_to(reset, (init, value, mask))
                     }
-                    _ => (value, mask),
+                    None => (value, mask),
                 }
             }
+            NodeKind::Reg { .. } => self.registers[index].expect("every register has a state"),
             NodeKind::MemRead {
                 memory,
                 address,
@@ -622,17 +640,73 @@ impl<'m> Builder<'m> {
         s.ite(at.inside, word, chosen)
     }
 
-    /// The input that holds 1 while an async reset is asserted, if the domain has one.
-    fn async_reset(&self) -> Option<TermId> {
+    /// The domain's reset, if it has one and it is async: see `domain_reset`.
+    fn async_reset(&mut self) -> Option<Reset> {
         let reset = self.design.domain(self.domain).reset.as_ref()?;
-        (reset.kind == ResetKind::Async).then_some(self.reset?)
+        match reset.kind {
+            ResetKind::Async => self.domain_reset(),
+            ResetKind::Sync => None,
+        }
+    }
+
+    /// Whether the domain's reset is asserted, as the hardware sees it, and
+    /// whether it is poison, if the domain has a reset. A reset the design
+    /// drives is read from its driver by the current reader.
+    fn domain_reset(&mut self) -> Option<Reset> {
+        let reset = self.design.domain(self.domain).reset.as_ref()?;
+        match self.module.driver(self.domain) {
+            Some(driver) => {
+                let level = self.flag(driver);
+                let mask = self.mask(driver);
+                let s = &mut self.system;
+                let asserted = match reset.polarity {
+                    ResetPolarity::High => level,
+                    ResetPolarity::Low => s.not(level),
+                };
+                let poisoned = s.any(mask);
+                Some(Reset { asserted, poisoned })
+            }
+            None => {
+                let asserted = self
+                    .reset
+                    .expect("a reset the design doesn't drive is an input");
+                let poisoned = self.system.bool(false);
+                Some(Reset { asserted, poisoned })
+            }
+        }
+    }
+
+    /// The register's own reset `node`, as the current reader sees it.
+    fn own_reset(&mut self, node: NodeId) -> Reset {
+        let asserted = self.flag(node);
+        let mask = self.mask(node);
+        let poisoned = self.system.any(mask);
+        Reset { asserted, poisoned }
+    }
+
+    /// A register's `value` and `mask` where `reset` loads it with `init`:
+    /// `init` while it is asserted, and all poison while it is poison.
+    fn reset_to(
+        &mut self,
+        reset: Reset,
+        (init, value, mask): (TermId, TermId, TermId),
+    ) -> (TermId, TermId) {
+        let s = &mut self.system;
+        let width = s.width(value);
+        let (zero, ones) = (s.zero(width), s.ones(width));
+        let value = s.ite(reset.asserted, init, value);
+        let mask = s.ite(reset.asserted, zero, mask);
+        (value, s.ite(reset.poisoned, ones, mask))
     }
 
     /// The power-on and next values of every register.
     fn registers(&mut self) {
         let init_defined = self.design.domain(self.domain).init == Init::Defined;
         for (index, node) in self.module.nodes.iter().enumerate() {
-            let NodeKind::Reg { init, next, .. } = node.kind else {
+            let NodeKind::Reg {
+                init, next, reset, ..
+            } = node.kind
+            else {
                 continue;
             };
             self.reader();
@@ -655,9 +729,14 @@ impl<'m> Builder<'m> {
             }
 
             let (mut loaded, mut loaded_mask) = (self.read(next), self.mask(next));
-            if let (Some(init), Some(asserted)) = (init, self.reset) {
-                loaded = self.system.ite(asserted, init, loaded);
-                loaded_mask = self.system.ite(asserted, zero, loaded_mask);
+            if let Some(init) = init {
+                let reset = match reset {
+                    Some(own) => Some(self.own_reset(own)),
+                    None => self.domain_reset(),
+                };
+                if let Some(reset) = reset {
+                    (loaded, loaded_mask) = self.reset_to(reset, (init, loaded, loaded_mask));
+                }
             }
             self.system.set_next(value, loaded);
             self.system.set_next(mask, loaded_mask);
@@ -810,8 +889,13 @@ impl<'m> Builder<'m> {
 
     /// The failures, constraints and covers, checked while the reset is deasserted.
     fn properties(&mut self) {
-        let checked = match self.reset {
-            Some(asserted) => self.system.not(asserted),
+        self.reader();
+        let checked = match self.domain_reset() {
+            Some(reset) => {
+                let s = &mut self.system;
+                let either = s.or(reset.asserted, reset.poisoned);
+                s.not(either)
+            }
             None => self.system.bool(true),
         };
 

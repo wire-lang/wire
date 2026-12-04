@@ -18,6 +18,7 @@ mod matching;
 mod memory;
 mod naming;
 mod pipeline;
+mod reset;
 mod types;
 mod value;
 
@@ -30,7 +31,8 @@ use crate::bits::Bits;
 use crate::elab::generics::{NO_PARAMS, Params, Partial, Unbound, check_no_domains};
 use crate::ir::{
     self, Clocking, ConstId, Design, DomainId, Instance, Module, ModuleId, ModuleKind, Node,
-    NodeId, NodeKind, Observed, ObservedKind, Output, Port, Signal as ClockSignal,
+    NodeId, NodeKind, Observed, ObservedKind, Output, Port, ResetKind, ResetPolarity,
+    Signal as ClockSignal,
 };
 use crate::lexer::Symbol;
 use crate::resolve::{FileId, ItemId, Program, Resolver};
@@ -158,6 +160,8 @@ struct SignaturePort {
     ty: Ty,
     /// A variable while its domain parameter is being inferred.
     domain: Term,
+    /// Whether it is a `reset @D` output, a `bool` that drives `D`'s reset.
+    reset: bool,
 }
 
 /// A `clock` or `reset` port of an extern module.
@@ -322,6 +326,8 @@ struct Elaborator<'a> {
     spans: Vec<Span>,
     /// The clocks and resets each module in `modules` sources, itself or inside its instances.
     sourced: Vec<Vec<Clocking>>,
+    /// What each module's inputs must be where they assert async resets.
+    glitches: reset::Glitches,
     ids: HashMap<(Symbol, Params), ModuleId>,
     /// The Verilog names modules have taken, elaborated or still being elaborated.
     taken: HashSet<Symbol>,
@@ -866,6 +872,7 @@ fn elaborate(
         written: Vec::new(),
         spans: Vec::new(),
         sourced: Vec::new(),
+        glitches: reset::Glitches::default(),
         ids: HashMap::new(),
         taken: HashSet::new(),
         active: Vec::new(),
@@ -1495,6 +1502,14 @@ fn lower<'a>(
     }
 
     for (index, output) in ports.outputs.iter().enumerate() {
+        let domains = &lowerer.elaborator.domains;
+        if output.reset && domains.get(output.domain.known()).reset.is_none() {
+            let (port, _) = declared_ports(signature)
+                .find(|(port, _)| port.name.value == output.name)
+                .expect("a reset output is declared");
+            let domain = output.domain.known();
+            return Err(reset::missing_reset(domains, domain, port.ty.span));
+        }
         let wire = lowerer.push_placeholder_wire(output.ty, spans.1[index]);
         lowerer.outputs.push(OutputSlot {
             signal: Signal {
@@ -1584,6 +1599,8 @@ fn lower<'a>(
     let mut assignments = vec![];
     let mut elements = vec![];
     let mut output_names = Vec::new();
+    // The values that assert the async resets the outputs drive, with the outputs.
+    let mut reset_values = Vec::new();
     for OutputSlot {
         signal,
         port,
@@ -1599,12 +1616,30 @@ fn lower<'a>(
                 .map(|&(wire, at)| (wire, at.expect("every element is driven")))
                 .collect(),
         );
+
+        // A reset output holds the level of its reset.
+        let reset = ports.outputs[outputs.len()].reset;
+        let mut driver = signal.wire.node;
+        if reset {
+            let domain = lowerer.elaborator.domains.get(domain);
+            let setting = domain
+                .reset
+                .as_ref()
+                .expect("a reset output's domain has a reset");
+            if setting.kind == ResetKind::Async {
+                reset_values.push((driver, signal.span));
+            }
+            if setting.polarity == ResetPolarity::Low {
+                driver = lowerer.push(NodeKind::Not(driver), 1, signal.span);
+            }
+        }
         outputs.push(Output {
             name: port,
             width: signal.wire.ty.width(),
             signed: signal.wire.ty.is_signed(),
             domain,
-            driver: Some(signal.wire.node),
+            driver: Some(driver),
+            reset,
         });
     }
 
@@ -1630,23 +1665,43 @@ fn lower<'a>(
         .collect();
 
     let (needs, sources, sourced) = lowerer.clockings(&instances, &flattened_names)?;
+    let driven = lowerer.reset_drivers(&instances);
     let direct = sources.iter().map(|source| source.clocking);
-    let clockings: Vec<Clocking> = needs.iter().copied().chain(direct).collect();
+    let resets = driven
+        .iter()
+        .map(|&(domain, _)| Clocking::new(domain, ClockSignal::Reset));
+    let clockings: Vec<Clocking> = needs.iter().copied().chain(direct).chain(resets).collect();
     lowerer.check_pins(&flattened_names, &clockings, &instances)?;
 
-    let dependencies =
-        schedule::dependencies(&lowerer.nodes, &instances, &lowerer.elaborator.modules);
+    let wiring = schedule::Wiring {
+        instances: &instances,
+        sources: &sources,
+        driven: &driven,
+    };
+    let elaborator = &*lowerer.elaborator;
+    let graph = schedule::dependencies(
+        &lowerer.nodes,
+        &wiring,
+        &elaborator.modules,
+        &elaborator.domains.list,
+    );
 
-    let order = schedule::schedule(&dependencies).map_err(|cycle| {
-        loop_error(
-            cycle
-                .iter()
-                .map(|id| lowerer.nodes[id.0 as usize].span)
-                .collect(),
-        )
+    let order = schedule::schedule(&graph.operands).map_err(|cycle| {
+        let span = |id: &NodeId| match lowerer.nodes.get(id.0 as usize) {
+            Some(node) => node.span,
+            None => {
+                let source = &sources[graph.modeled[id.0 as usize - lowerer.nodes.len()]];
+                instances[source.instance.0 as usize].span
+            }
+        };
+        loop_error(cycle.iter().map(span).collect())
     })?;
+    let order: Vec<NodeId> = order
+        .into_iter()
+        .filter(|id| (id.0 as usize) < lowerer.nodes.len())
+        .collect();
 
-    let summary = schedule::summarize(&lowerer.nodes, &dependencies, &outputs);
+    let (summary, reset_summary) = schedule::summarize(&lowerer.nodes, &graph, &outputs);
 
     let inouts = ports
         .inouts
@@ -1676,7 +1731,12 @@ fn lower<'a>(
         summary,
         needs,
         sources,
+        driven,
+        reset_summary,
     };
+    lowerer
+        .elaborator
+        .check_reset_values(&module, &reset_values)?;
     Ok((module, ports, sourced))
 }
 
@@ -1809,6 +1869,33 @@ fn module_ports(
         }
 
         let input = direction == ast::Direction::In;
+        if !external
+            && direction == ast::Direction::Out
+            && pipeline.is_none()
+            && let Some((ClockSignal::Reset, written)) = extern_module::clock_type(&port.ty)
+        {
+            let port_domain = match written {
+                Some(written) => domain(written)?,
+                None => default,
+            };
+            let name = port.name.value.as_str();
+            let mut flattened = Flattened {
+                inputs: &mut inputs,
+                outputs: &mut outputs,
+            };
+            let shape = flattened.leaf(true, name, name, Ty::Bool, port_domain);
+            let reset = outputs.last_mut().expect("the output just added");
+            reset.reset = true;
+            if let Some(first) = seen.insert(reset.name.clone(), port.name.span) {
+                return Err(duplicate(&reset.name, first, port.name.span));
+            }
+            ports.push(DeclaredPort {
+                name: port.name.value.clone(),
+                input,
+                shape,
+            });
+            continue;
+        }
         let (ty, port_domain) = match &port.ty.kind {
             ast::TypeKind::Domain { ty, domain: name } => (ty.as_ref(), domain(name)?),
             _ => (&port.ty, default),
@@ -2146,6 +2233,7 @@ impl<'a> Lowerer<'a, '_> {
         }
         let attributes = &statement.attributes;
         match &statement.kind {
+            StmtKind::Reg { init: Some(_), .. } => check_names(attributes, &["name", "reset"])?,
             StmtKind::Reg { .. } | StmtKind::Let { .. } => check_names(attributes, &["name"])?,
             _ => check_attributes(attributes, &[], &[])?,
         }
@@ -2297,6 +2385,7 @@ impl<'a> Lowerer<'a, '_> {
                 domain,
                 init,
                 next: node,
+                reset: None,
             },
             ty.width(),
             statement.span,
@@ -2307,11 +2396,10 @@ impl<'a> Lowerer<'a, '_> {
 
     fn connect(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
         match &statement.kind {
-            StmtKind::Reg { .. }
-            | StmtKind::Mem { .. }
-            | StmtKind::Let { .. }
-            | StmtKind::Const(_)
-            | StmtKind::Empty => Ok(()),
+            StmtKind::Reg { name, .. } => self.connect_reset(&statement.attributes, name),
+            StmtKind::Mem { .. } | StmtKind::Let { .. } | StmtKind::Const(_) | StmtKind::Empty => {
+                Ok(())
+            }
             StmtKind::Assign { target, value } => self.lower_assign(target, value),
             StmtKind::Connect { left, right } => self.lower_connect(left, right, statement.span),
             StmtKind::Expr(expr) => self.connect_expr(expr),
@@ -2842,6 +2930,7 @@ mod tests {
     mod packages;
     mod pipelines;
     mod poison;
+    mod reset;
     mod signed;
     mod statements;
     mod stdlib;

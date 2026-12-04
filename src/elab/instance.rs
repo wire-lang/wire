@@ -616,6 +616,16 @@ impl<'a> Lowerer<'a, '_> {
     fn instance_output(&self, index: usize, port: &DeclaredPort, span: Span) -> ElabResult<Value> {
         let instance = &self.instances[index];
         match port.shape {
+            Shape::Leaf { index: leaf, .. } if instance.signature.outputs[leaf].reset => {
+                let name = format!("{}.{}", self.instance_name(index), port.name);
+                Err(error(
+                    ElabErrorKind::NotAValue {
+                        name: Symbol::from(name.as_str()),
+                        what: Valueless::Clocking("reset"),
+                    },
+                    span,
+                ))
+            }
             Shape::Leaf { index: leaf, .. } => Ok(Value {
                 node: instance.outputs[leaf],
                 ty: instance.signature.outputs[leaf].ty,

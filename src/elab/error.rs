@@ -81,6 +81,10 @@ pub enum ElabErrorKind {
     ReservedName(Symbol),
     #[error("combinational loop through {} nodes", path.len())]
     CombinationalLoop { path: Vec<Span> },
+    #[error(
+        "this value asserts an async reset and can glitch; use an `||` of bits of registers, top-level inputs, extern module outputs or constants, each negated or not"
+    )]
+    ResetGlitch,
     #[error("bit range [{high}:{low}] is invalid for {ty}")]
     InvalidBitRange { high: i128, low: i128, ty: Ty },
     #[error("an index into {ty} must be Index<{width}> or u<M> with 2^M <= {width}, found {index}")]
@@ -282,6 +286,14 @@ pub enum ModelProblem {
         expected: Symbol,
         found: Symbol,
     },
+    /// A port that is a `reset` output of the model and not of the extern
+    /// module, or the other way round when not `model`.
+    #[error(
+        "`{port}` of {} is a `reset` output, but {} is not",
+        if *.model { "the model" } else { "the extern module" },
+        if *.model { "the extern module's" } else { "the model's" }
+    )]
+    ResetPort { port: Symbol, model: bool },
     /// The model, and what it needs: "the clock of `Sys`".
     #[error("`{model}` needs {what}, which the extern module has no port for")]
     Needs { model: Symbol, what: String },
@@ -337,7 +349,7 @@ pub enum Valueless {
     Memory,
     /// A memory's `write`.
     Write,
-    /// An extern instance's clock or reset output: `clock` or `reset`.
+    /// An instance's clock or reset output: `clock` or `reset`.
     Clocking(&'static str),
     /// An `inout` port.
     Inout,
@@ -421,6 +433,8 @@ pub enum GenericProblem {
     UninferredTop(Symbol),
     #[error("cannot infer `{parameter}` of `{item}`; give the value a type")]
     UninferredType { parameter: Symbol, item: Symbol },
+    #[error("`{0}` is inferred after the ports and constants are evaluated; give it with `::<…>`")]
+    InferredDomain(Symbol),
 }
 
 pub type ElabResult<T> = Result<T, ElabError>;

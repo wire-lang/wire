@@ -1720,6 +1720,116 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn own_resets_match_verilator() {
+        differential(
+            "domain A { clock: aclk, reset: arst_n async low, period_ps: 7_000 }
+
+            module Src() -> (q: out bool) {
+                reg r: [bool; 2] = [false, true];
+                r.next = [!r[1], r[0]];
+                q = r[1];
+            }
+
+            #[top]
+            #[crossing]
+            module Top(go: in bool, d: in u<4>, e: in u<4> @A) -> (
+                a: out u<4>, b: out u<4>, c: out u<4>, n: out u<4>, f: out u<4> @A, g: out u<4> @A,
+            ) {
+                #[reset(go)]
+                reg x: u<4> = 3;
+                x.next = x +% d;
+                a = x;
+
+                let s = Src();
+                #[reset(s || go)]
+                reg y: u<4> = 5;
+                y.next = y +% 1;
+                b = y;
+
+                #[reset(false)]
+                reg z: u<4> = 9;
+                z.next = z ^ d;
+                c = z;
+
+                #[reset(true)]
+                reg never: u<4> = 6;
+                never.next = d;
+                n = never;
+
+                reg tick: u<3> @A = 0;
+                tick.next = tick +% 1;
+                #[reset(!tick[2])]
+                reg h: u<4> @A = 1;
+                h.next = h +% e;
+                f = h;
+
+                #[reset(s)]
+                reg other: u<4> @A = 2;
+                other.next = other +% 3;
+                g = other;
+            }",
+            400,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn reset_outputs_match_verilator() {
+        differential(
+            "domain S { clock: sclk, reset: srst_n sync low, period_ps: 9_000 }
+            domain A { clock: aclk, reset: arst async high, period_ps: 4_000 }
+
+            module Watchdog(kick: in bool @S) -> (expired: out reset @S) {
+                reg idle: u<2> @S = 0;
+                idle.next = if kick { 0 } else { idle.sat_add(1) };
+                expired = idle == 3;
+            }
+
+            module Count<domain D>() -> (count: out u<4> @D) {
+                reg c: u<4> @D = 0;
+                c.next = c +% 1;
+                count = c;
+            }
+
+            #[top]
+            module Top(kick: in bool @S, raw: in bool, held: in bool @A) -> (
+                s: out u<4> @S, a: out u<4> @A, b: out u<4>, level: out reset @A,
+            ) {
+                let w = Watchdog(kick);
+                s = Count::<S>();
+                let sync = std::reset::Synchronizer::<A, Sys, 3>(raw);
+                a = Count::<A>();
+                level = held;
+                b = Count::<Sys>();
+            }",
+            400,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn reset_synchronizers_match_verilator() {
+        differential(
+            "domain A { clock: aclk, reset: arst_n async low, period_ps: 3_000 }
+            domain S { clock: sclk, reset: srst sync high, period_ps: 13_000 }
+
+            #[top]
+            module Top(raw: in bool) -> (a: out u<4> @A, s: out u<4> @S) {
+                let fast = std::reset::Synchronizer::<A>(raw);
+                let slow = std::reset::Synchronizer::<S>(raw);
+                reg ca: u<4> @A = 0;
+                ca.next = ca +% 1;
+                a = ca;
+                reg cs: u<4> @S = 0;
+                cs.next = cs +% 1;
+                s = cs;
+            }",
+            400,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn next_values_and_typed_instances_match_verilator() {
         differential(
             "domain Half { clock: clk_half, reset: rst_half sync high, period_ps: 2 * 10_000 }

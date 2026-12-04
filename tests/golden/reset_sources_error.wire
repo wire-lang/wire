@@ -1,0 +1,45 @@
+domain Fast { clock: fclk, reset: frst async high, period_ps: 5_000 }
+domain Slow { clock: sclk, reset: srst_n sync low, period_ps: 20_000 }
+
+/// Holds `Slow` in reset for one edge each time `kick` stays low for three.
+module Watchdog(kick: in bool @Slow) -> (expired: out reset @Slow) {
+    #[reset(false)]
+    reg idle: u<2> @Slow = 0;
+    idle.next = if kick { 0 } else { idle +% 1 };
+    expired = idle == 3;
+}
+
+/// Counts edges of `D`, and says whether `D`'s reset is async.
+module Count<domain D>() -> (count: out u<4> @D, async_reset: out bool) {
+    reg c: u<4> @D = 0;
+    c.next = c +% 1;
+    count = c;
+    async_reset = D.async_reset;
+}
+
+#[top]
+module Top(raw: in bool, kick: in bool @Slow) -> (
+    fast: out u<4> @Fast,
+    slow: out u<4> @Slow,
+    held: out u<4> @Fast,
+    fast_async: out bool,
+    slow_async: out bool,
+) {
+    let sync = std::reset::Synchronizer::<Fast>(raw);
+    let dog = Watchdog(kick);
+
+    let f = Count::<Fast>();
+    let s = Count::<Slow>();
+    fast = f.count;
+    slow = s.count;
+    fast_async = f.async_reset;
+    slow_async = s.async_reset;
+
+    // Cleared at once while `phase[1]` is set.
+    reg phase: u<2> @Fast = 0;
+    phase.next = phase +% 1;
+    #[reset(phase == 3)]
+    reg h: u<4> @Fast = 0;
+    h.next = h +% 1;
+    held = h;
+}

@@ -133,15 +133,7 @@ fn reductions_group_as_documented() {
 }
 
 #[test]
-fn unbuilt_std_packages_are_not_supported() {
-    let source = "module T(a: in bool) -> (y: out bool) { y = std::reset::Synchronizer(a); }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::Unsupported("the standard library package `std::reset`")
-    );
-    assert_eq!(error_text(source), "reset");
-
-    // Any other name `std` lacks is unknown.
+fn names_std_lacks_are_unknown() {
     let unknown = "module T(a: in bool) -> (y: out bool) { y = std::other::X(a); }";
     assert_eq!(
         lower_error(unknown),
@@ -205,4 +197,118 @@ fn an_interface_port_resolves_in_its_module_s_file() {
             data = fifo.dst.data;
         }";
     lower_source(source).unwrap();
+}
+
+/// A top module that counts in `D` while `std::reset::Synchronizer` with
+/// `arguments` drives `D`'s reset from input `raw`.
+fn synchronized(domain: &str, arguments: &str) -> String {
+    format!(
+        "domain D {{ clock: dclk, reset: drst {domain}, period_ps: 5_000 }}
+        #[top]
+        module T(raw: in bool) -> (count: out u<4> @D) {{
+            let sync = std::reset::Synchronizer::<{arguments}>(raw);
+            reg c: u<4> @D = 0;
+            c.next = c +% 1;
+            count = c;
+        }}"
+    )
+}
+
+const D: DomainId = DomainId(1);
+
+/// Runs a design, setting `raw` before each edge of `D` and taking the
+/// count before it, `None` while it is poison.
+fn counts(source: &str, raw: &[bool]) -> Vec<Option<u32>> {
+    let design = lower_source(source).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
+    let mut counts = Vec::new();
+    for &raw in raw {
+        simulator.set("raw", Bits::from_bool(raw)).unwrap();
+        let count = simulator.peek("count").unwrap();
+        counts.push(count.poison.is_zero().then(|| count.bits.to_u32().unwrap()));
+        simulator.step(D).unwrap();
+    }
+    counts
+}
+
+#[test]
+fn an_async_reset_synchronizer_asserts_at_once_and_releases_in_step() {
+    let source = synchronized("async high", "D");
+    let design = lower_source(&source).unwrap();
+    assert_eq!(design.top().reset_domains(), []);
+
+    // It starts asserted and releases at the second edge after `raw` is.
+    let raw = [
+        false, false, false, false, true, true, false, false, false, false,
+    ];
+    let count = |n| Some(n);
+    assert_eq!(
+        counts(&source, &raw),
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 1].map(count)
+    );
+
+    // Three stages release it an edge later.
+    let source = synchronized("async low", "D, Sys, 3");
+    assert_eq!(counts(&source, &[false; 6]), [0, 0, 0, 0, 1, 2].map(count));
+}
+
+#[test]
+fn a_sync_reset_synchronizer_delays_both_edges() {
+    let source = synchronized("sync high", "D");
+    let raw = [false, false, false, false, true, false, false, false, false];
+    let count = |n| Some(n);
+    // The reset is `raw` as sampled two edges earlier.
+    assert_eq!(
+        counts(&source, &raw),
+        [0, 0, 0, 1, 2, 3, 4, 0, 1].map(count)
+    );
+}
+
+#[test]
+fn an_unknown_init_synchronizer_is_poison_until_raw_resets_it() {
+    let poison = |source: &str| source.replace("period_ps", "init: unknown, period_ps");
+
+    // Async: poison until `raw` is asserted.
+    let source = poison(&synchronized("async high", "D"));
+    let raw = [false, false, true, false, false, false, false];
+    assert_eq!(
+        counts(&source, &raw),
+        [None, None, Some(0), Some(0), Some(0), Some(0), Some(1)]
+    );
+
+    // Without `raw`, released after two edges: `z` loads `false` from then
+    // on, but the count stays poison, since nothing reset it.
+    let source = source.replace(
+        "count = c;",
+        "count = c; reg z: bool @D = true; z.next = false; zero = z;",
+    );
+    let source = source.replace(
+        "(count: out u<4> @D)",
+        "(count: out u<4> @D, zero: out bool @D)",
+    );
+    let design = lower_source(&source).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
+    simulator.set("raw", Bits::from_bool(false)).unwrap();
+    let mut zero = Vec::new();
+    for _ in 0..4 {
+        let value = simulator.peek("zero").unwrap();
+        zero.push(value.poison.is_zero().then(|| value.bits.to_u32().unwrap()));
+        simulator.step(D).unwrap();
+    }
+    assert_eq!(zero, [None, None, None, Some(0)]);
+    assert!(!simulator.peek("count").unwrap().poison.is_zero());
+
+    // Sync: poison for the first two edges, whatever `raw` is.
+    let source = poison(&synchronized("sync high", "D"));
+    let raw = [true, true, false, false, false, false];
+    assert_eq!(
+        counts(&source, &raw),
+        [None, None, None, Some(0), Some(0), Some(1)]
+    );
+}
+
+#[test]
+fn a_reset_synchronizer_has_at_least_two_stages() {
+    let source = synchronized("async high", "D, Sys, 1");
+    assert!(static_assert(&source).contains("a `Synchronizer` has at least 2 stages"));
 }

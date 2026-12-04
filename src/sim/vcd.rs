@@ -6,9 +6,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use crate::ir::{
-    Clocking, Design, Domain, DomainId, Edge, NodeId, NodeKind, Placement, ResetPolarity, Signal,
-};
+use crate::ir::{Clocking, Design, Domain, DomainId, Edge, NodeId, NodeKind, Placement, Signal};
 use crate::verilog::{SignalNames, signal_names};
 
 use super::Value;
@@ -44,12 +42,11 @@ struct ClockTrace {
     falls: Option<u64>,
 }
 
-/// A domain's reset and the level last written.
+/// A domain's reset and the level last written, `None` for poison.
 struct ResetTrace {
     domain: DomainId,
     code: String,
-    high: bool,
-    level: Option<bool>,
+    level: Option<Option<bool>>,
 }
 
 /// One scope's declarations, before codes are given.
@@ -168,24 +165,24 @@ impl Tracer {
                     falls: None,
                 });
             }
-            Source::Reset(domain) => {
-                let reset = design.domain(domain).reset.as_ref();
-                let reset = reset.expect("a domain with a reset port has a reset");
-                self.resets.push(ResetTrace {
-                    domain,
-                    code,
-                    high: reset.polarity == ResetPolarity::High,
-                    level: None,
-                });
-            }
+            Source::Reset(domain) => self.resets.push(ResetTrace {
+                domain,
+                code,
+                level: None,
+            }),
         }
     }
 
     /// Writes every value that changed since the last sample, at `time`.
-    /// `value` gives a node's value now and `resets` whether each domain's
-    /// reset is asserted, by id. The first sample starts the trace, whose
-    /// initial dump is written once time moves on.
-    pub(crate) fn sample(&mut self, time: u64, value: impl Fn(NodeId) -> Value, resets: &[bool]) {
+    /// `value` gives a node's value now and `reset` the level of a domain's
+    /// reset, `None` where it is poison. The first sample starts the trace,
+    /// whose initial dump is written once time moves on.
+    pub(crate) fn sample(
+        &mut self,
+        time: u64,
+        value: impl Fn(NodeId) -> Value,
+        reset: impl Fn(DomainId) -> Option<bool>,
+    ) {
         if self.written.is_none() && self.start.is_none() {
             self.start = Some(time);
         }
@@ -203,11 +200,11 @@ impl Tracer {
                 signal.last = Some(now);
             }
         }
-        for reset in &mut self.resets {
-            let level = resets[reset.domain.0 as usize] == reset.high;
-            if reset.level != Some(level) {
-                lines.push(bit(level, &reset.code));
-                reset.level = Some(level);
+        for trace in &mut self.resets {
+            let level = reset(trace.domain);
+            if trace.level != Some(level) {
+                lines.push(scalar(level, &trace.code));
+                trace.level = Some(level);
             }
         }
         if !dumping {
@@ -269,7 +266,7 @@ impl Tracer {
         }
         for reset in &self.resets {
             let level = reset.level.expect("the first sample sets every reset");
-            lines.push(bit(level, &reset.code));
+            lines.push(scalar(level, &reset.code));
         }
         lines.push("$end".to_string());
         lines.into_iter().for_each(|line| self.line(line));
@@ -442,6 +439,14 @@ fn identifier_code(mut index: usize) -> String {
 
 fn bit(level: bool, code: &str) -> String {
     format!("{}{code}", u8::from(level))
+}
+
+/// A scalar value change, `x` for `None`.
+fn scalar(level: Option<bool>, code: &str) -> String {
+    match level {
+        Some(level) => bit(level, code),
+        None => format!("x{code}"),
+    }
 }
 
 /// A value change: a scalar for one bit, else a vector, with `x` for each poisoned bit.

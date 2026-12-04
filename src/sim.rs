@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::bits::Bits;
 use crate::ir::{
     Assertion, AssertionKind, Design, Domain, DomainId, Module, NodeId, ObservedKind, Placement,
-    Reset, ResetKind, ResetPolarity,
+    ResetKind, ResetPolarity,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
@@ -190,7 +190,7 @@ pub struct Simulator {
     module: Module,
     domains: Vec<Domain>,
     engine: Engine,
-    /// Whether each domain's reset is asserted, by id.
+    /// Whether each of the design's resets is asserted, by domain id.
     resets: Vec<bool>,
     /// Whether the engine holds the combinational values of the current
     /// inputs and state.
@@ -201,6 +201,8 @@ pub struct Simulator {
     next_edges: Vec<(DomainId, u64)>,
     /// The edges committed in each domain, by id.
     cycles: Vec<u64>,
+    /// The edges at which each domain was checked, by id.
+    checked: Vec<u64>,
     /// How often each assertion was a hit, by index: only covers count.
     hits: Vec<u64>,
     /// Where each module instance's nodes are in `module`.
@@ -241,6 +243,7 @@ impl Simulator {
             time: 0,
             next_edges,
             cycles: vec![0; design.domains.len()],
+            checked: vec![0; design.domains.len()],
             placements,
             trace: None,
             retrace: false,
@@ -281,9 +284,16 @@ impl Simulator {
             return;
         }
         self.settle();
-        let (engine, resets) = (&self.engine, &self.resets);
+        let levels: Vec<Option<bool>> = (0..self.domains.len())
+            .map(|domain| self.reset_level(DomainId(domain as u32)))
+            .collect();
+        let engine = &self.engine;
         if let Some(trace) = &mut self.trace {
-            trace.sample(self.time, |node| engine.value(node), resets);
+            trace.sample(
+                self.time,
+                |node| engine.value(node),
+                |domain| levels[domain.0 as usize],
+            );
         }
     }
 
@@ -402,14 +412,27 @@ impl Simulator {
             .collect()
     }
 
+    /// Each reset the design drives whose domain had edges so far but was
+    /// checked at none of them, with the span of the node that drives it.
+    pub fn unreleased(&self) -> Vec<(DomainId, Span)> {
+        self.module
+            .driven
+            .iter()
+            .filter(|&&(domain, _)| {
+                self.cycles[domain.0 as usize] > 0 && self.checked[domain.0 as usize] == 0
+            })
+            .map(|&(domain, node)| (domain, self.module.node(node).span))
+            .collect()
+    }
+
     /// Asserts `domain`'s reset, steps `domain` `cycles` times, then
     /// releases it. Stops at the first poison observed.
-    /// Panics if `domain` has no reset.
+    /// Panics if `domain`'s reset is not one of the design's resets.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn reset(&mut self, domain: DomainId, cycles: u64) -> Result<(), SimError> {
         assert!(
-            self.domains[domain.0 as usize].reset.is_some(),
-            "domain `{}` has no reset",
+            self.domains[domain.0 as usize].reset.is_some() && self.module.driver(domain).is_none(),
+            "domain `{}` has no reset the simulator drives",
             self.domains[domain.0 as usize].name
         );
 
@@ -457,14 +480,18 @@ impl Simulator {
     }
 
     /// Checks the observed values, write ports and assertions of the domains
-    /// in `edges` whose reset is released, and counts their covers' hits. A
-    /// value without a domain is checked if any of them is, and counts as in the first.
+    /// in `edges` whose reset is deasserted, and counts their covers' hits.
+    /// A value without a domain is checked if any of them is, and counts
+    /// as in the first.
     fn observe(&mut self, edges: &[DomainId]) -> Result<(), SimError> {
         let checked: Vec<DomainId> = edges
             .iter()
             .copied()
-            .filter(|&domain| self.asserted_reset(domain).is_none())
+            .filter(|&domain| self.in_reset(domain) == Some(false))
             .collect();
+        for domain in &checked {
+            self.checked[domain.0 as usize] += 1;
+        }
         let Some(&first) = checked.first() else {
             return Ok(());
         };
@@ -540,29 +567,33 @@ impl Simulator {
     }
 
     /// Loads every register of `edges` with its next value, or with its reset
-    /// value, if it has one, while its domain's reset is asserted. Samples the
-    /// sync reads and performs the writes of the memories of `edges`. All new
-    /// values are computed before any register or memory changes.
+    /// value, if it has one, while its domain's reset is asserted, and with
+    /// poison while that reset is poison. Samples the sync reads and
+    /// performs the writes of the memories of `edges`. All new values are
+    /// computed before any register or memory changes.
     fn commit(&mut self, edges: &[DomainId]) {
         self.settle();
-        let (domains, resets) = (&self.domains, &self.resets);
-        self.engine.commit(edges, |domain| {
-            resets[domain.0 as usize] && domains[domain.0 as usize].reset.is_some()
-        });
+        let states: Vec<Option<bool>> = (0..self.domains.len())
+            .map(|domain| self.in_reset(DomainId(domain as u32)))
+            .collect();
+        self.engine
+            .commit(edges, |domain| states[domain.0 as usize]);
         self.settled = false;
     }
 
-    /// Computes every combinational node. Registers whose async reset is
-    /// asserted are held at their reset value first.
+    /// Computes every combinational node. Registers that an asserted async
+    /// reset of the design loads are held at their reset value first. Those
+    /// whose async reset a node drives are loaded after that node.
     fn settle(&mut self) {
         if self.settled {
             return;
         }
         for index in 0..self.domains.len() {
             let domain = DomainId(index as u32);
-            if self
-                .asserted_reset(domain)
-                .is_some_and(|reset| reset.kind == ResetKind::Async)
+            let reset = self.domains[index].reset.as_ref();
+            if reset.is_some_and(|reset| reset.kind == ResetKind::Async)
+                && self.module.driver(domain).is_none()
+                && self.resets[index]
             {
                 self.engine.hold(domain);
             }
@@ -571,10 +602,25 @@ impl Simulator {
         self.settled = true;
     }
 
-    /// `domain`'s reset, if it has one and it is asserted.
-    fn asserted_reset(&self, domain: DomainId) -> Option<&Reset> {
+    /// Whether `domain`'s reset is asserted, or `None` where it is poison.
+    /// A domain without a reset is never in reset. Reads the engine as it
+    /// was last settled.
+    fn in_reset(&self, domain: DomainId) -> Option<bool> {
+        let Some(reset) = &self.domains[domain.0 as usize].reset else {
+            return Some(false);
+        };
+        let level = self.reset_level(domain)?;
+        Some(level == (reset.polarity == ResetPolarity::High))
+    }
+
+    /// The level of `domain`'s reset signal, or `None` where it is poison or
+    /// the domain has no reset. Reads the engine as it was last settled.
+    fn reset_level(&self, domain: DomainId) -> Option<bool> {
         let reset = self.domains[domain.0 as usize].reset.as_ref()?;
-        self.resets[domain.0 as usize].then_some(reset)
+        match self.module.driver(domain) {
+            Some(node) => self.engine.flag(node),
+            None => Some(self.resets[domain.0 as usize] == (reset.polarity == ResetPolarity::High)),
+        }
     }
 
     /// Whether `port` is the reset port of a domain in use.

@@ -459,6 +459,7 @@ impl Builder<'_> {
                     domain,
                     init,
                     next: id,
+                    reset: None,
                 };
                 self.push(kind, width, Some(domain))
             })
@@ -524,7 +525,12 @@ impl Builder<'_> {
             };
             let width = self.width(register);
             let next = self.operand_of(width, from);
-            self.nodes[register.0 as usize].kind = NodeKind::Reg { domain, init, next };
+            self.nodes[register.0 as usize].kind = NodeKind::Reg {
+                domain,
+                init,
+                next,
+                reset: None,
+            };
         }
 
         let outputs: Vec<Output> = (0..1 + self.rng().below(4))
@@ -537,6 +543,7 @@ impl Builder<'_> {
                     signed: self.rng().chance(20),
                     domain: self.nodes[node.0 as usize].domain.unwrap_or(domain),
                     driver: Some(node),
+                    reset: false,
                 }
             })
             .collect();
@@ -563,10 +570,16 @@ impl Builder<'_> {
         needs.sort_unstable();
         needs.dedup();
 
-        let dependencies =
-            schedule::dependencies(&self.nodes, &self.instances, &self.generator.modules);
-        let order = schedule::schedule(&dependencies).expect("operations read earlier nodes");
-        let summary = schedule::summarize(&self.nodes, &dependencies, &outputs);
+        let wiring = schedule::Wiring {
+            instances: &self.instances,
+            sources: &[],
+            driven: &[],
+        };
+        let generator = &self.generator;
+        let graph =
+            schedule::dependencies(&self.nodes, &wiring, &generator.modules, &generator.domains);
+        let order = schedule::schedule(&graph.operands).expect("operations read earlier nodes");
+        let (summary, reset_summary) = schedule::summarize(&self.nodes, &graph, &outputs);
 
         Module {
             name: Symbol::from(name),
@@ -584,6 +597,8 @@ impl Builder<'_> {
             summary,
             needs,
             sources: Vec::new(),
+            driven: Vec::new(),
+            reset_summary,
         }
     }
 }

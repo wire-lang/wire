@@ -428,9 +428,11 @@ impl Lowerer<'_, '_> {
     }
 
     /// The first register, clocked memory and assertion in each domain this
-    /// module uses, in that order.
-    fn domain_uses(&self) -> Vec<(DomainId, Span)> {
+    /// module uses, in that order. With `resets`, only the uses that read
+    /// the domain's reset: registers with their own reset don't.
+    fn domain_uses(&self, resets: bool) -> Vec<(DomainId, Span)> {
         let registers = self.nodes.iter().filter_map(|node| match node.kind {
+            NodeKind::Reg { reset: Some(_), .. } if resets => None,
             NodeKind::Reg { domain, .. } => Some((domain, node.span)),
             _ => None,
         });
@@ -469,11 +471,14 @@ impl Lowerer<'_, '_> {
     }
 
     /// Returns three lists: the clocks and resets this module needs,
-    /// ascending, those its extern `instances` source, and those it or its
-    /// instances source, ascending. Each clock and reset has one source: a second one, or a port for one
-    /// that an instance sources, is `MultipleClockSources`. The names of
-    /// those it needs and sources must not clash with a data port in `ports`
-    /// or with each other.
+    /// ascending, those its extern `instances` source, and those sourced
+    /// here or inside its instances, ascending. An instance sources here
+    /// what its extern module's `clock` and `reset` outputs drive, and the
+    /// resets its module's `reset` outputs drive. Each clock and reset has
+    /// one source: a second one, or a port for one that an instance sources
+    /// inside it, is `MultipleClockSources`. The names of those it needs and
+    /// sources here must not clash with a data port in `ports` or with each
+    /// other.
     pub(super) fn clockings(
         &self,
         instances: &[Instance],
@@ -489,8 +494,10 @@ impl Lowerer<'_, '_> {
                 needs.push((clocking, span));
             }
         };
-        for (domain, span) in self.domain_uses() {
+        for (domain, span) in self.domain_uses(false) {
             need(Clocking::new(domain, Signal::Clock), span);
+        }
+        for (domain, span) in self.domain_uses(true) {
             if domains.get(domain).reset.is_some() {
                 need(Clocking::new(domain, Signal::Reset), span);
             }
@@ -501,12 +508,13 @@ impl Lowerer<'_, '_> {
             }
         }
 
-        // Each clock and reset sourced here or inside an instance, with the instance.
+        // Each clock and reset sourced here or inside an instance, with the
+        // instance, and whether it is sourced here.
         let mut sources = Vec::new();
         let mut sourced: Vec<(Clocking, Span, bool)> = Vec::new();
         for (index, instance) in instances.iter().enumerate() {
             let module = &modules[instance.module.0 as usize];
-            let here: Vec<Clocking> = match module.as_extern() {
+            let here: Vec<(Clocking, bool)> = match module.as_extern() {
                 Some(definition) => {
                     let outputs = definition.clocks.iter().enumerate();
                     for (port, clock) in outputs.filter(|(_, clock)| clock.output) {
@@ -517,11 +525,21 @@ impl Lowerer<'_, '_> {
                         });
                     }
                     let outputs = definition.clocks.iter().filter(|clock| clock.output);
-                    outputs.map(|clock| clock.clocking).collect()
+                    outputs.map(|clock| (clock.clocking, true)).collect()
                 }
-                None => self.elaborator.sourced[instance.module.0 as usize].clone(),
+                None => {
+                    let inside = self.elaborator.sourced[instance.module.0 as usize].iter();
+                    let resets = module.outputs.iter().filter(|output| output.reset);
+                    inside
+                        .map(|&clocking| (clocking, false))
+                        .chain(
+                            resets
+                                .map(|output| (Clocking::new(output.domain, Signal::Reset), true)),
+                        )
+                        .collect()
+                }
             };
-            for clocking in here {
+            for (clocking, direct) in here {
                 if let Some(&(_, first, _)) = sourced.iter().find(|(other, ..)| *other == clocking)
                 {
                     let what = clocking_name(domains, clocking);
@@ -531,7 +549,7 @@ impl Lowerer<'_, '_> {
                     )
                     .with_label(first, "first sourced here"));
                 }
-                sourced.push((clocking, instance.span, module.as_extern().is_some()));
+                sourced.push((clocking, instance.span, direct));
             }
         }
 
@@ -643,6 +661,25 @@ impl Lowerer<'_, '_> {
                 let declared = Term::Domain(domain);
                 let subject = (node.span, |_: &mut Unifier| name);
                 self.drive(&mut unifier, term(next), declared, at, subject)?;
+            }
+        }
+
+        // A register's own reset is in its domain, except in a `#[crossing]` module.
+        for node in self.nodes.iter().filter(|_| !self.crossing) {
+            if let NodeKind::Reg {
+                domain,
+                reset: Some(reset),
+                ..
+            } = node.kind
+            {
+                let name = match &node.name {
+                    Some(name) => format!("`{name}`"),
+                    None => "this register".to_owned(),
+                };
+                let declared = Term::Domain(domain);
+                let subject = (node.span, |_: &mut Unifier| name);
+                let at = self.nodes[reset.0 as usize].span;
+                self.drive(&mut unifier, term(reset), declared, at, subject)?;
             }
         }
 

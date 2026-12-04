@@ -1,0 +1,8 @@
+tests/golden/reset_sources_error.wire:41:13: error[ResetGlitch]: this value asserts an async reset and can glitch; use an `||` of bits of registers, top-level inputs, extern module outputs or constants, each negated or not
+   |
+41 |     #[reset(phase == 3)]
+   |             ^^^^^^^^^^
+tests/golden/reset_sources_error.wire:41:5: note: the own reset of this register
+   |
+41 |     #[reset(phase == 3)]
+   |     ^^^^^^^^^^^^^^^^^^^^

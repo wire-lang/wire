@@ -268,8 +268,12 @@ impl Check<'_> {
                     trace.edges(time, &[self.domain]);
                 }
                 let values = self.traced(&replay);
-                let resets = self.resets(&replay);
-                trace.sample(time, |node| values[node.0 as usize].clone(), &resets);
+                let levels = self.reset_levels(&replay, &values);
+                trace.sample(
+                    time,
+                    |node| values[node.0 as usize].clone(),
+                    |domain| levels[domain.0 as usize],
+                );
             }
             if step == last {
                 break;
@@ -317,13 +321,25 @@ impl Check<'_> {
         line
     }
 
-    /// Whether each domain's reset is asserted at the replay's step, by id.
-    fn resets(&self, replay: &Replay) -> Vec<bool> {
-        let mut resets = vec![false; self.design.domains.len()];
-        if let Some(term) = self.model.reset {
-            resets[self.domain.0 as usize] = replay.holds(term);
-        }
-        resets
+    /// The level of each domain's reset at the replay's step, by id, `None`
+    /// where it is poison or the trace has none. `values` are the traced
+    /// values of the step.
+    fn reset_levels(&self, replay: &Replay, values: &[Value]) -> Vec<Option<bool>> {
+        let mut levels = vec![None; self.design.domains.len()];
+        let Some(reset) = &self.design.domain(self.domain).reset else {
+            return levels;
+        };
+        levels[self.domain.0 as usize] = match self.module.driver(self.domain) {
+            Some(driver) => {
+                let value = &values[driver.0 as usize];
+                value.is_defined().then(|| value.bits.bit(0))
+            }
+            None => self
+                .model
+                .reset
+                .map(|term| replay.holds(term) == (reset.polarity == ResetPolarity::High)),
+        };
+        levels
     }
 
     /// Each node's value at the replay's step, as the trace shows it. A bit

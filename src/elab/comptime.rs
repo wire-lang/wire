@@ -9,14 +9,16 @@ use crate::ast::{
     self, BinaryOperator, ExprKind, GenericArg, PatternKind, StmtKind, UnaryOperator,
 };
 use crate::lexer::Symbol;
-use crate::source::Span;
+use crate::source::{Span, Spanned};
 
 use super::aggregate::{TypeItems, enum_path, pattern_names};
 use super::assertion::static_failure;
 use super::check_reserved_word;
 use super::comb::{Comb, Local};
 use super::domain::Domains;
-use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
+use super::error::{
+    ElabError, ElabErrorKind, ElabResult, GenericProblem, Limit, error, unsupported,
+};
 use super::function::{
     Functions, body_end, call_label, check_expression_statement, not_assignable, order_arguments,
     split_callee,
@@ -31,7 +33,7 @@ use super::value::{
     self, Declared, Function, admit, convert, declared_type, describe, is_comptime_type, mismatch,
 };
 use super::{check_attributes, duplicate};
-use crate::ir::DomainId;
+use crate::ir::{DomainId, ResetKind};
 use crate::resolve::{FileId, Resolved, Resolver, Target};
 
 /// What an expression is at elaboration time.
@@ -842,10 +844,13 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
             names.budget.spend(size, expr.span, names.owner)?;
             Comptime::Array(vec![element; count as usize])
         }
-        ExprKind::Field { value, field } => {
-            let base = operand!(value, names, mode);
-            value::field(&base, field)?
-        }
+        ExprKind::Field { value, field } => match domain_field(value, field, names)? {
+            Some(flag) => flag,
+            None => {
+                let base = operand!(value, names, mode);
+                value::field(&base, field)?
+            }
+        },
         ExprKind::Index { value, index } => {
             let base = operand!(value, names, mode);
             let position = operand!(index, names, mode);
@@ -862,6 +867,65 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
         _ => return Ok(runtime),
     };
     Ok(Eval::Value(value))
+}
+
+/// `D.async_reset`, for a domain or domain parameter `D` or a path to a
+/// domain, or `None` if `value` names no domain. Any other field of a
+/// domain is `UnknownName`. An inferred `D` is not known yet:
+/// `InvalidGenericArgument`.
+fn domain_field(
+    value: &ast::Expr,
+    field: &Spanned<ast::FieldName>,
+    names: Names,
+) -> ElabResult<Option<Comptime>> {
+    let ExprKind::Path(path) = &value.kind else {
+        return Ok(None);
+    };
+    let domain = match path.as_single() {
+        Some(name) => {
+            if !names.is_domain(&name.value) || names.constant(name)?.is_some() {
+                return Ok(None);
+            }
+            async_reset_field(field)?;
+            if names.params.is_domain(&name.value) && names.params.domain(&name.value).is_none() {
+                let problem = GenericProblem::InferredDomain(name.value.clone());
+                return Err(error(
+                    ElabErrorKind::InvalidGenericArgument(problem),
+                    name.span,
+                ));
+            }
+            names.domain(name)?
+        }
+        // A path that fails to resolve is left to the general evaluation,
+        // which reports it.
+        None => match names.path_item(path).ok().flatten() {
+            Some(item) if item.rest.is_empty() => match names.domains.find(&item.key) {
+                Some(domain) => {
+                    async_reset_field(field)?;
+                    domain
+                }
+                None => return Ok(None),
+            },
+            _ => return Ok(None),
+        },
+    };
+    let flag = names
+        .domains
+        .get(domain)
+        .reset
+        .as_ref()
+        .is_some_and(|reset| reset.kind == ResetKind::Async);
+    Ok(Some(Comptime::Bool(flag)))
+}
+
+/// Checks that `field` is `async_reset`, the one field of a domain.
+fn async_reset_field(field: &Spanned<ast::FieldName>) -> ElabResult<()> {
+    let name = match &field.value {
+        ast::FieldName::Named(name) if name.as_str() == "async_reset" => return Ok(()),
+        ast::FieldName::Named(name) => name.clone(),
+        ast::FieldName::Index(index) => Symbol::from(index.to_string().as_str()),
+    };
+    Err(error(ElabErrorKind::UnknownName(name), field.span))
 }
 
 /// The length `[x; N]` gives a comptime array.

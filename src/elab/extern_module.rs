@@ -220,15 +220,8 @@ pub(super) fn lower_extern<'a>(
         }
         let has_reset = lowerer.elaborator.domains.get(domain).reset.is_some();
         if clock.signal == ClockSignal::Reset && !has_reset {
-            let kind = ElabErrorKind::InvalidDomainSetting {
-                setting: Symbol::from("reset"),
-                expected: "set for a `reset` port",
-            };
-            let at = lowerer.elaborator.domains.span(domain);
-            let name = &lowerer.elaborator.domains.get(domain).name;
-            return Err(
-                error(kind, port.ty.span).with_label(at, format!("domain `{name}` has no reset"))
-            );
+            let domains = &lowerer.elaborator.domains;
+            return Err(super::reset::missing_reset(domains, domain, port.ty.span));
         }
         clocks.push(ClockPort {
             name: external.clone(),
@@ -273,6 +266,7 @@ pub(super) fn lower_extern<'a>(
             signed: output.ty.is_signed(),
             domain: output.domain.known(),
             driver: None,
+            reset: false,
         })
         .collect();
     let inouts = ports
@@ -285,21 +279,27 @@ pub(super) fn lower_extern<'a>(
         })
         .collect();
 
-    // Without a model, every output reads every input.
-    let summary = match &model {
+    // Without a model, every output reads every input and no async reset.
+    let (summary, reset_summary) = match &model {
         Some(model) => {
-            let modeled = &lowerer.elaborator.modules[model.module.0 as usize].summary;
-            model
+            let modeled = &lowerer.elaborator.modules[model.module.0 as usize];
+            let summary = model
                 .outputs
                 .iter()
                 .map(|&output| {
                     (0..inputs.len())
-                        .filter(|&input| modeled[output].contains(&model.inputs[input]))
+                        .filter(|&input| modeled.summary[output].contains(&model.inputs[input]))
                         .collect()
                 })
-                .collect()
+                .collect();
+            let resets = model.outputs.iter();
+            let resets = resets.map(|&output| modeled.reset_summary[output].clone());
+            (summary, resets.collect())
         }
-        None => vec![(0..inputs.len()).collect(); outputs.len()],
+        None => (
+            vec![(0..inputs.len()).collect(); outputs.len()],
+            vec![Vec::new(); outputs.len()],
+        ),
     };
 
     let mut needs: Vec<Clocking> = clocks
@@ -333,6 +333,8 @@ pub(super) fn lower_extern<'a>(
         summary,
         needs,
         sources: Vec::new(),
+        driven: Vec::new(),
+        reset_summary,
     };
     Ok((module, ports))
 }
@@ -525,6 +527,20 @@ impl<'a> Lowerer<'a, '_> {
         let mut inputs = vec![0; ports.inputs.len()];
         let mut outputs = vec![0; ports.outputs.len()];
         let data = |shape: &Shape| matches!(shape, Shape::Leaf { .. } | Shape::Interface { .. });
+        // The model's `reset` output of this shape, by index.
+        let reset_output = |shape: &Shape| match *shape {
+            Shape::Leaf {
+                input: false,
+                index,
+            } if model.outputs[index].reset => Some(index),
+            _ => None,
+        };
+        // The extern module's `reset` output named `name`.
+        let extern_reset = |name: &Symbol| {
+            ports.clocks.iter().find(|clock| {
+                clock.output && clock.signal == ClockSignal::Reset && clock.name == *name
+            })
+        };
         for declared in ports.ports.iter().filter(|port| data(&port.shape)) {
             let Some(modeled) = model
                 .ports
@@ -537,6 +553,13 @@ impl<'a> Lowerer<'a, '_> {
                     input: declared.input,
                 }));
             };
+            if reset_output(&modeled.shape).is_some() {
+                let problem = ModelProblem::ResetPort {
+                    port: declared.name.clone(),
+                    model: true,
+                };
+                return Err(labelled(incompatible(problem), &declared.name));
+            }
 
             let ty = |signature: &Signature, shape: &Shape| match *shape {
                 Shape::Leaf { input: true, index } => signature.inputs[index].ty,
@@ -578,17 +601,37 @@ impl<'a> Lowerer<'a, '_> {
             }
         }
 
-        if let Some(extra) = model.ports.iter().find(|modeled| {
-            !ports
-                .ports
-                .iter()
-                .any(|port| data(&port.shape) && port.name == modeled.name)
-        }) {
-            let problem = ModelProblem::ExtraPort {
-                model: written,
-                port: extra.name.clone(),
+        for modeled in &model.ports {
+            let data_port =
+                (ports.ports.iter()).any(|port| data(&port.shape) && port.name == modeled.name);
+            let problem = match (reset_output(&modeled.shape), extern_reset(&modeled.name)) {
+                (Some(index), Some(clock)) => {
+                    let (expected, found) =
+                        (clock.domain.known(), model.outputs[index].domain.known());
+                    if expected == found {
+                        continue;
+                    }
+                    ModelProblem::PortDomain {
+                        port: modeled.name.clone(),
+                        expected: domains.get(expected).name.clone(),
+                        found: domains.get(found).name.clone(),
+                    }
+                }
+                (None, Some(_)) if !modeled.input => ModelProblem::ResetPort {
+                    port: modeled.name.clone(),
+                    model: false,
+                },
+                (Some(_), None) if data_port => ModelProblem::ResetPort {
+                    port: modeled.name.clone(),
+                    model: true,
+                },
+                (None, _) if data_port => continue,
+                _ => ModelProblem::ExtraPort {
+                    model: written,
+                    port: modeled.name.clone(),
+                },
             };
-            return Err(labelled(incompatible(problem), &extra.name));
+            return Err(labelled(incompatible(problem), &modeled.name));
         }
 
         let module = &elaborator.modules[id.0 as usize];

@@ -5,9 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::ast::{self, Ident, ItemKind, UseTree, UseTreeKind, Visibility};
-use crate::elab::{
-    ElabError, ElabErrorKind, ImportProblem, check_built_in, duplicate, error, unsupported,
-};
+use crate::elab::{ElabError, ElabErrorKind, ImportProblem, check_built_in, duplicate, error};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -67,10 +65,6 @@ impl ItemInfo {
 /// The name only `std::Sys` may have.
 const DEFAULT_DOMAIN: &str = "Sys";
 
-/// The packages of `std` that are defined but not built yet, each with
-/// how messages name it.
-const UNBUILT: [(&str, &str); 1] = [("reset", "the standard library package `std::reset`")];
-
 const ROOT: PackageId = PackageId(0);
 const STD: PackageId = PackageId(1);
 
@@ -119,8 +113,6 @@ enum Lookup {
     Missing,
     /// It depends on an import not resolved yet.
     Blocked,
-    /// A package of `std` that is defined but not built yet, named by this message.
-    Unbuilt(&'static str),
 }
 
 /// A path's target, and the segments after it, which name a variant or
@@ -802,10 +794,6 @@ impl Resolver {
         while let (Target::Package(current), Some(segment)) = (target, path.get(at)) {
             target = match self.member(current, &segment.value, package, &mut HashSet::new()) {
                 Lookup::Found(found) => found,
-                Lookup::Missing if current == STD => match unbuilt(&segment.value) {
-                    Some(message) => return Err((Lookup::Unbuilt(message), at)),
-                    None => return Err((Lookup::Missing, at)),
-                },
                 lookup => return Err((lookup, at)),
             };
             at += 1;
@@ -850,7 +838,7 @@ impl Resolver {
                 },
                 Lookup::Blocked => return Lookup::Blocked,
                 ambiguous @ Lookup::Ambiguous(..) => return ambiguous,
-                Lookup::Missing | Lookup::Private(_) | Lookup::Unbuilt(_) => {}
+                Lookup::Missing | Lookup::Private(_) => {}
             }
         }
         if let Some((target, _)) = found {
@@ -926,7 +914,7 @@ impl Resolver {
                 },
                 Lookup::Blocked => return Lookup::Blocked,
                 ambiguous @ Lookup::Ambiguous(..) => return ambiguous,
-                Lookup::Missing | Lookup::Private(_) | Lookup::Unbuilt(_) => {}
+                Lookup::Missing | Lookup::Private(_) => {}
             }
         }
         match found {
@@ -945,7 +933,6 @@ impl Resolver {
             }
             Lookup::Private(item) => self.private(item, name.span),
             Lookup::Missing => error(ElabErrorKind::UnknownName(name.value.clone()), name.span),
-            Lookup::Unbuilt(message) => unsupported(message, name.span),
             Lookup::Found(_) | Lookup::Blocked => {
                 unreachable!("only a failed lookup outside `use` resolution is an error")
             }
@@ -996,14 +983,6 @@ pub fn named_sys(name: &Ident) -> ElabError {
         name.span,
         format!("`{}` is the default domain `std::Sys`", name.value),
     )
-}
-
-/// The message naming `name` if it is a package of `std` not built yet.
-fn unbuilt(name: &Symbol) -> Option<&'static str> {
-    UNBUILT
-        .iter()
-        .find(|(package, _)| *package == name.as_str())
-        .map(|(_, message)| *message)
 }
 
 /// The name of the item `key`: its last segment.

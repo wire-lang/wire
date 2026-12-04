@@ -824,6 +824,118 @@ fn a_sourced_clock_ticks_at_its_period_in_simulation() {
     assert_eq!(simulator.peek("count").unwrap().bits.to_u32(), Some(0));
 }
 
+/// `Pix`, a power-on reset generator `Por` for it with `model`, and a top
+/// module that counts in `Pix`.
+fn por(model: &str, ports: &str) -> String {
+    format!(
+        "domain Pix {{ clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }}
+        {model}
+        #[sim(Model)]
+        extern module Por{ports};
+        #[top]
+        module Top() -> (count: out u<4> @Pix) {{
+            let por = Por();
+            reg c: u<4> @Pix = 0;
+            c.next = c +% 1;
+            count = c;
+        }}"
+    )
+}
+
+const POR_PORTS: &str = "(clk: in clock @Pix) -> (rst: out reset @Pix)";
+
+/// A model of `Por` that holds `Pix` in reset for three edges.
+const POR_MODEL: &str = "module Model() -> (rst: out reset @Pix) {
+        #[reset(false)]
+        reg n: u<2> @Pix = 0;
+        n.next = if n == 3 { 3 } else { n +% 1 };
+        rst = n != 3;
+    }";
+
+#[test]
+fn a_models_reset_output_drives_the_extern_modules_reset() {
+    let source = por(POR_MODEL, POR_PORTS);
+    let design = lower_source(&source).unwrap().simulation().unwrap();
+    let mut simulator = Simulator::new(&design);
+    let mut counts = Vec::new();
+    for _ in 0..6 {
+        counts.push(simulator.peek("count").unwrap().bits.to_u32().unwrap());
+        simulator.step(PIX).unwrap();
+    }
+    assert_eq!(counts, [0, 0, 0, 0, 1, 2]);
+    // The model drives it, so the simulator has no input for it.
+    assert!(simulator.set("rst_pix", Bits::from_bool(true)).is_err());
+}
+
+#[test]
+fn a_models_reset_outputs_match_the_extern_modules() {
+    let incompatible = |model: &str, ports: &str| match lower_error(&por(model, ports)) {
+        ElabErrorKind::IncompatibleSimModel(problem) => *problem,
+        other => panic!("expected IncompatibleSimModel, found {other:?}"),
+    };
+
+    // A reset output the extern module doesn't have.
+    let source = por(POR_MODEL, "(clk: in clock @Pix) -> ()");
+    assert_eq!(
+        incompatible(POR_MODEL, "(clk: in clock @Pix) -> ()"),
+        ModelProblem::ExtraPort {
+            model: "Model".into(),
+            port: "rst".into()
+        }
+    );
+    assert_eq!(labels(&source)[0].0, "rst");
+
+    // In another domain.
+    assert_eq!(
+        incompatible(
+            "module Model() -> (rst: out reset @Sys) { rst = false; }",
+            POR_PORTS
+        ),
+        ModelProblem::PortDomain {
+            port: "rst".into(),
+            expected: "Pix".into(),
+            found: "Sys".into()
+        }
+    );
+
+    // A reset output for a data output, and a data output for a reset one.
+    let problem = incompatible(POR_MODEL, "(clk: in clock @Pix) -> (rst: out bool @Pix)");
+    assert_eq!(
+        problem,
+        ModelProblem::ResetPort {
+            port: "rst".into(),
+            model: true
+        }
+    );
+    assert_eq!(
+        problem.to_string(),
+        "`rst` of the model is a `reset` output, but the extern module's is not"
+    );
+    let problem = incompatible(
+        "module Model() -> (rst: out bool @Pix) { rst = false; }",
+        POR_PORTS,
+    );
+    assert_eq!(
+        problem,
+        ModelProblem::ResetPort {
+            port: "rst".into(),
+            model: false
+        }
+    );
+    assert_eq!(
+        problem.to_string(),
+        "`rst` of the extern module is a `reset` output, but the model's is not"
+    );
+
+    // A model may leave a reset output out: the simulator drives it.
+    let source = por("module Model() -> () {}", POR_PORTS);
+    let design = lower_source(&source).unwrap().simulation().unwrap();
+    let mut simulator = Simulator::new(&design);
+    simulator.set("rst_pix", Bits::from_bool(false)).unwrap();
+    simulator.step(PIX).unwrap();
+    assert_eq!(simulator.peek("count").unwrap().bits.to_u32(), Some(1));
+}
+
 /// A top module with `inout` port `pad` and `body`, and an extern module
 /// `Io` with an `inout` port `io`.
 fn inout_program(pad: &str, body: &str) -> String {

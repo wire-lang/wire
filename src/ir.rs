@@ -47,8 +47,10 @@ impl Design {
 
     /// The design as simulation sees it: each extern instance replaced by
     /// an instance of its model, or left out if its outputs are all clocks
-    /// and resets. The clocks and resets extern instances sourced become
-    /// ports of every module that needs them, up to the top.
+    /// and resets. A model's `reset` outputs drive the resets the extern
+    /// instance sourced with them. The other clocks and resets extern
+    /// instances sourced become ports of every module that needs them, up
+    /// to the top. Summaries are left as they are.
     pub fn simulation(&self) -> Result<Design, MissingModel> {
         let mut modules = self.modules.clone();
 
@@ -61,6 +63,9 @@ impl Design {
             let mut instances = Vec::new();
             // Each instance's new index, and its new port for each old output.
             let mut moved: Vec<Option<(InstanceId, Vec<usize>)>> = Vec::new();
+            // The nodes added for the resets models drive.
+            let mut added = Vec::new();
+            let mut driven = module.driven.clone();
             for instance in &module.instances {
                 let submodule = self.module(instance.module);
                 let Some(definition) = submodule.as_extern() else {
@@ -89,6 +94,24 @@ impl Design {
                 for (&output, &port) in instance.outputs.iter().zip(&model.outputs) {
                     outputs[port] = output;
                 }
+                let id = InstanceId(instances.len() as u32);
+                for (port, output) in replaced.outputs.iter().enumerate() {
+                    if output.reset {
+                        let node = NodeId((module.nodes.len() + added.len()) as u32);
+                        outputs[port] = node;
+                        driven.push((output.domain, node));
+                        added.push(Node {
+                            kind: NodeKind::InstanceOutput { instance: id, port },
+                            width: 1,
+                            span: instance.span,
+                            name: None,
+                            generated: false,
+                            pinned: false,
+                            domain: Some(output.domain),
+                            iteration: instance.iteration.clone(),
+                        });
+                    }
+                }
                 moved.push(Some((
                     InstanceId(instances.len() as u32),
                     model.outputs.clone(),
@@ -104,7 +127,7 @@ impl Design {
 
             let mut needs = module.needs.clone();
             for instance in &instances {
-                needs.extend(&modules[instance.module.0 as usize].needs);
+                needs.extend(modules[instance.module.0 as usize].clock_ports());
             }
             needs.sort_unstable();
             needs.dedup();
@@ -119,9 +142,11 @@ impl Design {
                     *port = ports[*port];
                 }
             }
+            module.nodes.extend(added);
             module.instances = instances;
             module.needs = needs;
             module.sources.clear();
+            module.driven = driven;
         }
 
         Ok(Design {
@@ -155,6 +180,8 @@ impl Design {
             summary: top.summary.clone(),
             needs: top.needs.clone(),
             sources: Vec::new(),
+            driven: Vec::new(),
+            reset_summary: top.reset_summary.clone(),
         };
         let mut placements = Vec::new();
         let at = Placement {
@@ -171,8 +198,14 @@ impl Design {
                 ..output.clone()
             })
             .collect();
-        let dependencies = schedule::dependencies(&flat.nodes, &[], &[]);
-        flat.order = schedule::schedule(&dependencies).expect("each module was checked for loops");
+        let wiring = schedule::Wiring {
+            instances: &[],
+            sources: &[],
+            driven: &flat.driven,
+        };
+        let graph = schedule::dependencies(&flat.nodes, &wiring, &[], &self.domains);
+        flat.order =
+            schedule::schedule(&graph.operands).expect("each module was checked for loops");
         (flat, placements)
     }
 
@@ -247,10 +280,16 @@ impl Design {
                     None => node.kind,
                 },
                 NodeKind::Const(constant) => NodeKind::Const(ConstId(constants + constant.0)),
-                NodeKind::Reg { domain, init, next } => NodeKind::Reg {
+                NodeKind::Reg {
+                    domain,
+                    init,
+                    next,
+                    reset,
+                } => NodeKind::Reg {
                     domain,
                     init: init.map(|init| ConstId(constants + init.0)),
                     next: at(next),
+                    reset: reset.map(at),
                 },
                 NodeKind::MemRead {
                     memory,
@@ -298,9 +337,23 @@ impl Design {
                 flat.nodes[base as usize + index].kind = NodeKind::Wire { driver };
             }
         }
+        flat.driven.extend(
+            module
+                .driven
+                .iter()
+                .map(|&(domain, node)| (domain, at(node))),
+        );
 
         base
     }
+}
+
+/// The node in `driven` that holds the level of `domain`'s reset.
+pub fn driver(driven: &[(DomainId, NodeId)], domain: DomainId) -> Option<NodeId> {
+    driven
+        .iter()
+        .find(|&&(other, _)| other == domain)
+        .map(|&(_, node)| node)
 }
 
 /// Where a module instance's nodes are in a flattened design.
@@ -363,6 +416,13 @@ pub struct Module {
     pub needs: Vec<Clocking>,
     /// The clocks and resets its extern instances drive.
     pub sources: Vec<Source>,
+    /// The resets its instances' `reset` outputs drive, each with the
+    /// `InstanceOutput` node that holds its level. In a flattened design,
+    /// the node that drives it.
+    pub driven: Vec<(DomainId, NodeId)>,
+    /// For each output, the domains whose async reset port reaches it
+    /// combinationally, ascending.
+    pub reset_summary: Vec<Vec<DomainId>>,
 }
 
 #[derive(Debug, Clone)]
@@ -457,14 +517,22 @@ impl Module {
         }
     }
 
-    /// The clocks and resets the module has ports for: those it needs and doesn't source.
+    /// The clocks and resets the module has ports for: those it needs and
+    /// neither sources nor drives.
     pub fn clock_ports(&self) -> impl Iterator<Item = Clocking> + '_ {
         self.needs.iter().copied().filter(|&clocking| {
             !self
                 .sources
                 .iter()
                 .any(|source| source.clocking == clocking)
+                && !(clocking.signal == Signal::Reset && self.driver(clocking.domain).is_some())
         })
+    }
+
+    /// The node holding the level of `domain`'s reset, if the module's
+    /// instances drive it.
+    pub fn driver(&self, domain: DomainId) -> Option<NodeId> {
+        driver(&self.driven, domain)
     }
 
     /// The domains whose clock the module has a port for, ascending.
@@ -673,6 +741,9 @@ pub struct Output {
     pub domain: DomainId,
     /// `None` only in an extern module.
     pub driver: Option<NodeId>,
+    /// Whether it is a `reset @domain` output, whose driver holds the
+    /// level of `domain`'s reset.
+    pub reset: bool,
 }
 
 impl Output {
@@ -800,6 +871,8 @@ pub enum NodeKind {
         /// The reset value, or `None` for a register without one.
         init: Option<ConstId>,
         next: NodeId,
+        /// Its own reset, asserted while 1, which replaces its domain's.
+        reset: Option<NodeId>,
     },
     InstanceOutput {
         instance: InstanceId,
@@ -819,7 +892,7 @@ impl NodeKind {
             NodeKind::Input(_)
             | NodeKind::Const(_)
             | NodeKind::Poison
-            | NodeKind::Reg { .. }
+            | NodeKind::Reg { reset: None, .. }
             | NodeKind::InstanceOutput { .. }
             | NodeKind::MemRead {
                 kind: ReadKind::Sync(_),
@@ -830,6 +903,9 @@ impl NodeKind {
                 kind: ReadKind::Async,
                 ..
             } => [Some(address), None, None],
+            NodeKind::Reg {
+                reset: Some(reset), ..
+            } => [Some(reset), None, None],
             NodeKind::Not(operand)
             | NodeKind::Reduce(_, operand)
             | NodeKind::Reverse(operand)
@@ -894,10 +970,16 @@ impl NodeKind {
                 otherwise: f(otherwise),
             },
             Self::Wire { driver } => Self::Wire { driver: f(driver) },
-            Self::Reg { domain, init, next } => Self::Reg {
+            Self::Reg {
+                domain,
+                init,
+                next,
+                reset,
+            } => Self::Reg {
                 domain,
                 init,
                 next: f(next),
+                reset: reset.map(&f),
             },
             Self::MemRead {
                 memory,

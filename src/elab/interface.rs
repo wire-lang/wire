@@ -266,6 +266,7 @@ impl Flattened<'_> {
             written: Symbol::from(written),
             ty,
             domain,
+            reset: false,
         });
         Shape::Leaf {
             input: !output,

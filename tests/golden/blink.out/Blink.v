@@ -5,6 +5,7 @@ module Blink (
     output wire [3:0] leds,
     output wire tick
 );
+    /* verilator lint_off SYNCASYNCNET */
     wire [3:0] _t4;
     wire [3:0] _t1 = _t4;
     wire _t3 = en;
@@ -13,4 +14,5 @@ module Blink (
     Counter ctr (.clk_n(clk_n), .rst_n(rst_n), .en(_t3), .count(_t4), .wrap(_t5));
     assign leds = _t1;
     assign tick = _t2;
+    /* verilator lint_on SYNCASYNCNET */
 endmodule
