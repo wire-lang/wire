@@ -24,6 +24,16 @@ brew install wire-lang/tap/wire
 
 Always include the tap: `brew install wire` on its own installs an unrelated app.
 
+With [mise](https://mise.jdx.dev):
+
+```sh
+mise use -g packslip:wire-lang/wire
+```
+
+mise installs a release only if a GitHub Actions workflow of wire-lang/wire signed it. `github:wire-lang/wire`
+installs from the same releases with mise's GitHub backend, 0.1.0 included. mise holds back a release for its
+first 24 hours unless you name its version, as in `mise use -g packslip:wire-lang/wire@0.2.0`.
+
 Or download the archive for your platform from the [releases page](https://github.com/wire-lang/wire/releases)
 and check it against `SHA256SUMS`. There are builds for macOS 11 or later on Apple silicon and Intel, and
 statically linked builds for Linux on x86-64 and 64-bit Arm. The macOS builds are signed and notarized.

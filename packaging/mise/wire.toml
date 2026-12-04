@@ -1,0 +1,9 @@
+backends = [
+  { full = "packslip:github.com/wire-lang/wire", min_version = "0.2.0", options = { workflow = "release.yml" } },
+  { full = "github:wire-lang/wire", attestations_since = "0.2.0" },
+]
+bins = ["wire"]
+description = "Hardware description language that compiles to Verilog"
+os = ["linux", "macos"]
+test = { cmd = "wire --version", expected = "wire {{version}}" }
+version_order = "semver"
