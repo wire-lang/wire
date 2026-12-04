@@ -1,12 +1,13 @@
 name: Install
 
-# Installs the latest release on every platform, with the install script and
-# with Homebrew, and checks what `wire --version` prints.
+# Installs the latest release on every platform, with the install script,
+# with Homebrew and with mise, and checks what `wire --version` prints.
 #
 # The release workflow calls it after each stable release with `published`,
 # which uses the install script and formula that release published. So does
 # the weekly run. Every other run uses the checkout's install script, and its
-# formula template filled in for the latest release.
+# formula template filled in for the latest release. mise reads nothing from
+# the checkout, so only the published runs install with it.
 on:
   workflow_call:
     inputs:
@@ -155,6 +156,38 @@ jobs:
       - name: Check the version
         run: |
           printed="$("$(brew --prefix)/bin/wire" --version)"
+          echo "$printed"
+          if [[ "$printed" != "wire $VERSION" ]]; then
+            echo "::error::wire --version printed '$printed', not 'wire $VERSION'"
+            exit 1
+          fi
+
+  mise:
+    needs: latest
+    # The PUBLISHED condition, which a job's `if` cannot read from env.
+    if: inputs.published || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel]
+        backend: [packslip, github]
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.latest.outputs.version }}
+      TOOL: ${{ matrix.backend }}:wire-lang/wire
+    steps:
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install: false
+          cache: false
+      # mise's `latest` skips a release younger than its minimum release age,
+      # and the release workflow runs this right after publishing, so the
+      # version is named.
+      - name: Install with mise
+        run: mise use -g "$TOOL@$VERSION"
+      - name: Check the version
+        run: |
+          printed="$(mise exec -- wire --version)"
           echo "$printed"
           if [[ "$printed" != "wire $VERSION" ]]; then
             echo "::error::wire --version printed '$printed', not 'wire $VERSION'"
