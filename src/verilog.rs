@@ -195,12 +195,27 @@ fn emit_module(
         }
     }
 
+    // The conversion wires at the signed ports of instances, claimed by
+    // instance and then by port, inputs first. Inputs are keyed by instance
+    // and port, outputs by their node. An unread output is not connected, so
+    // it has none.
+    let mut signed_inputs: HashMap<(usize, usize), String> = HashMap::new();
     let mut signed_outputs: HashMap<NodeId, String> = HashMap::new();
-    for instance in &module.instances {
+    for (index, instance) in module.instances.iter().enumerate() {
         let submodule = design.module(instance.module);
+        let instance_name = unescaped(&instance_names[index]);
+        let mut conversion = |port: &Symbol| {
+            let unique = fresh(&mut taken, format!("{instance_name}_{port}"));
+            ident(&Symbol::from(unique.as_str())).into_owned()
+        };
+        for (port, input) in submodule.inputs.iter().enumerate() {
+            if input.signed {
+                signed_inputs.insert((index, port), conversion(&input.name));
+            }
+        }
         for (port, &id) in submodule.outputs.iter().zip(&instance.outputs) {
             if port.signed && read[id.0 as usize] {
-                signed_outputs.insert(id, fresh(&mut taken, format!("_t{}_signed", id.0)));
+                signed_outputs.insert(id, conversion(&port.name));
             }
         }
     }
@@ -684,13 +699,21 @@ fn emit_module(
             }
         }
 
-        for (port, &input) in submodule.inputs.iter().zip(&instance.inputs) {
-            let value = if port.signed {
-                format!("$signed({})", name(input))
-            } else {
-                name(input).to_string()
+        let mut conversions = Vec::new();
+        for (port, (input, &value)) in submodule.inputs.iter().zip(&instance.inputs).enumerate() {
+            let net = match signed_inputs.get(&(index, port)) {
+                Some(signed) => {
+                    conversions.push(format!(
+                        "wire signed {}{} = $signed({});",
+                        range(input.width),
+                        signed.trim_end(),
+                        name(value)
+                    ));
+                    signed.as_str()
+                }
+                None => name(value),
             };
-            connections.push(format!(".{}({value})", ident(&port.name)));
+            connections.push(format!(".{}({net})", ident(&input.name)));
         }
 
         for (port, &node) in submodule.outputs.iter().zip(&instance.outputs) {
@@ -729,6 +752,9 @@ fn emit_module(
             instance_names[index].trim_end(),
             connections.join(", ")
         );
+        for conversion in &conversions {
+            writeln!(out, "    {conversion}").unwrap();
+        }
         if unconnected {
             writeln!(out, "    /* verilator lint_off PINCONNECTEMPTY */").unwrap();
             writeln!(out, "{line}").unwrap();
@@ -1308,6 +1334,11 @@ fn fresh_avoiding(taken: &mut HashSet<String>, base: String, avoid: &HashSet<Str
     }
     taken.insert(name.clone());
     name
+}
+
+/// A name as `ident` wrote it, without the escape: `\bit ` is `bit`.
+fn unescaped(name: &str) -> &str {
+    name.strip_prefix('\\').map_or(name, str::trim_end)
 }
 
 /// `base`, or `base_1`, `base_2`, ... if that name is taken. Marks the result taken.
@@ -1938,9 +1969,67 @@ mod tests {
             #[top]
             module Top(a: in s<4>) -> (y: out s<5>) { y = Neg(a); }",
         );
-        assert!(out.contains(".a($signed("), "{out}");
-        assert!(out.contains("    wire signed [4:0] _t"), "{out}");
-        assert!(out.contains(" = $unsigned(_t"), "{out}");
+        assert!(
+            out.contains(
+                "    wire signed [4:0] _i0_y;\n    \
+                 wire [4:0] _t3 = $unsigned(_i0_y);\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "    wire signed [3:0] _i0_a = $signed(_t2);\n    \
+                 Neg _i0 (.a(_i0_a), .y(_i0_y));\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("($signed("), "{out}");
+    }
+
+    #[test]
+    fn signed_conversion_wires_take_suffixes_and_escapes() {
+        let out = verilog(
+            "module Neg(a: in s<4>, ff: in s<4>) -> (y: out s<5>) { y = -a +% (ff as s<5>); }
+            #[top]
+            module Top(a: in s<4>) -> (y: out s<5>, z: out s<5>, w: out u<4>) {
+                let always = Neg(a, a);
+                let n_a = 3 as u<4>;
+                let n = Neg(a, a);
+                y = always;
+                z = n;
+                w = n_a;
+            }",
+        );
+        assert!(out.contains("    wire signed [4:0] always_y;\n"), "{out}");
+        assert!(
+            out.contains(
+                "    wire signed [3:0] always_a = $signed(_t4);\n    \
+                 wire signed [3:0] \\always_ff = $signed(_t5);\n    \
+                 Neg \\always (.a(always_a), .ff(\\always_ff ), .y(always_y));\n"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("    wire [3:0] n_a = "), "{out}");
+        assert!(
+            out.contains("    Neg n (.a(n_a_1), .ff(n_ff), .y(n_y));\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn signed_extern_ports_convert_under_their_external_names() {
+        let out = verilog(
+            "#[name(\"MAC\")]
+            extern module Mac(#[name(\"A\")] a: in s<8>) -> (#[name(\"P\")] p: out s<16>);
+            #[top]
+            module Top(a: in s<8>) -> (p: out s<16>) { let m = Mac(a); p = m; }",
+        );
+        assert!(out.contains("    wire signed [15:0] m_P;\n"), "{out}");
+        assert!(out.contains("    MAC m (.A(m_A), .P(m_P));\n"), "{out}");
+        assert!(
+            out.contains("    wire signed [7:0] m_A = $signed(_t"),
+            "{out}"
+        );
     }
 
     #[test]

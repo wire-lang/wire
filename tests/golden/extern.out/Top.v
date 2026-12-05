@@ -15,8 +15,8 @@ module Top (
     initial count = 8'd0;
     wire [7:0] _t0 = $unsigned(a);
     wire [7:0] _t1 = $unsigned(b);
-    wire signed [31:0] _t9_signed;
-    wire [31:0] _t9 = $unsigned(_t9_signed);
+    wire signed [31:0] _i1_p;
+    wire [31:0] _t9 = $unsigned(_i1_p);
     wire [31:0] _t2 = _t9;
     wire _t5;
     wire _t3 = _t5;
@@ -35,7 +35,9 @@ module Top (
         end
     end
     PLLE2_BASE #(.CLKFBOUT_MULT(10), .CLKOUT0_DIVIDE(40), .BANDWIDTH("OPTIMIZED")) pll (.CLKIN1(clk), .CLKFBIN(clk_fb), .CLKOUT0(clk_pix), .CLKFBOUT(clk_fb), .LOCKED(_t5));
-    dsp_mac #(.WIDTH(8)) _i1 (.clk(clk), .rst(rst), .a($signed(_t7)), .b($signed(_t8)), .p(_t9_signed));
+    wire signed [7:0] _i1_a = $signed(_t7);
+    wire signed [7:0] _i1_b = $signed(_t8);
+    dsp_mac #(.WIDTH(8)) _i1 (.clk(clk), .rst(rst), .a(_i1_a), .b(_i1_b), .p(_i1_p));
     Pad _i2 (.o(_t12), .io(led));
     assign p = $signed(_t2);
     assign locked = _t3;

@@ -21,7 +21,8 @@ module Top (
     wire [7:0] _t7 = b;
     wire [3:0] _t8 = _t2;
     wire [7:0] _t13 = a;
-    mul_add _i0_1 (.clk(clk), .rst(rst), .a(_t6), .b(_t7), .c($signed(_t8)), .out(_t9));
+    wire signed [3:0] _i0_1_c = $signed(_t8);
+    mul_add _i0_1 (.clk(clk), .rst(rst), .a(_t6), .b(_t7), .c(_i0_1_c), .out(_t9));
     delay__N_2 _i1 (.clk(clk), .rst(rst), .x(_t13), .out(_t14));
     assign sum = _t3;
     assign neg = _t4;
