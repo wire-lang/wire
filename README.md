@@ -42,6 +42,19 @@ statically linked builds for Linux on x86-64 and 64-bit Arm. The macOS builds ar
 `wire test --verilator` needs [Verilator](https://verilator.org) 5, and `wire formal` needs
 [Pono](https://github.com/stanford-centaur/pono). Neither comes with `wire`.
 
+## Shell completion
+
+Homebrew installs completions for bash, zsh and fish. Otherwise, write the script for your shell once:
+
+```sh
+wire completions fish > ~/.config/fish/completions/wire.fish
+wire completions zsh > ~/.zfunc/_wire  # with ~/.zfunc added to fpath before compinit runs
+wire completions bash > ~/.local/share/bash-completion/completions/wire
+```
+
+The script asks `wire` for the candidates each time, so it never needs regenerating after an update. bash
+needs version 4.4 or later, with bash-completion.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at

@@ -35,6 +35,7 @@ class Wire < Formula
 
   def install
     bin.install "wire"
+    generate_completions_from_executable(bin/"wire", "completions")
   end
 
   test do
