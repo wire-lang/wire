@@ -5,8 +5,11 @@
 //! the file, or in a spool's `src/root.wire`, gives the arguments of
 //! `wire sim`. Expected output without a case is a failure. Running the
 //! tests with `WIRE_BLESS=1` rewrites the expected output and removes the
-//! output without a case. A file `<case>.stubs.v` holds Verilog for the
-//! case's extern modules, which only the lint check reads.
+//! output without a case. With `WIRE_GOLDEN_OUT=DIR` they write the output
+//! of each case to `DIR/<case>.out/` and compare nothing, which is how
+//! `cargo xtask equiv` gets the working tree's Verilog. A file
+//! `<case>.stubs.v` holds Verilog for the case's extern modules, which the
+//! lint check and `cargo xtask equiv` read.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -164,9 +167,20 @@ fn first_difference(expected: &str, actual: &str) -> String {
 
 #[test]
 fn golden_corpus() {
+    let cases = cases();
+    if let Some(out) = std::env::var_os("WIRE_GOLDEN_OUT") {
+        for case in &cases {
+            let directory = Path::new(&out).join(format!("{}.out", case.name));
+            fs::create_dir_all(&directory).unwrap();
+            for (name, text) in outputs(case) {
+                fs::write(directory.join(name), text).unwrap();
+            }
+        }
+        return;
+    }
+
     let bless = std::env::var_os("WIRE_BLESS").is_some();
     let mut failures = Vec::new();
-    let cases = cases();
 
     // Expected output whose case is gone.
     for entry in fs::read_dir(CORPUS).expect("the corpus exists") {

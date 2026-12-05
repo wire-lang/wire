@@ -7,12 +7,21 @@
 //! - `install-hooks` points git at `.githooks`, which run `precommit` and
 //!   `commit-msg` on every commit.
 //! - `commit-msg FILE` checks a commit message is a Conventional Commit.
+//! - `equiv [REV]` proves the working tree's Verilog of each golden case
+//!   equivalent to the golden Verilog of `REV` with Yosys. See `equiv.rs`.
+//! - `synth` writes `tests/synth.md`, what Yosys synthesizes from the golden
+//!   Verilog of the open-source rewrites. See `synth.rs`.
 
+mod equiv;
 mod release;
+mod synth;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use anyhow::{Context as _, Result, bail};
 
@@ -21,7 +30,9 @@ const USAGE: &str = "usage: cargo xtask <task>
   precommit                                       check formatting, run clippy and the tests
   release [--dry-run] [major|minor|patch|X.Y.Z]   bump, update the changelog, commit and tag
   install-hooks                                   use the git hooks in .githooks
-  commit-msg FILE                                 check a commit message";
+  commit-msg FILE                                 check a commit message
+  equiv [REV]                                     prove the emitted Verilog equivalent to REV's goldens
+  synth                                           write tests/synth.md with Yosys";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -40,6 +51,8 @@ fn main() -> Result<()> {
             let text = fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
             release::check_message(&text)
         }
+        Some("equiv") => equiv::equiv(&workspace_root(), args),
+        Some("synth") => synth::synth(&workspace_root()),
         _ => bail!(USAGE),
     }
 }
@@ -73,6 +86,30 @@ fn run(command: &mut Command) -> Result<()> {
         bail!("{command:?} failed");
     }
     Ok(())
+}
+
+/// `f` of each item, on as many threads as the machine has, in item order.
+fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let results = Mutex::new(Vec::with_capacity(items.len()));
+    let threads = thread::available_parallelism().map_or(4, usize::from);
+    thread::scope(|scope| {
+        for _ in 0..threads.min(items.len()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(item) = items.get(index) else {
+                        break;
+                    };
+                    let result = f(item);
+                    results.lock().unwrap().push((index, result));
+                }
+            });
+        }
+    });
+    let mut results = results.into_inner().unwrap();
+    results.sort_by_key(|(index, _)| *index);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 fn workspace_root() -> PathBuf {

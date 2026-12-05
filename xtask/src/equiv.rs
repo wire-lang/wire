@@ -1,0 +1,273 @@
+//! `cargo xtask equiv [REV]`: proves with Yosys that the Verilog the working
+//! tree emits for each golden case has the same next-state and output
+//! functions as the golden Verilog of `REV`, by default `HEAD`.
+//!
+//! The working tree's Verilog comes from the golden test with
+//! `WIRE_GOLDEN_OUT`. `REV`'s comes from `git archive`. Each side is read,
+//! flattened and its memories mapped to registers. Every wire but the ports,
+//! the registers and the memory words is then hidden, so `equiv_make` pairs
+//! only those by name and a renamed or renumbered temporary changes nothing.
+//! `equiv_simple` and `equiv_induct` must prove every pair.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, bail};
+
+use crate::parallel;
+
+const GOLDEN: &str = "tests/golden";
+
+/// What the proof of one case found.
+enum Verdict {
+    Equivalent,
+    /// The number of `$equiv` cells left unproven.
+    Unproven(String),
+    /// Yosys stopped before the proof: its first error line.
+    Failed(String),
+}
+
+pub fn equiv(root: &Path, mut args: impl Iterator<Item = String>) -> Result<()> {
+    let rev = args.next().unwrap_or_else(|| "HEAD".to_string());
+    if let Some(extra) = args.next() {
+        bail!("unexpected argument `{extra}`\nusage: cargo xtask equiv [REV]");
+    }
+    let commit = git_output(
+        root,
+        &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
+    )
+    .with_context(|| format!("`{rev}` is not a commit"))?;
+
+    let work = root.join("target/equiv");
+    let _ = fs::remove_dir_all(&work);
+    let tree = work.join("tree");
+    let old = work.join("rev");
+    let logs = work.join("logs");
+    for directory in [&tree, &old, &logs] {
+        fs::create_dir_all(directory)?;
+    }
+
+    emit_working_tree(root, &tree)?;
+    extract_rev(root, commit.trim(), &old)?;
+
+    let tree_cases = verilog_cases(&tree)?;
+    let rev_cases = verilog_cases(&old.join(GOLDEN))?;
+    let mut lonely = Vec::new();
+    for case in &tree_cases {
+        if !rev_cases.contains(case) {
+            lonely.push(format!("{case}: only in the working tree"));
+        }
+    }
+    for case in &rev_cases {
+        if !tree_cases.contains(case) {
+            lonely.push(format!("{case}: only in {rev}"));
+        }
+    }
+    let cases: Vec<&String> = tree_cases
+        .iter()
+        .filter(|case| rev_cases.contains(case))
+        .collect();
+
+    let verdicts = parallel(&cases, |case| {
+        let gold = old.join(GOLDEN).join(format!("{case}.out"));
+        let gate = tree.join(format!("{case}.out"));
+        let stubs = root.join(GOLDEN).join(format!("{case}.stubs.v"));
+        let stubs = stubs.is_file().then_some(stubs);
+        let log = logs.join(format!("{case}.log"));
+        let verdict = prove(&gold, &gate, stubs.as_deref(), &log);
+        (verdict, log)
+    });
+
+    let mut failed = 0;
+    for (case, (verdict, log)) in cases.iter().zip(&verdicts) {
+        let log = log.strip_prefix(root).unwrap_or(log).display();
+        match verdict {
+            Verdict::Equivalent => println!("{case}: equivalent"),
+            Verdict::Unproven(count) => {
+                failed += 1;
+                println!("{case}: NOT EQUIVALENT, {count} unproven $equiv cells, see {log}");
+            }
+            Verdict::Failed(error) => {
+                failed += 1;
+                println!("{case}: NOT PROVEN, {error}, see {log}");
+            }
+        }
+    }
+    for line in &lonely {
+        println!("{line}");
+    }
+    println!(
+        "\n{} of {} cases equivalent to {rev}, {} on one side only",
+        verdicts.len() - failed,
+        verdicts.len(),
+        lonely.len()
+    );
+    if failed > 0 {
+        bail!("{failed} cases not proven equivalent to {rev}");
+    }
+    Ok(())
+}
+
+/// Runs the golden test with `WIRE_GOLDEN_OUT`, which writes each case's
+/// output to `out/<case>.out/`.
+fn emit_working_tree(root: &Path, out: &Path) -> Result<()> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let status = Command::new(cargo)
+        .args([
+            "test",
+            "--quiet",
+            "--package",
+            "wire",
+            "--bin",
+            "wire",
+            "--",
+            "--exact",
+            "golden::golden_corpus",
+        ])
+        .env("WIRE_GOLDEN_OUT", out)
+        .current_dir(root)
+        .stdout(Stdio::null())
+        .status()
+        .context("running the golden test")?;
+    if !status.success() {
+        bail!("the golden test failed to emit the working tree's Verilog");
+    }
+    Ok(())
+}
+
+/// Extracts `tests/golden` of `commit` into `out`.
+fn extract_rev(root: &Path, commit: &str, out: &Path) -> Result<()> {
+    let mut archive = Command::new("git")
+        .args(["archive", "--format=tar", commit, GOLDEN])
+        .current_dir(root)
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("running git archive")?;
+    let tar = Command::new("tar")
+        .args(["-x", "-f", "-", "-C"])
+        .arg(out)
+        .stdin(archive.stdout.take().context("git archive has no output")?)
+        .status()
+        .context("running tar")?;
+    if !archive.wait()?.success() || !tar.success() {
+        bail!("cannot extract {GOLDEN} of {commit}");
+    }
+    Ok(())
+}
+
+/// The cases under `directory` whose `<case>.out` holds Verilog, sorted.
+fn verilog_cases(directory: &Path) -> Result<Vec<String>> {
+    let mut cases = Vec::new();
+    for entry in fs::read_dir(directory).with_context(|| format!("reading {directory:?}"))? {
+        let path = entry?.path();
+        let Some(case) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".out"))
+        else {
+            continue;
+        };
+        if !verilog_files(&path)?.is_empty() {
+            cases.push(case.to_string());
+        }
+    }
+    cases.sort();
+    Ok(cases)
+}
+
+fn verilog_files(directory: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|extension| extension == "v") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// The Yosys commands that read one side of a case and leave it stashed as
+/// a module named `name`.
+fn side(script: &mut String, name: &str, files: &[PathBuf], stubs: Option<&Path>) {
+    for file in files.iter().map(PathBuf::as_path).chain(stubs) {
+        writeln!(script, "read_verilog -DSYNTHESIS \"{}\"", file.display()).unwrap();
+    }
+    // Hiding comes before async2sync, which moves the name of a register
+    // with an async reset off its flop.
+    script.push_str(&format!(
+        "hierarchy -auto-top
+rename -top {name}
+proc
+flatten
+memory_map
+select -set state t:*dff* %x:+[Q] w:* %i
+select -set keep @state i:* o:* %u %u
+rename -hide w:* @keep %d
+async2sync
+opt_clean
+design -stash {name}
+"
+    ));
+}
+
+fn prove(gold: &Path, gate: &Path, stubs: Option<&Path>, log: &Path) -> Verdict {
+    let files = |directory: &Path| verilog_files(directory).unwrap_or_default();
+    let mut script = String::new();
+    side(&mut script, "gold", &files(gold), stubs);
+    side(&mut script, "gate", &files(gate), stubs);
+    script.push_str(
+        "design -copy-from gold -as gold gold
+design -copy-from gate -as gate gate
+equiv_make gold gate equiv
+hierarchy -top equiv
+equiv_simple
+equiv_induct
+equiv_status -assert
+",
+    );
+    let script_path = log.with_extension("ys");
+    if let Err(error) = fs::write(&script_path, &script) {
+        return Verdict::Failed(format!("cannot write {script_path:?}: {error}"));
+    }
+
+    let output = match Command::new("yosys").arg("-s").arg(&script_path).output() {
+        Ok(output) => output,
+        Err(error) => return Verdict::Failed(format!("cannot run yosys: {error}")),
+    };
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let _ = fs::write(log, &text);
+    if output.status.success() {
+        return Verdict::Equivalent;
+    }
+
+    let error = text
+        .lines()
+        .find(|line| line.starts_with("ERROR"))
+        .unwrap_or("yosys failed")
+        .to_string();
+    let unproven = error
+        .strip_prefix("ERROR: Found ")
+        .and_then(|rest| rest.split_once(" unproven"))
+        .map(|(count, _)| count.to_string());
+    match unproven {
+        Some(count) => Verdict::Unproven(count),
+        None => Verdict::Failed(error),
+    }
+}
+
+fn git_output(root: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(root)
+        .stderr(Stdio::null())
+        .output()
+        .context("running git")?;
+    if !output.status.success() {
+        bail!("git {} failed", args.join(" "));
+    }
+    Ok(String::from_utf8(output.stdout)?)
+}
