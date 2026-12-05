@@ -211,6 +211,14 @@ pub fn load_with(
     })
 }
 
+/// Reads the `wire.toml` in `directory`.
+pub fn read_manifest(directory: &Path) -> Result<Manifest, SpoolError> {
+    let mut sources = SourceMap::default();
+    let path = directory.join(MANIFEST);
+    let source = sources.add(path.display().to_string(), read(&path)?);
+    manifest(source, &sources.file(source).text)
+}
+
 /// Reads `path` as the root package of a spool without `wire.toml`.
 pub fn load_file(path: &Path, sources: &mut SourceMap) -> Result<Spool, SpoolError> {
     let text = read(path)?;

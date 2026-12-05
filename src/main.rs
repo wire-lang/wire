@@ -31,7 +31,7 @@ use std::{
     str::FromStr,
 };
 
-use bpaf::Bpaf;
+use bpaf::{Args, Bpaf, ShellComp};
 use num_bigint::BigInt;
 
 use crate::bits::Bits;
@@ -55,7 +55,11 @@ enum Command {
         name: Option<String>,
 
         /// The directory to create
-        #[bpaf(positional("PATH"))]
+        #[bpaf(
+            positional("PATH"),
+            complete(complete_directory),
+            complete_shell(DIRECTORY)
+        )]
         path: PathBuf,
     },
 
@@ -67,7 +71,11 @@ enum Command {
         name: Option<String>,
 
         /// The spool's directory
-        #[bpaf(positional("PATH"))]
+        #[bpaf(
+            positional("PATH"),
+            complete(complete_some_directory),
+            complete_shell(DIRECTORY)
+        )]
         path: Option<PathBuf>,
     },
 
@@ -78,7 +86,7 @@ enum Command {
         sources: Sources,
 
         /// The target to check, instead of the spool's default
-        #[bpaf(long, argument("NAME"))]
+        #[bpaf(long, argument("NAME"), complete(complete_target))]
         target: Option<String>,
     },
 
@@ -86,14 +94,19 @@ enum Command {
     #[bpaf(command)]
     Verilog {
         /// Write each module to DIR/Name.v instead of the build directory, or print them with -
-        #[bpaf(long, argument("DIR"))]
+        #[bpaf(
+            long,
+            argument("DIR"),
+            complete(complete_some_directory),
+            complete_shell(DIRECTORY)
+        )]
         out: Option<PathBuf>,
 
         #[bpaf(external(sources))]
         sources: Sources,
 
         /// The target to build, instead of the spool's default
-        #[bpaf(long, argument("NAME"))]
+        #[bpaf(long, argument("NAME"), complete(complete_target))]
         target: Option<String>,
     },
 
@@ -117,7 +130,7 @@ enum Command {
         sources: Sources,
 
         /// The target to build, instead of the spool's default
-        #[bpaf(long, argument("NAME"))]
+        #[bpaf(long, argument("NAME"), complete(complete_target))]
         target: Option<String>,
     },
 
@@ -143,7 +156,7 @@ enum Command {
         sources: Sources,
 
         /// The target to check, instead of the spool's default
-        #[bpaf(long, argument("NAME"))]
+        #[bpaf(long, argument("NAME"), complete(complete_target))]
         target: Option<String>,
     },
 
@@ -166,6 +179,18 @@ enum Command {
         filter: Option<String>,
     },
 
+    /// Print the completion script for a shell
+    #[bpaf(command)]
+    Completions {
+        /// bash, zsh or fish
+        #[bpaf(
+            positional::<String>("SHELL"),
+            complete(complete_shell_name),
+            parse(|name| name.parse())
+        )]
+        shell: Shell,
+    },
+
     /// Prints version information
     #[bpaf(short('V'), long("version"))]
     Version,
@@ -176,12 +201,52 @@ enum Command {
 #[derive(Debug, Clone, Bpaf)]
 struct Sources {
     /// The spool's directory, which contains wire.toml
-    #[bpaf(long, argument("DIR"))]
+    #[bpaf(
+        long,
+        argument("DIR"),
+        complete(complete_some_directory),
+        complete_shell(DIRECTORY)
+    )]
     spool: Option<PathBuf>,
 
     /// Compile this file alone, without a spool
-    #[bpaf(long, argument("FILE"))]
+    #[bpaf(
+        long,
+        argument("FILE"),
+        complete(complete_wire_file),
+        complete_shell(ShellComp::File { mask: Some("*.wire") })
+    )]
     file: Option<PathBuf>,
+}
+
+/// Completes directories in bash and zsh. bpaf's `ShellComp::Dir` would
+/// too, but its bash command runs into the next line of the answer.
+const DIRECTORY: ShellComp = ShellComp::Raw {
+    bash: "local cur prev words cword ; _init_completion || return ; _filedir -d",
+    zsh: "_files -/",
+    fish: "",
+    elvish: "",
+};
+
+/// A shell that `wire completions` prints a script for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl FromStr for Shell {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        match text {
+            "bash" => Ok(Shell::Bash),
+            "zsh" => Ok(Shell::Zsh),
+            "fish" => Ok(Shell::Fish),
+            _ => Err(format!("`{text}` is not bash, zsh or fish")),
+        }
+    }
 }
 
 /// A `--set PORT=VALUE` argument.
@@ -287,11 +352,172 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             sources,
             filter,
         } => test(&sources, filter.as_deref().unwrap_or(""), verilator),
+        Command::Completions { shell } => completions(shell),
     }
 }
 
 fn at_least_one(value: &u64) -> bool {
     *value >= 1
+}
+
+/// Prints the completion script for `shell`. The script runs `wire` with
+/// bpaf's completion flag to get the candidates.
+fn completions(shell: Shell) -> Result<ExitCode, Box<dyn Error>> {
+    let flag = match shell {
+        Shell::Bash => "--bpaf-complete-style-bash",
+        Shell::Zsh => "--bpaf-complete-style-zsh",
+        Shell::Fish => "--bpaf-complete-style-fish",
+    };
+    // bpaf prints the script and exits when it reads this flag.
+    let _ = command().run_inner(Args::from(&[flag][..]).set_name("wire"));
+    Err("cannot print the completion script".into())
+}
+
+/// The candidates for `--target`: the targets of the spool the command
+/// line names that start with what is typed.
+fn complete_target(typed: &Option<String>) -> Vec<(String, Option<String>)> {
+    let Ok(current) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    // The last word is the one being completed.
+    let mut words: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|word| word.to_string_lossy().into_owned())
+        .collect();
+    words.pop();
+
+    let typed = typed.as_deref().unwrap_or("");
+    target_names(&words, &current)
+        .into_iter()
+        .filter(|name| name.starts_with(typed))
+        .map(|name| (name, None))
+        .collect()
+}
+
+/// The target names of the spool that `--spool` names in `words`, else of
+/// the spool found from `current`. Empty with `--file`, without a spool,
+/// or when the spool's `wire.toml` is not valid.
+fn target_names(words: &[String], current: &Path) -> Vec<String> {
+    let mut named = None;
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        match word.as_str() {
+            "--" => break,
+            "--file" => return Vec::new(),
+            "--spool" => named = words.next().map(PathBuf::from),
+            word if word.starts_with("--file=") => return Vec::new(),
+            word => {
+                if let Some(path) = word.strip_prefix("--spool=") {
+                    named = Some(PathBuf::from(path));
+                }
+            }
+        }
+    }
+
+    let directory = match named {
+        Some(path) => current.join(path),
+        None => match spool::find(current) {
+            Some(up) => current.join(up),
+            None => return Vec::new(),
+        },
+    };
+    match spool::read_manifest(&directory) {
+        Ok(manifest) => manifest
+            .targets
+            .into_iter()
+            .map(|target| target.name)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The candidates for the `SHELL` of `wire completions`.
+fn complete_shell_name<T: AsRef<str>>(typed: &T) -> Vec<(&'static str, Option<&'static str>)> {
+    ["bash", "zsh", "fish"]
+        .into_iter()
+        .filter(|name| name.starts_with(typed.as_ref()))
+        .map(|name| (name, None))
+        .collect()
+}
+
+/// The candidates for a directory, in fish.
+fn complete_directory<P: AsRef<Path>>(typed: &P) -> Vec<(String, Option<String>)> {
+    fish_paths(typed.as_ref(), |_| false)
+}
+
+/// The candidates for an optional directory, in fish.
+fn complete_some_directory(typed: &Option<PathBuf>) -> Vec<(String, Option<String>)> {
+    typed.as_ref().map_or_else(Vec::new, complete_directory)
+}
+
+/// The candidates for `--file`, in fish.
+fn complete_wire_file(typed: &Option<PathBuf>) -> Vec<(String, Option<String>)> {
+    typed.as_deref().map_or_else(Vec::new, |typed| {
+        fish_paths(typed, |path| {
+            path.extension()
+                .is_some_and(|extension| extension == "wire")
+        })
+    })
+}
+
+/// Path candidates for fish, whose completion script ignores the path hints
+/// that the bash and zsh scripts follow. Empty for other shells.
+fn fish_paths(typed: &Path, keep: fn(&Path) -> bool) -> Vec<(String, Option<String>)> {
+    if !std::env::args_os().any(|word| word == "--bpaf-complete-rev=9") {
+        return Vec::new();
+    }
+    let Ok(current) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    // fish passes the word as typed, with `~` unexpanded.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+
+    let typed = typed.to_string_lossy();
+    listed_paths(&typed, &current, home.as_deref(), keep)
+        .into_iter()
+        .map(|path| (path, None))
+        .collect()
+}
+
+/// The subdirectories, and the files `keep` accepts, of the directory that
+/// `typed` names relative to `current`, whose names start with the rest of
+/// `typed`, each written as `typed` continues to it. A leading `~/` is
+/// `home`. Hidden entries only if the rest of `typed` starts with a dot.
+fn listed_paths(
+    typed: &str,
+    current: &Path,
+    home: Option<&Path>,
+    keep: fn(&Path) -> bool,
+) -> Vec<String> {
+    let (directory, prefix) = match typed.rfind('/') {
+        Some(end) => typed.split_at(end + 1),
+        None => ("", typed),
+    };
+    let listed = match (directory.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => current.join(directory),
+    };
+    let Ok(entries) = fs::read_dir(&listed) else {
+        return Vec::new();
+    };
+
+    let mut candidates: Vec<String> = entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().into_string().ok()?;
+            let hidden = name.starts_with('.') && !prefix.starts_with('.');
+            if hidden || !name.starts_with(prefix) {
+                return None;
+            }
+            let path = entry.path();
+            match path.is_dir() {
+                true => Some(format!("{directory}{name}/")),
+                false => keep(&path).then(|| format!("{directory}{name}")),
+            }
+        })
+        .collect();
+    candidates.sort();
+    candidates
 }
 
 /// Reads the sources `from` names into a source map.
@@ -1075,5 +1301,111 @@ module uses_top() { let t = Top(x: 1); }
         let short = command().run_inner(&["-V"]).unwrap();
         assert!(matches!(short, Command::Version));
         assert!(command().run_inner(&["sim", "--version"]).is_err());
+    }
+
+    #[test]
+    fn completions_takes_bash_zsh_or_fish() {
+        let parsed = command().run_inner(&["completions", "zsh"]).unwrap();
+        assert!(matches!(parsed, Command::Completions { shell: Shell::Zsh }));
+
+        let error = command().run_inner(&["completions", "elvish"]).unwrap_err();
+        assert_eq!(
+            error.unwrap_stderr(),
+            "couldn't parse `elvish`: `elvish` is not bash, zsh or fish"
+        );
+    }
+
+    /// The candidates for the last of `words`, in bpaf's test format: one
+    /// line per candidate, then a blank line, then the shell hints.
+    fn candidates(words: &[&str]) -> String {
+        match command().run_inner(Args::from(words).set_comp(0)) {
+            Err(bpaf::ParseFailure::Completion(text)) => text,
+            other => panic!("not a completion: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn commands_options_and_shells_complete() {
+        assert_eq!(candidates(&["ch"]), "check");
+        assert_eq!(candidates(&["check", "--fi"]), "--file");
+        assert_eq!(candidates(&["completions", "z"]), "zsh");
+
+        let shells = candidates(&["completions", ""]);
+        for shell in ["bash", "zsh", "fish"] {
+            assert!(shells.contains(&format!("\n{shell}\t")), "{shells}");
+        }
+    }
+
+    #[test]
+    fn paths_get_shell_hints() {
+        let file = candidates(&["sim", "--file", ""]);
+        assert!(
+            file.ends_with("File { mask: Some(\"*.wire\") }\n"),
+            "{file}"
+        );
+
+        for words in [
+            &["check", "--spool", ""][..],
+            &["verilog", "--out", ""],
+            &["new", ""],
+            &["init", ""],
+        ] {
+            let directory = candidates(words);
+            assert!(directory.contains("_filedir -d"), "{words:?}: {directory}");
+            assert!(
+                directory.contains("zsh: \"_files -/\""),
+                "{words:?}: {directory}"
+            );
+        }
+    }
+
+    #[test]
+    fn fish_paths_list_the_directory_typed() {
+        let root = scratch("listed_paths");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        for file in ["a.wire", "b.txt", ".c.wire", "src/d.wire"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let wire: fn(&Path) -> bool = |path| path.extension().is_some_and(|e| e == "wire");
+        let list = |typed: &str, keep| listed_paths(typed, &root, Some(&root), keep);
+
+        assert_eq!(list("", wire), ["a.wire", "src/"]);
+        assert_eq!(list("s", wire), ["src/"]);
+        assert_eq!(list("src/", wire), ["src/d.wire"]);
+        assert_eq!(list(".", wire), [".c.wire", ".git/"]);
+        assert_eq!(list("~/", wire), ["~/a.wire", "~/src/"]);
+        assert_eq!(list("", |_| false), ["src/"]);
+        assert!(list("missing/", wire).is_empty());
+
+        let absolute = format!("{}/s", root.display());
+        let listed = listed_paths(&absolute, Path::new("/"), None, wire);
+        assert_eq!(listed, [format!("{}/src/", root.display())]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targets_come_from_the_spool_the_command_line_names() {
+        let root = scratch("target_names");
+        let chip = root.join("chip");
+        fs::create_dir_all(chip.join("src")).unwrap();
+        let manifest = "[spool]\nname = \"chip\"\ndefault = \"small\"\n\n\
+            [target.small]\ntop = \"Top\"\n\n[target.big]\ntop = \"Top\"\n";
+        fs::write(chip.join("wire.toml"), manifest).unwrap();
+        fs::create_dir_all(root.join("broken")).unwrap();
+        fs::write(root.join("broken/wire.toml"), "[spool]\n").unwrap();
+        let names = |line: &str, current: &Path| {
+            let words: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+            target_names(&words, current)
+        };
+
+        assert_eq!(names("check", &chip.join("src")), ["big", "small"]);
+        assert_eq!(names("sim --spool chip", &root), ["big", "small"]);
+        assert_eq!(names("sim --spool=chip", &root), ["big", "small"]);
+        assert!(names("check --file a.wire", &chip).is_empty());
+        assert!(names("check --file=a.wire", &chip).is_empty());
+        assert!(names("check", &root).is_empty());
+        assert!(names("check --spool broken", &root).is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 }
