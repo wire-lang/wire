@@ -1,0 +1,6 @@
+        0 ps [Sys]: input_tready=1 output_tdata=0 output_tvalid=1
+    10000 ps [Sys]: input_tready=1 output_tdata=0 output_tvalid=0
+    20000 ps [Sys]: input_tready=1 output_tdata=0 output_tvalid=1
+    30000 ps [Sys]: input_tready=1 output_tdata=0 output_tvalid=0
+    40000 ps [Sys]: input_tready=1 output_tdata=0 output_tvalid=1
+    50000 ps [Sys]: input_tready=1 output_tdata=5 output_tvalid=0

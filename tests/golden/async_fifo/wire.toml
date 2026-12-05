@@ -1,0 +1,5 @@
+[spool]
+name = "async_fifo"
+
+[target.default]
+top = "AsyncFifo::<8, 4>"

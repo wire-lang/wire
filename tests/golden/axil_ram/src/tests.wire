@@ -1,0 +1,77 @@
+// Smoke tests for `AxilRam`, run with `wire test --spool spool`.
+
+use root::{AxiLite, AxilRam};
+use std::test::{expect, stimuli};
+
+/// Drives an AXI4-Lite bus from plain signals and shows what comes back. It
+/// accepts every response at once. A test connects the RAM to its `bus`,
+/// since a test module has no interface value of its own.
+module Master<const DATA_WIDTH: uint, const ADDR_WIDTH: uint>(
+    write: in bool,
+    awaddr: in u<ADDR_WIDTH>,
+    wdata: in u<DATA_WIDTH>,
+    wstrb: in u<DATA_WIDTH / 8>,
+    read: in bool,
+    araddr: in u<ADDR_WIDTH>,
+) -> (
+    bus: out AxiLite<DATA_WIDTH, ADDR_WIDTH>,
+    bvalid: out bool,
+    rvalid: out bool,
+    rdata: out u<DATA_WIDTH>,
+) {
+    bus.awaddr = awaddr;
+    bus.awprot = 0;
+    bus.awvalid = write;
+    bus.wdata = wdata;
+    bus.wstrb = wstrb;
+    bus.wvalid = write;
+    bus.bready = true;
+    bus.araddr = araddr;
+    bus.arprot = 0;
+    bus.arvalid = read;
+    bus.rready = true;
+
+    bvalid = bus.bvalid;
+    rvalid = bus.rvalid;
+    rdata = bus.rdata;
+}
+
+// A write or a read takes two cycles: the RAM acts in the first and answers
+// in the second.
+
+#[test(cycles = 9)]
+module strobes_merge_into_the_stored_word() {
+    let m = Master::<16, 10>(
+        write: stimuli([true, true, false, false, true, true, false]),
+        awaddr: 6,
+        wdata: stimuli([0xbeef, 0xbeef, 0, 0, 0x1234, 0x1234, 0]),
+        wstrb: stimuli([0b11, 0b11, 0, 0, 0b01, 0b01, 0]),
+        read: stimuli([false, false, true, true, false, false, true, true, false]),
+        // The lowest address bit selects nothing.
+        araddr: 7,
+    );
+    AxilRam::<16, 10>(m.bus);
+
+    expect(m.bvalid, [false, true, false, false, false, true, false]);
+    expect(m.rvalid, [false, false, false, true, false, false, false, true, false]);
+    expect(m.rdata, [0, 0, 0, 0xbeef, 0xbeef, 0xbeef, 0xbeef, 0xbe34, 0xbe34]);
+}
+
+#[test(cycles = 10)]
+module a_read_gets_the_word_before_a_write_in_the_same_cycle() {
+    // Reads and writes of the top word start together in cycles 1 and 3, and
+    // one more read follows in cycle 5. With the output register, the data
+    // of a read shows two cycles after it.
+    let m = Master::<32, 16>(
+        write: stimuli([false, true, true, true, true, false]),
+        awaddr: 0xfffc,
+        wdata: stimuli([0, 0x1111_1111, 0x1111_1111, 0x2222_2222, 0x2222_2222, 0]),
+        wstrb: 0b1111,
+        read: stimuli([false, true, true, true, true, true, true, false]),
+        araddr: 0xfffc,
+    );
+    AxilRam::<32, 16, 4, true>(m.bus);
+
+    expect(m.rvalid, [false, false, false, true, false, true, false, true, false]);
+    expect(m.rdata, [0, 0, 0, 0, 0, 0x1111_1111, 0x1111_1111, 0x2222_2222, 0x2222_2222]);
+}

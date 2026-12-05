@@ -1,0 +1,5 @@
+[spool]
+name = "cic_decimator"
+
+[target.default]
+top = "CicDecimator::<16, 2, 1, 2>"

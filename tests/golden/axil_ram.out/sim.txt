@@ -1,0 +1,6 @@
+        0 ps [Sys]: s_axil_awready=0 s_axil_wready=0 s_axil_bresp=0 s_axil_bvalid=0 s_axil_arready=0 s_axil_rdata=0 s_axil_rresp=0 s_axil_rvalid=0
+    10000 ps [Sys]: s_axil_awready=1 s_axil_wready=1 s_axil_bresp=0 s_axil_bvalid=1 s_axil_arready=0 s_axil_rdata=0 s_axil_rresp=0 s_axil_rvalid=0
+    20000 ps [Sys]: s_axil_awready=0 s_axil_wready=0 s_axil_bresp=0 s_axil_bvalid=0 s_axil_arready=0 s_axil_rdata=0 s_axil_rresp=0 s_axil_rvalid=0
+    30000 ps [Sys]: s_axil_awready=1 s_axil_wready=1 s_axil_bresp=0 s_axil_bvalid=1 s_axil_arready=0 s_axil_rdata=0 s_axil_rresp=0 s_axil_rvalid=0
+    40000 ps [Sys]: s_axil_awready=0 s_axil_wready=0 s_axil_bresp=0 s_axil_bvalid=0 s_axil_arready=0 s_axil_rdata=0 s_axil_rresp=0 s_axil_rvalid=0
+    50000 ps [Sys]: s_axil_awready=1 s_axil_wready=1 s_axil_bresp=0 s_axil_bvalid=1 s_axil_arready=0 s_axil_rdata=0 s_axil_rresp=0 s_axil_rvalid=0

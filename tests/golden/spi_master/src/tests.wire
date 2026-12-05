@@ -1,0 +1,45 @@
+use root::{Fpga, SPI_Master_With_Single_CS};
+
+/// Sends two bytes under one chip select with MOSI wired to MISO, and
+/// expects both back, in each SPI mode.
+module LoopBack<const SPI_MODE: uint>() @Fpga {
+    reg t: u<7> = 0;
+    t.next = t.sat_add(1);
+
+    // The second byte is handed over once the first is out.
+    let first = t == 2;
+    let second = t == 50;
+    let dut = SPI_Master_With_Single_CS::<SPI_MODE, 2, 2, 1>(
+        i_TX_Count: 2,
+        i_TX_Byte: if first { 0xa5 } else { 0x3c },
+        i_TX_DV: first || second,
+        i_SPI_MISO: dut.o_SPI_MOSI,
+    );
+
+    assert t != 49 || dut.o_TX_Ready, "ready for the second byte";
+    assert !dut.o_RX_DV || dut.o_RX_Count != 0 || dut.o_RX_Byte == 0xa5, "the first byte comes back";
+    assert !dut.o_RX_DV || dut.o_RX_Count != 1 || dut.o_RX_Byte == 0x3c, "the second byte comes back";
+    assert dut.o_SPI_CS_n == (t <= 2 || t >= 85), "chip select spans both bytes";
+    cover dut.o_RX_DV && dut.o_RX_Count == 0;
+    cover dut.o_RX_DV && dut.o_RX_Count == 1;
+}
+
+#[test(cycles = 100, reset_cycles = 2)]
+module loop_back_mode0() @Fpga {
+    LoopBack::<0>();
+}
+
+#[test(cycles = 100, reset_cycles = 2)]
+module loop_back_mode1() @Fpga {
+    LoopBack::<1>();
+}
+
+#[test(cycles = 100, reset_cycles = 2)]
+module loop_back_mode2() @Fpga {
+    LoopBack::<2>();
+}
+
+#[test(cycles = 100, reset_cycles = 2)]
+module loop_back_mode3() @Fpga {
+    LoopBack::<3>();
+}

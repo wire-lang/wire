@@ -1,0 +1,4 @@
+tests/golden/async_fifo/src/root.wire:125:23: error[MissingSimModel]: `DomainCast::<4, Rd, Wr>` is an extern module without a `#[sim]` model, so it can't be simulated
+    |
+125 |     let raddr_in_wr = DomainCast::<ASIZE, Rd, Wr>(raddr);
+    |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1,0 +1,53 @@
+// sim: --cycles 6 --set input_a_tdata=7 --set input_b_tdata=65533 --set input_a_tvalid=1 --set input_b_tvalid=1 --set output_tready=1
+// From https://github.com/alexforencich/verilog-dsp at commit 67c3ed7, under the license in LICENSE.
+//
+// Signed multiplier with the registers of an FPGA DSP block.
+//
+// A port of rtl/dsp_mult.v from alexforencich/verilog-dsp
+// (Copyright (c) 2015 Alex Forencich, MIT license).
+
+/// An AXI-stream style bus. A word transfers at each edge where `tvalid`
+/// and `tready` are both true.
+interface Axis<T> {
+    tdata: out T,
+    tvalid: out bool,
+    tready: in bool,
+}
+
+/// Multiplies the words of `input_a` and `input_b` pair by pair.
+///
+/// The handshake has no register: a pair is taken at each edge where both
+/// inputs offer a word and `output` takes one. Every register loads at
+/// those edges only, so `output.tdata` is the product of the pair taken
+/// four transfers earlier, and 0 for the first four after reset.
+module DspMult<const WIDTH: uint = 16>(
+    input_a: in Axis<s<WIDTH>>,
+    input_b: in Axis<s<WIDTH>>,
+) -> (
+    output: out Axis<s<{2 * WIDTH}>>,
+) {
+    let transfer = input_a.tvalid && input_b.tvalid && output.tready;
+    input_a.tready = input_b.tvalid && output.tready;
+    input_b.tready = input_a.tvalid && output.tready;
+    output.tvalid = input_a.tvalid && input_b.tvalid;
+
+    // Two registers per operand, one for the product and one for the
+    // output: the A, B, M and P registers of a DSP block.
+    reg a0: s<WIDTH> = 0;
+    reg a1: s<WIDTH> = 0;
+    reg b0: s<WIDTH> = 0;
+    reg b1: s<WIDTH> = 0;
+    reg product: s<{2 * WIDTH}> = 0;
+    reg result: s<{2 * WIDTH}> = 0;
+    comb {
+        if transfer {
+            a0.next = input_a.tdata;
+            a1.next = a0;
+            b0.next = input_b.tdata;
+            b1.next = b0;
+            product.next = a1 * b1;
+            result.next = product;
+        }
+    }
+    output.tdata = result;
+}

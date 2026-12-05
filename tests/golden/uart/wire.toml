@@ -1,0 +1,5 @@
+[spool]
+name = "uart"
+
+[target.default]
+top = "uart"

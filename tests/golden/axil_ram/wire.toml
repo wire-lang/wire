@@ -1,0 +1,5 @@
+[spool]
+name = "axil_ram"
+
+[target.default]
+top = "AxilRam::<16, 10>"

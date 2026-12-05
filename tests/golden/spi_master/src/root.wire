@@ -1,0 +1,118 @@
+// sim: --cycles 6 --set i_TX_Count=2 --set i_TX_Byte=165 --set i_TX_DV=1
+// From https://github.com/nandland/spi-master at commit 1ab5819, under the license in LICENSE.
+
+use master::SPI_Master;
+
+/// The board clock and its asynchronous, active-low reset. Nothing has a
+/// power-on value: every register is unknown until the first reset.
+pub domain Fpga {
+    clock: i_Clk,
+    reset: i_Rst_L async low,
+    init: unknown,
+}
+
+/// A count of the bytes sent under one chip select.
+type ByteCount<const MAX_BYTES: uint> = u<clog2(MAX_BYTES + 1)>;
+
+/// Where a transfer stands.
+enum State<const MAX_BYTES: uint, const GAP_BITS: uint> {
+    /// Chip select is high and a transfer may start.
+    Idle,
+    /// Chip select is low. The payload counts the bytes still to be handed
+    /// over after the current one.
+    Transfer(ByteCount<MAX_BYTES>),
+    /// Chip select is held high. The payload counts the cycles left.
+    Inactive(u<GAP_BITS>),
+}
+
+/// An SPI controller with one chip select. A pulse on `i_TX_DV` while
+/// `o_TX_Ready` is high starts a transfer of `i_TX_Count` bytes with
+/// `i_TX_Byte` as the first. Each further byte is handed over the same way
+/// when `o_TX_Ready` is high again. After the last byte chip select goes
+/// high and stays high for a few cycles, set by `CS_INACTIVE_CLKS`.
+pub module SPI_Master_With_Single_CS<
+    const SPI_MODE: uint = 0,
+    const CLKS_PER_HALF_BIT: uint = 2,
+    const MAX_BYTES_PER_CS: uint = 2,
+    const CS_INACTIVE_CLKS: uint = 1,
+>(
+    /// The number of bytes of the transfer, read when it starts.
+    i_TX_Count: in ByteCount<MAX_BYTES_PER_CS>,
+    i_TX_Byte: in u<8>,
+    i_TX_DV: in bool,
+    i_SPI_MISO: in bool,
+) -> (
+    o_TX_Ready: out bool,
+    /// The index of the byte `o_RX_DV` announces next.
+    o_RX_Count: out ByteCount<MAX_BYTES_PER_CS>,
+    o_RX_DV: out bool,
+    o_RX_Byte: out u<8>,
+    o_SPI_Clk: out bool,
+    o_SPI_MOSI: out bool,
+    o_SPI_CS_n: out bool,
+) @Fpga {
+    assert MAX_BYTES_PER_CS >= 1, "MAX_BYTES_PER_CS is at least 1";
+
+    // The gap counter is as wide as the Verilog original's, which declares
+    // it `[$clog2(CS_INACTIVE_CLKS)-1:0]`: two bits for 1, and for a power
+    // of two one bit too few, so that the count loaded is 0.
+    const GAP_BITS: uint = if CS_INACTIVE_CLKS <= 1 { 2 } else { clog2(CS_INACTIVE_CLKS) };
+    const GAP_LOAD: uint = CS_INACTIVE_CLKS % pow2(GAP_BITS);
+
+    let master = SPI_Master::<SPI_MODE, CLKS_PER_HALF_BIT>(
+        i_TX_Byte: i_TX_Byte,
+        i_TX_DV: i_TX_DV,
+        i_SPI_MISO: i_SPI_MISO,
+    );
+
+    reg state: State<MAX_BYTES_PER_CS, GAP_BITS> = State::Idle;
+    // Chip select has its own register, so the pin never glitches.
+    reg cs_n: bool = true;
+    comb {
+        match state {
+            State::Idle => {
+                if i_TX_DV {
+                    cs_n.next = false;
+                    state.next = State::Transfer(i_TX_Count -% 1);
+                }
+            }
+            State::Transfer(left) => {
+                if master.o_TX_Ready {
+                    if left != 0 {
+                        if i_TX_DV {
+                            state.next = State::Transfer(left -% 1);
+                        }
+                    } else {
+                        cs_n.next = true;
+                        state.next = State::Inactive(GAP_LOAD);
+                    }
+                }
+            }
+            State::Inactive(gap) => {
+                state.next = if gap != 0 { State::Inactive(gap -% 1) } else { State::Idle };
+            }
+        }
+    }
+
+    // Not reset: chip select is high in reset and clears it at the next edge.
+    reg rx_count: ByteCount<MAX_BYTES_PER_CS>;
+    rx_count.next = if cs_n {
+        0
+    } else if master.o_RX_DV {
+        rx_count +% 1
+    } else {
+        rx_count
+    };
+
+    o_TX_Ready = !i_TX_DV && match state {
+        State::Idle => true,
+        State::Transfer(left) => master.o_TX_Ready && left != 0,
+        State::Inactive(_) => false,
+    };
+    o_RX_Count = rx_count;
+    o_RX_DV = master.o_RX_DV;
+    o_RX_Byte = master.o_RX_Byte;
+    o_SPI_Clk = master.o_SPI_Clk;
+    o_SPI_MOSI = master.o_SPI_MOSI;
+    o_SPI_CS_n = cs_n;
+}

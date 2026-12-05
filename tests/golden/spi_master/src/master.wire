@@ -1,0 +1,113 @@
+use root::Fpga;
+
+/// An SPI controller for one byte at a time. A pulse on `i_TX_DV` sends
+/// `i_TX_Byte` on MOSI, most significant bit first, and collects a byte
+/// from MISO. Chip select is left to the module that instantiates it.
+///
+/// `SPI_MODE` is the usual mode number: bit 1 is the clock polarity and
+/// bit 0 the clock phase. One half of an SPI clock period lasts
+/// `CLKS_PER_HALF_BIT` cycles of `i_Clk`.
+pub module SPI_Master<const SPI_MODE: uint = 0, const CLKS_PER_HALF_BIT: uint = 2>(
+    /// The byte to send.
+    i_TX_Byte: in u<8>,
+    /// Starts a byte. It is taken at any time, also in the middle of a byte.
+    i_TX_DV: in bool,
+    i_SPI_MISO: in bool,
+) -> (
+    /// No byte is on its way, so the next one may start.
+    o_TX_Ready: out bool,
+    /// High for one cycle when `o_RX_Byte` is complete.
+    o_RX_DV: out bool,
+    o_RX_Byte: out u<8>,
+    o_SPI_Clk: out bool,
+    o_SPI_MOSI: out bool,
+) @Fpga {
+    assert SPI_MODE <= 3, "SPI_MODE is 0, 1, 2 or 3";
+    assert CLKS_PER_HALF_BIT >= 2, "CLKS_PER_HALF_BIT is at least 2";
+
+    /// The clock idles high, and its leading edge is the falling one.
+    const CPOL: bool = SPI_MODE == 2 || SPI_MODE == 3;
+    /// Data changes on the leading edge and is sampled on the trailing one.
+    const CPHA: bool = SPI_MODE == 1 || SPI_MODE == 3;
+
+    // The clock generator. A byte takes 16 edges of the SPI clock.
+    reg ready: bool = false;
+    reg edges_left: u<5> = 0;
+    /// The position in the current SPI clock period.
+    reg tick: Index<{2 * CLKS_PER_HALF_BIT}> = 0;
+    reg spi_clk: bool = CPOL;
+    reg leading: bool = false;
+    reg trailing: bool = false;
+
+    let at_leading = tick == CLKS_PER_HALF_BIT - 1;
+    let at_trailing = tick == 2 * CLKS_PER_HALF_BIT - 1;
+    comb {
+        leading.next = false;
+        trailing.next = false;
+        if i_TX_DV {
+            ready.next = false;
+            edges_left.next = 16;
+        } else if edges_left != 0 {
+            ready.next = false;
+            tick.next = tick +% 1;
+            leading.next = at_leading;
+            trailing.next = at_trailing;
+            if at_leading || at_trailing {
+                edges_left.next = edges_left -% 1;
+                spi_clk.next = !spi_clk;
+            }
+        } else {
+            ready.next = true;
+        }
+    }
+
+    // The byte being sent, kept so that the caller may change `i_TX_Byte`.
+    reg tx_dv: bool = false;
+    reg tx_byte: u<8> = 0;
+    tx_dv.next = i_TX_DV;
+    tx_byte.next = if i_TX_DV { i_TX_Byte } else { tx_byte };
+
+    let shift_edge = if CPHA { leading } else { trailing };
+    let sample_edge = if CPHA { trailing } else { leading };
+
+    // MOSI. Without CPHA the first bit goes out before the first clock edge.
+    reg mosi: bool = false;
+    reg tx_bit: Index<8> = 7;
+    comb {
+        if ready {
+            tx_bit.next = 7;
+        } else if tx_dv && !CPHA {
+            mosi.next = tx_byte[7];
+            tx_bit.next = 6;
+        } else if shift_edge {
+            mosi.next = tx_byte[tx_bit];
+            tx_bit.next = tx_bit -% 1;
+        }
+    }
+
+    // MISO. Each bit lands in its place, so the other bits of `rx_byte`
+    // keep the previous byte until they are overwritten.
+    reg rx_dv: bool = false;
+    reg rx_byte: u<8> = 0;
+    reg rx_bit: Index<8> = 7;
+    comb {
+        rx_dv.next = false;
+        if ready {
+            rx_bit.next = 7;
+        } else if sample_edge {
+            rx_byte.next[rx_bit] = i_SPI_MISO;
+            rx_bit.next = rx_bit -% 1;
+            rx_dv.next = rx_bit == 0;
+        }
+    }
+
+    // One more register lines the clock up with MOSI.
+    reg spi_clk_out: bool = CPOL;
+    spi_clk_out.next = spi_clk;
+
+    o_TX_Ready = ready;
+    o_RX_DV = rx_dv;
+    o_RX_Byte = rx_byte;
+    o_SPI_Clk = spi_clk_out;
+    o_SPI_MOSI = mosi;
+}

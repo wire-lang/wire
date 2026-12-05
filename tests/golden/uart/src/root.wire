@@ -1,0 +1,240 @@
+// sim: --cycles 6 --set prescale=1 --set s_axis_tdata=90 --set s_axis_tvalid=1 --set rxd=1
+// From https://github.com/alexforencich/verilog-uart at commit 1b867e5, under the license in LICENSE.
+//
+// An AXI4-Stream UART: frames of a start bit, `DATA_WIDTH` data bits and a
+// stop bit, at a bit time set by the `prescale` input. Ported from
+// alexforencich/verilog-uart (MIT), whose modules are `uart`, `uart_tx` and
+// `uart_rx`.
+
+use std::stream::Stream;
+
+/// Clock cycles per bit: eight for each step of `prescale`.
+fn bit_time(prescale: u<16>) -> u<19> {
+    prescale ++ 0b000
+}
+
+/// What the transmitter does when the time of the current bit is up.
+enum TxState<const W: uint> {
+    /// Nothing is left to send: take the next word.
+    Idle,
+    /// Put this data bit on the line.
+    Data(Index<W>),
+    /// Put the stop bit on the line.
+    Stop,
+}
+
+/// Sends each word of `src` on `txd`: a start bit, the data bits from bit 0
+/// up, and a stop bit.
+///
+/// A word offered while the line is idle is taken at once, whatever
+/// `src.ready` is. If `src.ready` was false, it is true in the next cycle,
+/// so `src` has to hold a word it offers until the transfer.
+pub module UartTx<const W: uint>(src: in Stream<u<W>>, prescale: in u<16>) -> (
+    txd: out bool,
+    busy: out bool,
+) {
+    reg state: TxState<W> = TxState::Idle;
+    /// Clock cycles until the next step.
+    reg timer: u<19> = 0;
+    reg ready: bool = false;
+    reg line: bool = true;
+    reg sending: bool = false;
+    /// The data bits still to send, the next one in bit 0.
+    #[reset(false)]
+    reg shift: u<W> = 0;
+
+    src.ready = ready;
+    txd = line;
+    busy = sending;
+
+    comb {
+        if timer != 0 {
+            ready.next = false;
+            timer.next = timer -% 1;
+        } else {
+            match state {
+                TxState::Idle => {
+                    ready.next = true;
+                    sending.next = false;
+                    if src.valid {
+                        ready.next = !ready;
+                        sending.next = true;
+                        shift.next = src.data;
+                        line.next = false;
+                        timer.next = bit_time(prescale) -% 1;
+                        state.next = TxState::Data(0);
+                    }
+                }
+                TxState::Data(n) => {
+                    line.next = shift[0];
+                    shift.next = shift >> 1;
+                    timer.next = bit_time(prescale) -% 1;
+                    state.next = if n == W - 1 { TxState::Stop } else { TxState::Data(n +% 1) };
+                }
+                TxState::Stop => {
+                    // The stop bit lasts one cycle longer than the others.
+                    line.next = true;
+                    timer.next = bit_time(prescale);
+                    state.next = TxState::Idle;
+                }
+            }
+        }
+    }
+}
+
+/// What the receiver does when its wait is over.
+enum RxState<const W: uint> {
+    /// Watch the line for the start of a frame.
+    Idle,
+    /// Half a bit into the frame: check that the start bit is still there.
+    Start,
+    /// Sample this data bit.
+    Data(Index<W>),
+    /// Sample the stop bit and deliver the word.
+    Stop,
+}
+
+/// Receives frames from `rxd` and offers their words on `dst`.
+///
+/// `frame_error` is true for one cycle after a frame whose stop bit is
+/// missing, and such a frame's word is dropped. `overrun_error` is true for
+/// one cycle after a word arrived while the word before it was still on
+/// offer, even if `dst` took that one at the same edge.
+pub module UartRx<const W: uint>(rxd: in bool, prescale: in u<16>) -> (
+    dst: Stream<u<W>>,
+    busy: out bool,
+    overrun_error: out bool,
+    frame_error: out bool,
+) {
+    reg state: RxState<W> = RxState::Idle;
+    /// Clock cycles until the next step.
+    reg timer: u<19> = 0;
+    /// `rxd` one cycle ago.
+    reg line: bool = true;
+    reg receiving: bool = false;
+    reg word: u<W> = 0;
+    reg valid: bool = false;
+    reg overrun: bool = false;
+    reg framing: bool = false;
+    /// The data bits sampled so far, the latest in the top bit.
+    #[reset(false)]
+    reg shift: u<W> = 0;
+
+    line.next = rxd;
+    dst.valid = valid;
+    dst.data = word;
+    busy = receiving;
+    overrun_error = overrun;
+    frame_error = framing;
+
+    comb {
+        overrun.next = false;
+        framing.next = false;
+        if valid && dst.ready {
+            valid.next = false;
+        }
+
+        if timer != 0 {
+            timer.next = timer -% 1;
+        } else {
+            match state {
+                RxState::Idle => {
+                    receiving.next = false;
+                    if !line {
+                        receiving.next = true;
+                        shift.next = 0;
+                        // Half a bit, less the two cycles it took to see the line fall.
+                        timer.next = (bit_time(prescale) >> 1) -% 2;
+                        state.next = RxState::Start;
+                    }
+                }
+                RxState::Start => {
+                    if line {
+                        state.next = RxState::Idle;
+                    } else {
+                        timer.next = bit_time(prescale) -% 1;
+                        state.next = RxState::Data(0);
+                    }
+                }
+                RxState::Data(n) => {
+                    shift.next = (line ++ shift)[W:1];
+                    timer.next = bit_time(prescale) -% 1;
+                    state.next = if n == W - 1 { RxState::Stop } else { RxState::Data(n +% 1) };
+                }
+                RxState::Stop => {
+                    state.next = RxState::Idle;
+                    if line {
+                        word.next = shift;
+                        valid.next = true;
+                        overrun.next = valid;
+                    } else {
+                        framing.next = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Plain `data`, `valid` and `ready` signals as a `Stream`.
+module AsStream<T>(data: in T, valid: in bool) -> (ready: out bool, dst: Stream<T>) {
+    dst.valid = valid;
+    dst.data = data;
+    ready = dst.ready;
+}
+
+/// The transmitter and the receiver, with the AXI4-Stream port names of the
+/// original.
+#[top]
+module uart<const DATA_WIDTH: uint = 8>(
+    s_axis_tdata: in u<DATA_WIDTH>,
+    s_axis_tvalid: in bool,
+    m_axis_tready: in bool,
+    rxd: in bool,
+    prescale: in u<16>,
+) -> (
+    s_axis_tready: out bool,
+    m_axis_tdata: out u<DATA_WIDTH>,
+    m_axis_tvalid: out bool,
+    txd: out bool,
+    tx_busy: out bool,
+    rx_busy: out bool,
+    rx_overrun_error: out bool,
+    rx_frame_error: out bool,
+) {
+    let s_axis = AsStream(s_axis_tdata, s_axis_tvalid);
+    s_axis_tready = s_axis.ready;
+
+    let tx = UartTx(s_axis.dst, prescale);
+    txd = tx.txd;
+    tx_busy = tx.busy;
+
+    let rx = UartRx::<DATA_WIDTH>(rxd, prescale);
+    m_axis_tdata = rx.dst.data;
+    m_axis_tvalid = rx.dst.valid;
+    rx.dst.ready = m_axis_tready;
+    rx_busy = rx.busy;
+    rx_overrun_error = rx.overrun_error;
+    rx_frame_error = rx.frame_error;
+}
+
+/// A transmitter wired to a receiver delivers every word, in order and
+/// without an error.
+#[test(cycles = 1000)]
+module loopback_delivers_words() {
+    // Offers 0x00, 0x35, 0x6a, ... and steps at each transfer.
+    reg word: u<8> = 0;
+    let words = AsStream(word, true);
+    word.next = if words.ready { word +% 0x35 } else { word };
+
+    let tx = UartTx(words.dst, 1);
+    let rx = UartRx::<8>(tx.txd, 1);
+    rx.dst.ready = true;
+
+    reg expected: u<8> = 0;
+    expected.next = if rx.dst.valid { expected +% 0x35 } else { expected };
+
+    assert !rx.dst.valid || rx.dst.data == expected, "a word arrives as it was sent";
+    assert !rx.frame_error && !rx.overrun_error, "no error on a clean line";
+    cover rx.dst.valid && rx.dst.data == 0xd4, "the fifth word arrives";
+}

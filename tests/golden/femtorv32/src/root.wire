@@ -1,0 +1,430 @@
+// sim: --cycles 6 --set mem_rdata=19
+// From https://github.com/BrunoLevy/learn-fpga at commit f5ada24, under the license in LICENSE.
+//
+// FemtoRV32 "Quark": a multi-cycle RV32I core with RDCYCLE.
+//
+// A port of femtorv32_quark.v from BrunoLevy/learn-fpga (BSD-3-Clause,
+// Bruno Levy and Matthias Koch, 2020-2021), in the configuration that file
+// has by default: no NRV_IS_IO_ADDR, no NRV_COUNTER_WIDTH and no
+// NRV_TWOLEVEL_SHIFTER.
+
+/// The core's clock. Registers with a reset value start at it, which is what
+/// the original's `BENCH` initial block does for the shift counter and the
+/// cycle counter.
+pub domain Fpga { clock: clk }
+
+/// The same clock with no power-on values, as the original is without `BENCH`.
+pub domain Unknown { clock: clk, init: unknown }
+
+/// The memory bus. All accesses are word-aligned: the memory ignores
+/// `addr[1:0]` and the core selects the byte lanes.
+pub interface MemBus {
+    /// The address of the access.
+    addr: out u<32>,
+    /// The data to write, already moved to its byte lanes.
+    wdata: out u<32>,
+    /// One write enable per byte of the word.
+    wmask: out u<4>,
+    /// The word read, for instructions and loads alike.
+    rdata: in u<32>,
+    /// High for one cycle to start a read.
+    rstrb: out bool,
+    /// High while the memory is busy reading.
+    rbusy: in bool,
+    /// High while the memory is busy writing.
+    wbusy: in bool,
+}
+
+/// Bits 31..2 of an instruction. Bits 1..0 are the same in every RV32I
+/// instruction and are not kept.
+struct Instr {
+    funct7: u<7>,
+    rs2: u<5>,
+    rs1: u<5>,
+    funct3: u<3>,
+    rd: u<5>,
+    opcode: u<5>,
+}
+
+/// What an instruction does, from its opcode.
+enum Class {
+    /// rd <- mem[rs1 + Iimm]
+    Load,
+    /// rd <- rs1 OP Iimm
+    AluImm,
+    /// mem[rs1 + Simm] <- rs2
+    Store,
+    /// rd <- rs1 OP rs2
+    AluReg,
+    /// rd <- cycles
+    System,
+    /// rd <- PC + 4, PC <- PC + Jimm
+    Jal,
+    /// rd <- PC + 4, PC <- rs1 + Iimm
+    Jalr,
+    /// rd <- Uimm
+    Lui,
+    /// rd <- PC + Uimm
+    Auipc,
+    /// if rs1 OP rs2 { PC <- PC + Bimm }
+    Branch,
+    /// Any other opcode: rd <- 0.
+    Other,
+}
+
+/// The ALU operation, which is `funct3` of an ALU instruction.
+enum AluOp: u<3> { Add = 0, Sll = 1, Slt = 2, Sltu = 3, Xor = 4, Shr = 5, Or = 6, And = 7 }
+
+/// The width of a load or store.
+enum Size { Byte, Half, Word }
+
+/// The states of the core, one flip-flop each.
+#[encoding(one_hot)]
+enum State { FetchInstr, WaitInstr, Execute, WaitAluOrMem }
+
+/// What the comparisons of two words need, from one 33-bit subtraction.
+struct Compare {
+    /// The low 32 bits of the difference.
+    diff: u<32>,
+    eq: bool,
+    lt: bool,
+    ltu: bool,
+}
+
+/// A store's data and write mask on the byte lanes.
+struct Lanes { data: u<32>, mask: u<4> }
+
+/// What the state machine reads.
+struct Control {
+    /// Active low.
+    reset: bool,
+    rbusy: bool,
+    wbusy: bool,
+    /// A shift is in progress.
+    alu_busy: bool,
+    /// The instruction needs the memory or the shifter after `Execute`.
+    need_to_wait: bool,
+}
+
+fn class_of(opcode: u<5>) -> Class {
+    match opcode {
+        0b00000 => Class::Load,
+        0b00100 => Class::AluImm,
+        0b01000 => Class::Store,
+        0b01100 => Class::AluReg,
+        0b11100 => Class::System,
+        0b11001 => Class::Jalr,
+        0b01101 => Class::Lui,
+        0b00101 => Class::Auipc,
+        0b11000 => Class::Branch,
+        // JAL is decoded from instruction bit 3 alone, which none of the
+        // opcodes above has set.
+        0b???1? => Class::Jal,
+        _ => Class::Other,
+    }
+}
+
+fn size_of(funct3: u<3>) -> Size {
+    match funct3[1:0] {
+        0 => Size::Byte,
+        1 => Size::Half,
+        _ => Size::Word,
+    }
+}
+
+/// The bits of `x` as a value of type `T`.
+fn reinterpret<T, const W: uint>(x: u<W>) -> T {
+    T::from_bits(x)
+}
+
+/// `x` sign-extended to 32 bits.
+fn sext<const W: uint>(x: u<W>) -> u<32> {
+    let v: s<W> = reinterpret(x);
+    (v as s<32>).bits()
+}
+
+// The five immediate formats.
+
+fn imm_i(i: Instr) -> u<32> {
+    sext(i.funct7 ++ i.rs2)
+}
+
+fn imm_s(i: Instr) -> u<32> {
+    sext(i.funct7 ++ i.rd)
+}
+
+fn imm_b(i: Instr) -> u<32> {
+    sext(i.funct7[6] ++ i.rd[0] ++ i.funct7[5:0] ++ i.rd[4:1] ++ 0b0)
+}
+
+fn imm_u(i: Instr) -> u<32> {
+    i.funct7 ++ i.rs2 ++ i.rs1 ++ i.funct3 ++ 0x000
+}
+
+fn imm_j(i: Instr) -> u<32> {
+    sext(i.funct7[6] ++ i.rs1 ++ i.funct3 ++ i.rs2[0] ++ i.funct7[5:0] ++ i.rs2[4:1] ++ 0b0)
+}
+
+fn compare(a: u<32>, b: u<32>) -> Compare {
+    // The sign of the 33-bit difference is the borrow.
+    let diff = a - b;
+    let ltu = diff[32];
+    Compare {
+        diff: diff[31:0],
+        eq: diff[31:0] == 0,
+        lt: if a[31] != b[31] { a[31] } else { ltu },
+        ltu: ltu,
+    }
+}
+
+/// Whether a branch with this `funct3` is taken.
+fn taken(funct3: u<3>, c: Compare) -> bool {
+    match funct3 {
+        0 => c.eq,
+        1 => !c.eq,
+        4 => c.lt,
+        5 => !c.lt,
+        6 => c.ltu,
+        7 => !c.ltu,
+        _ => false,
+    }
+}
+
+/// `x` shifted by one bit: to the left, or to the right with its sign bit
+/// kept if `arithmetic`.
+fn shift_step(x: u<32>, left: bool, arithmetic: bool) -> u<32> {
+    if left { x << 1 } else { (arithmetic && x[31]) ++ x[31:1] }
+}
+
+/// The value a load writes to `rd`: the byte or halfword of `rdata` that
+/// `lane` selects, extended to 32 bits, or all of `rdata`.
+fn load_data(rdata: u<32>, size: Size, unsigned: bool, lane: u<2>) -> u<32> {
+    let half = if lane[1] { rdata[31:16] } else { rdata[15:0] };
+    let byte = if lane[0] { half[15:8] } else { half[7:0] };
+    match size {
+        Size::Byte => if unsigned { byte as u<32> } else { sext(byte) },
+        Size::Half => if unsigned { half as u<32> } else { sext(half) },
+        Size::Word => rdata,
+    }
+}
+
+/// `x` moved to the byte lanes a store at `lane` writes, and their mask.
+fn store_lanes(x: u<32>, size: Size, lane: u<2>) -> Lanes {
+    let byte1 = if lane[0] { x[7:0] } else { x[15:8] };
+    let byte2 = if lane[1] { x[7:0] } else { x[23:16] };
+    let byte3 = if lane[0] { x[7:0] } else if lane[1] { x[15:8] } else { x[31:24] };
+    Lanes {
+        data: byte3 ++ byte2 ++ byte1 ++ x[7:0],
+        mask: match size {
+            Size::Byte => 0b0001 << lane,
+            Size::Half => if lane[1] { 0b1100 } else { 0b0011 },
+            Size::Word => 0b1111,
+        },
+    }
+}
+
+fn next_state(state: State, c: Control) -> State {
+    if !c.reset {
+        // Wait here until the memory is idle.
+        State::WaitAluOrMem
+    } else {
+        match state {
+            State::FetchInstr => State::WaitInstr,
+            // The memory may be slow, as when executing from flash.
+            State::WaitInstr => if c.rbusy { State::WaitInstr } else { State::Execute },
+            State::Execute => if c.need_to_wait { State::WaitAluOrMem } else { State::FetchInstr },
+            State::WaitAluOrMem => {
+                if c.alu_busy || c.rbusy || c.wbusy { State::WaitAluOrMem } else { State::FetchInstr }
+            }
+        }
+    }
+}
+
+fn current(state: State) -> State {
+    state
+}
+
+/// The core. `RESET_ADDR` is where it starts, cut to `ADDR_WIDTH` bits, and
+/// `ADDR_WIDTH` is the width of the program counter and of every address it
+/// computes. `reset` is active low and is sampled at the clock edge.
+module Quark<const RESET_ADDR: u<32>, const ADDR_WIDTH: uint, domain D>(
+    reset: in bool,
+) -> (
+    bus: out MemBus,
+) @D {
+    assert ADDR_WIDTH >= 2 && ADDR_WIDTH <= 32, "ADDR_WIDTH is from 2 to 32";
+
+    reg pc: u<ADDR_WIDTH>;
+    reg instr: Instr;
+    reg rs1: u<32>;
+    reg rs2: u<32>;
+
+    // Decoding.
+
+    let class = class_of(instr.opcode);
+    let op = AluOp::from_bits(instr.funct3);
+    let size = size_of(instr.funct3);
+    let is_alu = class == Class::AluImm || class == Class::AluReg;
+    let is_shift = op == AluOp::Sll || op == AluOp::Shr;
+
+    // The register file. x0 is never written, and it holds 0 from power-on.
+
+    #[read(async), init_file("x0.hex")]
+    mem register_file: [u<32>; 32];
+
+    let write_back = class != Class::Branch && class != Class::Store
+        && (state == State::Execute || state == State::WaitAluOrMem);
+    let write_back_data: u<32> = match class {
+        Class::System => cycles,
+        Class::Lui => imm_u(instr),
+        Class::AluImm | Class::AluReg => alu_out,
+        Class::Auipc => pc_plus_imm as u<32>,
+        Class::Jal | Class::Jalr => pc_plus4 as u<32>,
+        Class::Load => load_data(bus.rdata, size, instr.funct3[2], loadstore_addr[1:0]),
+        Class::Store | Class::Branch | Class::Other => 0,
+    };
+    comb {
+        if write_back && instr.rd != 0 {
+            register_file.write(instr.rd, write_back_data);
+        }
+    }
+
+    // The ALU. Everything but shifts is combinational.
+
+    let alu_in1 = rs1;
+    let alu_in2 = match class {
+        Class::AluReg | Class::Branch => rs2,
+        _ => imm_i(instr),
+    };
+
+    // The adder also computes the target of JALR.
+    let alu_plus = alu_in1 +% alu_in2;
+    let cmp = compare(alu_in1, alu_in2);
+    let alu_out = match op {
+        // Bit 30 of the instruction means SUB only with two registers. In
+        // ADDI it is a bit of the immediate.
+        AluOp::Add => if class == Class::AluReg && instr.funct7[5] { cmp.diff } else { alu_plus },
+        AluOp::Slt => cmp.lt as u<32>,
+        AluOp::Sltu => cmp.ltu as u<32>,
+        AluOp::Xor => alu_in1 ^ alu_in2,
+        AluOp::Or => alu_in1 | alu_in2,
+        AluOp::And => alu_in1 & alu_in2,
+        AluOp::Sll | AluOp::Shr => shifted,
+    };
+
+    // The shifter moves one bit per cycle, and the ALU is busy until the
+    // count reaches zero.
+
+    reg shifted: u<32>;
+    reg shamt: u<5> = 0;
+    let alu_busy = shamt != 0;
+    let alu_wr = state == State::Execute && is_alu;
+    comb {
+        if alu_wr && is_shift {
+            shifted.next = alu_in1;
+            shamt.next = alu_in2[4:0];
+        }
+        if alu_busy {
+            shamt.next = shamt -% 1;
+            shifted.next = shift_step(shifted, op == AluOp::Sll, instr.funct7[5]);
+        }
+    }
+
+    // The program counter and the addresses.
+
+    let pc_plus4 = pc +% 4;
+
+    // One adder for the targets of branches and JAL, and for AUIPC.
+    let pc_offset = match class {
+        Class::Jal => imm_j(instr),
+        Class::Auipc => imm_u(instr),
+        _ => imm_b(instr),
+    };
+    let pc_plus_imm = pc +% pc_offset.trunc::<ADDR_WIDTH>();
+
+    // The address of loads and stores. It is on the bus while any
+    // instruction executes, so the offset follows opcode bit 5, which
+    // is set in a store, for every class.
+    let loadstore_offset = if instr.opcode[3] { imm_s(instr) } else { imm_i(instr) };
+    let loadstore_addr = rs1.trunc::<ADDR_WIDTH>() +% loadstore_offset.trunc::<ADDR_WIDTH>();
+
+    // The memory bus.
+
+    let lanes = store_lanes(rs2, size, loadstore_addr[1:0]);
+    bus.addr = match state {
+        State::FetchInstr | State::WaitInstr => pc as u<32>,
+        _ => loadstore_addr as u<32>,
+    };
+    bus.wdata = lanes.data;
+    bus.wmask = if state == State::Execute && class == Class::Store { lanes.mask } else { 0 };
+    bus.rstrb = (state == State::Execute && class == Class::Load) || state == State::FetchInstr;
+
+    // The state machine. Its state is known from power-on, so that it
+    // cannot start a shift before the first reset.
+
+    let state = std::fsm::Moore::<_, _, _, next_state, current, State::WaitAluOrMem>(Control {
+        reset: reset,
+        rbusy: bus.rbusy,
+        wbusy: bus.wbusy,
+        alu_busy: alu_busy,
+        need_to_wait: class == Class::Load || class == Class::Store || (is_alu && is_shift),
+    });
+
+    // What the states load. `reset` also keeps the fetched instruction and
+    // its operands as they are.
+
+    let jump = class == Class::Jal || (class == Class::Branch && taken(instr.funct3, cmp));
+    comb {
+        if !reset {
+            pc.next = RESET_ADDR.trunc::<ADDR_WIDTH>();
+        } else {
+            match state {
+                State::WaitInstr => {
+                    if !bus.rbusy {
+                        rs1.next = register_file.read(bus.rdata[19:15]);
+                        rs2.next = register_file.read(bus.rdata[24:20]);
+                        instr.next = Instr::from_bits(bus.rdata[31:2]);
+                    }
+                }
+                State::Execute => {
+                    pc.next = if class == Class::Jalr {
+                        alu_plus[ADDR_WIDTH - 1:1] ++ 0b0
+                    } else if jump {
+                        pc_plus_imm
+                    } else {
+                        pc_plus4
+                    };
+                }
+                State::FetchInstr | State::WaitAluOrMem => {}
+            }
+        }
+    }
+
+    // The cycle counter, which every SYSTEM instruction reads.
+
+    reg cycles: u<32> = 0;
+    cycles.next = cycles +% 1;
+}
+
+/// The core with the original's ports. `mem` is a keyword, so no interface
+/// port can flatten to these names.
+pub module FemtoRV32<const RESET_ADDR: u<32> = 0, const ADDR_WIDTH: uint = 24, domain D>(
+    mem_rdata: in u<32>,
+    mem_rbusy: in bool,
+    mem_wbusy: in bool,
+    reset: in bool,
+) -> (
+    mem_addr: out u<32>,
+    mem_wdata: out u<32>,
+    mem_wmask: out u<4>,
+    mem_rstrb: out bool,
+) @D {
+    let core = Quark::<RESET_ADDR, ADDR_WIDTH, D>(reset: reset);
+    core.bus.rdata = mem_rdata;
+    core.bus.rbusy = mem_rbusy;
+    core.bus.wbusy = mem_wbusy;
+    mem_addr = core.bus.addr;
+    mem_wdata = core.bus.wdata;
+    mem_wmask = core.bus.wmask;
+    mem_rstrb = core.bus.rstrb;
+}

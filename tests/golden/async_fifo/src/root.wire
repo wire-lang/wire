@@ -1,0 +1,132 @@
+// sim: --cycles 6
+// From https://github.com/dpretet/async_fifo at commit 606b27e, under the license in LICENSE.
+//
+// A dual-clock FIFO after Cummings, "Simulation and Synthesis Techniques
+// for Asynchronous FIFO Design" (SNUG 2002), ported from dpretet/async_fifo.
+// Each side counts in binary, registers its flags and passes its count to
+// the other side in Gray code.
+
+use std::cdc::Sync2;
+
+/// The write side.
+domain Wr { clock: wclk, reset: wrst_n async low, init: unknown }
+
+/// The read side.
+domain Rd { clock: rclk, reset: rrst_n async low, init: unknown }
+
+/// A FIFO of `2^ASIZE` words of `DSIZE` bits, written in `Wr` and read in
+/// `Rd`. A word is written at each edge where `winc && !wfull`. `rdata` is
+/// the oldest word while `rempty` is false, and `rinc` takes it. `awfull`
+/// is true while the write side sees room for exactly one more word, and
+/// `arempty` while the read side sees exactly one word.
+#[top]
+module AsyncFifo<const DSIZE: uint = 8, const ASIZE: uint = 4>(
+    winc: in bool @Wr,
+    wdata: in u<DSIZE> @Wr,
+    rinc: in bool @Rd,
+) -> (
+    wfull: out bool @Wr,
+    awfull: out bool @Wr,
+    rdata: out u<DSIZE> @Rd,
+    rempty: out bool @Rd,
+    arempty: out bool @Rd,
+) {
+    const SIZED: bool = ASIZE >= 1;
+    assert SIZED, "an `AsyncFifo` holds at least two words";
+    if SIZED {
+        // A write pointer one lap ahead of a read pointer differs from it
+        // in the top two bits of the Gray code, and only there.
+        const LAP: u<ASIZE + 1> = 0b11 << (ASIZE - 1);
+
+        let w = Pointer::<ASIZE, false, Wr>(inc: winc, limit: SyncPtr::<_, Rd, Wr>(r.ptr) ^ LAP);
+        let r = Pointer::<ASIZE, true, Rd>(inc: rinc, limit: SyncPtr::<_, Wr, Rd>(w.ptr));
+
+        wfull = w.stop;
+        awfull = w.near;
+        rempty = r.stop;
+        arempty = r.near;
+
+        rdata = FifoMem::<DSIZE, ASIZE>(
+            we: winc && !w.stop,
+            waddr: w.addr,
+            wdata: wdata,
+            raddr: r.addr,
+        );
+    }
+}
+
+/// One side's pointer: a binary count that addresses the memory, and its
+/// Gray code for the other side. The side stops at `limit`, the Gray
+/// pointer at which it has no room (write side) or no word (read side)
+/// left. `stop` and `near` are registered: whether the pointer is at
+/// `limit`, and whether it is one step before it. `RESET_STOP` is the value
+/// of `stop` in reset.
+module Pointer<const A: uint, const RESET_STOP: bool, domain D>(
+    inc: in bool,
+    limit: in u<A + 1>,
+) -> (
+    stop: out bool,
+    near: out bool,
+    addr: out u<A>,
+    ptr: out u<A + 1>,
+) @D {
+    reg count: u<A + 1> = 0;
+    reg code: u<A + 1> = 0;
+    reg at_limit: bool = RESET_STOP;
+    reg before_limit: bool = false;
+
+    let next = if inc && !at_limit { count +% 1 } else { count };
+    count.next = next;
+    code.next = gray(next);
+    at_limit.next = gray(next) == limit;
+    before_limit.next = gray(next +% 1) == limit;
+
+    assert code == gray(count), "the pointer is not the Gray code of the count";
+
+    stop = at_limit;
+    near = before_limit;
+    addr = count.trunc();
+    ptr = code;
+}
+
+/// The Gray code of `x`: consecutive values differ in one bit.
+fn gray<const W: uint>(x: u<W>) -> u<W> {
+    x ^ (x >> 1)
+}
+
+/// A Gray pointer of `S` brought into `D`, each bit through a `Sync2`.
+module SyncPtr<const W: uint, domain S, domain D>(ptr: in u<W> @S) -> (y: out u<W> @D) {
+    let bits: [bool; W] @D;
+    for i in 0..W {
+        bits[i] = Sync2::<S, D>(ptr[i]);
+    }
+    y = bits.bits();
+}
+
+/// The words: a memory written in `Wr` and read combinationally at `raddr`,
+/// an address of `Rd`. A memory belongs to one domain, so `DomainCast`
+/// takes the address into `Wr` and the word read back into `Rd`. That word
+/// is stable while `rempty` is false, since the write side never writes a
+/// word the read side has yet to take.
+module FifoMem<const DSIZE: uint, const ASIZE: uint>(
+    we: in bool @Wr,
+    waddr: in u<ASIZE> @Wr,
+    wdata: in u<DSIZE> @Wr,
+    raddr: in u<ASIZE> @Rd,
+) -> (rdata: out u<DSIZE> @Rd) {
+    #[read(async)]
+    mem words: [u<DSIZE>; pow2(ASIZE)] @Wr;
+    comb {
+        if we {
+            words.write(waddr, wdata);
+        }
+    }
+
+    let raddr_in_wr = DomainCast::<ASIZE, Rd, Wr>(raddr);
+    rdata = DomainCast::<DSIZE, Wr, Rd>(words.read(raddr_in_wr));
+}
+
+/// `x`, unchanged, as a value of `D`: the Verilog module `domain_cast`,
+/// which is one `assign`. Nothing checks this crossing.
+#[name("domain_cast"), params(W = W)]
+extern module DomainCast<const W: uint, domain S, domain D>(x: in u<W> @S) -> (y: out u<W> @D);

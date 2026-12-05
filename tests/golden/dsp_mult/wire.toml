@@ -1,0 +1,5 @@
+[spool]
+name = "dsp_mult"
+
+[target.default]
+top = "DspMult::<16>"

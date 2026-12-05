@@ -1,0 +1,100 @@
+// sim: --cycles 6 --set input_tdata=5 --set input_tvalid=1 --set output_tready=1 --set rate=2
+// From https://github.com/alexforencich/verilog-dsp at commit 67c3ed7, under the license in LICENSE.
+//
+// Cascaded integrator-comb (CIC) decimator.
+//
+// A port of rtl/cic_decimator.v from alexforencich/verilog-dsp
+// (Copyright (c) 2015 Alex Forencich, MIT license).
+//
+//                       ,---.
+// IN -->(+)--------+--->| V |----+------->(-)--- OUT
+//        ^         |    `---'    |         ^
+//        |         |             |         |
+//        +-- z-1 --+             +-- z-M --+
+//
+//       \___________/           \___________/
+//             N                       N
+//
+//         Integrate    Decimate     Comb
+
+/// An AXI-stream style bus. A word transfers at each edge where `tvalid`
+/// and `tready` are both true.
+interface Axis<T> {
+    tdata: out T,
+    tvalid: out bool,
+    tready: in bool,
+}
+
+/// `base` to the power `exp`.
+fn pow(const base: uint, const exp: uint) -> uint {
+    if exp == 0 { 1 } else { base * pow(base, exp - 1) }
+}
+
+/// A decimator of `N` integrators and `N` comb stages, each comb with a
+/// delay of `M` output samples. `rate` input samples give one output
+/// sample, at most `RMAX`. A `rate` of 0, or above `RMAX`, selects `RMAX`.
+///
+/// The gain is `(rate * M)^N`, so the registers default to the width that
+/// holds a full-scale input at the rate `RMAX`.
+module CicDecimator<
+    const WIDTH: uint = 16,
+    const RMAX: uint = 2,
+    const M: uint = 1,
+    const N: uint = 2,
+    const REG_WIDTH: uint = WIDTH + clog2(pow(RMAX * M, N)),
+>(
+    input: in Axis<s<WIDTH>>,
+    rate: in u<clog2(RMAX + 1)>,
+) -> (
+    output: out Axis<s<REG_WIDTH>>,
+) {
+    assert REG_WIDTH >= WIDTH, "the registers hold at least an input sample";
+
+    // The place of the next input sample in its output period. The sample
+    // at place 0 is taken at the edge where an output word leaves, so it
+    // waits for `output.tready`.
+    reg cycle: u<clog2(RMAX + 1)> = 0;
+    input.tready = output.tready || cycle != 0;
+    output.tvalid = input.tvalid && cycle == 0;
+
+    let take = input.tvalid && input.tready;
+    let give = output.tvalid && output.tready;
+
+    // A period has `rate` samples, or `RMAX` if `rate` is 0 or larger.
+    let more = cycle < RMAX - 1 && (rate == 0 || cycle + 1 < rate);
+    comb {
+        if take {
+            cycle.next = if more { cycle +% 1 } else { 0 };
+        }
+    }
+
+    // The integrators run at the input rate. The first adds the input and
+    // each other one the integrator before it. All of them wrap.
+    reg sums: [s<REG_WIDTH>; N] = [0; N];
+    comb {
+        if take {
+            sums.next[0] = sums[0] +% (input.tdata as s<REG_WIDTH>);
+            for k in 1..N {
+                sums.next[k] = sums[k] +% sums[k - 1];
+            }
+        }
+    }
+
+    // The comb stages run at the output rate. Each subtracts what it was
+    // given `M` output samples earlier, kept in its delay line.
+    reg lines: [[s<REG_WIDTH>; M]; N] = [[0; M]; N];
+    reg diffs: [s<REG_WIDTH>; N] = [0; N];
+    comb {
+        if give {
+            for k in 0..N {
+                let x = if k == 0 { sums[N - 1] } else { diffs[k - 1] };
+                lines.next[k][0] = x;
+                for i in 1..M {
+                    lines.next[k][i] = lines[k][i - 1];
+                }
+                diffs.next[k] = x -% lines[k][M - 1];
+            }
+        }
+    }
+    output.tdata = diffs[N - 1];
+}

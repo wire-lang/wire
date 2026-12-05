@@ -1,0 +1,5 @@
+[spool]
+name = "femtorv32"
+
+[target.default]
+top = "FemtoRV32::<0, 24, Fpga>"

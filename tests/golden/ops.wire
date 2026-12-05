@@ -1,0 +1,23 @@
+// sim: --set a=200 --set b=7 --set c=-100 --set d=3 --set n=5 --set w=1000000000000000000001 --set v=77
+// Every operator kind in one module, at widths where Verilog would widen or
+// sign-extend an operand if the backend let it.
+module Ops(a: in u<8>, b: in u<8>, c: in s<8>, d: in s<8>, n: in u<3>, w: in u<70>, v: in u<70>) -> (
+    y0: out u<8>, y1: out u<18>, y2: out s<8>, y3: out bool, y4: out u<8>, y5: out s<16>, y6: out u<70>, y7: out u<8>, y8: out s<8>,
+) {
+    // Arithmetic whose result width differs from its operands, read by a wider context.
+    y1 = (a + b) * (a - b).bits().trunc::<8>() + (a as u<17>);
+    // Signed division, remainder and shifts under unsigned operators.
+    let q: s<9> = if d == 0 { 0 } else { c / d };
+    let r: s<8> = if d == 0 { 0 } else { c % d };
+    y2 = (q.trunc::<8>() +% r) >> n;
+    y8 = (c >> n) +% (d << n);
+    // Comparisons of both signs feeding a selection.
+    y3 = (c < d) != (a < b) || (c >= d && a <= b);
+    y0 = if c < d { (a +% b) >> n } else { (a -% b) << n };
+    // Mixed widths: slices, concatenations and extensions in one expression.
+    y4 = ((a ++ b) >> n)[11:4] ^ (b[7:4] ++ a[3:0]) +% ((a[n] ++ 0b0000000) | (b >> 1));
+    y5 = ((c as s<16>) *% 3) -% (d as s<16>);
+    // Wider than 64 bits.
+    y6 = (w +% v) ^ (w >> n) ^ ((v << n) -% 0x2aaaaaaaaaaaaaaaaa);
+    y7 = if (w < v) == (a[0]) { (w[69:62] +% a) } else { !b +% 1 };
+}

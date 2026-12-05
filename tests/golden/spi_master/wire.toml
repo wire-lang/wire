@@ -1,0 +1,5 @@
+[spool]
+name = "spi_master"
+
+[target.default]
+top = "SPI_Master_With_Single_CS::<0, 2, 2, 1>"
