@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Watchdog (
     input wire sclk,
     input wire kick,

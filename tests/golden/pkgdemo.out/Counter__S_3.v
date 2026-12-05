@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Counter__S_3 (
     input wire clk,
     input wire rst,

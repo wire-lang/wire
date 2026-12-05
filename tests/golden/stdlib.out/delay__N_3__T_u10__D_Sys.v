@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module delay__N_3__T_u10__D_Sys (
     input wire clk,
     /* verilator lint_off UNUSEDSIGNAL */

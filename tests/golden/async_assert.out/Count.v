@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Count (
     input wire clk_pix,
     input wire rst_n,

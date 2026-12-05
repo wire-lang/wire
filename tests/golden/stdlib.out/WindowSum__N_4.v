@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module WindowSum__N_4 (
     input wire clk,
     input wire rst,

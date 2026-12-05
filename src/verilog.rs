@@ -12,9 +12,16 @@ use crate::ir::{
 };
 use crate::lexer::Symbol;
 
+/// The first line of every module's text. Other tools reject or warn about
+/// a design in which only some modules have a time scale. The modules have
+/// no delays, and a precision of 1 ns refines no design that has 1 ns or
+/// finer.
+pub const TIMESCALE: &str = "`timescale 1ns / 1ns";
+
 /// One Verilog module per emitted module, with its name: each module the
 /// top module reaches through instances, other than extern modules. A
-/// module comes after every module it instantiates.
+/// module comes after every module it instantiates. Each text starts with
+/// `TIMESCALE`.
 pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
     emit(design).0
 }
@@ -286,6 +293,7 @@ fn emit_module(
         ports.push((declaration, false, &inout.name));
     }
 
+    writeln!(out, "{TIMESCALE}").unwrap();
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
     for (index, (port, unread, name)) in ports.iter().enumerate() {
         // An escaped name's terminating space is redundant before a line break.
@@ -1455,6 +1463,34 @@ mod tests {
     }
 
     #[test]
+    fn every_module_starts_with_the_timescale() {
+        let design = compile(
+            SourceId::new(0),
+            "module Counter(en: in bool) -> (count: out u<4>) {
+                reg c: u<4> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c;
+                assert c != 15, \"wraps\";
+            }
+            #[top]
+            module Top(go: in bool) -> (leds: out u<4>) { leds = Counter(en: go); }",
+        )
+        .unwrap();
+        let modules = emit_verilog(&design);
+        assert_eq!(modules.len(), 2);
+        for (name, text) in &modules {
+            let mut lines = text.lines();
+            assert_eq!(lines.next(), Some("`timescale 1ns / 1ns"), "{text}");
+            assert_eq!(
+                lines.next(),
+                Some(format!("module {name} (").as_str()),
+                "{text}"
+            );
+            assert_eq!(text.matches("`timescale").count(), 1, "{text}");
+        }
+    }
+
+    #[test]
     fn a_module_with_an_ordering_waives_constant_comparisons() {
         let out = verilog(
             "module M(a: in u<4>, b: in u<4>) -> (y: out bool, z: out u<4>) {
@@ -1716,7 +1752,10 @@ mod tests {
                 end = bit & begin;
             }",
         );
-        assert!(out.starts_with("module \\logic (\n"), "{out}");
+        assert!(
+            out.starts_with(&format!("{TIMESCALE}\nmodule \\logic (\n")),
+            "{out}"
+        );
         assert!(out.contains("output wire \\end\n);"), "{out}");
         assert!(out.contains("= \\bit ? \\byte : "), "{out}");
         assert!(out.contains("= \\byte << \\int ;"), "{out}");
@@ -2264,7 +2303,9 @@ mod tests {
 ";
         assert!(out.contains(block), "{out}");
         assert!(
-            out.starts_with("module M (\n    input wire c,\n    input wire r_n,"),
+            out.starts_with(&format!(
+                "{TIMESCALE}\nmodule M (\n    input wire c,\n    input wire r_n,"
+            )),
             "{out}"
         );
     }
@@ -2448,7 +2489,9 @@ mod tests {
         assert!(out.contains("    wire drst_n;\n"), "{out}");
         assert!(out.contains(".r(drst_n)"), "{out}");
         assert!(
-            out.starts_with("module Gen (\n    input wire dclk,\n    input wire drst_n,"),
+            out.starts_with(&format!(
+                "{TIMESCALE}\nmodule Gen (\n    input wire dclk,\n    input wire drst_n,"
+            )),
             "{out}"
         );
         let top = &out[out.find("module T (").expect("the top module")..];

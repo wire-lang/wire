@@ -1,3 +1,4 @@
+`timescale 1ns / 1ps
 /* verilator lint_off DECLFILENAME */
 /* verilator lint_off UNUSEDPARAM */
 /* verilator lint_off UNUSEDSIGNAL */

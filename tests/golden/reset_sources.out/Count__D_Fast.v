@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Count__D_Fast (
     input wire fclk,
     input wire frst,

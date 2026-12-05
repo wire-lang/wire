@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Count__D_Slow (
     input wire sclk,
     input wire srst_n,

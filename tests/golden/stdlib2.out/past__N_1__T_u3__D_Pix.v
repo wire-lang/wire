@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module past__N_1__T_u3__D_Pix (
     input wire pclk,
     input wire prst,

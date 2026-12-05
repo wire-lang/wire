@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Synchronizer__D_Fast__S_Sys__STAGES_2 (
     input wire fclk,
     input wire raw,

@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Top (
     input wire fclk,
     input wire sclk,

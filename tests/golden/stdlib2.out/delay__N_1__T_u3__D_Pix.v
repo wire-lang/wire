@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module delay__N_1__T_u3__D_Pix (
     input wire pclk,
     /* verilator lint_off UNUSEDSIGNAL */

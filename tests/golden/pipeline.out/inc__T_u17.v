@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module inc__T_u17 (
     input wire clk,
     /* verilator lint_off UNUSEDSIGNAL */

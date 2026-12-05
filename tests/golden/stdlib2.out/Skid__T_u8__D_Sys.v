@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Skid__T_u8__D_Sys (
     input wire clk,
     input wire rst,

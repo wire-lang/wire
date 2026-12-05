@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Parity__N_8 (
     input wire [7:0] a,
     output wire odd

@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Delay__N_2__T_u8 (
     input wire clk,
     input wire rst,

@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module stable__T_u3__D_Pix (
     input wire pclk,
     input wire prst,

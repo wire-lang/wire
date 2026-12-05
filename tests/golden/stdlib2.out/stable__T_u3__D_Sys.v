@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module stable__T_u3__D_Sys (
     input wire clk,
     input wire rst,

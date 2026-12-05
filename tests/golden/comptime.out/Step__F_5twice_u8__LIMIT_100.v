@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Step__F_5twice_u8__LIMIT_100 (
     input wire clk,
     input wire rst,

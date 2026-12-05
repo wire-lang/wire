@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module GrayCount__W_3__S_Sys__D_Pix (
     input wire clk,
     input wire rst,

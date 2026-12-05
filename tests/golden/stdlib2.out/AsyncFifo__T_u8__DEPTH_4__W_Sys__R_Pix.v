@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix (
     input wire clk,
     input wire rst,

@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module past__N_1__T_bool__D_Sys (
     input wire clk,
     input wire rst,

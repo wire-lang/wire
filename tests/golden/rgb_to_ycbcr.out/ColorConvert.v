@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module ColorConvert (
     input wire pix_clk,
     input wire pix_rst,

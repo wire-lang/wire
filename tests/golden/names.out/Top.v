@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Top (
     input wire [7:0] a,
     input wire [7:0] b,

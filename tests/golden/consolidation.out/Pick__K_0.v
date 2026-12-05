@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Pick__K_0 (
     /* verilator lint_off UNUSEDSIGNAL */
     input wire [7:0] a,

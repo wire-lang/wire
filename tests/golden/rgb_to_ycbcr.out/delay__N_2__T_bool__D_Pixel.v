@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module delay__N_2__T_bool__D_Pixel (
     input wire pix_clk,
     /* verilator lint_off UNUSEDSIGNAL */

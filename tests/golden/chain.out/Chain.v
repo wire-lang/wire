@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Chain (
     input wire clk,
     input wire rst,

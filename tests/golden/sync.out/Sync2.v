@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Sync2 (
     input wire fclk,
     input wire frst,

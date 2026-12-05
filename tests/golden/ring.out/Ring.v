@@ -1,3 +1,4 @@
+`timescale 1ns / 1ns
 module Ring (
     input wire [9:0] word,
     input wire [3:0] at,

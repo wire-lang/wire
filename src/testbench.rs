@@ -10,7 +10,7 @@ use std::{env, fs, process};
 use crate::bits::Bits;
 use crate::ir::{Design, Domain, DomainId, Edge, Reset, ResetPolarity, Signal};
 use crate::sim::Value;
-use crate::verilog::{ident, range};
+use crate::verilog::{TIMESCALE, ident, range};
 
 /// One edge time: the inputs and resets to apply, the outputs they must
 /// produce before the edge, and the domains with an active edge.
@@ -29,7 +29,8 @@ fn literal(bits: &Bits) -> String {
 
 /// A testbench module `wire_testbench` that applies `events` to the top
 /// module of `design` and prints `PASS` if every output matched, or each
-/// mismatch and `FAIL`.
+/// mismatch and `FAIL`. It starts with the modules' `timescale` line, so
+/// no module of a run is without a time scale.
 pub fn testbench(design: &Design, events: &[Event]) -> String {
     let module = design.top();
 
@@ -44,6 +45,8 @@ pub fn testbench(design: &Design, events: &[Event]) -> String {
         .collect();
 
     let mut out = String::new();
+
+    writeln!(out, "{TIMESCALE}").unwrap();
 
     // Names in wire source can't contain `$`, so `tb$errors` can't collide
     // with a port.
@@ -257,8 +260,6 @@ pub fn run(
         "--x-initial",
         "0",
         "--timing",
-        "--timescale",
-        "1ns/1ns",
         "-Wno-fatal",
         "--build-jobs",
         "0",
@@ -464,6 +465,10 @@ pub(crate) mod tests {
 
         let out = testbench(&design, &events);
 
+        assert!(
+            out.starts_with("`timescale 1ns / 1ns\nmodule wire_testbench;\n"),
+            "{out}"
+        );
         assert!(out.contains("    reg [7:0] a;"), "{out}");
         assert!(out.contains("    M tb$dut (.a(a), .b(b), .y(y));"), "{out}");
         assert!(out.contains("        a = 8'hff;"), "{out}");
@@ -1927,6 +1932,7 @@ pub(crate) mod tests {
             .collect();
         // The PLL's feedback input is read, but not combinationally.
         let pll = [
+            "`timescale 1ns / 1ps",
             "/* verilator lint_off UNUSEDPARAM */",
             "module PLLE2_BASE #(parameter MULT = 1, parameter BIG = 0, parameter OFF = 0, parameter MODE = \"\") (",
             "    input wire CLKIN1, input wire CLKFBIN,",
@@ -1941,6 +1947,7 @@ pub(crate) mod tests {
             "/* verilator lint_on UNUSEDPARAM */",
         ];
         let pad = [
+            "`timescale 1ns / 1ps",
             "module Pad (input wire i, inout wire [1:0] io, output wire o);",
             "    assign io = i ? 2'b11 : 2'bzz;",
             "    assign o = io[0];",
@@ -1952,6 +1959,57 @@ pub(crate) mod tests {
             let text: Vec<String> = files.iter().map(|(_, text)| text.clone()).collect();
             panic!("{error}\n{}", text.join("\n"));
         }
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn emitted_modules_lint_next_to_a_module_with_a_timescale() {
+        let design = compile(
+            SourceId::new(0),
+            "module Counter(en: in bool) -> (count: out u<8>) {
+                reg c: u<8> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c;
+            }",
+        )
+        .expect("source compiles");
+        let emitted: Vec<(String, String)> = emit_verilog(&design)
+            .into_iter()
+            .map(|(name, text)| (format!("{name}.v"), text))
+            .collect();
+        assert_eq!(emitted.len(), 1);
+        let wrapper = [
+            "`timescale 1ns / 1ps",
+            "`default_nettype none",
+            "module Top (",
+            "    input wire clk,",
+            "    input wire rst,",
+            "    input wire en,",
+            "    output wire [7:0] count",
+            ");",
+            "    Counter u_counter (.clk(clk), .rst(rst), .en(en), .count(count));",
+            "endmodule",
+        ];
+        let wrapper = ("Top.v".to_string(), wrapper.join("\n") + "\n");
+
+        // Verilator reports any warning of `-Wall` as a failure.
+        let emitted_first = [emitted[0].clone(), wrapper.clone()];
+        let wrapper_first = [wrapper.clone(), emitted[0].clone()];
+        for files in [&emitted_first, &wrapper_first] {
+            if let Err(error) = lint(files) {
+                panic!("{error}\n{}\n{}", files[0].1, files[1].1);
+            }
+        }
+
+        // Without its first line, the emitted module is the only one
+        // without a time scale.
+        let (file, text) = &emitted[0];
+        let bare = text
+            .strip_prefix(TIMESCALE)
+            .expect("the text starts with the directive");
+        let error = lint(&[(file.clone(), bare.trim_start().to_string()), wrapper])
+            .expect_err("a module without a time scale next to one with it");
+        assert!(error.contains("TIMESCALEMOD"), "{error}");
     }
 
     #[test]
