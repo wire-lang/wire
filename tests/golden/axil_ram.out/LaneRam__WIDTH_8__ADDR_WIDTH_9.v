@@ -528,9 +528,6 @@ module LaneRam__WIDTH_8__ADDR_WIDTH_9 (
     end
     reg [7:0] word_0;
     initial word_0 = 8'd0;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [7:0] words = word_0;
-    /* verilator lint_on UNUSEDSIGNAL */
     wire selected_0 = 1'b1;
     wire _t12 = write & selected_0;
     wire _t15 = _t12 ? 1'b1 : 1'b0;

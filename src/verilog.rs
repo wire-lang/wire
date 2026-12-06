@@ -264,11 +264,14 @@ fn emit_module(
     let mut unread_inputs = vec![false; module.inputs.len()];
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Input(port) = node.kind {
-            unread_inputs[port] = !module.inputs[port].signed && unused[index];
+            unread_inputs[port] = match module.inputs[port].signed {
+                true => !printing.emitted(NodeId(index as u32)),
+                false => unused[index],
+            };
         }
     }
 
-    // A domain's clock is read by its emitted registers, the declared
+    // A domain's clock is read by its emitted registers, the emitted
     // memories it writes or reads, its assertions and the instances with a
     // port for it. Its reset is read by the emitted registers it loads, its
     // assertions and the instances with a port for it.
@@ -298,10 +301,9 @@ fn emit_module(
                 }
         });
         let writes = clocking.signal == Signal::Clock
-            && module
-                .memories
-                .iter()
-                .any(|memory| memory.domain == id && !memory.writes.is_empty());
+            && module.memories.iter().enumerate().any(|(index, memory)| {
+                printing.memories[index] && memory.domain == id && !memory.writes.is_empty()
+            });
         registers
             || writes
             || module
@@ -409,20 +411,17 @@ fn emit_module(
     }
 
     for (index, memory) in module.memories.iter().enumerate() {
-        if !declared(memory) {
+        if !printing.memories[index] {
             continue;
         }
         let memory_name = memory_names[index].as_str();
-        let reads = module.nodes.iter().enumerate().any(|(id, node)| {
-            printing.emitted(NodeId(id as u32))
-                && matches!(node.kind, NodeKind::MemRead { memory, .. } if memory.0 as usize == index)
-        });
-        let declaration = format!(
-            "reg {}{memory_name} [0:{}];",
+        writeln!(
+            out,
+            "    reg {}{memory_name} [0:{}];",
             range(memory.width),
             memory.depth - 1
-        );
-        declare(&mut out, !reads, &declaration);
+        )
+        .unwrap();
         if !memory.init.is_empty() {
             writeln!(out, "    initial begin").unwrap();
             for (word, bits) in memory.init.iter().enumerate() {
@@ -724,7 +723,7 @@ fn emit_module(
 
     // Per memory, one `always` block for its write ports and sync reads.
     for (index, memory) in module.memories.iter().enumerate() {
-        if !declared(memory) {
+        if !printing.memories[index] {
             continue;
         }
         let memory_name = memory_names[index].as_str();
@@ -1242,9 +1241,14 @@ fn string_literal(text: &str) -> String {
 
 /// The nodes a module reads at clock edges: the next values of the
 /// registers and the addresses of the sync reads from declared memories
-/// that `emitted` accepts, write-port operands, and the conditions of
-/// assertions and those they run under.
-fn edge_operands(module: &Module, emitted: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
+/// that `emitted` accepts, the write-port operands of the memories that
+/// `memory_emitted` accepts, and the conditions of assertions and those
+/// they run under.
+fn edge_operands(
+    module: &Module,
+    emitted: impl Fn(NodeId) -> bool,
+    memory_emitted: impl Fn(usize) -> bool,
+) -> Vec<NodeId> {
     let mut operands = Vec::new();
     for assertion in &module.assertions {
         operands.push(assertion.condition);
@@ -1257,12 +1261,20 @@ fn edge_operands(module: &Module, emitted: impl Fn(NodeId) -> bool) -> Vec<NodeI
             operands.push(operand);
         }
     }
-    for memory in &module.memories {
-        for port in &memory.writes {
-            operands.extend([port.address, port.data, port.enable]);
+    for (index, memory) in module.memories.iter().enumerate() {
+        if memory_emitted(index) {
+            operands.extend(write_operands(memory));
         }
     }
     operands
+}
+
+/// The address, data and enable of each write port of `memory`.
+fn write_operands(memory: &Memory) -> impl Iterator<Item = NodeId> + '_ {
+    memory
+        .writes
+        .iter()
+        .flat_map(|port| [port.address, port.data, port.enable])
 }
 
 /// What a register or a sync read from a declared memory reads at a clock
@@ -1372,10 +1384,14 @@ fn reads(
         .instances
         .iter()
         .flat_map(|instance| &instance.inputs);
-    for operand in edge_operands(module, |id| printing.live[id.0 as usize])
-        .into_iter()
-        .chain(outputs)
-        .chain(inputs.copied())
+    for operand in edge_operands(
+        module,
+        |id| printing.live[id.0 as usize],
+        |index| printing.memories[index],
+    )
+    .into_iter()
+    .chain(outputs)
+    .chain(inputs.copied())
     {
         if !literal(operand) {
             whole[printing.shown(operand).0 as usize] = true;
@@ -1419,9 +1435,10 @@ struct Printing {
     took: Vec<Option<NodeId>>,
     /// For a temporary, the output whose `assign` takes its operator.
     assigned: Vec<Option<usize>>,
-    /// Whether each node is emitted: what is read, and every node that is
-    /// not a temporary or a literal.
+    /// Whether each node is emitted: whether it is read.
     live: Vec<bool>,
+    /// Whether each memory is emitted: whether an emitted read reads it.
+    memories: Vec<bool>,
 }
 
 impl Printing {
@@ -1444,21 +1461,23 @@ impl Printing {
             }
         }
 
-        let live = live(module, literals, &canon);
+        let (live, memories) = live(module, &canon);
         let mut printing = Self {
             canon,
             taker: vec![None; count],
             took: vec![None; count],
             assigned: vec![None; count],
             live,
+            memories,
         };
 
-        // A named wire takes the temporary its driver prints as, unless an
-        // earlier one took it.
+        // An emitted named wire takes the temporary its driver prints as,
+        // unless an earlier one took it.
         for &id in &module.order {
             let node = module.node(id);
             if let NodeKind::Wire { driver } = node.kind
                 && node.name.is_some()
+                && printing.live[id.0 as usize]
             {
                 let temporary = printing.canon[driver.0 as usize];
                 let index = temporary.0 as usize;
@@ -1484,10 +1503,14 @@ impl Printing {
             .instances
             .iter()
             .flat_map(|instance| &instance.inputs);
-        for operand in edge_operands(module, |id| printing.live[id.0 as usize])
-            .into_iter()
-            .chain(outputs)
-            .chain(inputs.copied())
+        for operand in edge_operands(
+            module,
+            |id| printing.live[id.0 as usize],
+            |index| printing.memories[index],
+        )
+        .into_iter()
+        .chain(outputs)
+        .chain(inputs.copied())
         {
             readers[printing.canon[operand.0 as usize].0 as usize] += 1;
         }
@@ -1529,47 +1552,41 @@ impl Printing {
     }
 }
 
-/// Which nodes are emitted. An input and a node with a source name always
-/// are. So is what an emitted node, an output, a memory's write ports, an
-/// instance input or an assertion reads, as printed, where an emitted
-/// register also reads its next value and an emitted sync read its address.
-fn live(module: &Module, literals: &[Option<String>], canon: &[NodeId]) -> Vec<bool> {
+/// Which nodes and memories are emitted: what an output, an instance input
+/// or an assertion reads, as printed, and what an emitted node or memory
+/// reads in turn. An emitted register also reads its next value, an
+/// emitted sync read its address, and an emitted memory its write ports'
+/// operands. A memory is emitted when an emitted read reads it.
+fn live(module: &Module, canon: &[NodeId]) -> (Vec<bool>, Vec<bool>) {
     let mut live = vec![false; module.nodes.len()];
-    let mut stack: Vec<NodeId> = module
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(index, _)| NodeId(index as u32))
-        .filter(|&id| {
-            let node = module.node(id);
-            canon[id.0 as usize] == id
-                && literals[id.0 as usize].is_none()
-                && (node.name.is_some() || matches!(node.kind, NodeKind::Input(_)))
-        })
-        .collect();
+    let mut memories = vec![false; module.memories.len()];
     let outputs = module.outputs.iter().map(|output| output.node());
     let inputs = module
         .instances
         .iter()
         .flat_map(|instance| &instance.inputs);
-    stack.extend(
-        edge_operands(module, |_| false)
-            .into_iter()
-            .chain(outputs)
-            .chain(inputs.copied())
-            .map(|operand| canon[operand.0 as usize]),
-    );
+    let mut stack: Vec<NodeId> = edge_operands(module, |_| false, |_| false)
+        .into_iter()
+        .chain(outputs)
+        .chain(inputs.copied())
+        .map(|operand| canon[operand.0 as usize])
+        .collect();
     while let Some(id) = stack.pop() {
         if std::mem::replace(&mut live[id.0 as usize], true) {
             continue;
         }
         let node = module.node(id);
         let operands = verilog_operands(module, node.kind).chain(edge_operand(module, node));
-        for operand in operands {
-            stack.push(canon[operand.0 as usize]);
+        stack.extend(operands.map(|operand| canon[operand.0 as usize]));
+        if let NodeKind::MemRead { memory, .. } = node.kind
+            && declared(module.memory(memory))
+            && !std::mem::replace(&mut memories[memory.0 as usize], true)
+        {
+            let operands = write_operands(module.memory(memory));
+            stack.extend(operands.map(|operand| canon[operand.0 as usize]));
         }
     }
-    live
+    (live, memories)
 }
 
 /// What makes two nodes print as one: the value of a constant, poison, or
@@ -2029,18 +2046,20 @@ mod tests {
     #[test]
     fn unread_signals_are_waived_where_they_are_declared() {
         let out = verilog(
-            "module Spare(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+            "module Spare(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<4>) {
                 reg r: u<8> = 0;
                 r.next = a;
                 let spare = a +% 1;
                 y = a;
+                z = r[3:0];
             }",
         );
         assert!(waived(&out, "input wire [7:0] b,"), "{out}");
         assert!(waived(&out, "reg [7:0] r;"), "{out}");
-        assert!(waived(&out, "wire [7:0] spare = "), "{out}");
+        assert!(!out.contains("spare"), "{out}");
         assert!(!waived(&out, "input wire [7:0] a,"), "{out}");
-        assert_eq!(out.matches("lint_off UNUSEDSIGNAL").count(), 3, "{out}");
+        assert!(!waived(&out, "input wire clk,"), "{out}");
+        assert_eq!(out.matches("lint_off UNUSEDSIGNAL").count(), 2, "{out}");
     }
 
     #[test]
@@ -2709,7 +2728,10 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("    reg [3:0] ram [0:3];\n"), "{out}");
-        assert!(waived(&out, "reg [3:0] sink [0:1];"), "{out}");
+        assert!(
+            !out.contains("sink"),
+            "a memory nothing reads is not emitted: {out}"
+        );
         assert!(
             !out.contains("empty"),
             "a memory nothing writes holds only x: {out}"
@@ -3189,10 +3211,11 @@ mod tests {
     #[test]
     fn identical_expressions_print_as_one_wire() {
         let out = verilog(
-            "module M(a: in u<4>) -> (y: out u<4>) {
+            "module M(a: in u<4>) -> (y: out u<4>, z: out u<4>) {
                 reg r: u<4> = 0;
                 r.next = a +% 1;
                 y = a +% 1;
+                z = r;
             }",
         );
         assert_eq!(out.matches(" = a + 4'd1;").count(), 1, "{out}");
@@ -3210,11 +3233,12 @@ mod tests {
     #[test]
     fn a_later_equal_expression_names_the_wire_that_took_it() {
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>, z: out u<4>) {
                 reg r: u<4> = 0;
                 let sum = a +% b;
                 r.next = sum;
                 y = a +% b;
+                z = r;
             }",
         );
         assert!(out.contains("    wire [3:0] sum = a + b;\n"), "{out}");
@@ -3223,11 +3247,13 @@ mod tests {
     }
 
     #[test]
-    fn unread_temporaries_are_not_emitted_and_unread_names_stay() {
+    fn unread_signals_are_not_emitted_whatever_their_name() {
         // The first assignment to `y` leaves `a + b` unread.
         let out = verilog(
             "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
                 let debug = a ^ b;
+                #[name(\"probe\")]
+                let pinned = a & b;
                 comb {
                     y = a +% b;
                     y = a -% b;
@@ -3235,7 +3261,9 @@ mod tests {
             }",
         );
         assert!(!out.contains("a + b"), "{out}");
-        assert!(waived(&out, "wire [3:0] debug = a ^ b;"), "{out}");
+        assert!(!out.contains("debug"), "{out}");
+        assert!(!out.contains("probe"), "{out}");
+        assert!(!out.contains("lint_off"), "{out}");
         assert!(out.contains("assign y = a - b;"), "{out}");
     }
 
@@ -3303,59 +3331,57 @@ mod tests {
             }",
         );
         assert!(!out.contains("reg [1:0]"), "{out}");
-        assert!(!out.contains("= ram["), "{out}");
-        assert!(waived(&out, "reg [3:0] ram [0:3];"), "{out}");
-        assert!(out.contains("ram[a] <= d;"), "{out}");
+        // Nothing else reads the memory, so it goes too, and so do its
+        // write port and the clock.
+        assert!(!out.contains("ram"), "{out}");
+        assert!(waived(&out, "input wire we,"), "{out}");
+        assert!(waived(&out, "input wire clk,"), "{out}");
+        assert!(out.contains("assign y = d;"), "{out}");
     }
 
     #[test]
-    fn an_unread_register_without_a_name_is_not_emitted() {
-        let source = "module M(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
-            reg spare: u<8> = 0;
-            spare.next = a +% b;
-            reg kept: u<8> = 0;
-            kept.next = a ^ b;
-            y = a;
-        }";
-        let mut design = compile(SourceId::new(0), source).unwrap();
-        for module in &mut design.modules {
-            for node in &mut module.nodes {
-                if node
-                    .name
-                    .as_ref()
-                    .is_some_and(|name| name.as_str() == "spare")
-                {
-                    node.name = None;
-                }
-            }
-        }
-        let out: String = emit_verilog(&design)
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect();
+    fn an_unread_register_is_not_emitted_with_what_only_it_reads() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {
+                reg spare: u<8> = 0;
+                spare.next = a +% b;
+                reg kept: u<8> = 0;
+                kept.next = a ^ b;
+                y = a;
+                z = kept;
+            }",
+        );
         assert!(!out.contains("a + b"), "{out}");
         assert!(!out.contains("spare"), "{out}");
-        assert!(waived(&out, "reg [7:0] kept;"), "{out}");
+        assert!(out.contains("    reg [7:0] kept;\n"), "{out}");
         assert!(out.contains(" = a ^ b;"), "{out}");
     }
 
     #[test]
+    fn an_unread_named_wire_leaves_its_temporary_to_the_next() {
+        let out = verilog(
+            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+                reg r: u<4> = 0;
+                let first = a +% b;
+                let second = a +% b;
+                r.next = second;
+                y = r;
+            }",
+        );
+        assert!(!out.contains("first"), "{out}");
+        assert!(out.contains("    wire [3:0] second = a + b;\n"), "{out}");
+        assert!(out.contains("r <= second;"), "{out}");
+    }
+
+    #[test]
     fn a_clock_nothing_emitted_reads_is_waived() {
-        let source = "module M(a: in u<8>) -> (y: out u<8>) {
-            reg spare: u<8> = 0;
-            spare.next = a;
-            y = a;
-        }";
-        let mut design = compile(SourceId::new(0), source).unwrap();
-        for module in &mut design.modules {
-            for node in &mut module.nodes {
-                node.name = None;
-            }
-        }
-        let out: String = emit_verilog(&design)
-            .into_iter()
-            .map(|(_, text)| text)
-            .collect();
+        let out = verilog(
+            "module M(a: in u<8>) -> (y: out u<8>) {
+                reg spare: u<8> = 0;
+                spare.next = a;
+                y = a;
+            }",
+        );
         assert!(!out.contains("always"), "{out}");
         assert!(waived(&out, "input wire clk,"), "{out}");
         assert!(waived(&out, "input wire rst,"), "{out}");

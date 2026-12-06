@@ -55,7 +55,7 @@ fn pinned_names_replace_source_names_in_the_netlist() {
             #[name(\"sum\")] let s = i +% total;
             #[name(\"store\")] mem m: [u<4>; 4] = [1, 2, 3, 4];
             total.next = s;
-            b = m.read(sel);
+            b = m.read(sel) ^ s;
         }}"
     );
     let design = lower_source(&source).unwrap();
@@ -106,7 +106,7 @@ fn a_pinned_keyword_is_escaped() {
 
 #[test]
 fn names_are_pinned_in_generate_branches_and_single_iterations() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let source = "module Top(a: in u<4>) -> (b: out u<4>, c: out u<4>) {
             const ON: bool = true;
             if ON {
                 #[name(\"chosen\")] let x = a +% 1;
@@ -115,6 +115,7 @@ fn names_are_pinned_in_generate_branches_and_single_iterations() {
             for i in 0..1 {
                 #[name(\"looped\")] reg r: u<4> = 0;
                 r.next = a;
+                c = r;
             }
         }";
     let text = top_verilog(source);

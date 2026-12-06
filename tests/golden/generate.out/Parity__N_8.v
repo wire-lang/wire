@@ -18,16 +18,5 @@ module Parity__N_8 (
     wire _t33 = a[6];
     wire _t34 = _t32 ^ _t33;
     wire _t35 = a[7];
-    wire _t36 = _t34 ^ _t35;
-    wire [1:0] _t12 = {_t22, 1'b0};
-    wire [2:0] _t13 = {_t24, _t12};
-    wire [3:0] _t14 = {_t26, _t13};
-    wire [4:0] _t15 = {_t28, _t14};
-    wire [5:0] _t16 = {_t30, _t15};
-    wire [6:0] _t17 = {_t32, _t16};
-    wire [7:0] _t18 = {_t34, _t17};
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0] ripple = {_t36, _t18};
-    /* verilator lint_on UNUSEDSIGNAL */
-    assign odd = _t36;
+    assign odd = _t34 ^ _t35;
 endmodule

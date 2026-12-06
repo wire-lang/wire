@@ -148,15 +148,16 @@ fn a_comb_loop_claims_with_its_loop_variable() {
     assert_eq!(simulate(source, &[0b0110]), [2, 0]);
 }
 
-/// The registers of `source`'s top module, as named in Verilog.
+/// The names the Verilog output gives the registers of `source`'s top
+/// module, whether or not it emits them.
 fn register_names(source: &str) -> Vec<String> {
-    verilog(source)
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("reg "))
-        .map(|declaration| {
-            let name = declaration.rsplit(' ').next().unwrap();
-            name.trim_end_matches(';').to_string()
-        })
+    let design = lower_source(source).unwrap();
+    let names = crate::verilog::signal_names(&design);
+    let names = names[design.top.0 as usize].as_ref().unwrap();
+    let top = design.top();
+    (0..top.nodes.len())
+        .filter(|&index| matches!(top.nodes[index].kind, NodeKind::Reg { .. }))
+        .map(|index| names.nodes[index].clone())
         .collect()
 }
 
