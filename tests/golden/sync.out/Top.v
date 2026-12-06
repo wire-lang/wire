@@ -9,11 +9,11 @@ module Top (
     output wire y
 );
     reg slow;
-    initial slow = 1'd0;
+    initial slow = 1'b0;
     wire _t5;
     always @(posedge clk) begin
         if (rst) begin
-            slow <= 1'd0;
+            slow <= 1'b0;
         end else begin
             slow <= a;
         end

@@ -17,6 +17,6 @@ module Count__D_Slow (
         end
     end
     assign count = c;
-    assign async_reset = 1'd0;
+    assign async_reset = 1'b0;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

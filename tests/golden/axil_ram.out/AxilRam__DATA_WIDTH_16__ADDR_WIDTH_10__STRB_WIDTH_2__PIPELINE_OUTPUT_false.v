@@ -31,13 +31,13 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
     output wire s_axil_rvalid
 );
     reg write_ready;
-    initial write_ready = 1'd0;
+    initial write_ready = 1'b0;
     reg bvalid;
-    initial bvalid = 1'd0;
+    initial bvalid = 1'b0;
     reg arready;
-    initial arready = 1'd0;
+    initial arready = 1'b0;
     reg rvalid;
-    initial rvalid = 1'd0;
+    initial rvalid = 1'b0;
     wire [7:0] _t39;
     wire [7:0] _t33;
     wire [15:0] lanes = {_t39, _t33};
@@ -70,10 +70,10 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
     wire _t69 = read | _t68;
     always @(posedge clk) begin
         if (rst) begin
-            write_ready <= 1'd0;
-            bvalid <= 1'd0;
-            arready <= 1'd0;
-            rvalid <= 1'd0;
+            write_ready <= 1'b0;
+            bvalid <= 1'b0;
+            arready <= 1'b0;
+            rvalid <= 1'b0;
         end else begin
             write_ready <= write;
             bvalid <= _t65;

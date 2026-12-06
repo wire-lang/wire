@@ -6,10 +6,10 @@ module Slow (
     output wire y
 );
     reg r;
-    initial r = 1'd0;
+    initial r = 1'b0;
     always @(posedge clk_half) begin
         if (rst_half) begin
-            r <= 1'd0;
+            r <= 1'b0;
         end else begin
             r <= a;
         end

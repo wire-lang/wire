@@ -8,7 +8,7 @@ module Counter (
 );
     reg [3:0] c;
     initial c = 4'd0;
-    wire _t8 = c == 4'd15;
+    wire _t8 = c == 4'hf;
     wire [3:0] _t5 = c + 4'd1;
     wire [3:0] _t6 = en ? _t5 : c;
     always @(posedge clk) begin

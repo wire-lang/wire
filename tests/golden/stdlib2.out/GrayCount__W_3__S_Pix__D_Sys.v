@@ -13,16 +13,16 @@ module GrayCount__W_3__S_Pix__D_Sys (
     initial first = 3'd0;
     reg [2:0] second;
     initial second = 3'd0;
-    wire [2:0] _t33 = second >> 2'd2;
+    wire [2:0] _t33 = second >> 2;
     wire _t34 = ^_t33;
     wire [1:0] _t23 = second[2:1];
-    wire [2:0] _t21 = second >> 1'd0;
+    wire [2:0] _t21 = second >> 0;
     wire _t22 = ^_t21;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [2:0] _t24 = {_t23, _t22};
     /* verilator lint_on UNUSEDSIGNAL */
     wire _t30 = _t24[2];
-    wire [2:0] _t26 = second >> 1'd1;
+    wire [2:0] _t26 = second >> 1;
     wire _t27 = ^_t26;
     wire _t28 = _t24[0];
     wire [1:0] _t29 = {_t27, _t28};
@@ -38,7 +38,7 @@ module GrayCount__W_3__S_Pix__D_Sys (
     wire [2:0] _t14 = _t6 - 3'd1;
     wire _t15 = x == _t14;
     wire _t16 = _t12 | _t15;
-    wire [2:0] _t18 = x >> 1'd1;
+    wire [2:0] _t18 = x >> 1;
     wire [2:0] _t19 = x ^ _t18;
     always @(posedge clk) begin
         if (rst) begin

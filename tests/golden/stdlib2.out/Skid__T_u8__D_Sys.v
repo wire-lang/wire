@@ -10,20 +10,20 @@ module Skid__T_u8__D_Sys (
     output wire [7:0] dst_data
 );
     reg out_full;
-    initial out_full = 1'd0;
+    initial out_full = 1'b0;
     reg [7:0] out_word;
     reg spare_full;
-    initial spare_full = 1'd0;
+    initial spare_full = 1'b0;
     reg [7:0] spare_word;
     wire _t10 = ~spare_full;
     wire _t12 = src_valid & _t10;
     wire _t13 = ~out_full;
     wire _t14 = _t13 | dst_ready;
     wire [7:0] _t17 = _t12 ? src_data : out_word;
-    wire _t18 = spare_full ? 1'd1 : _t12;
+    wire _t18 = spare_full ? 1'b1 : _t12;
     wire [7:0] _t19 = spare_full ? spare_word : _t17;
-    wire _t20 = spare_full ? 1'd0 : spare_full;
-    wire _t22 = _t12 ? 1'd1 : spare_full;
+    wire _t20 = spare_full ? 1'b0 : spare_full;
+    wire _t22 = _t12 ? 1'b1 : spare_full;
     wire [7:0] _t23 = _t12 ? src_data : spare_word;
     wire _t24 = _t14 ? _t18 : out_full;
     wire [7:0] _t25 = _t14 ? _t19 : out_word;
@@ -31,8 +31,8 @@ module Skid__T_u8__D_Sys (
     wire [7:0] _t27 = _t14 ? spare_word : _t23;
     always @(posedge clk) begin
         if (rst) begin
-            out_full <= 1'd0;
-            spare_full <= 1'd0;
+            out_full <= 1'b0;
+            spare_full <= 1'b0;
         end else begin
             out_full <= _t24;
             spare_full <= _t26;

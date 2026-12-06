@@ -32,15 +32,15 @@ module Functions (
     wire [3:0] _t27 = {3'd0, _t26};
     wire [3:0] _t28 = _t25 + _t27;
     wire [3:0] _t29 = _t23 + _t28;
-    wire [8:0] _t32 = {1'd0, a};
-    wire [8:0] _t33 = {1'd0, b};
+    wire [8:0] _t32 = {1'b0, a};
+    wire [8:0] _t33 = {1'b0, b};
     wire [8:0] _t34 = _t32 + _t33;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0] _t36 = _t34 >> 1'd1;
+    wire [8:0] _t36 = _t34 >> 1;
     /* verilator lint_on UNUSEDSIGNAL */
     assign big = _t6 ? a : b;
     assign ones = _t18 + _t29;
-    assign bits = 4'd10;
+    assign bits = 4'ha;
     assign mean = _t36[7:0];
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */

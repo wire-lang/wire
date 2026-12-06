@@ -10,8 +10,8 @@ module Sync2__S_Wr__D_Rd (
     reg second;
     always @(posedge rclk or negedge rrst_n) begin
         if (!rrst_n) begin
-            first <= 1'd0;
-            second <= 1'd0;
+            first <= 1'b0;
+            second <= 1'b0;
         end else begin
             first <= x;
             second <= first;

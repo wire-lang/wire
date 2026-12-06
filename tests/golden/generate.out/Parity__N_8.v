@@ -4,7 +4,7 @@ module Parity__N_8 (
     output wire odd
 );
     wire _t21 = a[0];
-    wire _t22 = 1'd0 ^ _t21;
+    wire _t22 = 1'b0 ^ _t21;
     wire _t23 = a[1];
     wire _t24 = _t22 ^ _t23;
     wire _t25 = a[2];
@@ -19,7 +19,7 @@ module Parity__N_8 (
     wire _t34 = _t32 ^ _t33;
     wire _t35 = a[7];
     wire _t36 = _t34 ^ _t35;
-    wire [1:0] _t12 = {_t22, 1'd0};
+    wire [1:0] _t12 = {_t22, 1'b0};
     wire [2:0] _t13 = {_t24, _t12};
     wire [3:0] _t14 = {_t26, _t13};
     wire [4:0] _t15 = {_t28, _t14};

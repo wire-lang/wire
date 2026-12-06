@@ -20,22 +20,22 @@ module Pointer__A_4__RESET_STOP_true__D_Rd (
     wire _t11 = inc & _t10;
     wire [4:0] _t13 = count + 5'd1;
     wire [4:0] next = _t11 ? _t13 : count;
-    wire [4:0] _t17 = next >> 1'd1;
+    wire [4:0] _t17 = next >> 1;
     wire [4:0] _t18 = next ^ _t17;
     wire _t22 = _t18 == limit;
     wire [4:0] _t24 = next + 5'd1;
-    wire [4:0] _t26 = _t24 >> 1'd1;
+    wire [4:0] _t26 = _t24 >> 1;
     wire [4:0] _t27 = _t24 ^ _t26;
     wire _t28 = _t27 == limit;
-    wire [4:0] _t30 = count >> 1'd1;
+    wire [4:0] _t30 = count >> 1;
     wire [4:0] _t31 = count ^ _t30;
     wire _t32 = code == _t31;
     always @(posedge rclk or negedge rrst_n) begin
         if (!rrst_n) begin
             count <= 5'd0;
             code <= 5'd0;
-            at_limit <= 1'd1;
-            before_limit <= 1'd0;
+            at_limit <= 1'b1;
+            before_limit <= 1'b0;
         end else begin
             count <= next;
             code <= _t18;

@@ -6,13 +6,13 @@ module Sync2__S_Sys__D_Pix (
     output wire y
 );
     reg first;
-    initial first = 1'd0;
+    initial first = 1'b0;
     reg second;
-    initial second = 1'd0;
+    initial second = 1'b0;
     always @(posedge pclk) begin
         if (prst) begin
-            first <= 1'd0;
-            second <= 1'd0;
+            first <= 1'b0;
+            second <= 1'b0;
         end else begin
             first <= x;
             second <= first;

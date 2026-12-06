@@ -27,7 +27,7 @@ module Fifo__T_u8__DEPTH_3__D_Sys (
     wire [1:0] _t24 = tail + 2'd1;
     wire [1:0] _t25 = _t22 ? _t23 : _t24;
     wire [1:0] _t26 = push ? _t25 : tail;
-    wire _t28 = push ? 1'd1 : 1'd0;
+    wire _t28 = push ? 1'b1 : 1'b0;
     wire pop = dst_ready & _t12;
     wire _t36 = _t21 <= head;
     wire [1:0] _t37 = head - _t21;

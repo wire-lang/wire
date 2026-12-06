@@ -17,6 +17,6 @@ module Counter (
             n <= _t7;
         end
     end
-    assign out_valid = 1'd1;
+    assign out_valid = 1'b1;
     assign out_data = n;
 endmodule

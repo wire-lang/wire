@@ -9,7 +9,7 @@ module Step__F_5twice_u8__LIMIT_100 (
     /* verilator lint_off UNSIGNED */
     reg [7:0] r;
     initial r = 8'd1;
-    wire _t4 = 8'd100 <= r;
+    wire _t4 = 8'h64 <= r;
     wire [7:0] _t5 = r + r;
     wire [7:0] _t6 = _t4 ? x : _t5;
     always @(posedge clk) begin

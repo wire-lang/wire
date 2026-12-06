@@ -29,10 +29,10 @@ module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
     wire take = input_tvalid & _t13;
     wire _t20 = cycle < 2'd1;
     wire _t22 = rate == 2'd0;
-    wire [2:0] _t24 = {1'd0, cycle};
-    wire [2:0] _t25 = {1'd0, 2'd1};
+    wire [2:0] _t24 = {1'b0, cycle};
+    wire [2:0] _t25 = {1'b0, 2'd1};
     wire [2:0] _t26 = _t24 + _t25;
-    wire [2:0] _t27 = {1'd0, rate};
+    wire [2:0] _t27 = {1'b0, rate};
     wire _t28 = _t26 < _t27;
     wire _t29 = _t22 | _t28;
     wire more = _t20 & _t29;

@@ -24,8 +24,8 @@ module mul_add (
     wire [7:0] _t9;
     wire [7:0] n = _t9;
     wire [15:0] _t12 = {8'd0, n};
-    wire [16:0] _t13 = {1'd0, p_s1};
-    wire [16:0] _t14 = {1'd0, _t12};
+    wire [16:0] _t13 = {1'b0, p_s1};
+    wire [16:0] _t14 = {1'b0, _t12};
     wire [16:0] s = _t13 + _t14;
     always @(posedge clk) begin
         p_s1 <= p;

@@ -6,13 +6,13 @@ module Sync2 (
     output wire y
 );
     reg s1;
-    initial s1 = 1'd0;
+    initial s1 = 1'b0;
     reg s2;
-    initial s2 = 1'd0;
+    initial s2 = 1'b0;
     always @(posedge fclk) begin
         if (frst) begin
-            s1 <= 1'd0;
-            s2 <= 1'd0;
+            s1 <= 1'b0;
+            s2 <= 1'b0;
         end else begin
             s1 <= a;
             s2 <= s1;

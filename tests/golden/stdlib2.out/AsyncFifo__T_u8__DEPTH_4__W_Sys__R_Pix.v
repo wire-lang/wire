@@ -26,7 +26,7 @@ module AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix (
     wire _t20 = src_valid & _t18;
     wire [1:0] _t21 = written[1:0];
     wire [4:0] _t23 = {_t21, 3'd0};
-    wire [31:0] _t25 = 32'd255 << _t23;
+    wire [31:0] _t25 = 32'hff << _t23;
     wire [31:0] _t26 = ~_t25;
     wire [31:0] _t27 = words & _t26;
     wire [31:0] _t28 = {24'd0, src_data};

@@ -29,14 +29,14 @@ module Top (
     wire [7:0] _t71 = a + b;
     wire _t73 = _t68 == 2'd1;
     wire [7:0] _t74 = a - b;
-    wire [7:0] _t76 = a << 1'd1;
+    wire [7:0] _t76 = a << 1;
     wire [7:0] _t77 = _t73 ? _t74 : _t76;
     wire _t80 = a == 8'd0;
     wire _t83 = 8'd1 <= a;
-    wire _t85 = a <= 8'd15;
+    wire _t85 = a <= 8'hf;
     wire _t86 = _t83 & _t85;
-    wire [7:0] _t89 = a & 8'd128;
-    wire _t91 = _t89 == 8'd128;
+    wire [7:0] _t89 = a & 8'h80;
+    wire _t91 = _t89 == 8'h80;
     wire [1:0] _t94 = _t91 ? 2'd3 : 2'd2;
     wire [1:0] _t95 = _t86 ? 2'd1 : _t94;
     wire _t12 = _t42 == 2'd0;
@@ -58,7 +58,7 @@ module Top (
             state <= _t41;
         end
     end
-    assign busy = _t44 ? 1'd1 : 1'd0;
+    assign busy = _t44 ? 1'b1 : 1'b0;
     assign left = _t44 ? _t49 : 4'd0;
     assign result = _t70 ? _t71 : _t77;
     assign kind = _t80 ? 2'd0 : _t95;

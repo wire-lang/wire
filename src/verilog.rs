@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
-use num_bigint::{BigInt, Sign};
+use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::bits::Bits;
 use crate::ir::{
@@ -198,6 +198,18 @@ fn emit_module(
     };
 
     let (read, unused) = reads(module, &literals, &printing);
+
+    // A constant shift amount that fits a Verilog integer is a plain number.
+    let shift_amount = |id: NodeId| match module.node(printing.canon[id.0 as usize]).kind {
+        NodeKind::Const(constant) => {
+            let value = module.constant(constant).to_biguint();
+            match value < BigUint::from(1u32 << 31) {
+                true => Cow::Owned(value.to_string()),
+                false => Cow::Borrowed(text(id)),
+            }
+        }
+        _ => Cow::Borrowed(text(id)),
+    };
 
     // The register holding the address of each sync read with `new`.
     let mut registered: HashMap<NodeId, String> = HashMap::new();
@@ -436,10 +448,9 @@ fn emit_module(
             {
                 writeln!(
                     out,
-                    "    initial {} = {}'d{};",
+                    "    initial {} = {};",
                     reg.trim_end(),
-                    node.width,
-                    module.constant(init).to_biguint()
+                    constant_literal(module.constant(init))
                 )
                 .unwrap();
             }
@@ -473,7 +484,8 @@ fn emit_module(
                     };
                     format!("{{{{{pad}{{{sign}}}}}, {operand}}}")
                 } else {
-                    format!("{{{pad}'d0, {operand}}}")
+                    let zero = constant_literal(&Bits::zero(pad));
+                    format!("{{{zero}, {operand}}}")
                 }
             }
             NodeKind::Slice { value, lo } => {
@@ -489,7 +501,7 @@ fn emit_module(
                 amount,
             } => {
                 // An escaped name keeps its terminating space before `)`.
-                let (value, amount) = (text(value), text(amount));
+                let (value, amount) = (text(value), shift_amount(amount));
                 let bare = value.trim_end();
                 match kind {
                     ShiftKind::Left => format!("{bare} << {amount}"),
@@ -634,11 +646,7 @@ fn emit_module(
                 free.push(update);
                 continue;
             };
-            let load = format!(
-                "{reg} <= {}'d{};",
-                node.width,
-                module.constant(init).to_biguint()
-            );
+            let load = format!("{reg} <= {};", constant_literal(module.constant(init)));
             match own_reset(module, reset) {
                 OwnReset::None if domain.reset.is_some() => {
                     resets.push(load);
@@ -1019,8 +1027,21 @@ fn declared(memory: &Memory) -> bool {
     !memory.writes.is_empty() || !memory.init.is_empty()
 }
 
-/// `W'dV`.
+/// `1'b0` or `1'b1` for one bit, `W'dV` in decimal for a value below 10,
+/// and `W'hV` in lowercase hex for any other.
 fn constant_literal(bits: &Bits) -> String {
+    let value = bits.to_biguint();
+    if bits.width() == 1 {
+        format!("1'b{value}")
+    } else if value < BigUint::from(10u8) {
+        format!("{}'d{value}", bits.width())
+    } else {
+        format!("{}'h{value:x}", bits.width())
+    }
+}
+
+/// `W'dV`, as an extern module's parameter prints a constant.
+fn decimal_literal(bits: &Bits) -> String {
     format!("{}'d{}", bits.width(), bits.to_biguint())
 }
 
@@ -1041,7 +1062,7 @@ fn param_literal(param: &Param) -> String {
         Param::Constant {
             bits,
             signed: false,
-        } => constant_literal(bits),
+        } => decimal_literal(bits),
         Param::Constant { bits, signed: true } => {
             let value = bits.to_bigint(true);
             match value.sign() {
@@ -2092,7 +2113,7 @@ mod tests {
         );
         assert!(out.contains("input wire [3:0] at,"), "{out}");
         assert!(out.contains("output wire [3:0] ahead\n"), "{out}");
-        assert!(out.contains("= 4'd10 - 4'd1;"), "{out}");
+        assert!(out.contains("= 4'ha - 4'd1;"), "{out}");
     }
 
     #[test]
@@ -2222,12 +2243,12 @@ mod tests {
             }",
         );
         assert!(
-            out.contains("    reg \\logic ;\n    initial \\logic = 1'd0;\n"),
+            out.contains("    reg \\logic ;\n    initial \\logic = 1'b0;\n"),
             "{out}"
         );
         assert!(out.contains("wire \\wire = "), "{out}");
         assert!(
-            out.contains("        if (rst) begin\n            \\logic <= 1'd0;\n"),
+            out.contains("        if (rst) begin\n            \\logic <= 1'b0;\n"),
             "{out}"
         );
         assert!(
@@ -2277,7 +2298,7 @@ mod tests {
     fn wide_constants_are_written_in_full() {
         let out = verilog("module M() -> (y: out u<100>) { y = 0x8000000000000000000000001; }");
         assert!(
-            out.contains("= 100'd633825300114114700748351602689;"),
+            out.contains("assign y = 100'h8000000000000000000000001;"),
             "{out}"
         );
     }
@@ -2524,12 +2545,12 @@ mod tests {
         );
         assert_eq!(out.matches("always @(posedge clk)").count(), 1, "{out}");
         assert!(
-            out.contains("            p <= 1'd0;\n            q <= 1'd1;\n"),
+            out.contains("            p <= 1'b0;\n            q <= 1'b1;\n"),
             "{out}"
         );
         assert!(
             out.contains(
-                "    always @(posedge clk2) begin\n        if (rst2) begin\n            o <= 1'd0;"
+                "    always @(posedge clk2) begin\n        if (rst2) begin\n            o <= 1'b0;"
             ),
             "{out}"
         );
@@ -3059,15 +3080,15 @@ mod tests {
         );
         let declaration = out
             .lines()
-            .find(|line| line.ends_with(" = 16'd780;"))
+            .find(|line| line.ends_with(" = 16'h30c;"))
             .unwrap_or_else(|| panic!("{out}"));
         let base = declaration
             .trim()
             .strip_prefix("wire [15:0] ")
-            .and_then(|rest| rest.strip_suffix(" = 16'd780;"))
+            .and_then(|rest| rest.strip_suffix(" = 16'h30c;"))
             .unwrap_or_else(|| panic!("{out}"));
         assert!(out.contains(&format!(" = {base}[15:8];")), "{out}");
-        assert!(!out.contains("16'd780["), "{out}");
+        assert!(!out.contains("16'h30c["), "{out}");
     }
 
     #[test]
@@ -3178,5 +3199,66 @@ mod tests {
         );
         assert!(!out.contains("CMPCONST"), "{out}");
         assert!(!out.contains("UNSIGNED"), "{out}");
+    }
+
+    #[test]
+    fn literals_are_bits_decimal_or_hex() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in bool) -> (y: out u<8>, z: out u<8>, w: out bool) {
+                reg r: u<8> = 0x9e;
+                r.next = a;
+                y = a ^ 200;
+                z = r +% 9;
+                w = b == true;
+            }",
+        );
+        assert!(out.contains("assign y = a ^ 8'hc8;"), "{out}");
+        assert!(out.contains("assign z = r + 8'd9;"), "{out}");
+        assert!(out.contains("assign w = b == 1'b1;"), "{out}");
+        assert!(out.contains("initial r = 8'h9e;"), "{out}");
+        assert!(out.contains("r <= 8'h9e;"), "{out}");
+    }
+
+    #[test]
+    fn a_constant_shift_amount_is_a_plain_number() {
+        let out = verilog(
+            "fn shl(x: u<64>, n: u<64>) -> u<64> { x << n }
+            module M(x: in u<128>, s: in s<8>, w: in u<64>) -> (y: out u<128>, z: out s<8>, v: out u<64>) {
+                y = x << 23;
+                z = s >> 1;
+                v = shl(w, 0x80000000);
+            }",
+        );
+        assert!(out.contains("assign y = x << 23;"), "{out}");
+        assert!(out.contains(" = $unsigned($signed(_t"), "{out}");
+        assert!(out.contains(") >>> 1);"), "{out}");
+        // An unsized number has 32 bits, so a larger amount stays sized.
+        assert!(out.contains("assign v = w << 64'h80000000;"), "{out}");
+    }
+
+    #[test]
+    fn an_unread_sync_read_stays_with_its_address_register() {
+        // The first assignment to `y` leaves the read unread.
+        let out = verilog(
+            "module M(we: in bool, a: in u<2>, d: in u<4>) -> (y: out u<4>) {
+                #[read_during_write(new)]
+                mem ram: [u<4>; 4];
+                comb {
+                    if we { ram.write(a, d); }
+                    y = ram.read(a);
+                    y = d;
+                }
+            }",
+        );
+        let address = out
+            .lines()
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("reg [1:0] ")
+                    .and_then(|name| name.strip_suffix(';'))
+            })
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(out.contains(&format!("{address} <= a;")), "{out}");
+        assert!(out.contains(&format!(" = ram[{address}];")), "{out}");
     }
 }

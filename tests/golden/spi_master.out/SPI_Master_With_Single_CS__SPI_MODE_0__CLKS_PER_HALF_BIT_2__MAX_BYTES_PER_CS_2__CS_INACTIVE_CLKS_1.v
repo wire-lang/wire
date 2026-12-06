@@ -26,21 +26,21 @@ module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER
     wire [1:0] _t77 = state[1:0];
     wire _t83 = _t77 != 2'd0;
     wire _t84 = _t14 & _t83;
-    wire _t86 = _t80 ? _t84 : 1'd0;
-    wire _t87 = _t75 ? 1'd1 : _t86;
+    wire _t86 = _t80 ? _t84 : 1'b0;
+    wire _t87 = _t75 ? 1'b1 : _t86;
     wire _t15;
     wire [7:0] _t16;
     wire _t17;
     wire _t18;
     wire [1:0] _t27 = i_TX_Count - 2'd1;
     wire [3:0] _t29 = {2'd1, _t27};
-    wire _t30 = i_TX_DV ? 1'd0 : cs_n;
+    wire _t30 = i_TX_DV ? 1'b0 : cs_n;
     wire [3:0] _t31 = i_TX_DV ? _t29 : state;
     wire [1:0] _t40 = _t77 - 2'd1;
     wire [3:0] _t42 = {2'd1, _t40};
     wire [3:0] _t43 = i_TX_DV ? _t42 : state;
     wire [3:0] _t47 = {2'd2, 2'd1};
-    wire _t48 = _t83 ? cs_n : 1'd1;
+    wire _t48 = _t83 ? cs_n : 1'b1;
     wire [3:0] _t49 = _t83 ? _t43 : _t47;
     wire _t50 = _t14 ? _t48 : cs_n;
     wire [3:0] _t51 = _t14 ? _t49 : state;
@@ -57,7 +57,7 @@ module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER
     always @(posedge i_Clk or negedge i_Rst_L) begin
         if (!i_Rst_L) begin
             state <= 4'd0;
-            cs_n <= 1'd1;
+            cs_n <= 1'b1;
         end else begin
             state <= _t66;
             cs_n <= _t65;

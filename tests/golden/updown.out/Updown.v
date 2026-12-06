@@ -12,13 +12,13 @@ module Updown (
     initial c = 4'd0;
     wire _t8 = ~down;
     wire _t9 = up & _t8;
-    wire _t11 = c == 4'd15;
-    wire _t15 = _t11 ? 1'd1 : 1'd0;
+    wire _t11 = c == 4'hf;
+    wire _t15 = _t11 ? 1'b1 : 1'b0;
     wire _t17 = ~up;
     wire _t18 = down & _t17;
     wire _t20 = c == 4'd0;
-    wire _t24 = _t20 ? 1'd1 : 1'd0;
-    wire _t26 = _t18 ? _t24 : 1'd0;
+    wire _t24 = _t20 ? 1'b1 : 1'b0;
+    wire _t26 = _t18 ? _t24 : 1'b0;
     wire _t28 = _t9 ? _t15 : _t26;
     wire [3:0] _t14 = c + 4'd1;
     wire [3:0] _t16 = _t11 ? c : _t14;
@@ -35,5 +35,5 @@ module Updown (
         end
     end
     assign count = c;
-    assign at_limit = clear ? 1'd0 : _t28;
+    assign at_limit = clear ? 1'b0 : _t28;
 endmodule

@@ -26,8 +26,8 @@ module Ops (
     wire [7:0] _t62 = _t61 >> n;
     wire [7:0] _t63 = a - b;
     wire [7:0] _t64 = _t63 << n;
-    wire [8:0] _t16 = {1'd0, a};
-    wire [8:0] _t17 = {1'd0, b};
+    wire [8:0] _t16 = {1'b0, a};
+    wire [8:0] _t17 = {1'b0, b};
     wire [8:0] _t18 = _t16 + _t17;
     wire [16:0] _t23 = {8'd0, _t18};
     /* verilator lint_off UNUSEDSIGNAL */
@@ -36,9 +36,9 @@ module Ops (
     wire [7:0] _t22 = _t21[7:0];
     wire [16:0] _t24 = {9'd0, _t22};
     wire [16:0] _t25 = _t23 * _t24;
-    wire [17:0] _t27 = {1'd0, _t25};
+    wire [17:0] _t27 = {1'b0, _t25};
     wire [16:0] _t26 = {9'd0, a};
-    wire [17:0] _t28 = {1'd0, _t26};
+    wire [17:0] _t28 = {1'b0, _t26};
     wire _t32 = _t3 == 8'd0;
     wire [8:0] _t34 = {{1{_t2[7]}}, _t2};
     wire [8:0] _t35 = {{1{_t3[7]}}, _t3};
@@ -72,7 +72,7 @@ module Ops (
     /* verilator lint_on UNUSEDSIGNAL */
     wire _t73 = _t72[0];
     wire [7:0] _t75 = {_t73, 7'd0};
-    wire [7:0] _t77 = b >> 1'd1;
+    wire [7:0] _t77 = b >> 1;
     wire [7:0] _t78 = _t75 | _t77;
     wire [7:0] _t79 = _t71 + _t78;
     wire [15:0] _t81 = {{8{_t2[7]}}, _t2};
@@ -83,7 +83,7 @@ module Ops (
     wire [69:0] _t87 = w >> n;
     wire [69:0] _t88 = _t86 ^ _t87;
     wire [69:0] _t89 = v << n;
-    wire [69:0] _t91 = _t89 - 70'd787061080478274202282;
+    wire [69:0] _t91 = _t89 - 70'h2aaaaaaaaaaaaaaaaa;
     wire _t93 = w < v;
     wire _t94 = a[0];
     wire _t95 = _t93 == _t94;

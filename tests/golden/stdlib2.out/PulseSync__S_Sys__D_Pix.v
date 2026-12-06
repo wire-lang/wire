@@ -8,21 +8,21 @@ module PulseSync__S_Sys__D_Pix (
     output wire y
 );
     reg toggle;
-    initial toggle = 1'd0;
+    initial toggle = 1'b0;
     reg last;
-    initial last = 1'd0;
+    initial last = 1'b0;
     wire _t4;
     wire _t6 = toggle ^ x;
     always @(posedge clk) begin
         if (rst) begin
-            toggle <= 1'd0;
+            toggle <= 1'b0;
         end else begin
             toggle <= _t6;
         end
     end
     always @(posedge pclk) begin
         if (prst) begin
-            last <= 1'd0;
+            last <= 1'b0;
         end else begin
             last <= _t4;
         end

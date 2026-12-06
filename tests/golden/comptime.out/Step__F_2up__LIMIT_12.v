@@ -9,9 +9,9 @@ module Step__F_2up__LIMIT_12 (
     /* verilator lint_off UNSIGNED */
     reg [7:0] r;
     initial r = 8'd1;
-    wire _t4 = 8'd12 <= r;
+    wire _t4 = 8'hc <= r;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [15:0] _t5 = 16'd780;
+    wire [15:0] _t5 = 16'h30c;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t6 = _t5[15:8];
     wire [7:0] _t7 = r + _t6;

@@ -6,15 +6,15 @@ module rose__D_Sys (
     output wire y
 );
     reg armed;
-    initial armed = 1'd0;
+    initial armed = 1'b0;
     wire _t4 = armed & x;
     wire _t6;
     wire _t7 = ~_t6;
     always @(posedge clk) begin
         if (rst) begin
-            armed <= 1'd0;
+            armed <= 1'b0;
         end else begin
-            armed <= 1'd1;
+            armed <= 1'b1;
         end
     end
     delay__N_1__T_bool__D_Sys _i0 (.clk(clk), .rst(rst), .x(x), .y(_t6));

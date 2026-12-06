@@ -22,10 +22,10 @@ module Top (
         squares[1] = 8'd1;
         squares[2] = 8'd4;
         squares[3] = 8'd9;
-        squares[4] = 8'd16;
-        squares[5] = 8'd25;
-        squares[6] = 8'd36;
-        squares[7] = 8'd49;
+        squares[4] = 8'h10;
+        squares[5] = 8'h19;
+        squares[6] = 8'h24;
+        squares[7] = 8'h31;
     end
     reg [7:0] ram [0:7];
     initial begin
@@ -41,10 +41,10 @@ module Top (
     reg [7:0] shadow [0:7];
     reg [7:0] font [0:3];
     initial begin
-        font[0] = 8'd60;
-        font[1] = 8'd66;
-        font[2] = 8'd126;
-        font[3] = 8'd66;
+        font[0] = 8'h3c;
+        font[1] = 8'h42;
+        font[2] = 8'h7e;
+        font[3] = 8'h42;
     end
     reg [7:0] _t27;
     reg [2:0] _t28_address;
@@ -56,8 +56,8 @@ module Top (
     wire [3:0] _t13 = n + 4'd1;
     wire [2:0] _t16 = n[2:0];
     wire [7:0] _t18 = squares[_t16];
-    wire _t21 = we ? 1'd1 : 1'd0;
-    wire _t25 = we ? 1'd0 : 1'd1;
+    wire _t21 = we ? 1'b1 : 1'b0;
+    wire _t25 = we ? 1'b0 : 1'b1;
     always @(posedge clk) begin
         if (rst) begin
             n <= 4'd0;

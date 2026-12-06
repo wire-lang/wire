@@ -35,20 +35,20 @@ module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
     wire _t40 = ~spi_clk;
     wire [4:0] _t41 = _t37 ? _t39 : edges_left;
     wire _t42 = _t37 ? _t40 : spi_clk;
-    wire _t44 = _t27 ? at_leading : 1'd0;
-    wire _t45 = _t27 ? at_trailing : 1'd0;
-    wire _t46 = _t27 ? 1'd0 : 1'd1;
+    wire _t44 = _t27 ? at_leading : 1'b0;
+    wire _t45 = _t27 ? at_trailing : 1'b0;
+    wire _t46 = _t27 ? 1'b0 : 1'b1;
     wire [4:0] _t47 = _t27 ? _t41 : edges_left;
     wire [1:0] _t48 = _t27 ? _t30 : tick;
     wire _t49 = _t27 ? _t42 : spi_clk;
-    wire _t50 = i_TX_DV ? 1'd0 : _t44;
-    wire _t51 = i_TX_DV ? 1'd0 : _t45;
-    wire _t52 = i_TX_DV ? 1'd0 : _t46;
-    wire [4:0] _t53 = i_TX_DV ? 5'd16 : _t47;
+    wire _t50 = i_TX_DV ? 1'b0 : _t44;
+    wire _t51 = i_TX_DV ? 1'b0 : _t45;
+    wire _t52 = i_TX_DV ? 1'b0 : _t46;
+    wire [4:0] _t53 = i_TX_DV ? 5'h10 : _t47;
     wire [1:0] _t54 = i_TX_DV ? tick : _t48;
     wire _t55 = i_TX_DV ? spi_clk : _t49;
     wire [7:0] _t56 = i_TX_DV ? i_TX_Byte : tx_byte;
-    wire _t59 = tx_dv & 1'd1;
+    wire _t59 = tx_dv & 1'b1;
     wire _t60 = tx_byte[7];
     wire shift_edge = trailing;
     /* verilator lint_off UNUSEDSIGNAL */
@@ -71,28 +71,28 @@ module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
     wire [7:0] _t82 = _t79 | _t81;
     wire [2:0] _t84 = rx_bit - 3'd1;
     wire _t86 = rx_bit == 3'd0;
-    wire _t87 = sample_edge ? _t86 : 1'd0;
+    wire _t87 = sample_edge ? _t86 : 1'b0;
     wire [2:0] _t88 = sample_edge ? _t84 : rx_bit;
     wire [7:0] _t89 = sample_edge ? _t82 : rx_byte;
-    wire _t90 = ready ? 1'd0 : _t87;
+    wire _t90 = ready ? 1'b0 : _t87;
     wire [2:0] _t91 = ready ? 3'd7 : _t88;
     wire [7:0] _t92 = ready ? rx_byte : _t89;
     always @(posedge i_Clk or negedge i_Rst_L) begin
         if (!i_Rst_L) begin
-            ready <= 1'd0;
+            ready <= 1'b0;
             edges_left <= 5'd0;
             tick <= 2'd0;
-            spi_clk <= 1'd0;
-            leading <= 1'd0;
-            trailing <= 1'd0;
-            tx_dv <= 1'd0;
+            spi_clk <= 1'b0;
+            leading <= 1'b0;
+            trailing <= 1'b0;
+            tx_dv <= 1'b0;
             tx_byte <= 8'd0;
-            mosi <= 1'd0;
+            mosi <= 1'b0;
             tx_bit <= 3'd7;
-            rx_dv <= 1'd0;
+            rx_dv <= 1'b0;
             rx_byte <= 8'd0;
             rx_bit <= 3'd7;
-            spi_clk_out <= 1'd0;
+            spi_clk_out <= 1'b0;
         end else begin
             ready <= _t52;
             edges_left <= _t53;

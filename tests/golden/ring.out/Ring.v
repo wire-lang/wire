@@ -13,13 +13,13 @@ module Ring (
     /* verilator lint_off UNUSEDSIGNAL */
     wire [9:0] _t7 = word >> at;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [3:0] _t10 = 4'd10 - step;
+    wire [3:0] _t10 = 4'ha - step;
     wire _t11 = _t10 <= at;
     wire [3:0] _t12 = at - _t10;
     wire [3:0] _t13 = at + step;
     wire _t16 = at < step;
     wire [3:0] _t17 = at - step;
-    wire [3:0] _t18 = _t17 + 4'd10;
+    wire [3:0] _t18 = _t17 + 4'ha;
     assign \bit = _t7[0];
     assign ahead = _t11 ? _t12 : _t13;
     assign behind = _t16 ? _t18 : _t17;

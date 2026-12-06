@@ -10,19 +10,19 @@ module Pair (
     output wire y
 );
     reg slow;
-    initial slow = 1'd0;
+    initial slow = 1'b0;
     reg fast;
-    initial fast = 1'd0;
+    initial fast = 1'b0;
     always @(posedge clk) begin
         if (rst) begin
-            slow <= 1'd0;
+            slow <= 1'b0;
         end else begin
             slow <= a;
         end
     end
     always @(posedge fclk) begin
         if (frst) begin
-            fast <= 1'd0;
+            fast <= 1'b0;
         end else begin
             fast <= b;
         end

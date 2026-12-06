@@ -15,7 +15,7 @@ module Regs (
     wire [31:0] _t8 = file >> _t7;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [4:0] _t11 = {waddr, 3'd0};
-    wire [31:0] _t13 = 32'd255 << _t11;
+    wire [31:0] _t13 = 32'hff << _t11;
     wire [31:0] _t14 = ~_t13;
     wire [31:0] _t15 = file & _t14;
     wire [31:0] _t16 = {24'd0, wdata};
