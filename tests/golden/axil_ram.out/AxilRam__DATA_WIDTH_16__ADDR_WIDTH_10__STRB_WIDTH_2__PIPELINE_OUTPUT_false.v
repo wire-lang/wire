@@ -61,9 +61,7 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
     wire [8:0] _t57 = s_axil_araddr[9:1];
     wire _t58 = s_axil_wstrb[1];
     wire _t59 = write & _t58;
-    wire [8:0] _t60 = s_axil_awaddr[9:1];
     wire [7:0] _t61 = s_axil_wdata[15:8];
-    wire [8:0] _t62 = s_axil_araddr[9:1];
     wire _t63 = ~s_axil_bready;
     wire _t64 = bvalid & _t63;
     wire _t65 = write | _t64;
@@ -84,7 +82,7 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
         end
     end
     LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_0 (.clk(clk), .rst(rst), .write(_t48), .write_addr(_t49), .write_data(_t50), .read(read), .read_addr(_t57), .read_data(_t33));
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (.clk(clk), .rst(rst), .write(_t59), .write_addr(_t60), .write_data(_t61), .read(read), .read_addr(_t62), .read_data(_t39));
+    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (.clk(clk), .rst(rst), .write(_t59), .write_addr(_t49), .write_data(_t61), .read(read), .read_addr(_t57), .read_data(_t39));
     assign s_axil_awready = write_ready;
     assign s_axil_wready = write_ready;
     assign s_axil_bresp = 2'd0;

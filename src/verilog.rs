@@ -1351,13 +1351,20 @@ struct Printing {
 impl Printing {
     fn new(module: &Module, literals: &[Option<String>]) -> Self {
         let count = module.nodes.len();
+        // An alias prints as its driver does. A temporary or literal equal to
+        // an earlier one, by operator, width and what its operands print as,
+        // prints as that one.
         let mut canon: Vec<NodeId> = (0..count as u32).map(NodeId).collect();
+        let mut first: HashMap<(u32, Shared), NodeId> = HashMap::new();
         for &id in &module.order {
             let node = module.node(id);
+            let index = id.0 as usize;
             if let NodeKind::Wire { driver } = node.kind
                 && node.name.is_none()
             {
-                canon[id.0 as usize] = canon[driver.0 as usize];
+                canon[index] = canon[driver.0 as usize];
+            } else if let Some(key) = shared(module, literals, id, &canon) {
+                canon[index] = *first.entry((node.width, key)).or_insert(id);
             }
         }
 
@@ -1434,6 +1441,110 @@ impl Printing {
         self.canon[index] == id
             && !(matches!(module.node(id).kind, NodeKind::Wire { .. })
                 && self.took[index].is_some())
+    }
+}
+
+/// What makes two nodes print as one: the value of a constant, poison, or
+/// an operator over what its operands print as.
+#[derive(PartialEq, Eq, Hash)]
+enum Shared {
+    Const(Bits),
+    Poison,
+    Operator(NodeKind),
+}
+
+/// The key under which `id` prints as the first node with the same key and
+/// width, or `None` for a node that prints as itself: one with a source
+/// name, and every node but a temporary and a literal. A sync read stays
+/// apart, since each has its own address register.
+fn shared(
+    module: &Module,
+    literals: &[Option<String>],
+    id: NodeId,
+    canon: &[NodeId],
+) -> Option<Shared> {
+    let node = module.node(id);
+    if node.name.is_some() {
+        return None;
+    }
+    match node.kind {
+        NodeKind::Const(constant) => Some(Shared::Const(module.constant(constant).clone())),
+        _ if literals[id.0 as usize].is_some() => Some(Shared::Poison),
+        NodeKind::MemRead {
+            kind: ReadKind::Sync(_),
+            ..
+        } => None,
+        kind if temporary_kind(module, literals, id) => {
+            let operand = |operand: NodeId| canon[operand.0 as usize];
+            Some(Shared::Operator(with_operands(kind, operand)))
+        }
+        _ => None,
+    }
+}
+
+/// `kind` with each combinational operand replaced by `f` of it.
+fn with_operands(kind: NodeKind, f: impl Fn(NodeId) -> NodeId) -> NodeKind {
+    match kind {
+        NodeKind::Not(operand) => NodeKind::Not(f(operand)),
+        NodeKind::Reduce(op, operand) => NodeKind::Reduce(op, f(operand)),
+        NodeKind::Binary(op, left, right) => NodeKind::Binary(op, f(left), f(right)),
+        NodeKind::Extend { value, signed } => NodeKind::Extend {
+            value: f(value),
+            signed,
+        },
+        NodeKind::Slice { value, lo } => NodeKind::Slice {
+            value: f(value),
+            lo,
+        },
+        NodeKind::Shift {
+            kind,
+            value,
+            amount,
+        } => NodeKind::Shift {
+            kind,
+            value: f(value),
+            amount: f(amount),
+        },
+        NodeKind::Concat { high, low } => NodeKind::Concat {
+            high: f(high),
+            low: f(low),
+        },
+        NodeKind::Reverse(operand) => NodeKind::Reverse(f(operand)),
+        NodeKind::Mux {
+            select,
+            then,
+            otherwise,
+        } => NodeKind::Mux {
+            select: f(select),
+            then: f(then),
+            otherwise: f(otherwise),
+        },
+        NodeKind::Wire { driver } => NodeKind::Wire { driver: f(driver) },
+        NodeKind::MemRead {
+            memory,
+            address,
+            kind: ReadKind::Async,
+        } => NodeKind::MemRead {
+            memory,
+            address: f(address),
+            kind: ReadKind::Async,
+        },
+        NodeKind::Reg {
+            domain,
+            init,
+            next,
+            reset,
+        } => NodeKind::Reg {
+            domain,
+            init,
+            next,
+            reset: reset.map(&f),
+        },
+        NodeKind::Input(_)
+        | NodeKind::Const(_)
+        | NodeKind::Poison
+        | NodeKind::InstanceOutput { .. }
+        | NodeKind::MemRead { .. } => kind,
     }
 }
 
@@ -2945,5 +3056,41 @@ mod tests {
         assert!(out.contains("    assign y = a + b;\n"), "{out}");
         assert!(out.contains("    wire [3:0] _t6 = _t2 + _t2;\n"), "{out}");
         assert!(out.contains("    assign z = $signed(_t6);\n"), "{out}");
+    }
+
+    #[test]
+    fn identical_expressions_print_as_one_wire() {
+        let out = verilog(
+            "module M(a: in u<4>) -> (y: out u<4>) {
+                reg r: u<4> = 0;
+                r.next = a +% 1;
+                y = a +% 1;
+            }",
+        );
+        assert_eq!(out.matches(" = a + 4'd1;").count(), 1, "{out}");
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(" = a + 4'd1;"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let wire = line.trim().strip_prefix("wire [3:0] ").unwrap();
+        let wire = wire.strip_suffix(" = a + 4'd1;").unwrap();
+        // Two readers, so the output names the wire.
+        assert!(out.contains(&format!("r <= {wire};")), "{out}");
+        assert!(out.contains(&format!("assign y = {wire};")), "{out}");
+    }
+
+    #[test]
+    fn a_later_equal_expression_names_the_wire_that_took_it() {
+        let out = verilog(
+            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+                reg r: u<4> = 0;
+                let sum = a +% b;
+                r.next = sum;
+                y = a +% b;
+            }",
+        );
+        assert!(out.contains("    wire [3:0] sum = a + b;\n"), "{out}");
+        assert_eq!(out.matches("a + b").count(), 1, "{out}");
+        assert!(out.contains("assign y = sum;"), "{out}");
     }
 }

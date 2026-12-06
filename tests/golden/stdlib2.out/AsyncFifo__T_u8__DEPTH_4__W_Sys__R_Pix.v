@@ -20,10 +20,10 @@ module AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix (
     wire [2:0] _t9;
     wire [2:0] _t14 = written - _t9;
     wire full = _t14 == 3'd4;
+    wire _t18 = ~full;
     wire [2:0] _t12;
     wire _t35 = read != _t12;
-    wire _t19 = ~full;
-    wire _t20 = src_valid & _t19;
+    wire _t20 = src_valid & _t18;
     wire [1:0] _t21 = written[1:0];
     wire [4:0] _t23 = {_t21, 3'd0};
     wire [31:0] _t25 = 32'd255 << _t23;
@@ -66,7 +66,7 @@ module AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix (
     end
     GrayCount__W_3__S_Pix__D_Sys read_in_w (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(read), .y(_t9));
     GrayCount__W_3__S_Sys__D_Pix written_in_r (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(written), .y(_t12));
-    assign src_ready = ~full;
+    assign src_ready = _t18;
     assign dst_valid = _t35;
     assign dst_data = head;
 endmodule

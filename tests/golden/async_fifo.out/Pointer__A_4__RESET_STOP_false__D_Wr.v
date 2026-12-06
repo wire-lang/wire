@@ -22,9 +22,7 @@ module Pointer__A_4__RESET_STOP_false__D_Wr (
     wire [4:0] next = _t11 ? _t13 : count;
     wire [4:0] _t17 = next >> 1'd1;
     wire [4:0] _t18 = next ^ _t17;
-    wire [4:0] _t20 = next >> 1'd1;
-    wire [4:0] _t21 = next ^ _t20;
-    wire _t22 = _t21 == limit;
+    wire _t22 = _t18 == limit;
     wire [4:0] _t24 = next + 5'd1;
     wire [4:0] _t26 = _t24 >> 1'd1;
     wire [4:0] _t27 = _t24 ^ _t26;

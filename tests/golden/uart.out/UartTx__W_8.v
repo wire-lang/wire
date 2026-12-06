@@ -36,23 +36,16 @@ module UartTx__W_8 (
     wire _t37 = src_valid ? 1'd0 : line;
     wire [4:0] _t38 = src_valid ? _t32 : state;
     wire [2:0] _t39 = state[2:0];
-    wire [1:0] _t40 = state[4:3];
-    wire _t42 = _t40 == 2'd1;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [2:0] _t43 = state[2:0];
-    /* verilator lint_on UNUSEDSIGNAL */
+    wire _t42 = _t18 == 2'd1;
     wire _t44 = shift[0];
     wire [7:0] _t46 = shift >> 1'd1;
-    wire [18:0] _t48 = {prescale, 3'd0};
-    wire [18:0] _t50 = _t48 - 19'd1;
     wire _t52 = _t39 == 3'd7;
     wire [4:0] _t55 = {2'd2, 3'd0};
     wire [2:0] _t57 = _t39 + 3'd1;
     wire [4:0] _t59 = {2'd1, _t57};
     wire [4:0] _t60 = _t52 ? _t55 : _t59;
-    wire [18:0] _t63 = {prescale, 3'd0};
     wire [4:0] _t66 = {2'd0, 3'd0};
-    wire [18:0] _t67 = _t42 ? _t50 : _t63;
+    wire [18:0] _t67 = _t42 ? _t29 : _t27;
     wire [7:0] _t68 = _t42 ? _t46 : shift;
     wire _t69 = _t42 ? _t44 : 1'd1;
     wire [4:0] _t70 = _t42 ? _t60 : _t66;

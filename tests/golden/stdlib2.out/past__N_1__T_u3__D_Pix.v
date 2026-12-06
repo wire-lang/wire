@@ -9,9 +9,8 @@ module past__N_1__T_u3__D_Pix (
     initial age = 1'd0;
     wire _t11 = age == 1'd1;
     wire [2:0] _t4;
-    wire _t6 = age == 1'd1;
     wire _t8 = age + 1'd1;
-    wire _t9 = _t6 ? age : _t8;
+    wire _t9 = _t11 ? age : _t8;
     always @(posedge pclk) begin
         if (prst) begin
             age <= 1'd0;

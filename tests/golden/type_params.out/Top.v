@@ -22,9 +22,6 @@ module Top (
     wire [7:0] _t23 = mb[7:0];
     wire [7:0] _t31;
     wire _t9;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [7:0] _t27 = mb[7:0];
-    /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t29 = a + b;
     Delay__N_1__T_bool late (.clk(clk), .rst(rst), .x(en), .y(_t9));
     Delay__N_2__T_u8 _i1 (.clk(clk), .rst(rst), .x(_t29), .y(_t31));

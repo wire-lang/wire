@@ -18,8 +18,6 @@ module Top (
     initial state = 6'd0;
     wire [1:0] _t42 = state[5:4];
     wire _t44 = _t42 == 2'd1;
-    wire [1:0] _t50 = state[5:4];
-    wire _t52 = _t50 == 2'd1;
     wire [3:0] _t49 = state[3:0];
     wire _t67 = code == 2'd0;
     wire _t63 = code == 2'd1;
@@ -41,34 +39,18 @@ module Top (
     wire _t91 = _t89 == 8'd128;
     wire [1:0] _t94 = _t91 ? 2'd3 : 2'd2;
     wire [1:0] _t95 = _t86 ? 2'd1 : _t94;
-    wire [1:0] _t10 = state[5:4];
-    wire _t12 = _t10 == 2'd0;
+    wire _t12 = _t42 == 2'd0;
     wire [5:0] _t15 = {2'd1, 4'd3};
     wire [5:0] _t16 = start ? _t15 : state;
-    wire [1:0] _t17 = state[5:4];
-    wire _t19 = _t17 == 2'd1;
-    wire [3:0] _t20 = state[3:0];
-    wire _t22 = _t20 == 4'd0;
-    wire _t23 = _t19 & _t22;
+    wire _t22 = _t49 == 4'd0;
+    wire _t23 = _t44 & _t22;
     wire [5:0] _t26 = {2'd2, 4'd0};
-    wire [3:0] _t27 = state[3:0];
-    wire [1:0] _t28 = state[5:4];
-    wire _t30 = _t28 == 2'd1;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [3:0] _t31 = state[3:0];
-    /* verilator lint_on UNUSEDSIGNAL */
-    wire [3:0] _t33 = _t27 - 4'd1;
+    wire [3:0] _t33 = _t49 - 4'd1;
     wire [5:0] _t35 = {2'd1, _t33};
     wire [5:0] _t38 = {2'd0, 4'd0};
-    wire [5:0] _t39 = _t30 ? _t35 : _t38;
+    wire [5:0] _t39 = _t44 ? _t35 : _t38;
     wire [5:0] _t40 = _t23 ? _t26 : _t39;
     wire [5:0] _t41 = _t12 ? _t16 : _t40;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [3:0] _t45 = state[3:0];
-    /* verilator lint_on UNUSEDSIGNAL */
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [3:0] _t53 = state[3:0];
-    /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge clk) begin
         if (rst) begin
             state <= 6'd0;
@@ -77,7 +59,7 @@ module Top (
         end
     end
     assign busy = _t44 ? 1'd1 : 1'd0;
-    assign left = _t52 ? _t49 : 4'd0;
+    assign left = _t44 ? _t49 : 4'd0;
     assign result = _t70 ? _t71 : _t77;
     assign kind = _t80 ? 2'd0 : _t95;
     assign op = _t68;

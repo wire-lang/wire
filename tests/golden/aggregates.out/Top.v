@@ -33,8 +33,8 @@ module Top (
     wire _t33 = _t31 < 5'd10;
     wire [3:0] _t35 = _t33 ? _t30 : {4{1'bx}};
     wire [3:0] _t36 = code[3:0];
-    wire [3:0] _t38 = acc[11:8];
-    wire [3:0] _t40 = _t38 + 4'd1;
+    wire [3:0] _t44 = acc[11:8];
+    wire [3:0] _t40 = _t44 + 4'd1;
     wire [7:0] _t41 = acc[7:0];
     wire [11:0] _t42 = {_t40, _t41};
     wire [11:0] _t43 = valid ? _t42 : acc;
@@ -51,7 +51,7 @@ module Top (
     assign same = raw == p;
     assign \tagged = {_t28, valid};
     assign cmd = {_t35, _t36};
-    assign count = acc[11:8];
+    assign count = _t44;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

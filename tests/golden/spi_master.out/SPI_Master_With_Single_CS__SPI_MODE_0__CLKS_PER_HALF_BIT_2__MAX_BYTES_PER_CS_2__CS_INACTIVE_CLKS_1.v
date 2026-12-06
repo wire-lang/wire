@@ -21,8 +21,7 @@ module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER
     wire _t72 = ~i_TX_DV;
     wire [1:0] _t73 = state[3:2];
     wire _t75 = _t73 == 2'd0;
-    wire [1:0] _t78 = state[3:2];
-    wire _t80 = _t78 == 2'd1;
+    wire _t80 = _t73 == 2'd1;
     wire _t14;
     wire [1:0] _t77 = state[1:0];
     wire _t83 = _t77 != 2'd0;
@@ -33,43 +32,28 @@ module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER
     wire [7:0] _t16;
     wire _t17;
     wire _t18;
-    wire [1:0] _t22 = state[3:2];
-    wire _t24 = _t22 == 2'd0;
     wire [1:0] _t27 = i_TX_Count - 2'd1;
     wire [3:0] _t29 = {2'd1, _t27};
     wire _t30 = i_TX_DV ? 1'd0 : cs_n;
     wire [3:0] _t31 = i_TX_DV ? _t29 : state;
-    wire [1:0] _t32 = state[1:0];
-    wire [1:0] _t33 = state[3:2];
-    wire _t35 = _t33 == 2'd1;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [1:0] _t36 = state[1:0];
-    /* verilator lint_on UNUSEDSIGNAL */
-    wire _t38 = _t32 != 2'd0;
-    wire [1:0] _t40 = _t32 - 2'd1;
+    wire [1:0] _t40 = _t77 - 2'd1;
     wire [3:0] _t42 = {2'd1, _t40};
     wire [3:0] _t43 = i_TX_DV ? _t42 : state;
     wire [3:0] _t47 = {2'd2, 2'd1};
-    wire _t48 = _t38 ? cs_n : 1'd1;
-    wire [3:0] _t49 = _t38 ? _t43 : _t47;
+    wire _t48 = _t83 ? cs_n : 1'd1;
+    wire [3:0] _t49 = _t83 ? _t43 : _t47;
     wire _t50 = _t14 ? _t48 : cs_n;
     wire [3:0] _t51 = _t14 ? _t49 : state;
-    wire [1:0] _t52 = state[1:0];
-    wire _t54 = _t52 != 2'd0;
-    wire [1:0] _t56 = _t52 - 2'd1;
-    wire [3:0] _t58 = {2'd2, _t56};
+    wire [3:0] _t58 = {2'd2, _t40};
     wire [3:0] _t61 = {2'd0, 2'd0};
-    wire [3:0] _t62 = _t54 ? _t58 : _t61;
-    wire _t63 = _t35 ? _t50 : cs_n;
-    wire [3:0] _t64 = _t35 ? _t51 : _t62;
-    wire _t65 = _t24 ? _t30 : _t63;
-    wire [3:0] _t66 = _t24 ? _t31 : _t64;
+    wire [3:0] _t62 = _t83 ? _t58 : _t61;
+    wire _t63 = _t80 ? _t50 : cs_n;
+    wire [3:0] _t64 = _t80 ? _t51 : _t62;
+    wire _t65 = _t75 ? _t30 : _t63;
+    wire [3:0] _t66 = _t75 ? _t31 : _t64;
     wire [1:0] _t69 = rx_count + 2'd1;
     wire [1:0] _t70 = _t15 ? _t69 : rx_count;
     wire [1:0] _t71 = cs_n ? 2'd0 : _t70;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [1:0] _t81 = state[1:0];
-    /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge i_Clk or negedge i_Rst_L) begin
         if (!i_Rst_L) begin
             state <= 4'd0;

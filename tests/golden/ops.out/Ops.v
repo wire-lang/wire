@@ -30,10 +30,8 @@ module Ops (
     wire [8:0] _t17 = {1'd0, b};
     wire [8:0] _t18 = _t16 + _t17;
     wire [16:0] _t23 = {8'd0, _t18};
-    wire [8:0] _t19 = {1'd0, a};
-    wire [8:0] _t20 = {1'd0, b};
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0] _t21 = _t19 - _t20;
+    wire [8:0] _t21 = _t16 - _t17;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t22 = _t21[7:0];
     wire [16:0] _t24 = {9'd0, _t22};
@@ -49,19 +47,15 @@ module Ops (
     wire [8:0] q = _t32 ? 9'd0 : _t36;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t38 = q[7:0];
-    wire _t41 = _t3 == 8'd0;
-    wire [8:0] _t43 = {{1{_t2[7]}}, _t2};
-    wire [8:0] _t44 = {{1{_t3[7]}}, _t3};
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0] _t45 = $unsigned($signed(_t43) % $signed(_t44));
+    wire [8:0] _t45 = $unsigned($signed(_t34) % $signed(_t35));
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t46 = _t45[7:0];
-    wire [7:0] r = _t41 ? 8'd0 : _t46;
+    wire [7:0] r = _t32 ? 8'd0 : _t46;
     wire [7:0] _t48 = _t38 + r;
     wire [7:0] _t49 = $unsigned($signed(_t48) >>> n);
-    wire _t53 = $signed(_t2) < $signed(_t3);
     wire _t54 = a < b;
-    wire _t55 = _t53 != _t54;
+    wire _t55 = _t60 != _t54;
     wire _t56 = $signed(_t3) <= $signed(_t2);
     wire _t57 = a <= b;
     wire _t58 = _t56 & _t57;

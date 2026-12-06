@@ -21,12 +21,8 @@ module Top (
     wire [1:0] op = _t16 ? 2'd1 : 2'd2;
     wire _t22 = op == 2'd1;
     wire _t24 = op == 2'd0;
-    wire [7:0] _t25 = a + b;
-    wire _t27 = op == 2'd1;
-    wire [7:0] _t28 = a - b;
-    wire [7:0] _t29 = a ^ b;
-    wire [7:0] _t30 = _t27 ? _t28 : _t29;
-    wire [7:0] _t31 = _t24 ? _t25 : _t30;
+    wire [7:0] _t30 = _t22 ? _t12 : _t13;
+    wire [7:0] _t31 = _t24 ? _t9 : _t30;
     wire [3:0] _t34;
     wire [3:0] _t35;
     Counter__S_3 _i0 (.clk(clk), .rst(rst), .n(_t34));

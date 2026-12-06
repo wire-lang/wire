@@ -44,32 +44,23 @@ module UartRx__W_8 (
     wire _t44 = _t31 ? 1'd1 : 1'd0;
     wire [7:0] _t45 = _t31 ? 8'd0 : shift;
     wire [4:0] _t46 = _t31 ? _t42 : state;
-    wire [1:0] _t47 = state[4:3];
-    wire _t49 = _t47 == 2'd1;
+    wire _t49 = _t27 == 2'd1;
     wire [4:0] _t52 = {2'd0, 3'd0};
-    wire [18:0] _t54 = {prescale, 3'd0};
-    wire [18:0] _t56 = _t54 - 19'd1;
+    wire [18:0] _t56 = _t35 - 19'd1;
     wire [4:0] _t59 = {2'd2, 3'd0};
     wire [18:0] _t60 = line ? timer : _t56;
     wire [4:0] _t61 = line ? _t52 : _t59;
     wire [2:0] _t62 = state[2:0];
-    wire [1:0] _t63 = state[4:3];
-    wire _t65 = _t63 == 2'd2;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [2:0] _t66 = state[2:0];
-    /* verilator lint_on UNUSEDSIGNAL */
+    wire _t65 = _t27 == 2'd2;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [8:0] _t67 = {line, shift};
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t68 = _t67[8:1];
-    wire [18:0] _t70 = {prescale, 3'd0};
-    wire [18:0] _t72 = _t70 - 19'd1;
     wire _t74 = _t62 == 3'd7;
     wire [4:0] _t77 = {2'd3, 3'd0};
     wire [2:0] _t79 = _t62 + 3'd1;
     wire [4:0] _t81 = {2'd2, _t79};
     wire [4:0] _t82 = _t74 ? _t77 : _t81;
-    wire [4:0] _t85 = {2'd0, 3'd0};
     wire _t88 = line ? valid : 1'd0;
     wire _t89 = line ? 1'd0 : 1'd1;
     wire _t90 = line ? 1'd1 : _t22;
@@ -77,9 +68,9 @@ module UartRx__W_8 (
     wire _t92 = _t65 ? 1'd0 : _t88;
     wire _t93 = _t65 ? 1'd0 : _t89;
     wire _t94 = _t65 ? _t22 : _t90;
-    wire [18:0] _t95 = _t65 ? _t72 : timer;
+    wire [18:0] _t95 = _t65 ? _t56 : timer;
     wire [7:0] _t96 = _t65 ? _t68 : shift;
-    wire [4:0] _t97 = _t65 ? _t82 : _t85;
+    wire [4:0] _t97 = _t65 ? _t82 : _t52;
     wire [7:0] _t98 = _t65 ? word : _t91;
     wire _t99 = _t49 ? 1'd0 : _t92;
     wire _t100 = _t49 ? 1'd0 : _t93;

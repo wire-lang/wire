@@ -55,10 +55,8 @@ module Top (
     wire [2:0] _t31 = _t28[2:0];
     wire [3:0] _t13 = n + 4'd1;
     wire [2:0] _t16 = n[2:0];
-    wire [2:0] _t17 = n[2:0];
-    wire [7:0] _t18 = squares[_t17];
+    wire [7:0] _t18 = squares[_t16];
     wire _t21 = we ? 1'd1 : 1'd0;
-    wire _t23 = we ? 1'd1 : 1'd0;
     wire _t25 = we ? 1'd0 : 1'd1;
     always @(posedge clk) begin
         if (rst) begin
@@ -73,7 +71,7 @@ module Top (
         _t27 <= ram[ra];
     end
     always @(posedge clk) begin
-        if (_t23) shadow[wa] <= wd;
+        if (_t21) shadow[wa] <= wd;
         _t28_address <= ra;
     end
     assign square = squares[ra];

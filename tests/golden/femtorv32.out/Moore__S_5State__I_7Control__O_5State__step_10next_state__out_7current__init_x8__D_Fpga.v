@@ -16,8 +16,7 @@ module Moore__S_5State__I_7Control__O_5State__step_10next_state__out_7current__i
     wire _t17 = x[0];
     wire [3:0] _t20 = _t17 ? 4'd8 : 4'd1;
     wire _t21 = x[1];
-    wire _t22 = x[3];
-    wire _t23 = _t21 | _t22;
+    wire _t23 = _t21 | _t11;
     wire _t24 = x[2];
     wire _t25 = _t23 | _t24;
     wire [3:0] _t28 = _t25 ? 4'd8 : 4'd1;

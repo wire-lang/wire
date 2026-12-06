@@ -18,13 +18,9 @@ module Updown (
     wire [3:0] _t13 = c + 4'd1;
     wire [3:0] _t15 = c - 4'd1;
     wire [3:0] _t16 = 1'd1 ? _t13 : _t15;
-    wire _t18 = c != 4'd0;
-    wire _t19 = down & _t18;
-    wire _t22 = c != 4'd0;
-    wire _t23 = 1'd0 | _t22;
-    wire [3:0] _t25 = c + 4'd1;
-    wire [3:0] _t27 = c - 4'd1;
-    wire [3:0] _t28 = 1'd0 ? _t25 : _t27;
+    wire _t19 = down & _t10;
+    wire _t23 = 1'd0 | _t10;
+    wire [3:0] _t28 = 1'd0 ? _t13 : _t15;
     wire _t30 = _t28 < 4'd15;
     wire [3:0] _t31 = _t19 ? _t28 : c;
     wire [3:0] _t32 = _t7 ? _t16 : _t31;

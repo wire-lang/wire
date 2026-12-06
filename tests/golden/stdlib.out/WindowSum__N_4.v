@@ -19,12 +19,9 @@ module WindowSum__N_4 (
     wire [9:0] _t25 = taps[29:20];
     wire [9:0] _t26 = taps[39:30];
     wire [9:0] _t27 = _t25 + _t26;
-    wire [9:0] _t13 = {2'd0, x};
-    wire [9:0] _t16 = {2'd0, x};
-    wire [9:0] _t19 = {2'd0, x};
     delay__N_0__T_u10__D_Sys _i0 (.x(_t10), .y(_t12));
-    delay__N_1__T_u10__D_Sys _i1 (.clk(clk), .rst(rst), .x(_t13), .y(_t15));
-    delay__N_2__T_u10__D_Sys _i2 (.clk(clk), .rst(rst), .x(_t16), .y(_t18));
-    delay__N_3__T_u10__D_Sys _i3 (.clk(clk), .rst(rst), .x(_t19), .y(_t21));
+    delay__N_1__T_u10__D_Sys _i1 (.clk(clk), .rst(rst), .x(_t10), .y(_t15));
+    delay__N_2__T_u10__D_Sys _i2 (.clk(clk), .rst(rst), .x(_t10), .y(_t18));
+    delay__N_3__T_u10__D_Sys _i3 (.clk(clk), .rst(rst), .x(_t10), .y(_t21));
     assign sum = _t24 + _t27;
 endmodule
