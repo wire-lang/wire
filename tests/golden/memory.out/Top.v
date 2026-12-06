@@ -59,32 +59,21 @@ module Top (
     wire [7:0] _t30 = font[_t29];
     wire [7:0] _t8 = _t30;
     wire [3:0] _t9 = n;
-    wire [2:0] _t33 = 3'd0;
-    wire _t34 = sel == _t33;
-    wire [2:0] _t35 = 3'd3;
-    wire _t36 = sel < _t35;
-    wire [7:0] _t37 = 8'd0;
-    wire [7:0] _t38 = we ? _t7 : _t37;
+    wire _t34 = sel == 3'd0;
+    wire _t36 = sel < 3'd3;
+    wire [7:0] _t38 = we ? _t7 : 8'd0;
     wire [7:0] _t39 = _t36 ? _t6 : _t38;
     wire [7:0] _t40 = _t34 ? _t5 : _t39;
     wire [7:0] _t10 = _t40;
-    wire [3:0] _t12 = 4'd1;
-    wire [3:0] _t13 = n + _t12;
-    wire _t14 = 1'd1;
-    wire _t15 = 1'd1;
+    wire [3:0] _t13 = n + 4'd1;
     wire [2:0] _t16 = n[2:0];
     wire [2:0] _t17 = n[2:0];
     wire [7:0] _t18 = squares[_t17];
-    wire _t19 = 1'd1;
-    wire _t20 = 1'd0;
-    wire _t21 = we ? _t14 : _t20;
-    wire _t22 = 1'd0;
-    wire _t23 = we ? _t15 : _t22;
-    wire _t24 = 1'd0;
-    wire _t25 = we ? _t24 : _t19;
-    wire [2:0] _t31 = 3'd0;
+    wire _t21 = we ? 1'd1 : 1'd0;
+    wire _t23 = we ? 1'd1 : 1'd0;
+    wire _t25 = we ? 1'd0 : 1'd1;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [7:0] _t32 = squares[_t31];
+    wire [7:0] _t32 = squares[3'd0];
     /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge clk) begin
         if (rst) begin

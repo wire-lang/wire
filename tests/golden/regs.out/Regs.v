@@ -10,17 +10,14 @@ module Regs (
 );
     reg [31:0] file;
     initial file = 32'd0;
-    wire [2:0] _t6 = 3'd0;
-    wire [4:0] _t7 = {raddr, _t6};
+    wire [4:0] _t7 = {raddr, 3'd0};
     /* verilator lint_off UNUSEDSIGNAL */
     wire [31:0] _t8 = file >> _t7;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t9 = _t8[7:0];
     wire [7:0] _t4 = _t9;
-    wire [2:0] _t10 = 3'd0;
-    wire [4:0] _t11 = {waddr, _t10};
-    wire [31:0] _t12 = 32'd255;
-    wire [31:0] _t13 = _t12 << _t11;
+    wire [4:0] _t11 = {waddr, 3'd0};
+    wire [31:0] _t13 = 32'd255 << _t11;
     wire [31:0] _t14 = ~_t13;
     wire [31:0] _t15 = file & _t14;
     wire [31:0] _t16 = {24'd0, wdata};

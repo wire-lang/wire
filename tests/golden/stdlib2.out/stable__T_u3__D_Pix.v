@@ -12,13 +12,12 @@ module stable__T_u3__D_Pix (
     wire _t7 = x == _t6;
     wire _t8 = _t4 | _t7;
     wire _t1 = _t8;
-    wire _t3 = 1'd1;
     wire [2:0] _t5 = x;
     always @(posedge pclk) begin
         if (prst) begin
             armed <= 1'd0;
         end else begin
-            armed <= _t3;
+            armed <= 1'd1;
         end
     end
     delay__N_1__T_u3__D_Pix _i0 (.pclk(pclk), .prst(prst), .x(_t5), .y(_t6));

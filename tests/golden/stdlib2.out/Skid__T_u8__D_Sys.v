@@ -23,14 +23,11 @@ module Skid__T_u8__D_Sys (
     wire _t12 = src_valid & _t11;
     wire _t13 = ~out_full;
     wire _t14 = _t13 | dst_ready;
-    wire _t15 = 1'd1;
-    wire _t16 = 1'd0;
     wire [7:0] _t17 = _t12 ? src_data : out_word;
-    wire _t18 = spare_full ? _t15 : _t12;
+    wire _t18 = spare_full ? 1'd1 : _t12;
     wire [7:0] _t19 = spare_full ? spare_word : _t17;
-    wire _t20 = spare_full ? _t16 : spare_full;
-    wire _t21 = 1'd1;
-    wire _t22 = _t12 ? _t21 : spare_full;
+    wire _t20 = spare_full ? 1'd0 : spare_full;
+    wire _t22 = _t12 ? 1'd1 : spare_full;
     wire [7:0] _t23 = _t12 ? src_data : spare_word;
     wire _t24 = _t14 ? _t18 : out_full;
     wire [7:0] _t25 = _t14 ? _t19 : out_word;

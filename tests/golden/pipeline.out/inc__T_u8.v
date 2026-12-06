@@ -8,8 +8,7 @@ module inc__T_u8 (
     output wire [7:0] out
 );
     reg [7:0] x_s1;
-    wire [7:0] _t3 = 8'd1;
-    wire [7:0] _t4 = x_s1 + _t3;
+    wire [7:0] _t4 = x_s1 + 8'd1;
     wire [7:0] _t1 = _t4;
     always @(posedge clk) begin
         x_s1 <= x;

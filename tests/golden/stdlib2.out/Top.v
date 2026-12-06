@@ -45,11 +45,9 @@ module Top (
     wire _t27 = _t25;
     wire [7:0] _t28 = _t26;
     wire _t29 = words_ready;
-    wire [3:0] _t33 = 4'd1;
-    wire [3:0] _t34 = n + _t33;
+    wire [3:0] _t34 = n + 4'd1;
     wire [3:0] _t35 = n;
-    wire [3:0] _t39 = 4'd0;
-    wire _t40 = n == _t39;
+    wire _t40 = n == 4'd0;
     wire _t41 = go & _t40;
     wire _t37 = _t41;
     always @(posedge clk) begin

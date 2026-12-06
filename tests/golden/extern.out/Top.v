@@ -24,8 +24,7 @@ module Top (
     wire [7:0] _t4 = count;
     wire [7:0] _t7 = _t0;
     wire [7:0] _t8 = _t1;
-    wire [7:0] _t10 = 8'd1;
-    wire [7:0] _t11 = count + _t10;
+    wire [7:0] _t11 = count + 8'd1;
     wire _t13 = count[7];
     wire _t12 = _t13;
     always @(posedge clk_pix) begin

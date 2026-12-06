@@ -17,8 +17,7 @@ module Top (
     reg [7:0] p;
     initial p = 8'd0;
     wire [3:0] _t2 = c;
-    wire [3:0] _t13 = 4'd1;
-    wire [3:0] _t14 = c + _t13;
+    wire [3:0] _t14 = c + 4'd1;
     wire [3:0] _t15 = _t14;
     wire [3:0] _t3 = _t15;
     wire [7:0] _t4 = p;

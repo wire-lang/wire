@@ -11,18 +11,14 @@ module Top (
     output wire [7:0] d,
     output wire [7:0] w
 );
-    wire [31:0] _t8 = 32'd3358200069;
-    wire [2:0] _t9 = 3'd0;
-    wire [4:0] _t10 = {i, _t9};
+    wire [4:0] _t10 = {i, 3'd0};
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [31:0] _t11 = _t8 >> _t10;
+    wire [31:0] _t11 = 32'd3358200069 >> _t10;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t12 = _t11[7:0];
     wire [7:0] _t2 = _t12;
-    wire [9:0] _t13 = 10'd264;
-    wire [9:0] _t3 = _t13;
-    wire [3:0] _t14 = 4'd6;
-    wire [3:0] _t4 = _t14;
+    wire [9:0] _t3 = 10'd264;
+    wire [3:0] _t4 = 4'd6;
     wire [7:0] _t16;
     wire [7:0] _t5 = _t16;
     wire [7:0] _t18;

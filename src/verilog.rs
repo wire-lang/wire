@@ -7,7 +7,7 @@ use num_bigint::{BigInt, Sign};
 use crate::bits::Bits;
 use crate::ir::{
     AssertionKind, BinaryOp, Clocking, Design, Domain, DomainId, Edge, Extern, Init, Memory,
-    Module, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind,
+    Module, Node, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind,
     ResetPolarity, ShiftKind, Signal, loop_suffix,
 };
 use crate::lexer::Symbol;
@@ -182,8 +182,17 @@ fn emit_module(
     let inside = |index: usize| &declarations[module.instances[index].module.0 as usize];
     let (names, instance_names, memory_names) = node_names(module, &mut taken, &inside);
     let name = |id: NodeId| names[id.0 as usize].as_str();
+
+    // Constants and poison print in place, except where a select needs a name.
+    let literals = literals(module);
+    let bases = select_bases(module, &literals);
+    let text = |id: NodeId| match &literals[id.0 as usize] {
+        Some(literal) => literal.as_str(),
+        None => name(id),
+    };
+
     let read = read_nodes(module);
-    let unused = unused_bits(module);
+    let unused = unused_bits(module, &literals);
 
     // The register holding the address of each sync read with `new`.
     let mut registered: HashMap<NodeId, String> = HashMap::new();
@@ -437,9 +446,10 @@ fn emit_module(
                 format!("$unsigned({})", ident(&module.inputs[port].name))
             }
             NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
-            NodeKind::MemRead { memory, .. } if !declared(module.memory(memory)) => {
-                format!("{{{}{{1'bx}}}}", node.width)
-            }
+            _ if literals[id.0 as usize].is_some() => match bases[id.0 as usize] {
+                true => text(id).to_string(),
+                false => continue,
+            },
             NodeKind::MemRead {
                 kind: ReadKind::Sync(ReadDuringWrite::Old),
                 ..
@@ -447,17 +457,19 @@ fn emit_module(
             NodeKind::MemRead {
                 memory, address, ..
             } => {
-                let address = registered.get(&id).map_or(name(address), String::as_str);
+                let address = registered.get(&id).map_or(text(address), String::as_str);
                 // An escaped name keeps its terminating space before `[`.
                 format!("{}[{address}]", memory_names[memory.0 as usize])
             }
-            NodeKind::Const(constant) => constant_literal(module.constant(constant)),
-            NodeKind::Poison => format!("{{{}{{1'bx}}}}", node.width),
-            NodeKind::Not(operand) => format!("~{}", name(operand)),
+            NodeKind::Const(_) | NodeKind::Poison => unreachable!("a literal"),
+            NodeKind::Not(operand) => format!("~{}", text(operand)),
             NodeKind::Extend { value, signed } => {
                 let source = module.node(value).width;
                 let pad = node.width - source;
-                let operand = name(value);
+                let operand = match signed && source > 1 {
+                    true => name(value),
+                    false => text(value),
+                };
                 if signed {
                     let sign = if source == 1 {
                         operand.to_string()
@@ -482,7 +494,7 @@ fn emit_module(
                 amount,
             } => {
                 // An escaped name keeps its terminating space before `)`.
-                let (value, amount) = (name(value), name(amount));
+                let (value, amount) = (text(value), text(amount));
                 let bare = value.trim_end();
                 match kind {
                     ShiftKind::Left => format!("{bare} << {amount}"),
@@ -493,27 +505,27 @@ fn emit_module(
                 }
             }
             NodeKind::Concat { high, low } => {
-                format!("{{{}, {}}}", name(high), name(low))
+                format!("{{{}, {}}}", text(high), text(low))
             }
-            NodeKind::Reverse(value) if node.width == 1 => name(value).to_string(),
+            NodeKind::Reverse(value) if node.width == 1 => text(value).to_string(),
             NodeKind::Reverse(value) => {
                 let bits: Vec<String> = (0..node.width)
                     .map(|index| format!("{}[{index}]", name(value)))
                     .collect();
                 format!("{{{}}}", bits.join(", "))
             }
-            NodeKind::Wire { driver } => name(driver).to_string(),
+            NodeKind::Wire { driver } => text(driver).to_string(),
             NodeKind::Binary(op @ (BinaryOp::LtS | BinaryOp::LeS), left, right) => format!(
                 "$signed({}) {} $signed({})",
-                name(left),
+                text(left),
                 operator(op),
-                name(right)
+                text(right)
             ),
             NodeKind::Binary(op @ (BinaryOp::DivS | BinaryOp::RemS), left, right) => format!(
                 "$unsigned($signed({}) {} $signed({}))",
-                name(left),
+                text(left),
                 operator(op),
-                name(right)
+                text(right)
             ),
             NodeKind::Reduce(op, value) => {
                 let op = match op {
@@ -521,10 +533,10 @@ fn emit_module(
                     ReduceOp::Or => "|",
                     ReduceOp::Xor => "^",
                 };
-                format!("{op}{}", name(value))
+                format!("{op}{}", text(value))
             }
             NodeKind::Binary(op, left, right) => {
-                format!("{} {} {}", name(left).trim_end(), operator(op), name(right))
+                format!("{} {} {}", text(left).trim_end(), operator(op), text(right))
             }
             NodeKind::Mux {
                 select,
@@ -532,9 +544,9 @@ fn emit_module(
                 otherwise,
             } => format!(
                 "{} ? {} : {}",
-                name(select).trim_end(),
-                name(then).trim_end(),
-                name(otherwise)
+                text(select).trim_end(),
+                text(then).trim_end(),
+                text(otherwise)
             ),
             NodeKind::InstanceOutput { .. } if !read[id.0 as usize] => continue,
             NodeKind::InstanceOutput { .. } => match signed_outputs.get(&id) {
@@ -586,7 +598,7 @@ fn emit_module(
             }
 
             let reg = name(NodeId(index as u32)).trim_end();
-            let update = format!("{reg} <= {};", name(next));
+            let update = format!("{reg} <= {};", text(next));
             let Some(init) = init else {
                 free.push(update);
                 continue;
@@ -647,10 +659,10 @@ fn emit_module(
         for port in &memory.writes {
             let write = format!(
                 "{memory_name}[{}] <= {};",
-                name(port.address),
-                name(port.data)
+                text(port.address),
+                text(port.data)
             );
-            lines.push(format!("if ({}) {write}", name(port.enable)));
+            lines.push(format!("if ({}) {write}", text(port.enable)));
         }
         for (id, node) in module.nodes.iter().enumerate() {
             let id = NodeId(id as u32);
@@ -663,9 +675,9 @@ fn emit_module(
                     ReadDuringWrite::Old => format!(
                         "{} <= {memory_name}[{}];",
                         name(id).trim_end(),
-                        name(address)
+                        text(address)
                     ),
-                    ReadDuringWrite::New => format!("{} <= {};", registered[&id], name(address)),
+                    ReadDuringWrite::New => format!("{} <= {};", registered[&id], text(address)),
                 }),
                 _ => {}
             }
@@ -715,11 +727,11 @@ fn emit_module(
                         "wire signed {}{} = $signed({});",
                         range(input.width),
                         signed.trim_end(),
-                        name(value)
+                        text(value)
                     ));
                     signed.as_str()
                 }
-                None => name(value),
+                None => text(value),
             };
             connections.push(format!(".{}({net})", ident(&input.name)));
         }
@@ -772,10 +784,10 @@ fn emit_module(
         }
     }
 
-    emit_assertions(&mut out, design, module, &name, &mut taken);
+    emit_assertions(&mut out, design, module, &text, &mut taken);
 
     for output in &module.outputs {
-        let driver = name(output.node());
+        let driver = text(output.node());
         let value = if output.signed {
             format!("$signed({driver})")
         } else {
@@ -1239,8 +1251,9 @@ fn read_nodes(module: &Module) -> Vec<bool> {
 }
 
 /// Whether some bit of each node is never read. A slice reads its range of
-/// its operand. Every other reader reads all of it.
-fn unused_bits(module: &Module) -> Vec<bool> {
+/// its operand. Every other reader reads all of it, except that a reader
+/// that prints a literal in place reads no `wire`.
+fn unused_bits(module: &Module, literals: &[Option<String>]) -> Vec<bool> {
     let mut whole = vec![false; module.nodes.len()];
     let mut ranges = vec![Vec::new(); module.nodes.len()];
     for node in &module.nodes {
@@ -1250,22 +1263,29 @@ fn unused_bits(module: &Module) -> Vec<bool> {
             }
             kind => {
                 for operand in verilog_operands(module, kind) {
-                    whole[operand.0 as usize] = true;
+                    let named = selected(module, node) == Some(operand);
+                    if named || literals[operand.0 as usize].is_none() {
+                        whole[operand.0 as usize] = true;
+                    }
                 }
             }
         }
     }
-    for operand in edge_operands(module) {
-        whole[operand.0 as usize] = true;
-    }
-    for output in &module.outputs {
-        whole[output.node().0 as usize] = true;
-    }
-    for instance in &module.instances {
-        for &input in &instance.inputs {
-            whole[input.0 as usize] = true;
+    let outputs = module.outputs.iter().map(|output| output.node());
+    let inputs = module
+        .instances
+        .iter()
+        .flat_map(|instance| &instance.inputs);
+    for operand in edge_operands(module)
+        .into_iter()
+        .chain(outputs)
+        .chain(inputs.copied())
+    {
+        if literals[operand.0 as usize].is_none() {
+            whole[operand.0 as usize] = true;
         }
     }
+
     module
         .nodes
         .iter()
@@ -1286,6 +1306,52 @@ fn unused_bits(module: &Module) -> Vec<bool> {
             covered < node.width
         })
         .collect()
+}
+
+/// The literal each node prints as where it is read: a constant, poison, or
+/// a read from a memory that is not declared. `None` for every other node.
+fn literals(module: &Module) -> Vec<Option<String>> {
+    let poison = |width: u32| format!("{{{width}{{1'bx}}}}");
+    module
+        .nodes
+        .iter()
+        .map(|node| match node.kind {
+            NodeKind::Const(constant) => Some(constant_literal(module.constant(constant))),
+            NodeKind::Poison => Some(poison(node.width)),
+            NodeKind::MemRead { memory, .. } if !declared(module.memory(memory)) => {
+                Some(poison(node.width))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The operand `node` prints a select of: a slice's value, the operand of a
+/// reversal wider than one bit, or a sign-extended value wider than one bit.
+fn selected(module: &Module, node: &Node) -> Option<NodeId> {
+    match node.kind {
+        NodeKind::Slice { value, .. } => Some(value),
+        NodeKind::Reverse(value) if node.width > 1 => Some(value),
+        NodeKind::Extend {
+            value,
+            signed: true,
+        } if module.node(value).width > 1 => Some(value),
+        _ => None,
+    }
+}
+
+/// Which literal nodes are declared as a `wire`, because a select reads them.
+/// Verilog selects bits only from a name.
+fn select_bases(module: &Module, literals: &[Option<String>]) -> Vec<bool> {
+    let mut bases = vec![false; module.nodes.len()];
+    for node in &module.nodes {
+        if let Some(value) = selected(module, node)
+            && literals[value.0 as usize].is_some()
+        {
+            bases[value.0 as usize] = true;
+        }
+    }
+    bases
 }
 
 /// Writes `declaration`, between UNUSEDSIGNAL waivers if `unread`.
@@ -1694,7 +1760,7 @@ mod tests {
         );
         assert!(out.contains("input wire [3:0] at,"), "{out}");
         assert!(out.contains("output wire [3:0] ahead\n"), "{out}");
-        assert!(out.contains("= 4'd10;"), "{out}");
+        assert!(out.contains("= 4'd10 - 4'd1;"), "{out}");
     }
 
     #[test]
@@ -1897,8 +1963,7 @@ mod tests {
         );
         assert!(out.contains("input wire [31:0] words,"), "{out}");
         // A power-of-two element width scales the index by appending zeros.
-        assert!(out.contains("wire [2:0] _t3 = 3'd0;"), "{out}");
-        assert!(out.contains("wire [4:0] _t4 = {at, _t3};"), "{out}");
+        assert!(out.contains("wire [4:0] _t4 = {at, 3'd0};"), "{out}");
         assert!(out.contains("wire [31:0] _t5 = words >> _t4;"), "{out}");
         assert!(out.contains("wire [7:0] _t6 = _t5[7:0];"), "{out}");
     }
@@ -1921,8 +1986,7 @@ mod tests {
         );
         assert!(out.contains("input wire [14:0] words,"), "{out}");
         assert!(out.contains("wire [4:0] _t3 = {2'd0, at};"), "{out}");
-        assert!(out.contains("wire [4:0] _t4 = 5'd3;"), "{out}");
-        assert!(out.contains("wire [4:0] _t5 = _t3 * _t4;"), "{out}");
+        assert!(out.contains("wire [4:0] _t5 = _t3 * 5'd3;"), "{out}");
         assert!(out.contains("wire [14:0] _t6 = words >> _t5;"), "{out}");
         assert!(out.contains("wire [2:0] _t7 = _t6[2:0];"), "{out}");
     }
@@ -2215,7 +2279,7 @@ mod tests {
         let out = verilog(
             "module M(s: in bool, d: in u<8>) -> (y: out u<8>) { y = if s { d } else { dontcare }; }",
         );
-        assert!(out.contains(" = {8{1'bx}};"), "{out}");
+        assert!(out.contains(" = s ? d : {8{1'bx}};"), "{out}");
     }
 
     #[test]
@@ -2643,5 +2707,38 @@ mod tests {
         assert!(out.contains("(.o(\\int ));"), "{out}");
         assert!(out.contains("(.c(\\int ), .io(\\logic ));"), "{out}");
         assert!(out.contains("(.\\int (\\int ), .y("), "{out}");
+    }
+
+    #[test]
+    fn constants_print_where_they_are_read() {
+        let out = verilog(
+            "module M(en: in bool) -> (count: out u<8>) {
+                reg c: u<8> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c;
+            }",
+        );
+        assert!(out.contains(" = c + 8'd1;"), "{out}");
+        assert!(!out.contains(" = 8'd1;"), "{out}");
+    }
+
+    #[test]
+    fn a_selected_constant_keeps_its_wire() {
+        let out = verilog(
+            "struct Cfg { step: u<8>, limit: u<8> }
+            const CFG: Cfg = Cfg { step: 3, limit: 12 };
+            module M(x: in u<8>) -> (y: out u<8>) { y = x +% CFG.step; }",
+        );
+        let declaration = out
+            .lines()
+            .find(|line| line.ends_with(" = 16'd780;"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let base = declaration
+            .trim()
+            .strip_prefix("wire [15:0] ")
+            .and_then(|rest| rest.strip_suffix(" = 16'd780;"))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert!(out.contains(&format!(" = {base}[15:8];")), "{out}");
+        assert!(!out.contains("16'd780["), "{out}");
     }
 }

@@ -12,13 +12,12 @@ module stable__T_u3__D_Sys (
     wire _t7 = x == _t6;
     wire _t8 = _t4 | _t7;
     wire _t1 = _t8;
-    wire _t3 = 1'd1;
     wire [2:0] _t5 = x;
     always @(posedge clk) begin
         if (rst) begin
             armed <= 1'd0;
         end else begin
-            armed <= _t3;
+            armed <= 1'd1;
         end
     end
     delay__N_1__T_u3__D_Sys _i0 (.clk(clk), .rst(rst), .x(_t5), .y(_t6));

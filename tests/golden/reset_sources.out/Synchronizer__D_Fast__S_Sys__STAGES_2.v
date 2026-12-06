@@ -9,10 +9,9 @@ module Synchronizer__D_Fast__S_Sys__STAGES_2 (
     initial stages = 2'd3;
     wire _t9 = stages[1];
     wire _t1 = _t9;
-    wire _t3 = 1'd0;
     wire _t4 = stages[1];
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [1:0] _t5 = {_t4, _t3};
+    wire [1:0] _t5 = {_t4, 1'd0};
     /* verilator lint_on UNUSEDSIGNAL */
     wire _t6 = stages[0];
     wire _t7 = _t5[0];

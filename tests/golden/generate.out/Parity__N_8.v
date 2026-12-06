@@ -3,8 +3,7 @@ module Parity__N_8 (
     input wire [7:0] a,
     output wire odd
 );
-    wire _t20 = 1'd0;
-    wire _t3 = _t20;
+    wire _t3 = 1'd0;
     wire _t21 = a[0];
     wire _t22 = _t3 ^ _t21;
     wire _t4 = _t22;

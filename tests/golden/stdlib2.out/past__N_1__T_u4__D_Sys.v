@@ -7,17 +7,13 @@ module past__N_1__T_u4__D_Sys (
 );
     reg age;
     initial age = 1'd0;
-    wire _t10 = 1'd1;
-    wire _t11 = age == _t10;
+    wire _t11 = age == 1'd1;
     wire [3:0] _t4;
-    wire [3:0] _t12 = {4{1'bx}};
-    wire [3:0] _t13 = _t11 ? _t4 : _t12;
+    wire [3:0] _t13 = _t11 ? _t4 : {4{1'bx}};
     wire [3:0] _t1 = _t13;
     wire [3:0] _t3 = x;
-    wire _t5 = 1'd1;
-    wire _t6 = age == _t5;
-    wire _t7 = 1'd1;
-    wire _t8 = age + _t7;
+    wire _t6 = age == 1'd1;
+    wire _t8 = age + 1'd1;
     wire _t9 = _t6 ? age : _t8;
     always @(posedge clk) begin
         if (rst) begin

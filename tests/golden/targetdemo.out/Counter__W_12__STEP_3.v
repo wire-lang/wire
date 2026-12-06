@@ -8,8 +8,7 @@ module Counter__W_12__STEP_3 (
     reg [11:0] c;
     initial c = 12'd0;
     wire [11:0] _t1 = c;
-    wire [11:0] _t3 = 12'd3;
-    wire [11:0] _t4 = c + _t3;
+    wire [11:0] _t4 = c + 12'd3;
     wire [11:0] _t5 = en ? _t4 : c;
     always @(posedge clk) begin
         if (rst) begin

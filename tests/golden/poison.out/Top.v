@@ -21,12 +21,10 @@ module Top (
     wire [15:0] _t3 = _t9;
     wire [7:0] _t10 = _t3[7:0];
     wire [7:0] _t4 = _t10;
-    wire [7:0] _t11 = {8{1'bx}};
-    wire [7:0] _t12 = sel ? d : _t11;
+    wire [7:0] _t12 = sel ? d : {8{1'bx}};
     wire [7:0] _t5 = _t12;
     wire [3:0] _t6 = w;
-    wire [3:0] _t13 = 4'd1;
-    wire [3:0] _t14 = w + _t13;
+    wire [3:0] _t14 = w + 4'd1;
     always @(posedge clk) begin
         free <= d;
     end

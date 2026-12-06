@@ -9,10 +9,8 @@ module Count__D_Slow (
     reg [3:0] c;
     initial c = 4'd0;
     wire [3:0] _t0 = c;
-    wire _t5 = 1'd0;
-    wire _t1 = _t5;
-    wire [3:0] _t3 = 4'd1;
-    wire [3:0] _t4 = c + _t3;
+    wire _t1 = 1'd0;
+    wire [3:0] _t4 = c + 4'd1;
     always @(posedge sclk) begin
         if (!srst_n) begin
             c <= 4'd0;

@@ -18,12 +18,10 @@ module Skid__T_u8 (
     wire _t4 = _t9;
     wire [7:0] _t10 = full ? held : src_data;
     wire [7:0] _t5 = _t10;
-    wire _t11 = 1'd0;
-    wire _t12 = dst_ready ? _t11 : full;
+    wire _t12 = dst_ready ? 1'd0 : full;
     wire _t13 = ~dst_ready;
     wire _t14 = src_valid & _t13;
-    wire _t15 = 1'd1;
-    wire _t16 = _t14 ? _t15 : full;
+    wire _t16 = _t14 ? 1'd1 : full;
     wire [7:0] _t17 = _t14 ? src_data : held;
     wire _t18 = full ? _t12 : _t16;
     wire [7:0] _t19 = full ? held : _t17;

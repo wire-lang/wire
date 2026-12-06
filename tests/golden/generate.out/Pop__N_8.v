@@ -3,10 +3,9 @@ module Pop__N_8 (
     input wire [7:0] a,
     output wire [7:0] count
 );
-    wire [7:0] _t2 = 8'd0;
     wire _t3 = a[0];
     wire [7:0] _t4 = {7'd0, _t3};
-    wire [7:0] _t5 = _t2 + _t4;
+    wire [7:0] _t5 = 8'd0 + _t4;
     wire _t6 = a[1];
     wire [7:0] _t7 = {7'd0, _t6};
     wire [7:0] _t8 = _t5 + _t7;

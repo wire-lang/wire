@@ -10,8 +10,7 @@ module Step__F_5twice_u8__LIMIT_100 (
     reg [7:0] r;
     initial r = 8'd1;
     wire [7:0] _t1 = r;
-    wire [7:0] _t3 = 8'd100;
-    wire _t4 = _t3 <= r;
+    wire _t4 = 8'd100 <= r;
     wire [7:0] _t5 = r + r;
     wire [7:0] _t6 = _t4 ? x : _t5;
     always @(posedge clk) begin

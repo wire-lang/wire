@@ -15,8 +15,7 @@ module Ring (
     /* verilator lint_on UNUSEDSIGNAL */
     wire _t8 = _t7[0];
     wire _t3 = _t8;
-    wire [3:0] _t9 = 4'd10;
-    wire [3:0] _t10 = _t9 - step;
+    wire [3:0] _t10 = 4'd10 - step;
     wire _t11 = _t10 <= at;
     wire [3:0] _t12 = at - _t10;
     wire [3:0] _t13 = at + step;
@@ -24,8 +23,7 @@ module Ring (
     wire [3:0] _t4 = _t14;
     wire _t16 = at < step;
     wire [3:0] _t17 = at - step;
-    wire [3:0] _t15 = 4'd10;
-    wire [3:0] _t18 = _t17 + _t15;
+    wire [3:0] _t18 = _t17 + 4'd10;
     wire [3:0] _t19 = _t16 ? _t18 : _t17;
     wire [3:0] _t5 = _t19;
     wire [3:0] _t6 = at;

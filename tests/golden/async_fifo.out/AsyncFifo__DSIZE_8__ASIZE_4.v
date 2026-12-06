@@ -28,8 +28,7 @@ module AsyncFifo__DSIZE_8__ASIZE_4 (
     wire _t7 = _t17;
     wire _t8 = winc;
     wire [4:0] _t21;
-    wire [4:0] _t22 = 5'd24;
-    wire [4:0] _t23 = _t21 ^ _t22;
+    wire [4:0] _t23 = _t21 ^ 5'd24;
     wire [4:0] _t9 = _t23;
     wire [3:0] _t12;
     wire [4:0] _t13;

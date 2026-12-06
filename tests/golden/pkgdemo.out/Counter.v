@@ -7,8 +7,7 @@ module Counter (
     reg [3:0] c;
     initial c = 4'd0;
     wire [3:0] _t0 = c;
-    wire [3:0] _t2 = 4'd1;
-    wire [3:0] _t3 = c + _t2;
+    wire [3:0] _t3 = c + 4'd1;
     always @(posedge clk) begin
         if (rst) begin
             c <= 4'd0;

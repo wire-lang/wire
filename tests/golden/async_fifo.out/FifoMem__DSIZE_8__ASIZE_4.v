@@ -18,9 +18,7 @@ module FifoMem__DSIZE_8__ASIZE_4 (
     wire [7:0] _t10 = _t12;
     wire [7:0] _t11;
     wire [7:0] _t4 = _t11;
-    wire _t7 = 1'd1;
-    wire _t8 = 1'd0;
-    wire _t9 = we ? _t7 : _t8;
+    wire _t9 = we ? 1'd1 : 1'd0;
     always @(posedge wclk) begin
         if (_t9) words[waddr] <= wdata;
     end

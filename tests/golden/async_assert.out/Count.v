@@ -10,12 +10,9 @@ module Count (
     reg [3:0] c;
     initial c = 4'd0;
     wire [3:0] _t0 = c;
-    wire [3:0] _t2 = 4'd1;
-    wire [3:0] _t3 = c + _t2;
-    wire [3:0] _t4 = 4'd14;
-    wire _t5 = c <= _t4;
-    wire [3:0] _t6 = 4'd3;
-    wire _t7 = c == _t6;
+    wire [3:0] _t3 = c + 4'd1;
+    wire _t5 = c <= 4'd14;
+    wire _t7 = c == 4'd3;
     always @(posedge clk_pix or negedge rst_n) begin
         if (!rst_n) begin
             c <= 4'd0;

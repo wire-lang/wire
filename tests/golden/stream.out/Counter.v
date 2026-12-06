@@ -8,11 +8,9 @@ module Counter (
 );
     reg [7:0] n;
     initial n = 8'd0;
-    wire _t4 = 1'd1;
-    wire _t1 = _t4;
+    wire _t1 = 1'd1;
     wire [7:0] _t2 = n;
-    wire [7:0] _t5 = 8'd1;
-    wire [7:0] _t6 = n + _t5;
+    wire [7:0] _t6 = n + 8'd1;
     wire [7:0] _t7 = out_ready ? _t6 : n;
     always @(posedge clk) begin
         if (rst) begin

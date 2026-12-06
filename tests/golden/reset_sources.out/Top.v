@@ -29,10 +29,8 @@ module Top (
     wire _t14;
     wire _t6 = _t14;
     wire _t9 = kick;
-    wire [1:0] _t17 = 2'd1;
-    wire [1:0] _t18 = phase + _t17;
-    wire [3:0] _t20 = 4'd1;
-    wire [3:0] _t21 = h + _t20;
+    wire [1:0] _t18 = phase + 2'd1;
+    wire [3:0] _t21 = h + 4'd1;
     always @(posedge fclk or posedge frst) begin
         if (frst) begin
             phase <= 2'd0;

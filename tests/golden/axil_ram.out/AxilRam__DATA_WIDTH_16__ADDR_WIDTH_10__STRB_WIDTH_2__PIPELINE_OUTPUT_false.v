@@ -40,8 +40,7 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
     initial rvalid = 1'd0;
     wire _t11 = write_ready;
     wire _t12 = write_ready;
-    wire [1:0] _t66 = 2'd0;
-    wire [1:0] _t13 = _t66;
+    wire [1:0] _t13 = 2'd0;
     wire _t14 = bvalid;
     wire _t15 = arready;
     wire [7:0] _t39;
@@ -52,8 +51,7 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
     wire [15:0] lanes = _t27;
     wire [15:0] rdata = lanes;
     wire [15:0] _t16 = rdata;
-    wire [1:0] _t70 = 2'd0;
-    wire [1:0] _t17 = _t70;
+    wire [1:0] _t17 = 2'd0;
     wire _t18 = rvalid;
     wire taken = s_axil_rready;
     wire _t40 = s_axil_awvalid & s_axil_wvalid;

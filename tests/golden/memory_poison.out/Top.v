@@ -62,20 +62,13 @@ module Top (
     wire [2:0] _t31 = _t7[2:0];
     wire [7:0] _t32 = squares[_t31];
     wire [7:0] _t10 = _t32;
-    wire [3:0] _t12 = 4'd1;
-    wire [3:0] _t13 = n + _t12;
-    wire _t14 = 1'd1;
-    wire _t15 = 1'd1;
+    wire [3:0] _t13 = n + 4'd1;
     wire [2:0] _t16 = n[2:0];
     wire [2:0] _t17 = n[2:0];
     wire [7:0] _t18 = squares[_t17];
-    wire _t19 = 1'd1;
-    wire _t20 = 1'd0;
-    wire _t21 = we ? _t14 : _t20;
-    wire _t22 = 1'd0;
-    wire _t23 = we ? _t15 : _t22;
-    wire _t24 = 1'd0;
-    wire _t25 = we ? _t24 : _t19;
+    wire _t21 = we ? 1'd1 : 1'd0;
+    wire _t23 = we ? 1'd1 : 1'd0;
+    wire _t25 = we ? 1'd0 : 1'd1;
     always @(posedge clk) begin
         if (rst) begin
             n <= 4'd0;

@@ -528,20 +528,14 @@ module LaneRam__WIDTH_8__ADDR_WIDTH_9 (
     end
     reg [7:0] word_0;
     initial word_0 = 8'd0;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire _t9 = 1'd0;
-    /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t7 = word_0;
     wire [7:0] _t5 = _t7;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [7:0] words = _t7;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire _t10 = 1'd1;
-    wire selected_0 = _t10;
+    wire selected_0 = 1'd1;
     wire _t12 = write & selected_0;
-    wire _t13 = 1'd1;
-    wire _t14 = 1'd0;
-    wire _t15 = _t12 ? _t13 : _t14;
+    wire _t15 = _t12 ? 1'd1 : 1'd0;
     wire [7:0] _t16 = bank_0[read_addr];
     wire [7:0] _t17 = read ? _t16 : word_0;
     always @(posedge clk) begin

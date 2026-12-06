@@ -6,8 +6,7 @@ module Mix (
     output wire same
 );
     wire [3:0] _t4 = a ^ b;
-    wire [3:0] _t5 = 4'd1;
-    wire [3:0] _t6 = _t4 + _t5;
+    wire [3:0] _t6 = _t4 + 4'd1;
     wire [3:0] _t2 = _t6;
     wire _t7 = a == b;
     wire _t3 = _t7;

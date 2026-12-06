@@ -17,8 +17,7 @@ module mul_add (
     wire [3:0] _t2 = $unsigned(c);
     wire [16:0] _t19;
     wire [16:0] r = _t19;
-    wire [3:0] _t24 = 4'd0;
-    wire _t25 = $signed(c_s3) < $signed(_t24);
+    wire _t25 = $signed(c_s3) < $signed(4'd0);
     wire [17:0] _t26 = {r, _t25};
     wire [17:0] _t3 = _t26;
     wire [15:0] _t4 = {8'd0, a};
