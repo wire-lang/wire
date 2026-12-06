@@ -125,19 +125,25 @@ fn async_block(design: &Design, module: &Module) -> bool {
             .as_ref()
             .is_some_and(|reset| reset.kind == ResetKind::Async)
     };
-    let registers = module.nodes.iter().any(|node| match node.kind {
-        NodeKind::Reg {
-            domain,
-            init: Some(_),
-            reset,
-            ..
-        } => match own_reset(module, reset) {
-            OwnReset::Node(_) => true,
-            OwnReset::None => async_reset(domain),
-            OwnReset::Constant(_) => false,
-        },
-        _ => false,
-    });
+    let literals = literals(module);
+    let printing = Printing::new(module, &literals);
+    let registers = module
+        .nodes
+        .iter()
+        .enumerate()
+        .any(|(index, node)| match node.kind {
+            NodeKind::Reg {
+                domain,
+                init: Some(_),
+                reset,
+                ..
+            } if printing.emitted(NodeId(index as u32)) => match own_reset(module, reset) {
+                OwnReset::Node(_) => true,
+                OwnReset::None => async_reset(domain),
+                OwnReset::Constant(_) => false,
+            },
+            _ => false,
+        });
     let externs = module
         .instances
         .iter()
@@ -220,6 +226,7 @@ fn emit_module(
             ..
         } = node.kind
             && declared(module.memory(memory))
+            && printing.emitted(NodeId(index as u32))
         {
             registered.insert(
                 NodeId(index as u32),
@@ -261,29 +268,54 @@ fn emit_module(
         }
     }
 
-    // A domain's reset is read by the registers it loads, by its assertions
-    // and by instances with a port for it.
-    let reset_read = |id: DomainId| {
-        let reset = Clocking::new(id, Signal::Reset);
-        module.nodes.iter().any(|node| {
-            matches!(
-                node.kind,
-                NodeKind::Reg { domain, init: Some(_), reset: None, .. } if domain == id
-            )
-        }) || module
-            .assertions
-            .iter()
-            .any(|assertion| assertion.domain == id)
+    // A domain's clock is read by its emitted registers, the declared
+    // memories it writes or reads, its assertions and the instances with a
+    // port for it. Its reset is read by the emitted registers it loads, its
+    // assertions and the instances with a port for it.
+    let clocking_read = |clocking: Clocking| {
+        let id = clocking.domain;
+        let registers = module.nodes.iter().enumerate().any(|(index, node)| {
+            printing.emitted(NodeId(index as u32))
+                && match node.kind {
+                    NodeKind::Reg {
+                        domain,
+                        init,
+                        reset,
+                        ..
+                    } if domain == id => match clocking.signal {
+                        Signal::Clock => true,
+                        Signal::Reset => init.is_some() && reset.is_none(),
+                    },
+                    NodeKind::MemRead {
+                        memory,
+                        kind: ReadKind::Sync(_),
+                        ..
+                    } => {
+                        let memory = module.memory(memory);
+                        clocking.signal == Signal::Clock && memory.domain == id && declared(memory)
+                    }
+                    _ => false,
+                }
+        });
+        let writes = clocking.signal == Signal::Clock
+            && module
+                .memories
+                .iter()
+                .any(|memory| memory.domain == id && !memory.writes.is_empty());
+        registers
+            || writes
+            || module
+                .assertions
+                .iter()
+                .any(|assertion| assertion.domain == id)
             || module.instances.iter().any(|instance| {
                 design
                     .module(instance.module)
                     .clock_ports()
-                    .any(|clocking| clocking == reset)
+                    .any(|port| port == clocking)
             })
     };
-    // A clock is read by whatever needs it.
-    let unread =
-        |clocking: Clocking| clocking.signal == Signal::Reset && !reset_read(clocking.domain);
+    let unread = |clocking: Clocking| !clocking_read(clocking);
 
     // Each port's declaration, whether nothing reads it, and its name.
     let mut ports: Vec<(String, bool, &Symbol)> = Vec::new();
@@ -413,6 +445,7 @@ fn emit_module(
             kind: ReadKind::Sync(policy),
         } = node.kind
             && declared(module.memory(memory))
+            && printing.emitted(id)
         {
             match policy {
                 ReadDuringWrite::Old => {
@@ -434,6 +467,7 @@ fn emit_module(
             reset,
             ..
         } = node.kind
+            && printing.emitted(NodeId(index as u32))
         {
             let reg = name(NodeId(index as u32));
             declare(
@@ -636,7 +670,7 @@ fn emit_module(
             else {
                 continue;
             };
-            if owner != id {
+            if owner != id || !printing.emitted(NodeId(index as u32)) {
                 continue;
             }
 
@@ -710,14 +744,18 @@ fn emit_module(
                     memory,
                     address,
                     kind: ReadKind::Sync(policy),
-                } if memory.0 as usize == index => lines.push(match policy {
-                    ReadDuringWrite::Old => format!(
-                        "{} <= {memory_name}[{}];",
-                        name(id).trim_end(),
-                        text(address)
-                    ),
-                    ReadDuringWrite::New => format!("{} <= {};", registered[&id], text(address)),
-                }),
+                } if memory.0 as usize == index && printing.emitted(id) => {
+                    lines.push(match policy {
+                        ReadDuringWrite::Old => format!(
+                            "{} <= {memory_name}[{}];",
+                            name(id).trim_end(),
+                            text(address)
+                        ),
+                        ReadDuringWrite::New => {
+                            format!("{} <= {};", registered[&id], text(address))
+                        }
+                    })
+                }
                 _ => {}
             }
         }
@@ -1202,24 +1240,21 @@ fn string_literal(text: &str) -> String {
     literal
 }
 
-/// The nodes a module reads at clock edges: registers' next values, the
-/// addresses of reads from declared memories, write-port operands, and the
-/// conditions of assertions and those they run under.
-fn edge_operands(module: &Module) -> Vec<NodeId> {
+/// The nodes a module reads at clock edges: the next values of the
+/// registers and the addresses of the sync reads from declared memories
+/// that `emitted` accepts, write-port operands, and the conditions of
+/// assertions and those they run under.
+fn edge_operands(module: &Module, emitted: impl Fn(NodeId) -> bool) -> Vec<NodeId> {
     let mut operands = Vec::new();
     for assertion in &module.assertions {
         operands.push(assertion.condition);
         operands.extend(assertion.path.iter().map(|&(node, _)| node));
     }
-    for node in &module.nodes {
-        match node.kind {
-            NodeKind::Reg { next, .. } => operands.push(next),
-            NodeKind::MemRead {
-                memory,
-                address,
-                kind: ReadKind::Sync(_),
-            } if declared(module.memory(memory)) => operands.push(address),
-            _ => {}
+    for (index, node) in module.nodes.iter().enumerate() {
+        if let Some(operand) = edge_operand(module, node)
+            && emitted(NodeId(index as u32))
+        {
+            operands.push(operand);
         }
     }
     for memory in &module.memories {
@@ -1228,6 +1263,20 @@ fn edge_operands(module: &Module) -> Vec<NodeId> {
         }
     }
     operands
+}
+
+/// What a register or a sync read from a declared memory reads at a clock
+/// edge: its next value or its address.
+fn edge_operand(module: &Module, node: &Node) -> Option<NodeId> {
+    match node.kind {
+        NodeKind::Reg { next, .. } => Some(next),
+        NodeKind::MemRead {
+            memory,
+            address,
+            kind: ReadKind::Sync(_),
+        } if declared(module.memory(memory)) => Some(address),
+        _ => None,
+    }
 }
 
 /// The combinational operands Verilog reads: a read from a memory that
@@ -1323,7 +1372,7 @@ fn reads(
         .instances
         .iter()
         .flat_map(|instance| &instance.inputs);
-    for operand in edge_operands(module)
+    for operand in edge_operands(module, |id| printing.live[id.0 as usize])
         .into_iter()
         .chain(outputs)
         .chain(inputs.copied())
@@ -1435,7 +1484,7 @@ impl Printing {
             .instances
             .iter()
             .flat_map(|instance| &instance.inputs);
-        for operand in edge_operands(module)
+        for operand in edge_operands(module, |id| printing.live[id.0 as usize])
             .into_iter()
             .chain(outputs)
             .chain(inputs.copied())
@@ -1480,9 +1529,10 @@ impl Printing {
     }
 }
 
-/// Which nodes are emitted. A node that is neither a temporary nor a
-/// literal always is, and so is what an emitted node, an output, a register,
-/// a memory port, an instance input or an assertion reads, as printed.
+/// Which nodes are emitted. An input and a node with a source name always
+/// are. So is what an emitted node, an output, a memory's write ports, an
+/// instance input or an assertion reads, as printed, where an emitted
+/// register also reads its next value and an emitted sync read its address.
 fn live(module: &Module, literals: &[Option<String>], canon: &[NodeId]) -> Vec<bool> {
     let mut live = vec![false; module.nodes.len()];
     let mut stack: Vec<NodeId> = module
@@ -1491,10 +1541,10 @@ fn live(module: &Module, literals: &[Option<String>], canon: &[NodeId]) -> Vec<b
         .enumerate()
         .map(|(index, _)| NodeId(index as u32))
         .filter(|&id| {
+            let node = module.node(id);
             canon[id.0 as usize] == id
                 && literals[id.0 as usize].is_none()
-                && !temporary_kind(module, literals, id)
-                && !matches!(module.node(id).kind, NodeKind::InstanceOutput { .. })
+                && (node.name.is_some() || matches!(node.kind, NodeKind::Input(_)))
         })
         .collect();
     let outputs = module.outputs.iter().map(|output| output.node());
@@ -1503,7 +1553,7 @@ fn live(module: &Module, literals: &[Option<String>], canon: &[NodeId]) -> Vec<b
         .iter()
         .flat_map(|instance| &instance.inputs);
     stack.extend(
-        edge_operands(module)
+        edge_operands(module, |_| false)
             .into_iter()
             .chain(outputs)
             .chain(inputs.copied())
@@ -1513,7 +1563,9 @@ fn live(module: &Module, literals: &[Option<String>], canon: &[NodeId]) -> Vec<b
         if std::mem::replace(&mut live[id.0 as usize], true) {
             continue;
         }
-        for operand in verilog_operands(module, module.node(id).kind) {
+        let node = module.node(id);
+        let operands = verilog_operands(module, node.kind).chain(edge_operand(module, node));
+        for operand in operands {
             stack.push(canon[operand.0 as usize]);
         }
     }
@@ -3237,7 +3289,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unread_sync_read_stays_with_its_address_register() {
+    fn an_unread_sync_read_is_not_emitted_with_its_address_register() {
         // The first assignment to `y` leaves the read unread.
         let out = verilog(
             "module M(we: in bool, a: in u<2>, d: in u<4>) -> (y: out u<4>) {
@@ -3250,15 +3302,62 @@ mod tests {
                 }
             }",
         );
-        let address = out
-            .lines()
-            .find_map(|line| {
-                line.trim()
-                    .strip_prefix("reg [1:0] ")
-                    .and_then(|name| name.strip_suffix(';'))
-            })
-            .unwrap_or_else(|| panic!("{out}"));
-        assert!(out.contains(&format!("{address} <= a;")), "{out}");
-        assert!(out.contains(&format!(" = ram[{address}];")), "{out}");
+        assert!(!out.contains("reg [1:0]"), "{out}");
+        assert!(!out.contains("= ram["), "{out}");
+        assert!(waived(&out, "reg [3:0] ram [0:3];"), "{out}");
+        assert!(out.contains("ram[a] <= d;"), "{out}");
+    }
+
+    #[test]
+    fn an_unread_register_without_a_name_is_not_emitted() {
+        let source = "module M(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+            reg spare: u<8> = 0;
+            spare.next = a +% b;
+            reg kept: u<8> = 0;
+            kept.next = a ^ b;
+            y = a;
+        }";
+        let mut design = compile(SourceId::new(0), source).unwrap();
+        for module in &mut design.modules {
+            for node in &mut module.nodes {
+                if node
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.as_str() == "spare")
+                {
+                    node.name = None;
+                }
+            }
+        }
+        let out: String = emit_verilog(&design)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert!(!out.contains("a + b"), "{out}");
+        assert!(!out.contains("spare"), "{out}");
+        assert!(waived(&out, "reg [7:0] kept;"), "{out}");
+        assert!(out.contains(" = a ^ b;"), "{out}");
+    }
+
+    #[test]
+    fn a_clock_nothing_emitted_reads_is_waived() {
+        let source = "module M(a: in u<8>) -> (y: out u<8>) {
+            reg spare: u<8> = 0;
+            spare.next = a;
+            y = a;
+        }";
+        let mut design = compile(SourceId::new(0), source).unwrap();
+        for module in &mut design.modules {
+            for node in &mut module.nodes {
+                node.name = None;
+            }
+        }
+        let out: String = emit_verilog(&design)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert!(!out.contains("always"), "{out}");
+        assert!(waived(&out, "input wire clk,"), "{out}");
+        assert!(waived(&out, "input wire rst,"), "{out}");
     }
 }
