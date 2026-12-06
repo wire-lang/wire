@@ -316,7 +316,14 @@ impl Simulator {
             self.engine.set_input(index, &value);
         } else if let Some((domain, polarity)) = self.reset_port(port) {
             expect_width(port, 1, &value)?;
-            self.resets[domain.0 as usize] = value.bit(0) == (polarity == ResetPolarity::High);
+            let asserted = value.bit(0) == (polarity == ResetPolarity::High);
+            self.resets[domain.0 as usize] = asserted;
+            // An async reset acts at once, so a pulse between edges is not lost.
+            let reset = self.domains[domain.0 as usize].reset.as_ref();
+            if asserted && reset.is_some_and(|reset| reset.kind == ResetKind::Async) {
+                self.settled = false;
+                self.settle();
+            }
         } else if self.is_clock(port) {
             return Err(SimError::Clock(port.to_string()));
         } else {
@@ -827,6 +834,23 @@ pub(crate) mod tests {
 
         simulator.set("rst_n", Bits::from_bool(true)).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 5);
+        simulator.step(domain).unwrap();
+        assert_eq!(peek_u64(&mut simulator, "count"), 6);
+    }
+
+    #[test]
+    fn an_async_reset_pulse_between_edges_resets() {
+        let design = counter("rst_n async low");
+        let domain = design.top().clocked_domains()[0];
+        let mut simulator = Simulator::new(&design);
+        simulator.step(domain).unwrap();
+        simulator.step(domain).unwrap();
+
+        // Nothing reads an output while the reset is asserted.
+        simulator.run_for(2_000).unwrap();
+        simulator.set("rst_n", Bits::from_bool(false)).unwrap();
+        simulator.run_for(2_000).unwrap();
+        simulator.set("rst_n", Bits::from_bool(true)).unwrap();
         simulator.step(domain).unwrap();
         assert_eq!(peek_u64(&mut simulator, "count"), 6);
     }
