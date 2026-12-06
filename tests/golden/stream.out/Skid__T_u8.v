@@ -12,12 +12,6 @@ module Skid__T_u8 (
     reg full;
     initial full = 1'd0;
     reg [7:0] held;
-    wire _t8 = ~full;
-    wire _t3 = _t8;
-    wire _t9 = full | src_valid;
-    wire _t4 = _t9;
-    wire [7:0] _t10 = full ? held : src_data;
-    wire [7:0] _t5 = _t10;
     wire _t12 = dst_ready ? 1'd0 : full;
     wire _t13 = ~dst_ready;
     wire _t14 = src_valid & _t13;
@@ -35,7 +29,7 @@ module Skid__T_u8 (
     always @(posedge clk) begin
         held <= _t19;
     end
-    assign src_ready = _t3;
-    assign dst_valid = _t4;
-    assign dst_data = _t5;
+    assign src_ready = ~full;
+    assign dst_valid = full | src_valid;
+    assign dst_data = full ? held : src_data;
 endmodule

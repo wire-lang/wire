@@ -9,10 +9,9 @@ module delay__N_2 (
 );
     reg [7:0] x_s1;
     reg [7:0] x_s2;
-    wire [7:0] _t1 = x_s2;
     always @(posedge clk) begin
         x_s1 <= x;
         x_s2 <= x_s1;
     end
-    assign out = _t1;
+    assign out = x_s2;
 endmodule

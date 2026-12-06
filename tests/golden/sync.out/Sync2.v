@@ -9,7 +9,6 @@ module Sync2 (
     initial s1 = 1'd0;
     reg s2;
     initial s2 = 1'd0;
-    wire _t1 = s2;
     always @(posedge fclk) begin
         if (frst) begin
             s1 <= 1'd0;
@@ -19,5 +18,5 @@ module Sync2 (
             s2 <= s1;
         end
     end
-    assign y = _t1;
+    assign y = s2;
 endmodule

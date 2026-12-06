@@ -50,18 +50,9 @@ module Top (
     reg [2:0] _t28_address;
     reg [3:0] n;
     initial n = 4'd0;
-    wire [7:0] _t26 = squares[ra];
-    wire [7:0] _t5 = _t26;
-    wire [7:0] _t6 = _t27;
     wire [7:0] _t28 = shadow[_t28_address];
-    wire [7:0] _t7 = _t28;
     wire [1:0] _t29 = n[1:0];
-    wire [7:0] _t30 = font[_t29];
-    wire [7:0] _t8 = _t30;
-    wire [3:0] _t9 = n;
-    wire [2:0] _t31 = _t7[2:0];
-    wire [7:0] _t32 = squares[_t31];
-    wire [7:0] _t10 = _t32;
+    wire [2:0] _t31 = _t28[2:0];
     wire [3:0] _t13 = n + 4'd1;
     wire [2:0] _t16 = n[2:0];
     wire [2:0] _t17 = n[2:0];
@@ -85,10 +76,10 @@ module Top (
         if (_t23) shadow[wa] <= wd;
         _t28_address <= ra;
     end
-    assign square = _t5;
-    assign old = _t6;
-    assign latest = _t7;
-    assign glyph = _t8;
-    assign count = _t9;
-    assign picked = _t10;
+    assign square = squares[ra];
+    assign old = _t27;
+    assign latest = _t28;
+    assign glyph = font[_t29];
+    assign count = n;
+    assign picked = squares[_t31];
 endmodule

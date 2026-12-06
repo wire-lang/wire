@@ -7,7 +7,6 @@ module Accumulate (
 );
     reg [3:0] acc;
     initial acc = 4'd0;
-    wire [3:0] _t1 = acc;
     wire [3:0] _t3 = acc + x;
     always @(posedge clk) begin
         if (rst) begin
@@ -16,5 +15,5 @@ module Accumulate (
             acc <= _t3;
         end
     end
-    assign y = _t1;
+    assign y = acc;
 endmodule

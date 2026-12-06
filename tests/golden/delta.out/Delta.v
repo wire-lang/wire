@@ -11,15 +11,11 @@ module Delta (
     wire [8:0] _t5 = {1'd0, a};
     wire [8:0] _t6 = {1'd0, b};
     wire [8:0] _t7 = _t5 - _t6;
-    wire [8:0] _t2 = _t7;
-    wire _t9 = $signed(9'd0) < $signed(_t2);
-    wire _t3 = _t9;
-    wire _t11 = $signed(_t2) < $signed(9'd412);
-    wire [8:0] _t13 = _t11 ? 9'd412 : _t2;
-    wire [8:0] _t4 = _t13;
-    assign diff = $signed(_t2);
-    assign a_bigger = _t3;
-    assign clamped = $signed(_t4);
+    wire _t11 = $signed(_t7) < $signed(9'd412);
+    wire [8:0] _t13 = _t11 ? 9'd412 : _t7;
+    assign diff = $signed(_t7);
+    assign a_bigger = $signed(9'd0) < $signed(_t7);
+    assign clamped = $signed(_t13);
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

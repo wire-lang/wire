@@ -29,11 +29,6 @@ module UartRx__W_8 (
     initial framing = 1'd0;
     reg [7:0] shift;
     initial shift = 8'd0;
-    wire _t3 = valid;
-    wire [7:0] _t4 = word;
-    wire _t5 = receiving;
-    wire _t6 = overrun;
-    wire _t7 = framing;
     wire _t20 = valid & dst_ready;
     wire _t22 = _t20 ? 1'd0 : valid;
     wire _t24 = timer != 19'd0;
@@ -133,9 +128,9 @@ module UartRx__W_8 (
     always @(posedge clk) begin
         shift <= _t119;
     end
-    assign dst_valid = _t3;
-    assign dst_data = _t4;
-    assign busy = _t5;
-    assign overrun_error = _t6;
-    assign frame_error = _t7;
+    assign dst_valid = valid;
+    assign dst_data = word;
+    assign busy = receiving;
+    assign overrun_error = overrun;
+    assign frame_error = framing;
 endmodule

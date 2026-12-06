@@ -8,10 +8,8 @@ module delay__N_1__T_u3__D_Pix (
     output wire [2:0] y
 );
     reg [2:0] stages;
-    wire [2:0] _t1 = stages;
-    wire [2:0] _t3 = x;
     always @(posedge pclk) begin
-        stages <= _t3;
+        stages <= x;
     end
-    assign y = _t1;
+    assign y = stages;
 endmodule

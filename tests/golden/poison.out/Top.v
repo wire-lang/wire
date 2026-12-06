@@ -16,14 +16,7 @@ module Top (
 );
     reg [7:0] free;
     reg [3:0] w;
-    wire [7:0] _t2 = free;
     wire [15:0] _t9 = {free, d};
-    wire [15:0] _t3 = _t9;
-    wire [7:0] _t10 = _t3[7:0];
-    wire [7:0] _t4 = _t10;
-    wire [7:0] _t12 = sel ? d : {8{1'bx}};
-    wire [7:0] _t5 = _t12;
-    wire [3:0] _t6 = w;
     wire [3:0] _t14 = w + 4'd1;
     always @(posedge clk) begin
         free <= d;
@@ -35,9 +28,9 @@ module Top (
             w <= _t14;
         end
     end
-    assign held = _t2;
-    assign joined = _t3;
-    assign low = _t4;
-    assign picked = _t5;
-    assign warm = _t6;
+    assign held = free;
+    assign joined = _t9;
+    assign low = _t9[7:0];
+    assign picked = sel ? d : {8{1'bx}};
+    assign warm = w;
 endmodule

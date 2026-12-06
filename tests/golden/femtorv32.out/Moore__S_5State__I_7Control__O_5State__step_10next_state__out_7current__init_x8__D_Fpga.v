@@ -6,7 +6,6 @@ module Moore__S_5State__I_7Control__O_5State__step_10next_state__out_7current__i
 );
     reg [3:0] state;
     initial state = 4'd8;
-    wire [3:0] _t1 = state;
     wire _t3 = x[4];
     wire _t4 = ~_t3;
     wire _t7 = state == 4'd1;
@@ -29,5 +28,5 @@ module Moore__S_5State__I_7Control__O_5State__step_10next_state__out_7current__i
     always @(posedge clk) begin
         state <= _t32;
     end
-    assign y = _t1;
+    assign y = state;
 endmodule

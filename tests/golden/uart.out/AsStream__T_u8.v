@@ -7,10 +7,7 @@ module AsStream__T_u8 (
     output wire dst_valid,
     output wire [7:0] dst_data
 );
-    wire _t3 = dst_ready;
-    wire _t4 = valid;
-    wire [7:0] _t5 = data;
-    assign ready = _t3;
-    assign dst_valid = _t4;
-    assign dst_data = _t5;
+    assign ready = dst_ready;
+    assign dst_valid = valid;
+    assign dst_data = data;
 endmodule

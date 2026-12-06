@@ -29,21 +29,10 @@ module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER
     wire _t84 = _t14 & _t83;
     wire _t86 = _t80 ? _t84 : 1'd0;
     wire _t87 = _t75 ? 1'd1 : _t86;
-    wire _t88 = _t72 & _t87;
-    wire _t4 = _t88;
-    wire [1:0] _t5 = rx_count;
     wire _t15;
-    wire _t6 = _t15;
     wire [7:0] _t16;
-    wire [7:0] _t7 = _t16;
     wire _t17;
-    wire _t8 = _t17;
     wire _t18;
-    wire _t9 = _t18;
-    wire _t10 = cs_n;
-    wire [7:0] _t11 = i_TX_Byte;
-    wire _t12 = i_TX_DV;
-    wire _t13 = i_SPI_MISO;
     wire [1:0] _t22 = state[3:2];
     wire _t24 = _t22 == 2'd0;
     wire [1:0] _t27 = i_TX_Count - 2'd1;
@@ -93,13 +82,13 @@ module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER
     always @(posedge i_Clk) begin
         rx_count <= _t71;
     end
-    SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 master (.i_Clk(i_Clk), .i_Rst_L(i_Rst_L), .i_TX_Byte(_t11), .i_TX_DV(_t12), .i_SPI_MISO(_t13), .o_TX_Ready(_t14), .o_RX_DV(_t15), .o_RX_Byte(_t16), .o_SPI_Clk(_t17), .o_SPI_MOSI(_t18));
-    assign o_TX_Ready = _t4;
-    assign o_RX_Count = _t5;
-    assign o_RX_DV = _t6;
-    assign o_RX_Byte = _t7;
-    assign o_SPI_Clk = _t8;
-    assign o_SPI_MOSI = _t9;
-    assign o_SPI_CS_n = _t10;
+    SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 master (.i_Clk(i_Clk), .i_Rst_L(i_Rst_L), .i_TX_Byte(i_TX_Byte), .i_TX_DV(i_TX_DV), .i_SPI_MISO(i_SPI_MISO), .o_TX_Ready(_t14), .o_RX_DV(_t15), .o_RX_Byte(_t16), .o_SPI_Clk(_t17), .o_SPI_MOSI(_t18));
+    assign o_TX_Ready = _t72 & _t87;
+    assign o_RX_Count = rx_count;
+    assign o_RX_DV = _t15;
+    assign o_RX_Byte = _t16;
+    assign o_SPI_Clk = _t17;
+    assign o_SPI_MOSI = _t18;
+    assign o_SPI_CS_n = cs_n;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

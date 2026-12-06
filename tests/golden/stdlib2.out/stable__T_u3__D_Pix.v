@@ -10,9 +10,6 @@ module stable__T_u3__D_Pix (
     wire _t4 = ~armed;
     wire [2:0] _t6;
     wire _t7 = x == _t6;
-    wire _t8 = _t4 | _t7;
-    wire _t1 = _t8;
-    wire [2:0] _t5 = x;
     always @(posedge pclk) begin
         if (prst) begin
             armed <= 1'd0;
@@ -20,6 +17,6 @@ module stable__T_u3__D_Pix (
             armed <= 1'd1;
         end
     end
-    delay__N_1__T_u3__D_Pix _i0 (.pclk(pclk), .prst(prst), .x(_t5), .y(_t6));
-    assign y = _t1;
+    delay__N_1__T_u3__D_Pix _i0 (.pclk(pclk), .prst(prst), .x(x), .y(_t6));
+    assign y = _t4 | _t7;
 endmodule

@@ -8,13 +8,11 @@ module Watchdog (
     reg [1:0] idle;
     initial idle = 2'd0;
     wire _t9 = idle == 2'd3;
-    wire _t1 = _t9;
     wire [1:0] _t6 = idle + 2'd1;
     wire [1:0] _t7 = kick ? 2'd0 : _t6;
-    wire _t10 = ~_t1;
     always @(posedge sclk) begin
         idle <= _t7;
     end
-    assign expired = _t10;
+    assign expired = ~_t9;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

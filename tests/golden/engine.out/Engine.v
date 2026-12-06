@@ -23,17 +23,10 @@ module Engine (
     reg [71:0] acc;
     initial acc = 72'd1;
     reg [7:0] l;
-    wire [7:0] _t1 = c;
-    wire [127:0] _t2 = x;
-    wire [71:0] _t3 = acc;
     wire [1:0] _t25 = c[1:0];
-    wire [99:0] _t26 = \table [_t25];
-    wire [99:0] _t4 = _t26;
-    wire [7:0] _t5 = l;
     wire [7:0] _t11 = c + 8'd1;
     wire [127:0] _t13 = x << 5'd23;
-    wire [127:0] _t14 = x ^ _t13;
-    wire [127:0] t = _t14;
+    wire [127:0] t = x ^ _t13;
     wire [127:0] _t17 = t >> 5'd17;
     wire [127:0] _t18 = t ^ _t17;
     wire [127:0] _t20 = x >> 5'd26;
@@ -55,9 +48,9 @@ module Engine (
     always @(posedge clk) begin
         l <= c;
     end
-    assign count = _t1;
-    assign noise = _t2;
-    assign mac = _t3;
-    assign word = _t4;
-    assign late = _t5;
+    assign count = c;
+    assign noise = x;
+    assign mac = acc;
+    assign word = \table [_t25];
+    assign late = l;
 endmodule

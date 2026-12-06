@@ -14,8 +14,6 @@ module Regs (
     /* verilator lint_off UNUSEDSIGNAL */
     wire [31:0] _t8 = file >> _t7;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] _t9 = _t8[7:0];
-    wire [7:0] _t4 = _t9;
     wire [4:0] _t11 = {waddr, 3'd0};
     wire [31:0] _t13 = 32'd255 << _t11;
     wire [31:0] _t14 = ~_t13;
@@ -31,5 +29,5 @@ module Regs (
             file <= _t19;
         end
     end
-    assign rdata = _t4;
+    assign rdata = _t8[7:0];
 endmodule

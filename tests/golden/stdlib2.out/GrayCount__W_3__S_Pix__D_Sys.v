@@ -30,11 +30,7 @@ module GrayCount__W_3__S_Pix__D_Sys (
     wire [2:0] _t31 = {_t30, _t29};
     /* verilator lint_on UNUSEDSIGNAL */
     wire [1:0] _t35 = _t31[1:0];
-    wire [2:0] _t36 = {_t34, _t35};
-    wire [2:0] _t1 = _t36;
-    wire [2:0] _t5 = x;
     wire [2:0] _t6;
-    wire [2:0] _t7 = x;
     wire _t8;
     wire [2:0] _t10 = _t6 + 3'd1;
     wire _t11 = x == _t10;
@@ -60,8 +56,8 @@ module GrayCount__W_3__S_Pix__D_Sys (
             code <= _t19;
         end
     end
-    past__N_1__T_u3__D_Pix \before (.pclk(pclk), .prst(prst), .x(_t5), .y(_t6));
-    stable__T_u3__D_Pix _i1 (.pclk(pclk), .prst(prst), .x(_t7), .y(_t8));
+    past__N_1__T_u3__D_Pix \before (.pclk(pclk), .prst(prst), .x(x), .y(_t6));
+    stable__T_u3__D_Pix _i1 (.pclk(pclk), .prst(prst), .x(x), .y(_t8));
 `ifndef SYNTHESIS
     always @(posedge pclk) begin
         if (!(prst)) begin
@@ -69,5 +65,5 @@ module GrayCount__W_3__S_Pix__D_Sys (
         end
     end
 `endif
-    assign y = _t1;
+    assign y = {_t34, _t35};
 endmodule

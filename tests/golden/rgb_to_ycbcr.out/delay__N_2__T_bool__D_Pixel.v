@@ -9,10 +9,9 @@ module delay__N_2__T_bool__D_Pixel (
 );
     reg x_s1;
     reg x_s2;
-    wire _t1 = x_s2;
     always @(posedge pix_clk) begin
         x_s1 <= x;
         x_s2 <= x_s1;
     end
-    assign out = _t1;
+    assign out = x_s2;
 endmodule

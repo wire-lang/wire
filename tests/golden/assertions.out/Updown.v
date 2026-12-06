@@ -11,9 +11,6 @@ module Updown (
     /* verilator lint_off UNSIGNED */
     reg [3:0] c;
     initial c = 4'd0;
-    wire [3:0] _t2 = c;
-    wire _t34 = c == 4'd15;
-    wire _t3 = _t34;
     wire _t6 = c != 4'd15;
     wire _t7 = up & _t6;
     wire _t10 = c != 4'd0;
@@ -50,8 +47,8 @@ module Updown (
         end
     end
 `endif
-    assign count = _t2;
-    assign full = _t3;
+    assign count = c;
+    assign full = c == 4'd15;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

@@ -7,7 +7,6 @@ module Slow (
 );
     reg r;
     initial r = 1'd0;
-    wire _t1 = r;
     always @(posedge clk_half) begin
         if (rst_half) begin
             r <= 1'd0;
@@ -15,5 +14,5 @@ module Slow (
             r <= a;
         end
     end
-    assign y = _t1;
+    assign y = r;
 endmodule

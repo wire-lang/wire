@@ -23,14 +23,10 @@ module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
     wire [15:0] _t0 = $unsigned(input_tdata);
     wire _t12 = cycle != 2'd0;
     wire _t13 = output_tready | _t12;
-    wire _t4 = _t13;
     wire [17:0] _t68 = diffs[35:18];
-    wire [17:0] _t5 = _t68;
     wire _t15 = cycle == 2'd0;
     wire _t16 = input_tvalid & _t15;
-    wire _t6 = _t16;
-    wire _t17 = input_tvalid & _t4;
-    wire take = _t17;
+    wire take = input_tvalid & _t13;
     wire _t20 = cycle < 2'd1;
     wire _t22 = rate == 2'd0;
     wire [2:0] _t24 = {1'd0, cycle};
@@ -39,8 +35,7 @@ module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
     wire [2:0] _t27 = {1'd0, rate};
     wire _t28 = _t26 < _t27;
     wire _t29 = _t22 | _t28;
-    wire _t30 = _t20 & _t29;
-    wire more = _t30;
+    wire more = _t20 & _t29;
     wire [1:0] _t33 = cycle + 2'd1;
     wire [1:0] _t35 = more ? _t33 : 2'd0;
     wire [1:0] _t36 = take ? _t35 : cycle;
@@ -57,8 +52,7 @@ module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
     wire [17:0] _t45 = _t41[17:0];
     wire [35:0] _t46 = {_t44, _t45};
     wire [35:0] _t47 = take ? _t46 : sums;
-    wire _t48 = _t6 & output_tready;
-    wire give = _t48;
+    wire give = _t16 & output_tready;
     wire [17:0] _t50 = sums[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
     wire [17:0] _t51 = lines[17:0];
@@ -96,9 +90,9 @@ module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
             diffs <= _t67;
         end
     end
-    assign input_tready = _t4;
-    assign output_tdata = $signed(_t5);
-    assign output_tvalid = _t6;
+    assign input_tready = _t13;
+    assign output_tdata = $signed(_t68);
+    assign output_tvalid = _t16;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

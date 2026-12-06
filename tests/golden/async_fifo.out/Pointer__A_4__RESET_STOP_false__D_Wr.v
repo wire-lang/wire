@@ -16,16 +16,10 @@ module Pointer__A_4__RESET_STOP_false__D_Wr (
     reg [4:0] code;
     reg at_limit;
     reg before_limit;
-    wire _t2 = at_limit;
-    wire _t3 = before_limit;
-    wire [3:0] _t33 = count[3:0];
-    wire [3:0] _t4 = _t33;
-    wire [4:0] _t5 = code;
     wire _t10 = ~at_limit;
     wire _t11 = inc & _t10;
     wire [4:0] _t13 = count + 5'd1;
-    wire [4:0] _t14 = _t11 ? _t13 : count;
-    wire [4:0] next = _t14;
+    wire [4:0] next = _t11 ? _t13 : count;
     wire [4:0] _t17 = next >> 1'd1;
     wire [4:0] _t18 = next ^ _t17;
     wire [4:0] _t20 = next >> 1'd1;
@@ -58,9 +52,9 @@ module Pointer__A_4__RESET_STOP_false__D_Wr (
         end
     end
 `endif
-    assign stop = _t2;
-    assign near = _t3;
-    assign addr = _t4;
-    assign ptr = _t5;
+    assign stop = at_limit;
+    assign near = before_limit;
+    assign addr = count[3:0];
+    assign ptr = code;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

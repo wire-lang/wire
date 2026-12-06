@@ -8,10 +8,7 @@ module Counter (
 );
     reg [3:0] c;
     initial c = 4'd0;
-    wire [3:0] _t1 = c;
     wire _t8 = c == 4'd15;
-    wire _t9 = en & _t8;
-    wire _t2 = _t9;
     wire [3:0] _t5 = c + 4'd1;
     wire [3:0] _t6 = en ? _t5 : c;
     always @(posedge clk) begin
@@ -21,6 +18,6 @@ module Counter (
             c <= _t6;
         end
     end
-    assign count = _t1;
-    assign wrap = _t2;
+    assign count = c;
+    assign wrap = en & _t8;
 endmodule

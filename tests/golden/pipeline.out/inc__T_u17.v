@@ -8,10 +8,8 @@ module inc__T_u17 (
     output wire [16:0] out
 );
     reg [16:0] x_s1;
-    wire [16:0] _t4 = x_s1 + 17'd1;
-    wire [16:0] _t1 = _t4;
     always @(posedge clk) begin
         x_s1 <= x;
     end
-    assign out = _t1;
+    assign out = x_s1 + 17'd1;
 endmodule

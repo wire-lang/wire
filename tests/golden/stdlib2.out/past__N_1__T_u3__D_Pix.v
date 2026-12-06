@@ -9,9 +9,6 @@ module past__N_1__T_u3__D_Pix (
     initial age = 1'd0;
     wire _t11 = age == 1'd1;
     wire [2:0] _t4;
-    wire [2:0] _t13 = _t11 ? _t4 : {3{1'bx}};
-    wire [2:0] _t1 = _t13;
-    wire [2:0] _t3 = x;
     wire _t6 = age == 1'd1;
     wire _t8 = age + 1'd1;
     wire _t9 = _t6 ? age : _t8;
@@ -22,6 +19,6 @@ module past__N_1__T_u3__D_Pix (
             age <= _t9;
         end
     end
-    delay__N_1__T_u3__D_Pix held (.pclk(pclk), .prst(prst), .x(_t3), .y(_t4));
-    assign y = _t1;
+    delay__N_1__T_u3__D_Pix held (.pclk(pclk), .prst(prst), .x(x), .y(_t4));
+    assign y = _t11 ? _t4 : {3{1'bx}};
 endmodule

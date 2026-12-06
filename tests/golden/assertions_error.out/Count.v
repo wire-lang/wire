@@ -7,7 +7,6 @@ module Count (
 );
     reg [3:0] c;
     initial c = 4'd0;
-    wire [3:0] _t1 = c;
     wire [3:0] _t4 = c + 4'd1;
     wire [3:0] _t5 = en ? _t4 : c;
     always @(posedge clk) begin
@@ -17,5 +16,5 @@ module Count (
             c <= _t5;
         end
     end
-    assign n = _t1;
+    assign n = c;
 endmodule

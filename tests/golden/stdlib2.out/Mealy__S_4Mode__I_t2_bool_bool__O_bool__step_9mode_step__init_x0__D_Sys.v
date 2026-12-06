@@ -17,11 +17,8 @@ module Mealy__S_4Mode__I_t2_bool_bool__O_bool__step_9mode_step__init_x0__D_Sys (
     wire [1:0] _t19 = {1'd1, 1'd1};
     wire [1:0] _t20 = _t4 ? _t16 : _t19;
     wire [1:0] _t21 = _t6 ? _t13 : _t20;
-    wire _t24 = _t21[0];
-    wire \output = _t24;
-    wire _t1 = \output ;
-    wire _t22 = _t21[1];
-    wire next = _t22;
+    wire \output = _t21[0];
+    wire next = _t21[1];
     always @(posedge clk) begin
         if (rst) begin
             state <= 1'd0;
@@ -29,5 +26,5 @@ module Mealy__S_4Mode__I_t2_bool_bool__O_bool__step_9mode_step__init_x0__D_Sys (
             state <= next;
         end
     end
-    assign y = _t1;
+    assign y = \output ;
 endmodule

@@ -21,9 +21,6 @@ module UartTx__W_8 (
     initial sending = 1'd0;
     reg [7:0] shift;
     initial shift = 8'd0;
-    wire _t3 = ready;
-    wire _t4 = line;
-    wire _t5 = sending;
     wire _t14 = timer != 19'd0;
     wire [18:0] _t17 = timer - 19'd1;
     wire [1:0] _t18 = state[4:3];
@@ -89,7 +86,7 @@ module UartTx__W_8 (
     always @(posedge clk) begin
         shift <= _t80;
     end
-    assign src_ready = _t3;
-    assign txd = _t4;
-    assign busy = _t5;
+    assign src_ready = ready;
+    assign txd = line;
+    assign busy = sending;
 endmodule

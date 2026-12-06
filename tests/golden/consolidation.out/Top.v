@@ -16,28 +16,16 @@ module Top (
     initial c = 4'd0;
     reg [7:0] p;
     initial p = 8'd0;
-    wire [3:0] _t2 = c;
     wire [3:0] _t14 = c + 4'd1;
-    wire [3:0] _t15 = _t14;
-    wire [3:0] _t3 = _t15;
-    wire [7:0] _t4 = p;
-    wire [7:0] _t9 = a;
     wire [3:0] _t10;
-    wire [3:0] _t11 = _t10;
     wire [3:0] _t12;
-    wire [3:0] _t5 = _t12;
     wire _t22;
-    wire _t6 = _t22;
     wire [3:0] _t16 = p[3:0];
-    wire [3:0] _t17 = _t16;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [3:0] _t18 = p[7:4];
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [3:0] _t19 = _t15;
-    wire [7:0] _t20 = {_t19, _t17};
-    wire _t24 = ~b;
-    wire held = _t24;
-    wire _t21 = held;
+    wire [7:0] _t20 = {_t14, _t16};
+    wire held = ~b;
     always @(posedge clk) begin
         if (rst) begin
             c <= 4'd0;
@@ -47,12 +35,12 @@ module Top (
             p <= _t20;
         end
     end
-    Pick__K_0 _i0 (.a(_t9), .y(_t10));
-    Pass__W_4 picked (.a(_t11), .y(_t12));
-    Slow _i2 (.clk_half(clk_half), .rst_half(rst_half), .a(_t21), .y(_t22));
-    assign now = _t2;
-    assign soon = _t3;
-    assign pair = _t4;
-    assign low = _t5;
-    assign slow = _t6;
+    Pick__K_0 _i0 (.a(a), .y(_t10));
+    Pass__W_4 picked (.a(_t10), .y(_t12));
+    Slow _i2 (.clk_half(clk_half), .rst_half(rst_half), .a(held), .y(_t22));
+    assign now = c;
+    assign soon = _t14;
+    assign pair = p;
+    assign low = _t12;
+    assign slow = _t22;
 endmodule

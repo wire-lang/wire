@@ -26,16 +26,8 @@ module DspMult__WIDTH_16 (
     initial result = 32'd0;
     wire [15:0] _t0 = $unsigned(input_a_tdata);
     wire [15:0] _t2 = $unsigned(input_b_tdata);
-    wire _t15 = input_b_tvalid & output_tready;
-    wire _t5 = _t15;
-    wire _t16 = input_a_tvalid & output_tready;
-    wire _t6 = _t16;
-    wire [31:0] _t7 = result;
-    wire _t17 = input_a_tvalid & input_b_tvalid;
-    wire _t8 = _t17;
     wire _t18 = input_a_tvalid & input_b_tvalid;
-    wire _t19 = _t18 & output_tready;
-    wire transfer = _t19;
+    wire transfer = _t18 & output_tready;
     wire [31:0] _t21 = {{16{a1[15]}}, a1};
     wire [31:0] _t22 = {{16{b1[15]}}, b1};
     wire [31:0] _t23 = _t21 * _t22;
@@ -62,8 +54,8 @@ module DspMult__WIDTH_16 (
             result <= _t29;
         end
     end
-    assign input_a_tready = _t5;
-    assign input_b_tready = _t6;
-    assign output_tdata = $signed(_t7);
-    assign output_tvalid = _t8;
+    assign input_a_tready = input_b_tvalid & output_tready;
+    assign input_b_tready = input_a_tvalid & output_tready;
+    assign output_tdata = $signed(result);
+    assign output_tvalid = input_a_tvalid & input_b_tvalid;
 endmodule

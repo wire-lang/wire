@@ -10,12 +10,8 @@ module Counter (
 );
     reg [7:0] n;
     initial n = 8'd0;
-    wire _t2 = en;
-    wire [7:0] _t3 = n;
     wire [2:0] _t10 = n[2:0];
     wire _t12 = _t10 == 3'd7;
-    wire _t13 = _t12 & out_ready;
-    wire _t4 = _t13;
     wire _t6 = en & out_ready;
     wire [7:0] _t8 = n + 8'd1;
     wire [7:0] _t9 = _t6 ? _t8 : n;
@@ -26,7 +22,7 @@ module Counter (
             n <= _t9;
         end
     end
-    assign out_valid = _t2;
-    assign out_data = _t3;
-    assign last = _t4;
+    assign out_valid = en;
+    assign out_data = n;
+    assign last = _t12 & out_ready;
 endmodule

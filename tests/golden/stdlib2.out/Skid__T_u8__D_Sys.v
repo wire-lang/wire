@@ -15,10 +15,6 @@ module Skid__T_u8__D_Sys (
     reg spare_full;
     initial spare_full = 1'd0;
     reg [7:0] spare_word;
-    wire _t10 = ~spare_full;
-    wire _t3 = _t10;
-    wire _t4 = out_full;
-    wire [7:0] _t5 = out_word;
     wire _t11 = ~spare_full;
     wire _t12 = src_valid & _t11;
     wire _t13 = ~out_full;
@@ -46,7 +42,7 @@ module Skid__T_u8__D_Sys (
         out_word <= _t25;
         spare_word <= _t27;
     end
-    assign src_ready = _t3;
-    assign dst_valid = _t4;
-    assign dst_data = _t5;
+    assign src_ready = ~spare_full;
+    assign dst_valid = out_full;
+    assign dst_data = out_word;
 endmodule

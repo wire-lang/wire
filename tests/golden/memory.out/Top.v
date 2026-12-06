@@ -51,20 +51,12 @@ module Top (
     reg [3:0] n;
     initial n = 4'd0;
     wire [7:0] _t26 = squares[ra];
-    wire [7:0] _t5 = _t26;
-    wire [7:0] _t6 = _t27;
     wire [7:0] _t28 = shadow[_t28_address];
-    wire [7:0] _t7 = _t28;
     wire [1:0] _t29 = n[1:0];
-    wire [7:0] _t30 = font[_t29];
-    wire [7:0] _t8 = _t30;
-    wire [3:0] _t9 = n;
     wire _t34 = sel == 3'd0;
     wire _t36 = sel < 3'd3;
-    wire [7:0] _t38 = we ? _t7 : 8'd0;
-    wire [7:0] _t39 = _t36 ? _t6 : _t38;
-    wire [7:0] _t40 = _t34 ? _t5 : _t39;
-    wire [7:0] _t10 = _t40;
+    wire [7:0] _t38 = we ? _t28 : 8'd0;
+    wire [7:0] _t39 = _t36 ? _t27 : _t38;
     wire [3:0] _t13 = n + 4'd1;
     wire [2:0] _t16 = n[2:0];
     wire [2:0] _t17 = n[2:0];
@@ -91,12 +83,12 @@ module Top (
         if (_t23) shadow[wa] <= wd;
         _t28_address <= ra;
     end
-    assign square = _t5;
-    assign old = _t6;
-    assign latest = _t7;
-    assign glyph = _t8;
-    assign count = _t9;
-    assign picked = _t10;
+    assign square = _t26;
+    assign old = _t27;
+    assign latest = _t28;
+    assign glyph = font[_t29];
+    assign count = n;
+    assign picked = _t34 ? _t26 : _t39;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

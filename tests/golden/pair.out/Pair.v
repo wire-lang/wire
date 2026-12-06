@@ -13,8 +13,6 @@ module Pair (
     initial slow = 1'd0;
     reg fast;
     initial fast = 1'd0;
-    wire _t2 = slow;
-    wire _t3 = fast;
     always @(posedge clk) begin
         if (rst) begin
             slow <= 1'd0;
@@ -29,6 +27,6 @@ module Pair (
             fast <= b;
         end
     end
-    assign x = _t2;
-    assign y = _t3;
+    assign x = slow;
+    assign y = fast;
 endmodule

@@ -6,7 +6,6 @@ module Free (
 );
     reg [7:0] c;
     initial c = 8'd0;
-    wire [7:0] _t0 = c;
     wire [7:0] _t3 = c + 8'd1;
     always @(posedge clk) begin
         if (rst) begin
@@ -15,5 +14,5 @@ module Free (
             c <= _t3;
         end
     end
-    assign count = _t0;
+    assign count = c;
 endmodule

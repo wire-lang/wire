@@ -9,7 +9,6 @@ module Sync2__S_Sys__D_Pix (
     initial first = 1'd0;
     reg second;
     initial second = 1'd0;
-    wire _t1 = second;
     always @(posedge pclk) begin
         if (prst) begin
             first <= 1'd0;
@@ -19,5 +18,5 @@ module Sync2__S_Sys__D_Pix (
             second <= first;
         end
     end
-    assign y = _t1;
+    assign y = second;
 endmodule

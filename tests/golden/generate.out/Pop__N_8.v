@@ -26,7 +26,5 @@ module Pop__N_8 (
     wire [7:0] _t23 = _t20 + _t22;
     wire _t24 = a[7];
     wire [7:0] _t25 = {7'd0, _t24};
-    wire [7:0] _t26 = _t23 + _t25;
-    wire [7:0] _t1 = _t26;
-    assign count = _t1;
+    assign count = _t23 + _t25;
 endmodule

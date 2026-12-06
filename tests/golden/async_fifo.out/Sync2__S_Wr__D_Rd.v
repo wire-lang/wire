@@ -8,7 +8,6 @@ module Sync2__S_Wr__D_Rd (
     /* verilator lint_off SYNCASYNCNET */
     reg first;
     reg second;
-    wire _t1 = second;
     always @(posedge rclk or negedge rrst_n) begin
         if (!rrst_n) begin
             first <= 1'd0;
@@ -18,6 +17,6 @@ module Sync2__S_Wr__D_Rd (
             second <= first;
         end
     end
-    assign y = _t1;
+    assign y = second;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

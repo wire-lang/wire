@@ -9,7 +9,6 @@ module Count (
     /* verilator lint_off UNSIGNED */
     reg [3:0] c;
     initial c = 4'd0;
-    wire [3:0] _t0 = c;
     wire [3:0] _t3 = c + 4'd1;
     wire _t5 = c <= 4'd14;
     wire _t7 = c == 4'd3;
@@ -33,7 +32,7 @@ module Count (
         end
     end
 `endif
-    assign y = _t0;
+    assign y = c;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
     /* verilator lint_on SYNCASYNCNET */

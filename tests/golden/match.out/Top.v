@@ -18,28 +18,21 @@ module Top (
     initial state = 6'd0;
     wire [1:0] _t42 = state[5:4];
     wire _t44 = _t42 == 2'd1;
-    wire _t48 = _t44 ? 1'd1 : 1'd0;
-    wire _t4 = _t48;
     wire [1:0] _t50 = state[5:4];
     wire _t52 = _t50 == 2'd1;
     wire [3:0] _t49 = state[3:0];
-    wire [3:0] _t55 = _t52 ? _t49 : 4'd0;
-    wire [3:0] _t5 = _t55;
     wire _t67 = code == 2'd0;
     wire _t63 = code == 2'd1;
     wire _t59 = code == 2'd2;
     wire [1:0] _t60 = _t59 ? 2'd2 : {2{1'bx}};
     wire [1:0] _t64 = _t63 ? 2'd1 : _t60;
     wire [1:0] _t68 = _t67 ? 2'd0 : _t64;
-    wire [1:0] _t8 = _t68;
-    wire _t70 = _t8 == 2'd0;
+    wire _t70 = _t68 == 2'd0;
     wire [7:0] _t71 = a + b;
-    wire _t73 = _t8 == 2'd1;
+    wire _t73 = _t68 == 2'd1;
     wire [7:0] _t74 = a - b;
     wire [7:0] _t76 = a << 1'd1;
     wire [7:0] _t77 = _t73 ? _t74 : _t76;
-    wire [7:0] _t78 = _t70 ? _t71 : _t77;
-    wire [7:0] _t6 = _t78;
     wire _t80 = a == 8'd0;
     wire _t83 = 8'd1 <= a;
     wire _t85 = a <= 8'd15;
@@ -48,8 +41,6 @@ module Top (
     wire _t91 = _t89 == 8'd128;
     wire [1:0] _t94 = _t91 ? 2'd3 : 2'd2;
     wire [1:0] _t95 = _t86 ? 2'd1 : _t94;
-    wire [1:0] _t96 = _t80 ? 2'd0 : _t95;
-    wire [1:0] _t7 = _t96;
     wire [1:0] _t10 = state[5:4];
     wire _t12 = _t10 == 2'd0;
     wire [5:0] _t15 = {2'd1, 4'd3};
@@ -85,11 +76,11 @@ module Top (
             state <= _t41;
         end
     end
-    assign busy = _t4;
-    assign left = _t5;
-    assign result = _t6;
-    assign kind = _t7;
-    assign op = _t8;
+    assign busy = _t44 ? 1'd1 : 1'd0;
+    assign left = _t52 ? _t49 : 4'd0;
+    assign result = _t70 ? _t71 : _t77;
+    assign kind = _t80 ? 2'd0 : _t95;
+    assign op = _t68;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

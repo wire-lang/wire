@@ -6,7 +6,6 @@ module Counter__S_3 (
 );
     reg [3:0] c;
     initial c = 4'd0;
-    wire [3:0] _t0 = c;
     wire [3:0] _t3 = c + 4'd3;
     always @(posedge clk) begin
         if (rst) begin
@@ -15,5 +14,5 @@ module Counter__S_3 (
             c <= _t3;
         end
     end
-    assign n = _t0;
+    assign n = c;
 endmodule

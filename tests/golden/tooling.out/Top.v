@@ -17,12 +17,8 @@ module Top (
     reg [3:0] _t10;
     reg [3:0] sum_q;
     initial sum_q = 4'd0;
-    wire [3:0] _t2 = sum_q;
-    wire [3:0] _t3 = _t10;
-    wire [3:0] _t4 = a;
     wire [3:0] _t5;
-    wire [3:0] _t7 = _t5 ^ a;
-    wire [3:0] sum_q_1 = _t7;
+    wire [3:0] sum_q_1 = _t5 ^ a;
     wire [3:0] _t9 = _t5 + sum_q_1;
     always @(posedge clk) begin
         if (rst) begin
@@ -34,7 +30,7 @@ module Top (
     always @(posedge clk) begin
         _t10 <= store[sel];
     end
-    Accumulate u_acc (.clk(clk), .rst(rst), .x(_t4), .y(_t5));
-    assign total = _t2;
-    assign picked = _t3;
+    Accumulate u_acc (.clk(clk), .rst(rst), .x(a), .y(_t5));
+    assign total = sum_q;
+    assign picked = _t10;
 endmodule

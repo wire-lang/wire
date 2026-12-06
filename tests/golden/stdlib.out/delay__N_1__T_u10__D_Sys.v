@@ -8,10 +8,8 @@ module delay__N_1__T_u10__D_Sys (
     output wire [9:0] y
 );
     reg [9:0] stages;
-    wire [9:0] _t1 = stages;
-    wire [9:0] _t3 = x;
     always @(posedge clk) begin
-        stages <= _t3;
+        stages <= x;
     end
-    assign y = _t1;
+    assign y = stages;
 endmodule

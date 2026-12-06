@@ -26,17 +26,10 @@ module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
     reg [7:0] rx_byte;
     reg [2:0] rx_bit;
     reg spi_clk_out;
-    wire _t3 = ready;
-    wire _t4 = rx_dv;
-    wire [7:0] _t5 = rx_byte;
-    wire _t6 = spi_clk_out;
-    wire _t7 = mosi;
     wire _t27 = edges_left != 5'd0;
     wire [1:0] _t30 = tick + 2'd1;
-    wire _t32 = tick == 2'd1;
-    wire at_leading = _t32;
-    wire _t35 = tick == 2'd3;
-    wire at_trailing = _t35;
+    wire at_leading = tick == 2'd1;
+    wire at_trailing = tick == 2'd3;
     wire _t37 = at_leading | at_trailing;
     wire [4:0] _t39 = edges_left - 5'd1;
     wire _t40 = ~spi_clk;
@@ -117,10 +110,10 @@ module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
             spi_clk_out <= spi_clk;
         end
     end
-    assign o_TX_Ready = _t3;
-    assign o_RX_DV = _t4;
-    assign o_RX_Byte = _t5;
-    assign o_SPI_Clk = _t6;
-    assign o_SPI_MOSI = _t7;
+    assign o_TX_Ready = ready;
+    assign o_RX_DV = rx_dv;
+    assign o_RX_Byte = rx_byte;
+    assign o_SPI_Clk = spi_clk_out;
+    assign o_SPI_MOSI = mosi;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

@@ -4,10 +4,7 @@ module Mask (
     input wire [3:0] b,
     output wire [3:0] y
 );
-    wire [3:0] _t3 = a + b;
-    wire [3:0] sum = _t3;
+    wire [3:0] sum = a + b;
     wire [3:0] mask = 4'd10;
-    wire [3:0] _t7 = sum ^ mask;
-    wire [3:0] _t2 = _t7;
-    assign y = _t2;
+    assign y = sum ^ mask;
 endmodule

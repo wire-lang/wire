@@ -8,9 +8,8 @@ module Delay__N_1__T_bool (
     output wire y
 );
     reg r;
-    wire _t1 = r;
     always @(posedge clk) begin
         r <= x;
     end
-    assign y = _t1;
+    assign y = r;
 endmodule
