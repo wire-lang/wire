@@ -191,10 +191,42 @@ enum Command {
         shell: Shell,
     },
 
-    /// Prints version information
-    #[bpaf(short('V'), long("version"))]
+    /// Print the usage of wire, or of a command
+    #[bpaf(command)]
+    Help {
+        /// The command to describe
+        #[bpaf(
+            positional::<String>("COMMAND"),
+            complete(complete_command_name),
+            parse(command_name),
+            optional
+        )]
+        command: Option<String>,
+    },
+
+    /// Print the version
+    #[bpaf(command)]
     Version,
+
+    /// Print the version
+    #[bpaf(short('V'), long("version"), hide)]
+    VersionFlag,
 }
+
+/// The commands, as `wire help COMMAND` takes them.
+const COMMANDS: [&str; 11] = [
+    "new",
+    "init",
+    "check",
+    "verilog",
+    "sim",
+    "formal",
+    "lsp",
+    "test",
+    "completions",
+    "help",
+    "version",
+];
 
 /// Where the sources come from: the spool found from the current
 /// directory, the spool in `--spool`, or the single file `--file`.
@@ -276,7 +308,11 @@ impl FromStr for Assignment {
 }
 
 fn main() -> ExitCode {
-    match run(command().run()) {
+    let parsed = match std::env::args_os().len() {
+        1 => Command::Help { command: None },
+        _ => command().run(),
+    };
+    match run(parsed) {
         Ok(code) => code,
         Err(error) => {
             match error.downcast_ref::<Rendered>() {
@@ -302,7 +338,8 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Check { sources, target } => check(&sources, target.as_deref()),
-        Command::Version => {
+        Command::Help { command } => Ok(help(command.as_deref())),
+        Command::Version | Command::VersionFlag => {
             println!("wire {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
@@ -354,6 +391,40 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         } => test(&sources, filter.as_deref().unwrap_or(""), verilator),
         Command::Completions { shell } => completions(shell),
     }
+}
+
+/// Checks that `name` is one of the commands.
+fn command_name(name: String) -> Result<String, String> {
+    match COMMANDS.contains(&name.as_str()) {
+        true => Ok(name),
+        false => Err(format!("`{name}` is not a command")),
+    }
+}
+
+/// The arguments that make bpaf print the usage of `command`, or of `wire`.
+fn help_words(command: Option<&str>) -> Vec<&str> {
+    command.into_iter().chain(["--help"]).collect()
+}
+
+/// Prints the usage of `command`, or of `wire`, as `--help` does.
+fn help(command: Option<&str>) -> ExitCode {
+    let words = help_words(command);
+    match self::command().run_inner(Args::from(&words[..]).set_name("wire")) {
+        Ok(_) => ExitCode::FAILURE,
+        Err(failure) => {
+            failure.print_message(100);
+            ExitCode::from(failure.exit_code() as u8)
+        }
+    }
+}
+
+/// The candidates for the `COMMAND` of `wire help`.
+fn complete_command_name<T: AsRef<str>>(typed: &T) -> Vec<(&'static str, Option<&'static str>)> {
+    COMMANDS
+        .into_iter()
+        .filter(|name| name.starts_with(typed.as_ref()))
+        .map(|name| (name, None))
+        .collect()
 }
 
 fn at_least_one(value: &u64) -> bool {
@@ -1295,12 +1366,59 @@ module uses_top() { let t = Top(x: 1); }
     }
 
     #[test]
-    fn version_is_a_flag_of_its_own() {
+    fn version_is_a_command_and_a_hidden_flag() {
+        let parsed = command().run_inner(&["version"]).unwrap();
+        assert!(matches!(parsed, Command::Version));
         let long = command().run_inner(&["--version"]).unwrap();
-        assert!(matches!(long, Command::Version));
+        assert!(matches!(long, Command::VersionFlag));
         let short = command().run_inner(&["-V"]).unwrap();
-        assert!(matches!(short, Command::Version));
+        assert!(matches!(short, Command::VersionFlag));
         assert!(command().run_inner(&["sim", "--version"]).is_err());
+
+        let usage = command()
+            .run_inner(&["--help"])
+            .unwrap_err()
+            .unwrap_stdout();
+        assert!(!usage.contains("--version"), "{usage}");
+        assert!(!candidates(&["-"]).contains("--version"));
+    }
+
+    /// What bpaf prints for `words`.
+    fn printed(words: &[&str]) -> String {
+        command().run_inner(words).unwrap_err().unwrap_stdout()
+    }
+
+    #[test]
+    fn help_prints_what_help_flags_print() {
+        assert_eq!(printed(&help_words(None)), printed(&["--help"]));
+        assert_eq!(
+            printed(&help_words(Some("sim"))),
+            printed(&["sim", "--help"])
+        );
+        assert!(printed(&["--help"]).contains("help"));
+
+        let parsed = command().run_inner(&["help", "sim"]).unwrap();
+        assert!(matches!(parsed, Command::Help { command: Some(name) } if name == "sim"));
+        let parsed = command().run_inner(&["help"]).unwrap();
+        assert!(matches!(parsed, Command::Help { command: None }));
+
+        let error = command().run_inner(&["help", "simulate"]).unwrap_err();
+        assert_eq!(
+            error.unwrap_stderr(),
+            "couldn't parse `simulate`: `simulate` is not a command"
+        );
+    }
+
+    #[test]
+    fn every_command_can_be_described() {
+        for name in COMMANDS {
+            let usage = printed(&help_words(Some(name)));
+            assert!(usage.contains("Usage:"), "{name}: {usage}");
+        }
+        let names = candidates(&["help", "ve"]);
+        assert!(names.contains("\nverilog\t"), "{names}");
+        assert!(names.contains("\nversion\t"), "{names}");
+        assert!(!names.contains("\nsim\t"), "{names}");
     }
 
     #[test]
