@@ -22,22 +22,55 @@ pub module delay<const N: uint, T, domain D>(x: in T) -> (y: out T) @D {
     }
 }
 
-/// `x` as it was `N` active edges ago, for assertions.
+/// `x` as it was `N` active edges ago, for assertions. In a domain with a
+/// reset it is poison for the first `N` edges after power-on and after each
+/// reset, where the values from before the reset are not `x`'s past.
 pub module past<const N: uint = 1, T, domain D>(x: in T) -> (y: out T) @D {
-    y = delay::<N>(x);
+    let held = delay::<N>(x);
+    if N > 0 && D.has_reset {
+        // Active edges since power-on or the last reset, up to `N`.
+        reg age: u<clog2(N + 1)> = 0;
+        age.next = if age == N { age } else { age +% 1 };
+        y = if age == N { held } else { dontcare };
+    } else {
+        y = held;
+    }
 }
 
-/// Whether `x` went from `false` to `true` at the last edge.
+/// Whether `x` went from `false` to `true` at the last edge. In a domain
+/// with a reset it is `false` at the first edge after power-on and after
+/// each reset.
 pub module rose<domain D>(x: in bool) -> (y: out bool) @D {
-    y = x && !past(x);
+    if D.has_reset {
+        reg armed: bool = false;
+        armed.next = true;
+        y = armed && x && !delay::<1>(x);
+    } else {
+        y = x && !past(x);
+    }
 }
 
-/// Whether `x` went from `true` to `false` at the last edge.
+/// Whether `x` went from `true` to `false` at the last edge. In a domain
+/// with a reset it is `false` at the first edge after power-on and after
+/// each reset.
 pub module fell<domain D>(x: in bool) -> (y: out bool) @D {
-    y = !x && past(x);
+    if D.has_reset {
+        reg armed: bool = false;
+        armed.next = true;
+        y = armed && !x && delay::<1>(x);
+    } else {
+        y = !x && past(x);
+    }
 }
 
-/// Whether `x` is unchanged since the last edge.
+/// Whether `x` is unchanged since the last edge. In a domain with a reset
+/// it is `true` at the first edge after power-on and after each reset.
 pub module stable<T, domain D>(x: in T) -> (y: out bool) @D {
-    y = x == past(x);
+    if D.has_reset {
+        reg armed: bool = false;
+        armed.next = true;
+        y = !armed || x == delay::<1>(x);
+    } else {
+        y = x == past(x);
+    }
 }

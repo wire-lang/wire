@@ -1612,6 +1612,88 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn past_after_resets_matches_verilator() {
+        // `A` has an async reset that is pulsed between two of its edges.
+        // `Sys` has a sync reset asserted for single edges. Verilator has no
+        // poison, so its assertions read `past` only behind `stable`.
+        let design = compile(
+            SourceId::new(0),
+            "use std::cdc::GrayCount;
+            domain A { clock: aclk, reset: arst_n async low }
+            domain B { clock: bclk, reset: brst_n async low, period_ps: 14_000 }
+            #[top]
+            module Top() -> (y: out u<4> @B, m: out u<4>, p: out u<4>, s: out bool @A) {
+                reg n: u<4> @A = 0;
+                n.next = n +% 1;
+                y = GrayCount::<4, A, B>(n);
+                s = stable(n);
+
+                reg c: u<4> = 0;
+                c.next = c +% 1;
+                assert stable(c) || c == past(c) +% 1, \"steps by one\";
+                m = c;
+                p = past(c);
+            }",
+        )
+        .expect("source compiles");
+        let top = design.top();
+        let domain = |name: &str| {
+            let index = design.domains.iter().position(|d| d.name.as_str() == name);
+            DomainId(index.expect("a declared domain") as u32)
+        };
+        let (a, sys) = (domain("A"), domain("Sys"));
+        let mut simulator = Simulator::new(&design);
+
+        let mut events = Vec::new();
+        for index in 0..60 {
+            // A pulse on `A`'s reset has no edge in it.
+            let pulse = index % 17 == 9;
+            let mut resets = vec![false; design.domains.len()];
+            resets[a.0 as usize] = pulse;
+            resets[sys.0 as usize] = index == 0 || index % 13 == 6;
+            for id in top.reset_domains() {
+                let reset = design.domain(id).reset.as_ref().unwrap();
+                let level = level(reset, resets[id.0 as usize]);
+                simulator
+                    .set(reset.name.as_str(), Bits::from_bool(level))
+                    .unwrap();
+            }
+            let outputs = top
+                .outputs
+                .iter()
+                .map(|output| simulator.peek(output.name.as_str()).unwrap())
+                .collect();
+            let edges = match simulator.next_edge() {
+                Some((_, edges)) if !pulse => {
+                    simulator.step(edges[0]).unwrap();
+                    edges
+                }
+                _ => Vec::new(),
+            };
+            events.push(Event {
+                inputs: Vec::new(),
+                resets,
+                outputs,
+                edges,
+            });
+        }
+
+        let directory = scratch_directory();
+        let files: Vec<(String, String)> = emit_verilog(&design)
+            .into_iter()
+            .map(|(name, text)| (format!("{name}.v"), text))
+            .collect();
+        match run(&directory, &files, &testbench(&design, &events)) {
+            Ok(output) if output.lines().any(|line| line == "PASS") => {
+                let _ = fs::remove_dir_all(&directory);
+            }
+            Ok(output) => panic!("{output}\nfiles kept in {}", directory.display()),
+            Err(error) => panic!("{error}\nfiles kept in {}", directory.display()),
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn interfaces_match_verilator() {
         differential(
             "interface Stream<T> { valid: out bool, ready: in bool, data: out T }

@@ -25,10 +25,12 @@ pub module PulseSync<domain S, domain D>(x: in bool @S) -> (y: out bool) @D {
 
 /// The value of a counter in `S`, crossed into `D` in Gray code. `x`
 /// changes by at most one, modulo `2^W`, between edges of `S`, so `y` is
-/// always a value `x` held.
+/// always a value `x` held. The first edge after a reset of `S` is not
+/// checked, since the reset may move `x` by more than one.
 #[crossing]
 pub module GrayCount<const W: uint, domain S, domain D>(x: in u<W> @S) -> (y: out u<W>) @D {
-    assert stable(x) || x == past(x) +% 1 || x == past(x) -% 1,
+    let before = past(x);
+    assert stable(x) || x == before +% 1 || x == before -% 1,
         "the count changes by more than one between edges";
     reg code: u<W> @S = 0;
     reg first: u<W> = 0;

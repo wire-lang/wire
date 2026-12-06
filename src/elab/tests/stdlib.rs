@@ -312,3 +312,219 @@ fn a_reset_synchronizer_has_at_least_two_stages() {
     let source = synchronized("async high", "D, Sys, 1");
     assert!(static_assert(&source).contains("a `Synchronizer` has at least 2 stages"));
 }
+
+/// Two domains with async active-low resets, `A` every 10 ns and `B` every
+/// 14 ns, and a top module with `body`.
+fn two_domains(ports: &str, body: &str) -> crate::sim::Simulator {
+    let source = format!(
+        "use std::cdc::GrayCount;
+        domain A {{ clock: aclk, reset: arst_n async low }}
+        domain B {{ clock: bclk, reset: brst_n async low, period_ps: 14_000 }}
+        #[top]
+        module Top({ports}) -> (y: out u<4> @B) {{ {body} }}"
+    );
+    let design = lower_source(&source).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
+    simulator.set("arst_n", Bits::from_bool(true)).unwrap();
+    simulator.set("brst_n", Bits::from_bool(true)).unwrap();
+    simulator
+}
+
+const A: DomainId = DomainId(1);
+
+/// Asserts `A`'s reset for 2 ns, between two of its edges.
+fn pulse_a(simulator: &mut crate::sim::Simulator) {
+    simulator.run_for(2_000).unwrap();
+    simulator.set("arst_n", Bits::from_bool(false)).unwrap();
+    simulator.run_for(2_000).unwrap();
+    simulator.set("arst_n", Bits::from_bool(true)).unwrap();
+}
+
+#[test]
+fn gray_count_ignores_a_reset_of_its_source() {
+    let mut simulator = two_domains(
+        "",
+        "reg n: u<4> @A = 0; n.next = n +% 1; y = GrayCount::<4, A, B>(n);",
+    );
+    for _ in 0..5 {
+        simulator.step(A).unwrap();
+    }
+    pulse_a(&mut simulator);
+    for _ in 0..20 {
+        simulator.step(A).unwrap();
+    }
+}
+
+#[test]
+fn gray_count_catches_a_jump_right_after_a_reset() {
+    // `skip` steps the count by two.
+    let mut simulator = two_domains(
+        "skip: in bool @A",
+        "reg n: u<4> @A = 0;
+        n.next = if skip { n +% 2 } else { n +% 1 };
+        y = GrayCount::<4, A, B>(n);",
+    );
+    simulator.set("skip", Bits::from_bool(false)).unwrap();
+    for _ in 0..5 {
+        simulator.step(A).unwrap();
+    }
+    pulse_a(&mut simulator);
+
+    // Edge 0 after the reset is not checked, and moves the count from 0 to 2.
+    simulator.set("skip", Bits::from_bool(true)).unwrap();
+    simulator.step(A).unwrap();
+    simulator.set("skip", Bits::from_bool(false)).unwrap();
+    let error = simulator.step(A).unwrap_err();
+    let crate::sim::SimError::AssertionFailed { message, cycle, .. } = error else {
+        panic!("expected a failed assertion, found {error:?}");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("the count changes by more than one between edges")
+    );
+    // Edges 0 to 4, the edge after the pulse, then this one.
+    assert_eq!(cycle, 6);
+}
+
+/// A counter in `Sys` that asserts it steps by one, with `Sys`'s reset
+/// asserted for the first `reset` edges and the edges in `again`.
+fn steps(reset: u64, again: &[u64], edges: u64) -> Result<(), crate::sim::SimError> {
+    let design = lower_source(
+        "module Top() -> (y: out u<4>) {
+            reg n: u<4> = 0;
+            n.next = n +% 1;
+            assert n == past(n) +% 1, \"steps by one\";
+            assert n == past::<2>(n) +% 2, \"steps by two in two edges\";
+            y = n;
+        }",
+    )
+    .unwrap();
+    let sys = DomainId(0);
+    let mut simulator = crate::sim::Simulator::new(&design);
+    for edge in 0..edges {
+        let asserted = edge < reset || again.contains(&edge);
+        simulator.set("rst", Bits::from_bool(asserted))?;
+        simulator.step(sys)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn past_skips_the_edges_after_each_sync_reset() {
+    // The first reset, as `wire test` gives it.
+    steps(1, &[], 6).unwrap();
+    // One edge and three edges of reset in mid-run.
+    steps(1, &[5], 12).unwrap();
+    steps(2, &[5, 6, 7], 14).unwrap();
+}
+
+#[test]
+fn past_is_poison_for_n_edges_after_a_reset() {
+    let design = lower_source(
+        "domain A { clock: aclk, reset: arst_n async low }
+        #[top]
+        module Top(x: in u<4> @A) -> (one: out u<4> @A, two: out u<4> @A) {
+            one = past(x);
+            two = past::<2>(x);
+        }",
+    )
+    .unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
+    simulator.set("arst_n", Bits::from_bool(true)).unwrap();
+    let mut seen = Vec::new();
+    let read = |simulator: &mut crate::sim::Simulator, port: &str| {
+        let value = simulator.peek(port).unwrap();
+        value.poison.is_zero().then(|| value.bits.to_u32().unwrap())
+    };
+    for edge in 0..8 {
+        if edge == 4 {
+            pulse_a(&mut simulator);
+        }
+        simulator.set("x", Bits::from_u64(edge, 4)).unwrap();
+        seen.push((read(&mut simulator, "one"), read(&mut simulator, "two")));
+        simulator.step(A).unwrap();
+    }
+    assert_eq!(
+        seen,
+        [
+            (None, None),
+            (Some(0), None),
+            (Some(1), Some(0)),
+            (Some(2), Some(1)),
+            (None, None),
+            (Some(4), None),
+            (Some(5), Some(4)),
+            (Some(6), Some(5)),
+        ]
+    );
+}
+
+#[test]
+fn past_ignores_power_on_in_a_domain_without_a_reset() {
+    let source = "domain F { clock: fclk, init: unknown }
+        #[top]
+        module Top(x: in u<4> @F) -> (y: out u<4> @F, s: out bool @F) {
+            y = past(x);
+            s = stable(x);
+        }";
+    let design = lower_source(source).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
+    let f = DomainId(1);
+    let mut seen = Vec::new();
+    simulator.set("x", Bits::from_u64(7, 4)).unwrap();
+    for _ in 0..3 {
+        let y = simulator.peek("y").unwrap();
+        let s = simulator.peek("s").unwrap();
+        seen.push((
+            y.poison.is_zero().then(|| y.bits.to_u32().unwrap()),
+            s.poison.is_zero().then(|| s.bits.to_u32().unwrap()),
+        ));
+        simulator.step(f).unwrap();
+    }
+    assert_eq!(seen, [(None, None), (Some(7), Some(1)), (Some(7), Some(1))]);
+}
+
+#[test]
+fn edges_of_a_bool_are_defined_right_after_a_reset() {
+    let design = lower_source(
+        "domain A { clock: aclk, reset: arst_n async low }
+        #[top]
+        module Top(x: in bool @A) -> (r: out bool @A, f: out bool @A, s: out bool @A) {
+            r = rose(x);
+            f = fell(x);
+            s = stable(x);
+        }",
+    )
+    .unwrap();
+    let mut simulator = crate::sim::Simulator::new(&design);
+    simulator.set("arst_n", Bits::from_bool(true)).unwrap();
+    let mut seen = Vec::new();
+    let x = [true, false, true, true, false, true, false];
+    for (edge, &level) in x.iter().enumerate() {
+        if edge == 4 {
+            pulse_a(&mut simulator);
+        }
+        simulator.set("x", Bits::from_bool(level)).unwrap();
+        let mut row = Vec::new();
+        for port in ["r", "f", "s"] {
+            let value = simulator.peek(port).unwrap();
+            assert!(value.poison.is_zero(), "`{port}` at edge {edge}");
+            row.push(value.bits.to_u32() == Some(1));
+        }
+        seen.push(row);
+        simulator.step(A).unwrap();
+    }
+    // Edge 0 and the edge after the pulse are first edges.
+    assert_eq!(
+        seen,
+        [
+            [false, false, true],
+            [false, true, false],
+            [true, false, false],
+            [false, false, true],
+            [false, false, true],
+            [true, false, false],
+            [false, true, false],
+        ]
+    );
+}
