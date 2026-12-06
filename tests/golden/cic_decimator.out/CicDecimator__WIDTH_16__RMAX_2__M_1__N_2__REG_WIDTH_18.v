@@ -53,15 +53,14 @@ module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
     wire give = _t16 & output_tready;
     wire [17:0] _t51 = lines[17:0];
     wire [17:0] _t52 = lines[35:18];
+    /* verilator lint_off UNUSEDSIGNAL */
     wire [35:0] _t53 = {_t52, _t40};
+    /* verilator lint_on UNUSEDSIGNAL */
     wire [17:0] _t55 = _t40 - _t51;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [35:0] _t57 = {_t68, _t55};
     /* verilator lint_on UNUSEDSIGNAL */
     wire [17:0] _t58 = diffs[17:0];
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [17:0] _t59 = _t53[35:18];
-    /* verilator lint_on UNUSEDSIGNAL */
     wire [17:0] _t60 = _t53[17:0];
     wire [35:0] _t61 = {_t58, _t60};
     wire [17:0] _t63 = _t58 - _t52;

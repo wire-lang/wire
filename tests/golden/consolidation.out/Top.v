@@ -21,9 +21,6 @@ module Top (
     wire [3:0] _t12;
     wire _t22;
     wire [3:0] _t16 = p[3:0];
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [3:0] _t18 = p[7:4];
-    /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t20 = {_t14, _t16};
     wire held = ~b;
     always @(posedge clk) begin

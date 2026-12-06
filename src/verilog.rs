@@ -335,14 +335,15 @@ fn emit_module(
     }
 
     // Verilator reports orderings it proves constant.
-    let ordering = module.nodes.iter().any(|node| {
-        matches!(
-            node.kind,
-            NodeKind::Binary(
-                BinaryOp::LtU | BinaryOp::LeU | BinaryOp::LtS | BinaryOp::LeS,
-                ..
+    let ordering = module.nodes.iter().enumerate().any(|(index, node)| {
+        printing.emitted(NodeId(index as u32))
+            && matches!(
+                node.kind,
+                NodeKind::Binary(
+                    BinaryOp::LtU | BinaryOp::LeU | BinaryOp::LtS | BinaryOp::LeS,
+                    ..
+                )
             )
-        )
     });
     if ordering {
         writeln!(out, "    /* verilator lint_off CMPCONST */").unwrap();
@@ -368,9 +369,10 @@ fn emit_module(
             continue;
         }
         let memory_name = memory_names[index].as_str();
-        let reads = module.nodes.iter().any(
-            |node| matches!(node.kind, NodeKind::MemRead { memory, .. } if memory.0 as usize == index),
-        );
+        let reads = module.nodes.iter().enumerate().any(|(id, node)| {
+            printing.emitted(NodeId(id as u32))
+                && matches!(node.kind, NodeKind::MemRead { memory, .. } if memory.0 as usize == index)
+        });
         let declaration = format!(
             "reg {}{memory_name} [0:{}];",
             range(memory.width),
@@ -552,8 +554,9 @@ fn emit_module(
     for &id in &module.order {
         let index = id.0 as usize;
         let node = module.node(id);
-        // An alias prints as its driver, and has no `wire`.
-        if printing.canon[index] != id {
+        // An alias or a duplicate prints as another node, and a node that
+        // nothing reads is not emitted.
+        if !printing.emitted(id) {
             continue;
         }
         let value = match node.kind {
@@ -1346,6 +1349,9 @@ struct Printing {
     took: Vec<Option<NodeId>>,
     /// For a temporary, the output whose `assign` takes its operator.
     assigned: Vec<Option<usize>>,
+    /// Whether each node is emitted: what is read, and every node that is
+    /// not a temporary or a literal.
+    live: Vec<bool>,
 }
 
 impl Printing {
@@ -1368,11 +1374,13 @@ impl Printing {
             }
         }
 
+        let live = live(module, literals, &canon);
         let mut printing = Self {
             canon,
             taker: vec![None; count],
             took: vec![None; count],
             assigned: vec![None; count],
+            live,
         };
 
         // A named wire takes the temporary its driver prints as, unless an
@@ -1434,14 +1442,61 @@ impl Printing {
         self.taker[canon.0 as usize].unwrap_or(canon)
     }
 
-    /// Whether the Verilog of `id` reads its operands: every node except an
-    /// alias and a named wire declared in its temporary's place.
+    /// Whether `id` is emitted as itself: it is read, and it is not an alias
+    /// or a duplicate.
+    fn emitted(&self, id: NodeId) -> bool {
+        let index = id.0 as usize;
+        self.canon[index] == id && self.live[index]
+    }
+
+    /// Whether the Verilog of `id` reads its operands: every emitted node
+    /// except a named wire declared in its temporary's place.
     fn reads_operands(&self, module: &Module, id: NodeId) -> bool {
         let index = id.0 as usize;
-        self.canon[index] == id
+        self.emitted(id)
             && !(matches!(module.node(id).kind, NodeKind::Wire { .. })
                 && self.took[index].is_some())
     }
+}
+
+/// Which nodes are emitted. A node that is neither a temporary nor a
+/// literal always is, and so is what an emitted node, an output, a register,
+/// a memory port, an instance input or an assertion reads, as printed.
+fn live(module: &Module, literals: &[Option<String>], canon: &[NodeId]) -> Vec<bool> {
+    let mut live = vec![false; module.nodes.len()];
+    let mut stack: Vec<NodeId> = module
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, _)| NodeId(index as u32))
+        .filter(|&id| {
+            canon[id.0 as usize] == id
+                && literals[id.0 as usize].is_none()
+                && !temporary_kind(module, literals, id)
+                && !matches!(module.node(id).kind, NodeKind::InstanceOutput { .. })
+        })
+        .collect();
+    let outputs = module.outputs.iter().map(|output| output.node());
+    let inputs = module
+        .instances
+        .iter()
+        .flat_map(|instance| &instance.inputs);
+    stack.extend(
+        edge_operands(module)
+            .into_iter()
+            .chain(outputs)
+            .chain(inputs.copied())
+            .map(|operand| canon[operand.0 as usize]),
+    );
+    while let Some(id) = stack.pop() {
+        if std::mem::replace(&mut live[id.0 as usize], true) {
+            continue;
+        }
+        for operand in verilog_operands(module, module.node(id).kind) {
+            stack.push(canon[operand.0 as usize]);
+        }
+    }
+    live
 }
 
 /// What makes two nodes print as one: the value of a constant, poison, or
@@ -3092,5 +3147,36 @@ mod tests {
         assert!(out.contains("    wire [3:0] sum = a + b;\n"), "{out}");
         assert_eq!(out.matches("a + b").count(), 1, "{out}");
         assert!(out.contains("assign y = sum;"), "{out}");
+    }
+
+    #[test]
+    fn unread_temporaries_are_not_emitted_and_unread_names_stay() {
+        // The first assignment to `y` leaves `a + b` unread.
+        let out = verilog(
+            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+                let debug = a ^ b;
+                comb {
+                    y = a +% b;
+                    y = a -% b;
+                }
+            }",
+        );
+        assert!(!out.contains("a + b"), "{out}");
+        assert!(waived(&out, "wire [3:0] debug = a ^ b;"), "{out}");
+        assert!(out.contains("assign y = a - b;"), "{out}");
+    }
+
+    #[test]
+    fn an_unread_ordering_waives_nothing() {
+        let out = verilog(
+            "module M(a: in u<4>, b: in u<4>) -> (y: out bool) {
+                comb {
+                    y = a < b;
+                    y = a == b;
+                }
+            }",
+        );
+        assert!(!out.contains("CMPCONST"), "{out}");
+        assert!(!out.contains("UNSIGNED"), "{out}");
     }
 }

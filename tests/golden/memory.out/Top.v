@@ -62,9 +62,6 @@ module Top (
     wire [7:0] _t18 = squares[_t16];
     wire _t21 = we ? 1'd1 : 1'd0;
     wire _t25 = we ? 1'd0 : 1'd1;
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [7:0] _t32 = squares[3'd0];
-    /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge clk) begin
         if (rst) begin
             n <= 4'd0;
