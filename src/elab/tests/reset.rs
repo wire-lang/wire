@@ -569,3 +569,38 @@ fn a_domain_named_by_its_path_has_async_reset() {
     );
     assert_eq!(error_text(field), "clock");
 }
+
+#[test]
+fn a_domains_has_reset_is_a_comptime_bool() {
+    let source = "domain A { clock: aclk, reset: arst async high }
+        domain N { clock: nclk }
+        module Kind<domain D>() -> (y: out bool) { y = D.has_reset; }
+        module Choose<domain D>(a: in bool @D) -> (y: out bool @D) {
+            if D.has_reset { y = a; } else { y = !a; }
+        }
+        #[top]
+        module Top(a: in bool @A, b: in bool @N) -> (y: out [bool; 4], z: out bool @A, w: out bool @N) {
+            y = [Kind::<A>(), Kind::<Sys>(), Kind::<N>(), root::N.has_reset];
+            z = Choose(a);
+            w = Choose(b);
+        }";
+    let design = lower_source(source).unwrap();
+    let mut simulator = Simulator::new(&design);
+    simulator.set("a", Bits::from_bool(true)).unwrap();
+    simulator.set("b", Bits::from_bool(true)).unwrap();
+    assert_eq!(simulator.peek("y").unwrap().bits.to_u32(), Some(0b0011));
+    assert_eq!(simulator.peek("z").unwrap().bits.to_u32(), Some(1));
+    assert_eq!(simulator.peek("w").unwrap().bits.to_u32(), Some(0));
+
+    let inferred = "module M<domain D>(a: in bool @D) -> (y: out bool @D) {
+            const C: bool = D.has_reset;
+            y = a;
+        }
+        #[top]
+        module Top(a: in bool) -> (y: out bool) { y = M(a); }";
+    assert_eq!(
+        lower_error(inferred),
+        ElabErrorKind::InvalidGenericArgument(GenericProblem::InferredDomain("D".into()))
+    );
+    assert_eq!(error_text(inferred), "D");
+}

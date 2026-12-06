@@ -869,9 +869,9 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
     Ok(Eval::Value(value))
 }
 
-/// `D.async_reset`, for a domain or domain parameter `D` or a path to a
-/// domain, or `None` if `value` names no domain. Any other field of a
-/// domain is `UnknownName`. An inferred `D` is not known yet:
+/// `D.has_reset` or `D.async_reset`, for a domain or domain parameter `D`
+/// or a path to a domain, or `None` if `value` names no domain. Any other
+/// field of a domain is `UnknownName`. An inferred `D` is not known yet:
 /// `InvalidGenericArgument`.
 fn domain_field(
     value: &ast::Expr,
@@ -881,12 +881,12 @@ fn domain_field(
     let ExprKind::Path(path) = &value.kind else {
         return Ok(None);
     };
-    let domain = match path.as_single() {
+    let (domain, asked) = match path.as_single() {
         Some(name) => {
             if !names.is_domain(&name.value) || names.constant(name)?.is_some() {
                 return Ok(None);
             }
-            async_reset_field(field)?;
+            let asked = domain_field_kind(field)?;
             if names.params.is_domain(&name.value) && names.params.domain(&name.value).is_none() {
                 let problem = GenericProblem::InferredDomain(name.value.clone());
                 return Err(error(
@@ -894,34 +894,41 @@ fn domain_field(
                     name.span,
                 ));
             }
-            names.domain(name)?
+            (names.domain(name)?, asked)
         }
         // A path that fails to resolve is left to the general evaluation,
         // which reports it.
         None => match names.path_item(path).ok().flatten() {
             Some(item) if item.rest.is_empty() => match names.domains.find(&item.key) {
-                Some(domain) => {
-                    async_reset_field(field)?;
-                    domain
-                }
+                Some(domain) => (domain, domain_field_kind(field)?),
                 None => return Ok(None),
             },
             _ => return Ok(None),
         },
     };
-    let flag = names
-        .domains
-        .get(domain)
-        .reset
-        .as_ref()
-        .is_some_and(|reset| reset.kind == ResetKind::Async);
+    let reset = names.domains.get(domain).reset.as_ref();
+    let flag = match asked {
+        DomainField::HasReset => reset.is_some(),
+        DomainField::AsyncReset => reset.is_some_and(|reset| reset.kind == ResetKind::Async),
+    };
     Ok(Some(Comptime::Bool(flag)))
 }
 
-/// Checks that `field` is `async_reset`, the one field of a domain.
-fn async_reset_field(field: &Spanned<ast::FieldName>) -> ElabResult<()> {
+/// The fields of a domain.
+enum DomainField {
+    HasReset,
+    AsyncReset,
+}
+
+/// Which field of a domain `field` names: `has_reset` or `async_reset`.
+fn domain_field_kind(field: &Spanned<ast::FieldName>) -> ElabResult<DomainField> {
     let name = match &field.value {
-        ast::FieldName::Named(name) if name.as_str() == "async_reset" => return Ok(()),
+        ast::FieldName::Named(name) if name.as_str() == "has_reset" => {
+            return Ok(DomainField::HasReset);
+        }
+        ast::FieldName::Named(name) if name.as_str() == "async_reset" => {
+            return Ok(DomainField::AsyncReset);
+        }
         ast::FieldName::Named(name) => name.clone(),
         ast::FieldName::Index(index) => Symbol::from(index.to_string().as_str()),
     };
