@@ -23,26 +23,16 @@ module Engine (
     reg [71:0] acc;
     initial acc = 72'd1;
     reg [7:0] l;
-    wire [1:0] _t25 = c[1:0];
-    wire [7:0] _t11 = c + 8'd1;
-    wire [127:0] _t13 = x << 23;
-    wire [127:0] t = x ^ _t13;
-    wire [127:0] _t17 = t >> 17;
-    wire [127:0] _t18 = t ^ _t17;
-    wire [127:0] _t20 = x >> 26;
-    wire [127:0] _t21 = _t18 ^ _t20;
-    wire [71:0] _t22 = acc * k;
-    wire [71:0] _t23 = {64'd0, c};
-    wire [71:0] _t24 = _t22 + _t23;
+    wire [127:0] t = x ^ x << 23;
     always @(posedge clk) begin
         if (rst) begin
             c <= 8'd0;
             x <= 128'h9e3779b97f4a7c15f39cc0605cedc834;
             acc <= 72'd1;
         end else begin
-            c <= _t11;
-            x <= _t21;
-            acc <= _t24;
+            c <= c + 8'd1;
+            x <= t ^ t >> 17 ^ x >> 26;
+            acc <= acc * k + {64'd0, c};
         end
     end
     always @(posedge clk) begin
@@ -51,6 +41,6 @@ module Engine (
     assign count = c;
     assign noise = x;
     assign mac = acc;
-    assign word = \table [_t25];
+    assign word = \table [c[1:0]];
     assign late = l;
 endmodule

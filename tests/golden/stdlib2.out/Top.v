@@ -29,14 +29,12 @@ module Top (
     wire _t30;
     wire _t25;
     wire [7:0] _t26;
-    wire [3:0] _t34 = n + 4'd1;
-    wire _t40 = n == 4'd0;
-    wire _t41 = go & _t40;
+    wire _t41 = go & (n == 4'd0);
     always @(posedge clk) begin
         if (rst) begin
             n <= 4'd0;
         end else begin
-            n <= _t34;
+            n <= n + 4'd1;
         end
     end
     Counter source (.clk(clk), .rst(rst), .en(_t12), .out_ready(_t18), .out_valid(_t8), .out_data(_t9), .last(_t10));

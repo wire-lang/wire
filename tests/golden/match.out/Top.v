@@ -19,38 +19,11 @@ module Top (
     wire [1:0] _t42 = state[5:4];
     wire _t44 = _t42 == 2'd1;
     wire [3:0] _t49 = state[3:0];
-    wire _t67 = code == 2'd0;
-    wire _t63 = code == 2'd1;
-    wire _t59 = code == 2'd2;
-    wire [1:0] _t60 = _t59 ? 2'd2 : {2{1'bx}};
-    wire [1:0] _t64 = _t63 ? 2'd1 : _t60;
-    wire [1:0] _t68 = _t67 ? 2'd0 : _t64;
-    wire _t70 = _t68 == 2'd0;
-    wire [7:0] _t71 = a + b;
-    wire _t73 = _t68 == 2'd1;
-    wire [7:0] _t74 = a - b;
-    wire [7:0] _t76 = a << 1;
-    wire [7:0] _t77 = _t73 ? _t74 : _t76;
-    wire _t80 = a == 8'd0;
-    wire _t83 = 8'd1 <= a;
-    wire _t85 = a <= 8'hf;
-    wire _t86 = _t83 & _t85;
-    wire [7:0] _t89 = a & 8'h80;
-    wire _t91 = _t89 == 8'h80;
-    wire [1:0] _t94 = _t91 ? 2'd3 : 2'd2;
-    wire [1:0] _t95 = _t86 ? 2'd1 : _t94;
-    wire _t12 = _t42 == 2'd0;
-    wire [5:0] _t15 = {2'd1, 4'd3};
-    wire [5:0] _t16 = start ? _t15 : state;
-    wire _t22 = _t49 == 4'd0;
-    wire _t23 = _t44 & _t22;
-    wire [5:0] _t26 = {2'd2, 4'd0};
-    wire [3:0] _t33 = _t49 - 4'd1;
-    wire [5:0] _t35 = {2'd1, _t33};
-    wire [5:0] _t38 = {2'd0, 4'd0};
-    wire [5:0] _t39 = _t44 ? _t35 : _t38;
-    wire [5:0] _t40 = _t23 ? _t26 : _t39;
-    wire [5:0] _t41 = _t12 ? _t16 : _t40;
+    wire [1:0] _t68 = code == 2'd0 ? 2'd0 : code == 2'd1 ? 2'd1 : code == 2'd2 ? 2'd2 : {2{1'bx}};
+    wire [1:0] _t95 = (8'd1 <= a) & (a <= 8'hf) ? 2'd1 : (a & 8'h80) == 8'h80 ? 2'd3 : 2'd2;
+    wire [5:0] _t39 = _t44 ? {2'd1, _t49 - 4'd1} : {2'd0, 4'd0};
+    wire [5:0] _t40 = _t44 & (_t49 == 4'd0) ? {2'd2, 4'd0} : _t39;
+    wire [5:0] _t41 = _t42 == 2'd0 ? (start ? {2'd1, 4'd3} : state) : _t40;
     always @(posedge clk) begin
         if (rst) begin
             state <= 6'd0;
@@ -60,8 +33,8 @@ module Top (
     end
     assign busy = _t44 ? 1'b1 : 1'b0;
     assign left = _t44 ? _t49 : 4'd0;
-    assign result = _t70 ? _t71 : _t77;
-    assign kind = _t80 ? 2'd0 : _t95;
+    assign result = _t68 == 2'd0 ? a + b : _t68 == 2'd1 ? a - b : a << 1;
+    assign kind = a == 8'd0 ? 2'd0 : _t95;
     assign op = _t68;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */

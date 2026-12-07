@@ -11,16 +11,11 @@ module Bits (
     output wire signed [7:0] halved
 );
     wire [7:0] _t2 = $unsigned(sample);
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [7:0] _t10 = word >> sel;
-    /* verilator lint_on UNUSEDSIGNAL */
     wire [3:0] _t12 = word[7:4];
-    wire [3:0] _t13 = word[3:0];
-    wire [7:0] _t19 = $unsigned($signed(_t2) >>> 1);
     assign top = word[7];
-    assign picked = _t10[0];
+    assign picked = word[sel];
     assign nibble = _t12;
-    assign swapped = {_t13, _t12};
+    assign swapped = {word[3:0], _t12};
     assign scaled = word << 2;
-    assign halved = $signed(_t19);
+    assign halved = $signed($unsigned($signed(_t2) >>> 1));
 endmodule

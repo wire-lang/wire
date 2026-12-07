@@ -51,23 +51,18 @@ module Top (
     reg [3:0] n;
     initial n = 4'd0;
     wire [7:0] _t28 = shadow[_t28_address];
-    wire [1:0] _t29 = n[1:0];
-    wire [2:0] _t31 = _t28[2:0];
-    wire [3:0] _t13 = n + 4'd1;
     wire [2:0] _t16 = n[2:0];
-    wire [7:0] _t18 = squares[_t16];
     wire _t21 = we ? 1'b1 : 1'b0;
-    wire _t25 = we ? 1'b0 : 1'b1;
     always @(posedge clk) begin
         if (rst) begin
             n <= 4'd0;
         end else begin
-            n <= _t13;
+            n <= n + 4'd1;
         end
     end
     always @(posedge clk) begin
         if (_t21) ram[wa] <= wd;
-        if (_t25) ram[_t16] <= _t18;
+        if (we ? 1'b0 : 1'b1) ram[_t16] <= squares[_t16];
         _t27 <= ram[ra];
     end
     always @(posedge clk) begin
@@ -77,7 +72,7 @@ module Top (
     assign square = squares[ra];
     assign old = _t27;
     assign latest = _t28;
-    assign glyph = font[_t29];
+    assign glyph = font[n[1:0]];
     assign count = n;
-    assign picked = squares[_t31];
+    assign picked = squares[_t28[2:0]];
 endmodule

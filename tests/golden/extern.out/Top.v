@@ -19,13 +19,12 @@ module Top (
     wire signed [31:0] _i1_p;
     wire [31:0] _t9 = $unsigned(_i1_p);
     wire _t5;
-    wire [7:0] _t11 = count + 8'd1;
     wire _t13 = count[7];
     always @(posedge clk_pix) begin
         if (rst_pix) begin
             count <= 8'd0;
         end else begin
-            count <= _t11;
+            count <= count + 8'd1;
         end
     end
     PLLE2_BASE #(.CLKFBOUT_MULT(10), .CLKOUT0_DIVIDE(40), .BANDWIDTH("OPTIMIZED")) pll (.CLKIN1(clk), .CLKFBIN(clk_fb), .CLKOUT0(clk_pix), .CLKFBOUT(clk_fb), .LOCKED(_t5));

@@ -28,6 +28,6 @@ Regenerate it with `cargo xtask synth` after accepting new golden output. It was
 | axil_ram | 89 | 6 | 4 | 2 | 0 |
 | cic_decimator | 253 | 80 | 110 | 0 | 0 |
 | dsp_mult | 78 | 4 | 0 | 0 | 1 |
-| femtorv32 | 911 | 547 | 191 | 12 | 0 |
+| femtorv32 | 898 | 537 | 191 | 12 | 0 |
 | spi_master | 135 | 46 | 44 | 0 | 0 |
 | uart | 272 | 76 | 80 | 0 | 0 |

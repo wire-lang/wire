@@ -17,7 +17,6 @@ module Top (
     reg [7:0] free;
     reg [3:0] w;
     wire [15:0] _t9 = {free, d};
-    wire [3:0] _t14 = w + 4'd1;
     always @(posedge clk) begin
         free <= d;
     end
@@ -25,7 +24,7 @@ module Top (
         if (crst) begin
             w <= 4'd9;
         end else begin
-            w <= _t14;
+            w <= w + 4'd1;
         end
     end
     assign held = free;

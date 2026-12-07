@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -196,26 +197,7 @@ fn emit_module(
     let printing = Printing::new(module, &literals);
     let bases = select_bases(module, &literals, &printing);
 
-    // What a select prints as its base, and what any other reader prints.
-    let base = |id: NodeId| name(printing.shown(id));
-    let text = |id: NodeId| match &literals[printing.canon[id.0 as usize].0 as usize] {
-        Some(literal) => literal.as_str(),
-        None => base(id),
-    };
-
     let (read, unused) = reads(module, &literals, &printing);
-
-    // A constant shift amount that fits a Verilog integer is a plain number.
-    let shift_amount = |id: NodeId| match module.node(printing.canon[id.0 as usize]).kind {
-        NodeKind::Const(constant) => {
-            let value = module.constant(constant).to_biguint();
-            match value < BigUint::from(1u32 << 31) {
-                true => Cow::Owned(value.to_string()),
-                false => Cow::Borrowed(text(id)),
-            }
-        }
-        _ => Cow::Borrowed(text(id)),
-    };
 
     // The register holding the address of each sync read with `new`.
     let mut registered: HashMap<NodeId, String> = HashMap::new();
@@ -490,404 +472,347 @@ fn emit_module(
         }
     }
 
-    // The operator of a node that is declared with one, over its operands.
-    let expression = |id: NodeId| {
-        let node = module.node(id);
-        match node.kind {
-            NodeKind::MemRead {
-                memory, address, ..
-            } => {
-                let address = registered.get(&id).map_or(text(address), String::as_str);
-                // An escaped name keeps its terminating space before `[`.
-                format!("{}[{address}]", memory_names[memory.0 as usize])
-            }
-            NodeKind::Not(operand) => format!("~{}", text(operand)),
-            NodeKind::Extend { value, signed } => {
-                let source = module.node(value).width;
-                let pad = node.width - source;
-                let operand = match signed && source > 1 {
-                    true => base(value),
-                    false => text(value),
-                };
-                if signed {
-                    let sign = if source == 1 {
-                        operand.to_string()
-                    } else {
-                        format!("{operand}[{}]", source - 1)
-                    };
-                    format!("{{{{{pad}{{{sign}}}}}, {operand}}}")
-                } else {
-                    let zero = constant_literal(&Bits::zero(pad));
-                    format!("{{{zero}, {operand}}}")
-                }
-            }
-            NodeKind::Slice { value, lo } => {
-                if node.width == 1 {
-                    format!("{}[{lo}]", base(value))
-                } else {
-                    format!("{}[{}:{lo}]", base(value), lo + node.width - 1)
-                }
-            }
-            NodeKind::Shift {
-                kind,
-                value,
-                amount,
-            } => {
-                // An escaped name keeps its terminating space before `)`.
-                let (value, amount) = (text(value), shift_amount(amount));
-                let bare = value.trim_end();
-                match kind {
-                    ShiftKind::Left => format!("{bare} << {amount}"),
-                    ShiftKind::RightLogical => format!("{bare} >> {amount}"),
-                    ShiftKind::RightArithmetic => {
-                        format!("$unsigned($signed({value}) >>> {amount})")
-                    }
-                }
-            }
-            NodeKind::Concat { high, low } => {
-                format!("{{{}, {}}}", text(high), text(low))
-            }
-            NodeKind::Reverse(value) if node.width == 1 => text(value).to_string(),
-            NodeKind::Reverse(value) => {
-                let bits: Vec<String> = (0..node.width)
-                    .map(|index| format!("{}[{index}]", base(value)))
-                    .collect();
-                format!("{{{}}}", bits.join(", "))
-            }
-            NodeKind::Binary(op @ (BinaryOp::LtS | BinaryOp::LeS), left, right) => format!(
-                "$signed({}) {} $signed({})",
-                text(left),
-                operator(op),
-                text(right)
-            ),
-            NodeKind::Binary(op @ (BinaryOp::DivS | BinaryOp::RemS), left, right) => format!(
-                "$unsigned($signed({}) {} $signed({}))",
-                text(left),
-                operator(op),
-                text(right)
-            ),
-            NodeKind::Reduce(op, value) => {
-                let op = match op {
-                    ReduceOp::And => "&",
-                    ReduceOp::Or => "|",
-                    ReduceOp::Xor => "^",
-                };
-                format!("{op}{}", text(value))
-            }
-            NodeKind::Binary(op, left, right) => {
-                format!("{} {} {}", text(left).trim_end(), operator(op), text(right))
-            }
-            NodeKind::Mux {
-                select,
-                then,
-                otherwise,
-            } => format!(
-                "{} ? {} : {}",
-                text(select).trim_end(),
-                text(then).trim_end(),
-                text(otherwise)
-            ),
-            NodeKind::Input(_)
-            | NodeKind::Const(_)
-            | NodeKind::Poison
-            | NodeKind::Wire { .. }
-            | NodeKind::Reg { .. }
-            | NodeKind::InstanceOutput { .. } => unreachable!("not an operator"),
-        }
-    };
+    let flags = cover_flags(module, &mut taken);
+    let nesting = nesting(design, module, &literals, &printing);
 
-    for &id in &module.order {
-        let index = id.0 as usize;
-        let node = module.node(id);
-        // An alias or a duplicate prints as another node, and a node that
-        // nothing reads is not emitted.
-        if !printing.emitted(id) {
-            continue;
-        }
-        let value = match node.kind {
-            NodeKind::Input(port) if module.inputs[port].signed => {
-                format!("$unsigned({})", ident(&module.inputs[port].name))
+    // Everything from the wires on, printed by `printer`.
+    let print_body = |printer: &Printer| {
+        let mut out = String::new();
+
+        for &id in &module.order {
+            let index = id.0 as usize;
+            let node = module.node(id);
+            // An alias or a duplicate prints as another node, a node that
+            // nothing reads is not emitted, and a nested one prints inside
+            // its reader.
+            if !printing.emitted(id) || printer.inside(id) {
+                continue;
             }
-            NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
-            _ if literals[index].is_some() => match bases[index] {
-                true => text(id).to_string(),
-                false => continue,
-            },
-            NodeKind::MemRead {
-                kind: ReadKind::Sync(ReadDuringWrite::Old),
-                ..
-            } => continue,
-            // A named wire that takes a temporary is declared in its place.
-            NodeKind::Wire { .. } if printing.took[index].is_some() => continue,
-            NodeKind::Wire { driver } => text(driver).to_string(),
-            NodeKind::InstanceOutput { .. } if !read[index] => continue,
-            NodeKind::InstanceOutput { .. } => match signed_outputs.get(&id) {
-                Some(signed) => {
-                    writeln!(out, "    wire signed {}{signed};", range(node.width)).unwrap();
-                    format!("$unsigned({signed})")
+            let value = match node.kind {
+                NodeKind::Input(port) if module.inputs[port].signed => {
+                    format!("$unsigned({})", ident(&module.inputs[port].name))
                 }
-                None => {
-                    let declaration = format!("wire {}{};", range(node.width), name(id));
-                    declare(&mut out, unused[index], &declaration);
+                NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
+                _ if literals[index].is_some() => match bases[index] {
+                    true => printer.text(id).to_string(),
+                    false => continue,
+                },
+                NodeKind::MemRead {
+                    kind: ReadKind::Sync(ReadDuringWrite::Old),
+                    ..
+                } => continue,
+                // A named wire that takes a temporary is declared in its place.
+                NodeKind::Wire { .. } if printing.took[index].is_some() => continue,
+                NodeKind::Wire { driver } => printer.value(driver).text,
+                NodeKind::InstanceOutput { .. } if !read[index] => continue,
+                NodeKind::InstanceOutput { .. } => match signed_outputs.get(&id) {
+                    Some(signed) => {
+                        writeln!(out, "    wire signed {}{signed};", range(node.width)).unwrap();
+                        format!("$unsigned({signed})")
+                    }
+                    None => {
+                        let declaration =
+                            format!("wire {}{};", range(node.width), printer.name(id));
+                        declare(&mut out, unused[index], &declaration);
+                        continue;
+                    }
+                },
+                // An output that takes a temporary prints its expression.
+                _ if printing.assigned[index].is_some() => continue,
+                _ => printer.expression(id).text,
+            };
+            let declared = printing.shown(id);
+            let declaration = format!(
+                "wire {}{} = {value};",
+                range(node.width),
+                printer.name(declared).trim_end()
+            );
+            let declaration = printer.fit(4, declaration);
+            declare(&mut out, unused[declared.0 as usize], &declaration);
+        }
+
+        // Per domain, one `always` block for the registers its reset loads,
+        // one per own reset for the registers it loads, and one for every
+        // other register of the domain.
+        for id in clocked(module) {
+            let domain = design.domain(id);
+            // The assignments each reset register gets in reset and out of it.
+            let mut resets = Vec::new();
+            let mut updates = Vec::new();
+            // The same for each own reset, in node order.
+            let mut owned: Vec<(NodeId, Vec<String>, Vec<String>)> = Vec::new();
+            // Registers that load `.next` at every edge, or their reset value
+            // if they are always in reset.
+            let mut free = Vec::new();
+
+            for (index, node) in module.nodes.iter().enumerate() {
+                let NodeKind::Reg {
+                    domain: owner,
+                    init,
+                    next,
+                    reset,
+                } = node.kind
+                else {
+                    continue;
+                };
+                if owner != id || !printing.emitted(NodeId(index as u32)) {
                     continue;
                 }
-            },
-            // An output that takes a temporary prints its operator.
-            _ if printing.assigned[index].is_some() => continue,
-            _ => expression(id),
-        };
-        let declared = printing.shown(id);
-        let declaration = format!(
-            "wire {}{} = {value};",
-            range(node.width),
-            name(declared).trim_end()
-        );
-        declare(&mut out, unused[declared.0 as usize], &declaration);
-    }
 
-    // Per domain, one `always` block for the registers its reset loads, one
-    // per own reset for the registers it loads, and one for every other
-    // register of the domain.
-    for id in clocked(module) {
-        let domain = design.domain(id);
-        // The assignments each reset register gets in reset and out of it.
-        let mut resets = Vec::new();
-        let mut updates = Vec::new();
-        // The same for each own reset, in node order.
-        let mut owned: Vec<(NodeId, Vec<String>, Vec<String>)> = Vec::new();
-        // Registers that load `.next` at every edge, or their reset value
-        // if they are always in reset.
-        let mut free = Vec::new();
-
-        for (index, node) in module.nodes.iter().enumerate() {
-            let NodeKind::Reg {
-                domain: owner,
-                init,
-                next,
-                reset,
-            } = node.kind
-            else {
-                continue;
-            };
-            if owner != id || !printing.emitted(NodeId(index as u32)) {
-                continue;
-            }
-
-            let reg = name(NodeId(index as u32)).trim_end();
-            let update = format!("{reg} <= {};", text(next));
-            let Some(init) = init else {
-                free.push(update);
-                continue;
-            };
-            let load = format!("{reg} <= {};", constant_literal(module.constant(init)));
-            match own_reset(module, reset) {
-                OwnReset::None if domain.reset.is_some() => {
-                    resets.push(load);
-                    updates.push(update);
-                }
-                OwnReset::None | OwnReset::Constant(false) => free.push(update),
-                OwnReset::Constant(true) => free.push(load),
-                OwnReset::Node(reset) => {
-                    match owned.iter_mut().find(|(other, ..)| *other == reset) {
-                        Some((_, loads, nexts)) => {
-                            loads.push(load);
-                            nexts.push(update);
+                let reg = printer.name(NodeId(index as u32)).trim_end();
+                // The load of `.next`, at `indent` columns.
+                let update = |indent| {
+                    let line = format!("{reg} <= {};", printer.value(next).text);
+                    printer.fit(indent, line)
+                };
+                let Some(init) = init else {
+                    free.push(update(8));
+                    continue;
+                };
+                let load = format!("{reg} <= {};", constant_literal(module.constant(init)));
+                match own_reset(module, reset) {
+                    OwnReset::None if domain.reset.is_some() => {
+                        resets.push(load);
+                        updates.push(update(12));
+                    }
+                    OwnReset::None | OwnReset::Constant(false) => free.push(update(8)),
+                    OwnReset::Constant(true) => free.push(load),
+                    OwnReset::Node(reset) => {
+                        let update = update(12);
+                        match owned.iter_mut().find(|(other, ..)| *other == reset) {
+                            Some((_, loads, nexts)) => {
+                                loads.push(load);
+                                nexts.push(update);
+                            }
+                            None => owned.push((reset, vec![load], vec![update])),
                         }
-                        None => owned.push((reset, vec![load], vec![update])),
                     }
                 }
             }
+
+            if let Some(reset) = &domain.reset
+                && !updates.is_empty()
+            {
+                let condition = asserted(reset);
+                reset_block(&mut out, &events(domain), &condition, &resets, &updates);
+            }
+
+            for (reset, loads, nexts) in &owned {
+                let reset = printer.text(*reset);
+                let events = format!("{} or posedge {reset}", clock_event(domain).trim_end());
+                reset_block(&mut out, &events, reset, loads, nexts);
+            }
+
+            if !free.is_empty() {
+                writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
+                for line in &free {
+                    writeln!(out, "        {line}").unwrap();
+                }
+                writeln!(out, "    end").unwrap();
+            }
         }
 
-        if let Some(reset) = &domain.reset
-            && !updates.is_empty()
-        {
-            let condition = asserted(reset);
-            reset_block(&mut out, &events(domain), &condition, &resets, &updates);
-        }
-
-        for (reset, loads, nexts) in &owned {
-            let reset = text(*reset);
-            let events = format!("{} or posedge {reset}", clock_event(domain).trim_end());
-            reset_block(&mut out, &events, reset, loads, nexts);
-        }
-
-        if !free.is_empty() {
+        // Per memory, one `always` block for its write ports and sync reads.
+        for (index, memory) in module.memories.iter().enumerate() {
+            if !printing.memories[index] {
+                continue;
+            }
+            let memory_name = memory_names[index].as_str();
+            let mut lines = Vec::new();
+            for port in &memory.writes {
+                let line = format!(
+                    "if ({}) {memory_name}[{}] <= {};",
+                    printer.value(port.enable).text,
+                    printer.value(port.address).text,
+                    printer.value(port.data).text
+                );
+                lines.push(printer.fit(8, line));
+            }
+            for (id, node) in module.nodes.iter().enumerate() {
+                let id = NodeId(id as u32);
+                match node.kind {
+                    NodeKind::MemRead {
+                        memory,
+                        address,
+                        kind: ReadKind::Sync(policy),
+                    } if memory.0 as usize == index && printing.emitted(id) => {
+                        let line = match policy {
+                            ReadDuringWrite::Old => format!(
+                                "{} <= {memory_name}[{}];",
+                                printer.name(id).trim_end(),
+                                printer.value(address).text
+                            ),
+                            ReadDuringWrite::New => {
+                                format!("{} <= {};", registered[&id], printer.value(address).text)
+                            }
+                        };
+                        lines.push(printer.fit(8, line));
+                    }
+                    _ => {}
+                }
+            }
+            if lines.is_empty() {
+                continue;
+            }
+            let domain = design.domain(memory.domain);
             writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
-            for line in &free {
+            for line in &lines {
                 writeln!(out, "        {line}").unwrap();
             }
             writeln!(out, "    end").unwrap();
         }
-    }
 
-    // Per memory, one `always` block for its write ports and sync reads.
-    for (index, memory) in module.memories.iter().enumerate() {
-        if !printing.memories[index] {
-            continue;
-        }
-        let memory_name = memory_names[index].as_str();
-        let mut lines = Vec::new();
-        for port in &memory.writes {
-            let write = format!(
-                "{memory_name}[{}] <= {};",
-                text(port.address),
-                text(port.data)
+        for (index, instance) in module.instances.iter().enumerate() {
+            let submodule = design.module(instance.module);
+            let mut connections = Vec::new();
+            let mut unconnected = false;
+
+            match submodule.as_extern() {
+                Some(definition) => {
+                    for clock in &definition.clocks {
+                        let net = match clock.output && !module.needs.contains(&clock.clocking) {
+                            true => {
+                                unconnected = true;
+                                String::new()
+                            }
+                            false => ident(clocking_name(design, clock.clocking)).into_owned(),
+                        };
+                        connections.push(format!(".{}({net})", ident(&clock.name)));
+                    }
+                }
+                None => {
+                    for clocking in submodule.clock_ports() {
+                        let name = ident(clocking_name(design, clocking));
+                        connections.push(format!(".{name}({name})"));
+                    }
+                }
+            }
+
+            // A connection is a name or a literal. The conversion at a signed
+            // input is a wire, which takes an expression.
+            let mut conversions = Vec::new();
+            for (port, (input, &value)) in submodule.inputs.iter().zip(&instance.inputs).enumerate()
+            {
+                let net = match signed_inputs.get(&(index, port)) {
+                    Some(signed) => {
+                        let conversion = format!(
+                            "wire signed {}{} = $signed({});",
+                            range(input.width),
+                            signed.trim_end(),
+                            printer.value(value).text
+                        );
+                        conversions.push(printer.fit(4, conversion));
+                        signed.as_str()
+                    }
+                    None => printer.text(value),
+                };
+                connections.push(format!(".{}({net})", ident(&input.name)));
+            }
+
+            for (port, &node) in submodule.outputs.iter().zip(&instance.outputs) {
+                let reset = Clocking::new(port.domain, Signal::Reset);
+                let net = if port.reset && module.needs.contains(&reset) {
+                    ident(clocking_name(design, reset))
+                } else if !port.reset && read[node.0 as usize] {
+                    let name = signed_outputs.get(&node).map(String::as_str);
+                    Cow::Borrowed(name.unwrap_or_else(|| printer.name(node)))
+                } else {
+                    unconnected = true;
+                    Cow::Borrowed("")
+                };
+                connections.push(format!(".{}({net})", ident(&port.name)));
+            }
+
+            for (port, &inout) in submodule.inouts.iter().zip(&instance.inouts) {
+                let net = ident(&module.inouts[inout].name);
+                connections.push(format!(".{}({net})", ident(&port.name)));
+            }
+
+            let (instantiated, params) = match submodule.as_extern() {
+                Some(definition) if !definition.params.is_empty() => {
+                    let params: Vec<String> = definition
+                        .params
+                        .iter()
+                        .map(|(name, value)| format!(".{}({})", ident(name), param_literal(value)))
+                        .collect();
+                    (&definition.name, format!(" #({})", params.join(", ")))
+                }
+                Some(definition) => (&definition.name, String::new()),
+                None => (&submodule.name, String::new()),
+            };
+            let line = format!(
+                "    {}{params} {} ({});",
+                ident(instantiated).trim_end(),
+                instance_names[index].trim_end(),
+                connections.join(", ")
             );
-            lines.push(format!("if ({}) {write}", text(port.enable)));
-        }
-        for (id, node) in module.nodes.iter().enumerate() {
-            let id = NodeId(id as u32);
-            match node.kind {
-                NodeKind::MemRead {
-                    memory,
-                    address,
-                    kind: ReadKind::Sync(policy),
-                } if memory.0 as usize == index && printing.emitted(id) => {
-                    lines.push(match policy {
-                        ReadDuringWrite::Old => format!(
-                            "{} <= {memory_name}[{}];",
-                            name(id).trim_end(),
-                            text(address)
-                        ),
-                        ReadDuringWrite::New => {
-                            format!("{} <= {};", registered[&id], text(address))
-                        }
-                    })
-                }
-                _ => {}
+            for conversion in &conversions {
+                writeln!(out, "    {conversion}").unwrap();
             }
-        }
-        if lines.is_empty() {
-            continue;
-        }
-        let domain = design.domain(memory.domain);
-        writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
-        for line in &lines {
-            writeln!(out, "        {line}").unwrap();
-        }
-        writeln!(out, "    end").unwrap();
-    }
-
-    for (index, instance) in module.instances.iter().enumerate() {
-        let submodule = design.module(instance.module);
-        let mut connections = Vec::new();
-        let mut unconnected = false;
-
-        match submodule.as_extern() {
-            Some(definition) => {
-                for clock in &definition.clocks {
-                    let net = match clock.output && !module.needs.contains(&clock.clocking) {
-                        true => {
-                            unconnected = true;
-                            String::new()
-                        }
-                        false => ident(clocking_name(design, clock.clocking)).into_owned(),
-                    };
-                    connections.push(format!(".{}({net})", ident(&clock.name)));
-                }
-            }
-            None => {
-                for clocking in submodule.clock_ports() {
-                    let name = ident(clocking_name(design, clocking));
-                    connections.push(format!(".{name}({name})"));
-                }
-            }
-        }
-
-        let mut conversions = Vec::new();
-        for (port, (input, &value)) in submodule.inputs.iter().zip(&instance.inputs).enumerate() {
-            let net = match signed_inputs.get(&(index, port)) {
-                Some(signed) => {
-                    conversions.push(format!(
-                        "wire signed {}{} = $signed({});",
-                        range(input.width),
-                        signed.trim_end(),
-                        text(value)
-                    ));
-                    signed.as_str()
-                }
-                None => text(value),
-            };
-            connections.push(format!(".{}({net})", ident(&input.name)));
-        }
-
-        for (port, &node) in submodule.outputs.iter().zip(&instance.outputs) {
-            let reset = Clocking::new(port.domain, Signal::Reset);
-            let net = if port.reset && module.needs.contains(&reset) {
-                ident(clocking_name(design, reset))
-            } else if !port.reset && read[node.0 as usize] {
-                Cow::Borrowed(signed_outputs.get(&node).map_or(name(node), String::as_str))
+            if unconnected {
+                writeln!(out, "    /* verilator lint_off PINCONNECTEMPTY */").unwrap();
+                writeln!(out, "{line}").unwrap();
+                writeln!(out, "    /* verilator lint_on PINCONNECTEMPTY */").unwrap();
             } else {
-                unconnected = true;
-                Cow::Borrowed("")
-            };
-            connections.push(format!(".{}({net})", ident(&port.name)));
-        }
-
-        for (port, &inout) in submodule.inouts.iter().zip(&instance.inouts) {
-            let net = ident(&module.inouts[inout].name);
-            connections.push(format!(".{}({net})", ident(&port.name)));
-        }
-
-        let (instantiated, params) = match submodule.as_extern() {
-            Some(definition) if !definition.params.is_empty() => {
-                let params: Vec<String> = definition
-                    .params
-                    .iter()
-                    .map(|(name, value)| format!(".{}({})", ident(name), param_literal(value)))
-                    .collect();
-                (&definition.name, format!(" #({})", params.join(", ")))
+                writeln!(out, "{line}").unwrap();
             }
-            Some(definition) => (&definition.name, String::new()),
-            None => (&submodule.name, String::new()),
-        };
-        let line = format!(
-            "    {}{params} {} ({});",
-            ident(instantiated).trim_end(),
-            instance_names[index].trim_end(),
-            connections.join(", ")
-        );
-        for conversion in &conversions {
-            writeln!(out, "    {conversion}").unwrap();
         }
-        if unconnected {
-            writeln!(out, "    /* verilator lint_off PINCONNECTEMPTY */").unwrap();
-            writeln!(out, "{line}").unwrap();
-            writeln!(out, "    /* verilator lint_on PINCONNECTEMPTY */").unwrap();
-        } else {
-            writeln!(out, "{line}").unwrap();
+
+        emit_assertions(&mut out, design, module, printer, &flags);
+
+        for (index, output) in module.outputs.iter().enumerate() {
+            let driver = output.node();
+            let canon = printing.canon[driver.0 as usize];
+            let value = if printing.assigned[canon.0 as usize] == Some(index) {
+                printer.expression(canon).text
+            } else if output.signed {
+                format!("$signed({})", printer.value(driver).text)
+            } else {
+                printer.value(driver).text
+            };
+            let line = format!("assign {} = {value};", ident(&output.name).trim_end());
+            writeln!(out, "    {}", printer.fit(4, line)).unwrap();
         }
-    }
 
-    emit_assertions(&mut out, design, module, &text, &mut taken);
+        if ordering {
+            writeln!(out, "    /* verilator lint_on UNSIGNED */").unwrap();
+            writeln!(out, "    /* verilator lint_on CMPCONST */").unwrap();
+        }
+        if asynchronous {
+            writeln!(out, "    /* verilator lint_on SYNCASYNCNET */").unwrap();
+        }
+        writeln!(out, "endmodule").unwrap();
+        out
+    };
 
-    for (index, output) in module.outputs.iter().enumerate() {
-        let driver = output.node();
-        let canon = printing.canon[driver.0 as usize];
-        let value = if printing.assigned[canon.0 as usize] == Some(index) {
-            expression(canon)
-        } else if output.signed {
-            format!("$signed({})", text(driver))
-        } else {
-            text(driver).to_string()
-        };
-        writeln!(
-            out,
-            "    assign {} = {value};",
-            ident(&output.name).trim_end()
-        )
-        .unwrap();
-    }
+    // A line that is too long puts its widest nested temporary on a wire of
+    // its own, and the body prints again, until every line fits.
+    let printer = Printer {
+        module,
+        names: &names,
+        memory_names: &memory_names,
+        literals: &literals,
+        printing: &printing,
+        registered: &registered,
+        nesting: &nesting,
+        split: RefCell::default(),
+        wide: RefCell::default(),
+        reads_wide: Cell::default(),
+        printed: RefCell::default(),
+        line: RefCell::default(),
+        long: RefCell::default(),
+    };
+    let body = loop {
+        printer.prepare();
+        let body = print_body(&printer);
+        let long = printer.long.take();
+        if long.is_empty() {
+            break body;
+        }
+        printer.split.borrow_mut().extend(long);
+    };
+    out.push_str(&body);
 
-    if ordering {
-        writeln!(out, "    /* verilator lint_on UNSIGNED */").unwrap();
-        writeln!(out, "    /* verilator lint_on CMPCONST */").unwrap();
-    }
-    if asynchronous {
-        writeln!(out, "    /* verilator lint_on SYNCASYNCNET */").unwrap();
-    }
-    writeln!(out, "endmodule").unwrap();
     let signals = SignalNames {
         nodes: names,
         instances: instance_names,
@@ -1128,15 +1053,28 @@ fn param_string(text: &str) -> String {
     literal
 }
 
+/// The flag register of each cover, by the cover's index among the
+/// module's assertions, claimed in order from `taken`.
+fn cover_flags(module: &Module, taken: &mut HashSet<String>) -> HashMap<usize, String> {
+    let mut flags = HashMap::new();
+    for (index, assertion) in module.assertions.iter().enumerate() {
+        if assertion.kind == AssertionKind::Cover {
+            let flag = fresh(taken, format!("_cover{}", flags.len()));
+            flags.insert(index, flag);
+        }
+    }
+    flags
+}
+
 /// Per domain with assertions, an `always` block that checks them where
 /// they run while the domain's reset is deasserted, outside synthesis.
-/// Each cover reports its first hit once.
-fn emit_assertions<'n>(
+/// Each cover reports its first hit once, with its flag from `flags`.
+fn emit_assertions(
     out: &mut String,
     design: &Design,
     module: &Module,
-    name: &impl Fn(NodeId) -> &'n str,
-    taken: &mut HashSet<String>,
+    printer: &Printer,
+    flags: &HashMap<usize, String>,
 ) {
     if module.assertions.is_empty() {
         return;
@@ -1146,15 +1084,18 @@ fn emit_assertions<'n>(
     let covers: Vec<usize> = (0..module.assertions.len())
         .filter(|&index| module.assertions[index].kind == AssertionKind::Cover)
         .collect();
-    let mut flags = HashMap::new();
-    for &index in &covers {
-        let flag = fresh(taken, format!("_cover{}", flags.len()));
+    for index in &covers {
+        let flag = &flags[index];
         writeln!(out, "    reg {flag};").unwrap();
         writeln!(out, "    initial {flag} = 1'b0;").unwrap();
-        flags.insert(index, flag);
     }
 
     for id in clocked(module) {
+        let domain = design.domain(id);
+        let indent = match domain.reset {
+            Some(_) => 12,
+            None => 8,
+        };
         let assertions = module
             .assertions
             .iter()
@@ -1166,31 +1107,36 @@ fn emit_assertions<'n>(
             let mut terms: Vec<String> = assertion
                 .path
                 .iter()
-                .map(|&(node, value)| match value {
-                    true => name(node).to_string(),
-                    false => format!("!{}", name(node)),
+                .map(|&(node, value)| {
+                    let term = printer.value(node);
+                    match value {
+                        true => term.term(),
+                        false => format!("!{}", term.unary()),
+                    }
                 })
                 .collect();
-            let condition = name(assertion.condition);
+            let condition = printer.value(assertion.condition);
             match assertion.kind {
                 AssertionKind::Cover => {
                     let flag = &flags[&index];
                     let number = covers.iter().position(|&cover| cover == index);
                     let number = number.expect("a cover");
-                    terms.push(condition.to_string());
+                    terms.push(condition.term());
                     terms.push(format!("!{flag}"));
-                    lines.push(format!("if ({}) begin", terms.join(" && ")));
+                    let line = format!("if ({}) begin", terms.join(" && "));
+                    lines.push(printer.fit(indent, line));
                     lines.push(format!("    {flag} <= 1'b1;"));
                     lines.push(format!("    $display(\"wire$cover %m {number}\");"));
                     lines.push("end".to_string());
                 }
                 kind => {
-                    terms.push(format!("!{condition}"));
+                    terms.push(format!("!{}", condition.unary()));
                     let message = match &assertion.message {
                         Some(message) => string_literal(message),
                         None => string_literal(&format!("{} failed", kind.keyword())),
                     };
-                    lines.push(format!("if ({}) $error({message});", terms.join(" && ")));
+                    let line = format!("if ({}) $error({message});", terms.join(" && "));
+                    lines.push(printer.fit(indent, line));
                 }
             }
         }
@@ -1198,15 +1144,11 @@ fn emit_assertions<'n>(
             continue;
         }
 
-        let domain = design.domain(id);
         writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
-        let indent = match &domain.reset {
-            Some(reset) => {
-                writeln!(out, "        if (!({})) begin", asserted(reset)).unwrap();
-                "            "
-            }
-            None => "        ",
-        };
+        let indent = " ".repeat(indent);
+        if let Some(reset) = &domain.reset {
+            writeln!(out, "        if (!({})) begin", asserted(reset)).unwrap();
+        }
         for line in &lines {
             writeln!(out, "{indent}{line}").unwrap();
         }
@@ -1439,6 +1381,9 @@ struct Printing {
     live: Vec<bool>,
     /// Whether each memory is emitted: whether an emitted read reads it.
     memories: Vec<bool>,
+    /// How many places read each node as printed, a node that reads an
+    /// operand twice counting twice.
+    readers: Vec<usize>,
 }
 
 impl Printing {
@@ -1469,6 +1414,7 @@ impl Printing {
             assigned: vec![None; count],
             live,
             memories,
+            readers: vec![0; count],
         };
 
         // An emitted named wire takes the temporary its driver prints as,
@@ -1490,7 +1436,7 @@ impl Printing {
 
         // An unsigned output takes the temporary its driver prints as when
         // nothing else reads it.
-        let mut readers = vec![0usize; count];
+        let mut readers = vec![0; count];
         for (index, node) in module.nodes.iter().enumerate() {
             if printing.reads_operands(module, NodeId(index as u32)) {
                 for operand in verilog_operands(module, node.kind) {
@@ -1525,6 +1471,7 @@ impl Printing {
                 printing.assigned[at] = Some(index);
             }
         }
+        printing.readers = readers;
         printing
     }
 
@@ -1776,6 +1723,543 @@ fn select_bases(module: &Module, literals: &[Option<String>], printing: &Printin
     bases
 }
 
+/// The most columns a line holds while a nested temporary in it can go on a
+/// wire of its own.
+const LINE_LIMIT: usize = 100;
+
+/// Which temporaries print inside their reader.
+struct Nesting {
+    /// Whether each temporary prints inside the one place that reads it.
+    nested: Vec<bool>,
+    /// Whether each nested `ShrU` prints as a bit select of its value inside
+    /// the one-bit `Slice` of its bit 0 that reads it: `x[i]`.
+    bit_select: Vec<bool>,
+}
+
+/// Which emitted temporaries nest: those that exactly one place reads,
+/// that no named wire or output takes, and whose reader doesn't need a
+/// name. A select needs its base to be a name, a sensitivity list a
+/// register's own reset, and an instance connection its value.
+fn nesting(
+    design: &Design,
+    module: &Module,
+    literals: &[Option<String>],
+    printing: &Printing,
+) -> Nesting {
+    let count = module.nodes.len();
+    let canon = |id: NodeId| printing.canon[id.0 as usize].0 as usize;
+    let mut nested: Vec<bool> = (0..count)
+        .map(|index| {
+            let id = NodeId(index as u32);
+            printing.emitted(id)
+                && temporary_kind(module, literals, id)
+                && printing.readers[index] == 1
+                && printing.taker[index].is_none()
+                && printing.assigned[index].is_none()
+        })
+        .collect();
+
+    // A shift whose only reader is a one-bit slice of its bit 0 prints as
+    // `x[i]` when the values of `i` are exactly the bits of `x`. A narrower
+    // `x` would read as `x` where the shift gives 0, and a wider one needs a
+    // wider index.
+    let mut bit_select = vec![false; count];
+    for (index, node) in module.nodes.iter().enumerate() {
+        if let NodeKind::Slice { value, lo: 0 } = node.kind
+            && node.width == 1
+            && printing.reads_operands(module, NodeId(index as u32))
+            && let shift = canon(value)
+            && nested[shift]
+            && let NodeKind::Shift {
+                kind: ShiftKind::RightLogical,
+                value: x,
+                amount,
+            } = module.nodes[shift].kind
+            && literals[canon(x)].is_none()
+            && spans(module.node(amount).width, module.node(x).width)
+        {
+            bit_select[shift] = true;
+        }
+    }
+
+    for (index, node) in module.nodes.iter().enumerate() {
+        if !printing.reads_operands(module, NodeId(index as u32)) {
+            continue;
+        }
+        if let Some(value) = selected(module, node) {
+            let value = canon(value);
+            match module.nodes[value].kind {
+                NodeKind::Shift { value: x, .. } if bit_select[value] => nested[canon(x)] = false,
+                _ => nested[value] = false,
+            }
+        }
+        if let NodeKind::Reg { reset, .. } = node.kind
+            && let OwnReset::Node(reset) = own_reset(module, reset)
+        {
+            nested[canon(reset)] = false;
+        }
+    }
+
+    // The conversion at a signed input is a wire, which takes an expression.
+    for instance in &module.instances {
+        let ports = &design.module(instance.module).inputs;
+        for (port, &value) in ports.iter().zip(&instance.inputs) {
+            if !port.signed {
+                nested[canon(value)] = false;
+            }
+        }
+    }
+
+    Nesting { nested, bit_select }
+}
+
+/// Whether the values of an index of `index` bits are exactly the bits of a
+/// value of `width` bits.
+fn spans(index: u32, width: u32) -> bool {
+    index < 32 && 1u64 << index == u64::from(width)
+}
+
+/// An operator that prints between its operands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Infix {
+    Mul,
+    Div,
+    Rem,
+    Add,
+    Sub,
+    Shl,
+    Shr,
+    Lt,
+    Le,
+    Eq,
+    Ne,
+    And,
+    Xor,
+    Or,
+}
+
+impl Infix {
+    fn of(op: BinaryOp) -> Self {
+        match op {
+            BinaryOp::And => Self::And,
+            BinaryOp::Or => Self::Or,
+            BinaryOp::Xor => Self::Xor,
+            BinaryOp::Add => Self::Add,
+            BinaryOp::Sub => Self::Sub,
+            BinaryOp::Mul => Self::Mul,
+            BinaryOp::DivU | BinaryOp::DivS => Self::Div,
+            BinaryOp::RemU | BinaryOp::RemS => Self::Rem,
+            BinaryOp::Eq => Self::Eq,
+            BinaryOp::Ne => Self::Ne,
+            BinaryOp::LtU | BinaryOp::LtS => Self::Lt,
+            BinaryOp::LeU | BinaryOp::LeS => Self::Le,
+        }
+    }
+
+    fn token(self) -> &'static str {
+        match self {
+            Self::Mul => "*",
+            Self::Div => "/",
+            Self::Rem => "%",
+            Self::Add => "+",
+            Self::Sub => "-",
+            Self::Shl => "<<",
+            Self::Shr => ">>",
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+            Self::And => "&",
+            Self::Xor => "^",
+            Self::Or => "|",
+        }
+    }
+
+    /// Verilog's precedence: a higher one binds tighter.
+    fn precedence(self) -> u8 {
+        match self {
+            Self::Mul | Self::Div | Self::Rem => 7,
+            Self::Add | Self::Sub => 6,
+            Self::Shl | Self::Shr => 5,
+            Self::Lt | Self::Le => 4,
+            Self::Eq | Self::Ne => 3,
+            Self::And => 2,
+            Self::Xor => 1,
+            Self::Or => 0,
+        }
+    }
+
+    fn bitwise(self) -> bool {
+        matches!(self, Self::And | Self::Xor | Self::Or)
+    }
+
+    fn comparison(self) -> bool {
+        matches!(self, Self::Lt | Self::Le | Self::Eq | Self::Ne)
+    }
+
+    fn arithmetic(self) -> bool {
+        matches!(
+            self,
+            Self::Mul | Self::Div | Self::Rem | Self::Add | Self::Sub
+        )
+    }
+
+    /// Whether `a op (b op c)` is `a op b op c`.
+    fn associative(self) -> bool {
+        matches!(self, Self::Add | Self::Mul) || self.bitwise()
+    }
+
+    /// Whether `child` needs parentheses as an operand of `self`, on the
+    /// right if `right`: where precedence needs them, where `&`, `|`, `^`
+    /// and comparisons mix, and around arithmetic in a shift, `&`, `|` or
+    /// `^`.
+    fn parenthesizes(self, child: Self, right: bool) -> bool {
+        let same = child == self && child.associative();
+        let logic = |op: Self| op.bitwise() || op.comparison();
+        child.precedence() < self.precedence()
+            || (right && child.precedence() == self.precedence() && !same)
+            || (logic(self) && logic(child) && !(child == self && child.bitwise()))
+            || ((matches!(self, Self::Shl | Self::Shr) || self.bitwise()) && child.arithmetic())
+    }
+}
+
+/// The operator at the top of a printed expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Top {
+    /// A name, a literal, a select, a concatenation or a system function call.
+    Primary,
+    /// `~` or a reduction.
+    Unary,
+    Infix(Infix),
+    /// `?:`.
+    Choice,
+}
+
+/// An expression's text and the operator at its top.
+#[derive(Clone)]
+struct Printed {
+    text: String,
+    top: Top,
+}
+
+impl Printed {
+    fn primary(text: String) -> Self {
+        Self {
+            text,
+            top: Top::Primary,
+        }
+    }
+
+    /// The text, in parentheses if `parenthesized`.
+    fn wrapped(self, parenthesized: bool) -> String {
+        match parenthesized {
+            true => format!("({})", self.text),
+            false => self.text,
+        }
+    }
+
+    /// The text as an operand of `parent`, on its right if `right`.
+    fn operand(self, parent: Infix, right: bool) -> String {
+        let parenthesized = match self.top {
+            Top::Primary | Top::Unary => false,
+            Top::Choice => true,
+            Top::Infix(child) => parent.parenthesizes(child, right),
+        };
+        self.wrapped(parenthesized)
+    }
+
+    /// The text as the operand of a unary operator. `~&a` and `^~a` would be
+    /// other operators.
+    fn unary(self) -> String {
+        let parenthesized = self.top != Top::Primary;
+        self.wrapped(parenthesized)
+    }
+
+    /// The text as the condition or the `then` arm of a `?:`.
+    fn choice(self) -> String {
+        let parenthesized = self.top == Top::Choice;
+        self.wrapped(parenthesized)
+    }
+
+    /// The text as a term joined by `&&`.
+    fn term(self) -> String {
+        let parenthesized = match self.top {
+            Top::Choice => true,
+            Top::Infix(op) => op.bitwise(),
+            Top::Primary | Top::Unary => false,
+        };
+        self.wrapped(parenthesized)
+    }
+}
+
+/// Prints the nodes of a module where they are read, nested temporaries
+/// inside their readers.
+struct Printer<'p> {
+    module: &'p Module,
+    names: &'p [String],
+    memory_names: &'p [String],
+    literals: &'p [Option<String>],
+    printing: &'p Printing,
+    registered: &'p HashMap<NodeId, String>,
+    nesting: &'p Nesting,
+    /// The nested temporaries that a line too long put on a wire of their own.
+    split: RefCell<HashSet<NodeId>>,
+    /// The nested temporaries wider than the line limit, all of them split.
+    wide: RefCell<HashSet<NodeId>>,
+    /// Whether the expression being printed reads a temporary in `wide`.
+    reads_wide: Cell<bool>,
+    /// The expression of each nested temporary, by node.
+    printed: RefCell<HashMap<NodeId, Printed>>,
+    /// The outermost temporaries nested in the line being printed, with
+    /// their printed lengths, from left to right.
+    line: RefCell<Vec<(NodeId, usize)>>,
+    /// The widest nested temporary of each line that is too long.
+    long: RefCell<Vec<NodeId>>,
+}
+
+impl<'p> Printer<'p> {
+    fn name(&self, id: NodeId) -> &'p str {
+        self.names[id.0 as usize].as_str()
+    }
+
+    /// What a select prints as its base: the name of what `id` prints as.
+    fn base(&self, id: NodeId) -> &'p str {
+        self.name(self.printing.shown(id))
+    }
+
+    /// What `id` prints as where its reader needs a name or a literal.
+    fn text(&self, id: NodeId) -> &'p str {
+        match &self.literals[self.printing.canon[id.0 as usize].0 as usize] {
+            Some(literal) => literal.as_str(),
+            None => self.base(id),
+        }
+    }
+
+    /// Whether `id`, an emitted node, prints inside its reader.
+    fn inside(&self, id: NodeId) -> bool {
+        self.nesting.nested[id.0 as usize] && !self.split.borrow().contains(&id)
+    }
+
+    /// Prints every nested temporary, operands first. One wider than the
+    /// line limit, or reading one that is, goes on a wire of its own: every
+    /// line it is nested in is too long, and it is the widest temporary there
+    /// until it is split.
+    fn prepare(&self) {
+        self.printed.borrow_mut().clear();
+        for &id in &self.module.order {
+            if !self.inside(id) || self.nesting.bit_select[id.0 as usize] {
+                continue;
+            }
+            self.reads_wide.set(false);
+            let printed = self.expression(id);
+            self.line.borrow_mut().clear();
+            if self.reads_wide.get() || printed.text.len() > LINE_LIMIT {
+                self.wide.borrow_mut().insert(id);
+                self.split.borrow_mut().insert(id);
+            } else {
+                self.printed.borrow_mut().insert(id, printed);
+            }
+        }
+    }
+
+    /// What `id` prints as where it is read: a literal, a name, or the
+    /// expression of a nested temporary.
+    fn value(&self, id: NodeId) -> Printed {
+        let canon = self.printing.canon[id.0 as usize];
+        if let Some(literal) = &self.literals[canon.0 as usize] {
+            return Printed::primary(literal.clone());
+        }
+        if !self.inside(canon) {
+            if self.wide.borrow().contains(&canon) {
+                self.reads_wide.set(true);
+            }
+            return Printed::primary(self.base(id).to_string());
+        }
+        let known = self.printed.borrow().get(&canon).cloned();
+        let printed = known.unwrap_or_else(|| self.expression(canon));
+        self.line.borrow_mut().push((canon, printed.text.len()));
+        printed
+    }
+
+    /// A shift amount. A constant that fits a Verilog integer is a plain
+    /// number.
+    fn amount(&self, id: NodeId) -> Printed {
+        if let NodeKind::Const(constant) = self.module.node(self.printing.canon[id.0 as usize]).kind
+        {
+            let value = self.module.constant(constant).to_biguint();
+            if value < BigUint::from(1u32 << 31) {
+                return Printed::primary(value.to_string());
+            }
+        }
+        self.value(id)
+    }
+
+    /// The expression of `id`, a node declared with an operator, over what
+    /// its operands print as.
+    fn expression(&self, id: NodeId) -> Printed {
+        let module = self.module;
+        let node = module.node(id);
+        let infix = |op: Infix, left: Printed, right: Printed| {
+            let left = left.operand(op, false);
+            let right = right.operand(op, true);
+            Printed {
+                text: format!("{} {} {right}", left.trim_end(), op.token()),
+                top: Top::Infix(op),
+            }
+        };
+        let unary = |op: &str, operand: Printed| Printed {
+            text: format!("{op}{}", operand.unary()),
+            top: Top::Unary,
+        };
+        match node.kind {
+            NodeKind::MemRead {
+                memory, address, ..
+            } => {
+                let address = match self.registered.get(&id) {
+                    Some(registered) => registered.clone(),
+                    None => self.value(address).text,
+                };
+                // An escaped name keeps its terminating space before `[`.
+                let memory = &self.memory_names[memory.0 as usize];
+                Printed::primary(format!("{memory}[{address}]"))
+            }
+            NodeKind::Not(operand) => unary("~", self.value(operand)),
+            NodeKind::Reduce(op, value) => {
+                let op = match op {
+                    ReduceOp::And => "&",
+                    ReduceOp::Or => "|",
+                    ReduceOp::Xor => "^",
+                };
+                unary(op, self.value(value))
+            }
+            NodeKind::Extend { value, signed } => {
+                let source = module.node(value).width;
+                let pad = node.width - source;
+                Printed::primary(match signed {
+                    true if source == 1 => {
+                        format!("{{{}{{{}}}}}", node.width, self.value(value).text)
+                    }
+                    true => {
+                        let base = self.base(value);
+                        format!("{{{{{pad}{{{base}[{}]}}}}, {base}}}", source - 1)
+                    }
+                    false => {
+                        let zero = constant_literal(&Bits::zero(pad));
+                        format!("{{{zero}, {}}}", self.value(value).text)
+                    }
+                })
+            }
+            NodeKind::Slice { value, lo } => {
+                let shift = self.printing.canon[value.0 as usize];
+                Printed::primary(match module.node(shift).kind {
+                    NodeKind::Shift {
+                        value: x, amount, ..
+                    } if self.nesting.bit_select[shift.0 as usize] => {
+                        format!("{}[{}]", self.base(x), self.amount(amount).text)
+                    }
+                    _ if node.width == 1 => format!("{}[{lo}]", self.base(value)),
+                    _ => format!("{}[{}:{lo}]", self.base(value), lo + node.width - 1),
+                })
+            }
+            NodeKind::Shift {
+                kind: ShiftKind::RightArithmetic,
+                value,
+                amount,
+            } => {
+                // An escaped name keeps its terminating space before `)`.
+                let value = self.value(value).text;
+                let amount = self.amount(amount).operand(Infix::Shr, true);
+                Printed::primary(format!("$unsigned($signed({value}) >>> {amount})"))
+            }
+            NodeKind::Shift {
+                kind,
+                value,
+                amount,
+            } => {
+                let op = match kind {
+                    ShiftKind::Left => Infix::Shl,
+                    _ => Infix::Shr,
+                };
+                infix(op, self.value(value), self.amount(amount))
+            }
+            NodeKind::Concat { high, low } => {
+                let (high, low) = (self.value(high).text, self.value(low).text);
+                Printed::primary(format!("{{{high}, {low}}}"))
+            }
+            NodeKind::Reverse(value) if node.width == 1 => self.value(value),
+            NodeKind::Reverse(value) => {
+                let base = self.base(value);
+                let bits: Vec<String> = (0..node.width)
+                    .map(|index| format!("{base}[{index}]"))
+                    .collect();
+                Printed::primary(format!("{{{}}}", bits.join(", ")))
+            }
+            NodeKind::Binary(op @ (BinaryOp::LtS | BinaryOp::LeS), left, right) => {
+                let (left, right) = (self.value(left).text, self.value(right).text);
+                let op = Infix::of(op);
+                Printed {
+                    text: format!("$signed({left}) {} $signed({right})", op.token()),
+                    top: Top::Infix(op),
+                }
+            }
+            NodeKind::Binary(op @ (BinaryOp::DivS | BinaryOp::RemS), left, right) => {
+                let (left, right) = (self.value(left).text, self.value(right).text);
+                let op = Infix::of(op).token();
+                Printed::primary(format!("$unsigned($signed({left}) {op} $signed({right}))"))
+            }
+            NodeKind::Binary(op, left, right) => {
+                infix(Infix::of(op), self.value(left), self.value(right))
+            }
+            NodeKind::Mux {
+                select,
+                then,
+                otherwise,
+            } => {
+                let select = self.value(select).choice();
+                let then = self.value(then).choice();
+                let otherwise = self.value(otherwise).text;
+                Printed {
+                    text: format!("{} ? {} : {otherwise}", select.trim_end(), then.trim_end()),
+                    top: Top::Choice,
+                }
+            }
+            NodeKind::Input(_)
+            | NodeKind::Const(_)
+            | NodeKind::Poison
+            | NodeKind::Wire { .. }
+            | NodeKind::Reg { .. }
+            | NodeKind::InstanceOutput { .. } => unreachable!("not an operator"),
+        }
+    }
+
+    /// `line`, a statement printed at `indent` columns. When it is longer
+    /// than the limit, its widest nested temporary, the leftmost of equally
+    /// wide ones, goes on a wire of its own when the body prints again.
+    fn fit(&self, indent: usize, line: String) -> String {
+        let nested = std::mem::take(&mut *self.line.borrow_mut());
+        if indent + line.len() > LINE_LIMIT {
+            let mut widest: Option<(NodeId, usize)> = None;
+            for (id, length) in nested {
+                if widest.is_none_or(|(_, longest)| length > longest) {
+                    widest = Some((id, length));
+                }
+            }
+            if let Some((mut id, _)) = widest {
+                // A one-bit reverse prints as its operand, which goes in its place.
+                while let NodeKind::Reverse(value) = self.module.node(id).kind {
+                    let value = self.printing.canon[value.0 as usize];
+                    if !self.inside(value) || self.literals[value.0 as usize].is_some() {
+                        break;
+                    }
+                    id = value;
+                }
+                self.long.borrow_mut().push(id);
+            }
+        }
+        line
+    }
+}
+
 /// Writes `declaration`, between UNUSEDSIGNAL waivers if `unread`.
 fn declare(out: &mut String, unread: bool, declaration: &str) {
     if unread {
@@ -1913,23 +2397,6 @@ pub fn range(width: u32) -> String {
         String::new()
     } else {
         format!("[{}:0] ", width - 1)
-    }
-}
-
-fn operator(op: BinaryOp) -> &'static str {
-    match op {
-        BinaryOp::And => "&",
-        BinaryOp::Or => "|",
-        BinaryOp::Xor => "^",
-        BinaryOp::Add => "+",
-        BinaryOp::Sub => "-",
-        BinaryOp::Mul => "*",
-        BinaryOp::DivU | BinaryOp::DivS => "/",
-        BinaryOp::RemU | BinaryOp::RemS => "%",
-        BinaryOp::Eq => "==",
-        BinaryOp::Ne => "!=",
-        BinaryOp::LtU | BinaryOp::LtS => "<",
-        BinaryOp::LeU | BinaryOp::LeS => "<=",
     }
 }
 
@@ -2089,9 +2556,12 @@ mod tests {
         // Signed inputs are read through unsigned copies. Inputs come first.
         assert!(out.contains("wire [3:0] _t0 = $unsigned(a);"), "{out}");
         assert!(out.contains("wire _t1 = $unsigned(b);"), "{out}");
-        assert!(out.contains("= {{4{_t0[3]}}, _t0};"), "{out}");
-        assert!(out.contains("= {{3{_t1}}, _t1};"), "{out}");
-        assert!(out.contains("= {4'd0, c};"), "{out}");
+        assert!(
+            out.contains("assign x = $signed({{4{_t0[3]}}, _t0});"),
+            "{out}"
+        );
+        assert!(out.contains("assign y = $signed({4{_t1}});"), "{out}");
+        assert!(out.contains("assign z = {4'd0, c};"), "{out}");
     }
 
     #[test]
@@ -2122,8 +2592,12 @@ mod tests {
             }",
         );
         assert!(out.contains(" = a / b;"), "{out}");
-        assert!(out.contains("$unsigned($signed(_t"), "{out}");
-        assert!(out.contains(") / $signed(_t"), "{out}");
+        // The sign extensions nest inside `$signed( )`.
+        let quotient = "$unsigned($signed({{1{_t2[7]}}, _t2}) / $signed({{1{_t3[7]}}, _t3}))";
+        assert!(
+            out.contains(&format!("assign sq = $signed({quotient});")),
+            "{out}"
+        );
         assert!(out.contains(" = |a;"), "{out}");
         assert!(out.contains(" = &a;"), "{out}");
         assert!(out.contains(" = ^a;"), "{out}");
@@ -2153,8 +2627,7 @@ mod tests {
         assert!(out.contains("output wire [3:0] z\n"));
 
         assert!(out.contains("wire [3:0] _t0 = $unsigned(a);"));
-        assert!(out.contains("wire [4:0] _t4 = {{1{_t0[3]}}, _t0};"));
-        assert!(out.contains("assign y = $signed(_t4);"));
+        assert!(out.contains("assign y = $signed({{1{_t0[3]}}, _t0});"));
         assert!(out.contains("assign z = b;"));
     }
 
@@ -2171,7 +2644,10 @@ mod tests {
         );
         assert!(out.contains("= a << n;"), "{out}");
         assert!(out.contains("= a >> n;"), "{out}");
-        assert!(out.contains("= $unsigned($signed(_t1) >>> n);"), "{out}");
+        assert!(
+            out.contains("= $signed($unsigned($signed(_t1) >>> n));"),
+            "{out}"
+        );
         assert!(out.contains("= {a, a};"), "{out}");
     }
 
@@ -2248,7 +2724,7 @@ mod tests {
         );
         assert!(out.contains("output wire \\end\n);"), "{out}");
         assert!(out.contains("= \\bit ? \\byte : "), "{out}");
-        assert!(out.contains("= \\byte << \\int ;"), "{out}");
+        assert!(out.contains(": \\byte << \\int ;"), "{out}");
         assert!(out.contains("= \\bit & \\begin ;"), "{out}");
         assert!(out.contains("assign \\wire = "), "{out}");
         for line in out.lines() {
@@ -2272,17 +2748,18 @@ mod tests {
 
     #[test]
     fn internal_names_avoid_port_names() {
-        // Node 4 is the sum the register loads. It would be `_t4`, like the input.
+        // Node 5 is the sum the register loads, which the output reads too.
+        // It would be `_t5`, like the input.
         let out = verilog(
-            "module M(_t4: in u<4>, b: in u<4>) -> (y: out u<4>) {
+            "module M(_t5: in u<4>, b: in u<4>) -> (y: out u<4>) {
                 reg r: u<4> = 0;
-                r.next = _t4 +% b;
-                y = r;
+                r.next = _t5 +% b;
+                y = r ^ (_t5 +% b);
             }",
         );
-        assert!(out.contains("input wire [3:0] _t4,"), "{out}");
-        assert!(out.contains("wire [3:0] _t4_1 = _t4 + b;"), "{out}");
-        assert!(out.contains("r <= _t4_1;"), "{out}");
+        assert!(out.contains("input wire [3:0] _t5,"), "{out}");
+        assert!(out.contains("wire [3:0] _t5_1 = _t5 + b;"), "{out}");
+        assert!(out.contains("r <= _t5_1;"), "{out}");
     }
 
     #[test]
@@ -2383,8 +2860,10 @@ mod tests {
         );
         assert!(out.contains("input wire [31:0] words,"), "{out}");
         // A power-of-two element width scales the index by appending zeros.
-        assert!(out.contains("wire [4:0] _t4 = {at, 3'd0};"), "{out}");
-        assert!(out.contains("wire [31:0] _t5 = words >> _t4;"), "{out}");
+        assert!(
+            out.contains("wire [31:0] _t5 = words >> {at, 3'd0};"),
+            "{out}"
+        );
         assert!(out.contains("assign picked = _t5[7:0];"), "{out}");
     }
 
@@ -2405,9 +2884,8 @@ mod tests {
             }",
         );
         assert!(out.contains("input wire [14:0] words,"), "{out}");
-        assert!(out.contains("wire [4:0] _t3 = {2'd0, at};"), "{out}");
-        assert!(out.contains("wire [4:0] _t5 = _t3 * 5'd3;"), "{out}");
-        assert!(out.contains("wire [14:0] _t6 = words >> _t5;"), "{out}");
+        let shift = "wire [14:0] _t6 = words >> ({2'd0, at} * 5'd3);";
+        assert!(out.contains(shift), "{out}");
         assert!(out.contains("assign picked = _t6[2:0];"), "{out}");
     }
 
@@ -2778,9 +3256,9 @@ mod tests {
     initial _cover0 = 1'b0;
     always @(posedge c) begin
         if (!(!r_n)) begin
-            if (!_t3) $error(\"not one\");
-            if (_t5 && !_t7) $error(\"assume failed\");
-            if (_t5 && _t9 && !_cover0) begin
+            if (!(a != 4'd1)) $error(\"not one\");
+            if (_t5 && !(a != 4'd7)) $error(\"assume failed\");
+            if (_t5 && a == 4'd9 && !_cover0) begin
                 _cover0 <= 1'b1;
                 $display(\"wire$cover %m 0\");
             end
@@ -3141,7 +3619,7 @@ mod tests {
                 count = c;
             }",
         );
-        assert!(out.contains(" = c + 8'd1;"), "{out}");
+        assert!(out.contains("c <= en ? c + 8'd1 : c;"), "{out}");
         assert!(!out.contains(" = 8'd1;"), "{out}");
     }
 
@@ -3161,7 +3639,7 @@ mod tests {
             .strip_prefix("wire [15:0] ")
             .and_then(|rest| rest.strip_suffix(" = 16'h30c;"))
             .unwrap_or_else(|| panic!("{out}"));
-        assert!(out.contains(&format!(" = {base}[15:8];")), "{out}");
+        assert!(out.contains(&format!(" = x + {base}[15:8];")), "{out}");
         assert!(!out.contains("16'h30c["), "{out}");
     }
 
@@ -3204,8 +3682,11 @@ mod tests {
             }",
         );
         assert!(out.contains("    assign y = a + b;\n"), "{out}");
-        assert!(out.contains("    wire [3:0] _t6 = _t2 + _t2;\n"), "{out}");
-        assert!(out.contains("    assign z = $signed(_t6);\n"), "{out}");
+        // A signed output reads the temporary inside its conversion.
+        assert!(
+            out.contains("    assign z = $signed(_t2 + _t2);\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -3310,8 +3791,8 @@ mod tests {
             }",
         );
         assert!(out.contains("assign y = x << 23;"), "{out}");
-        assert!(out.contains(" = $unsigned($signed(_t"), "{out}");
-        assert!(out.contains(") >>> 1);"), "{out}");
+        let shift = "assign z = $signed($unsigned($signed(_t1) >>> 1));";
+        assert!(out.contains(shift), "{out}");
         // An unsized number has 32 bits, so a larger amount stays sized.
         assert!(out.contains("assign v = w << 64'h80000000;"), "{out}");
     }
@@ -3354,7 +3835,7 @@ mod tests {
         assert!(!out.contains("a + b"), "{out}");
         assert!(!out.contains("spare"), "{out}");
         assert!(out.contains("    reg [7:0] kept;\n"), "{out}");
-        assert!(out.contains(" = a ^ b;"), "{out}");
+        assert!(out.contains("kept <= a ^ b;"), "{out}");
     }
 
     #[test]
@@ -3385,5 +3866,401 @@ mod tests {
         assert!(!out.contains("always"), "{out}");
         assert!(waived(&out, "input wire clk,"), "{out}");
         assert!(waived(&out, "input wire rst,"), "{out}");
+    }
+
+    /// What `assign y = ` prints for `y = expression;` in a module whose
+    /// inputs are `a`, `b` and `c` of `u<8>`, `n` of `u<3>`, and `s`, `t`
+    /// and `u` of `bool`, with `y` of type `output`.
+    fn printed(expression: &str, output: &str) -> String {
+        let out = verilog(&format!(
+            "module M(a: in u<8>, b: in u<8>, c: in u<8>, n: in u<3>, s: in bool, t: in bool, u: in bool)
+                -> (y: out {output}) {{ y = {expression}; }}"
+        ));
+        let line = out
+            .lines()
+            .find_map(|line| line.strip_prefix("    assign y = "))
+            .unwrap_or_else(|| panic!("{out}"));
+        assert_eq!(
+            out.matches(" = ").count(),
+            1,
+            "nothing but the output is declared: {out}"
+        );
+        line.strip_suffix(';').unwrap().to_string()
+    }
+
+    #[test]
+    fn operands_print_by_precedence() {
+        let cases = [
+            // A lower precedence below a higher one.
+            ("(a +% b) *% c", "(a + b) * c"),
+            ("a *% b +% c", "a * b + c"),
+            ("(a << n) +% b", "(a << n) + b"),
+            ("a & (b | c)", "a & (b | c)"),
+            ("(a ^ b) & c", "(a ^ b) & c"),
+            // Every binary operator associates to the left.
+            ("(a -% b) -% c", "a - b - c"),
+            ("a -% (b -% c)", "a - (b - c)"),
+            ("a -% (b +% c)", "a - (b + c)"),
+            ("a +% (b -% c)", "a + (b - c)"),
+            ("a / (b *% c)", "a / (b * c)"),
+            ("a % (b / c)", "a % (b / c)"),
+            ("a << (n >> 1)", "a << (n >> 1)"),
+            // Except the same associative operator.
+            ("a +% (b +% c)", "a + b + c"),
+            ("a *% (b *% c)", "a * b * c"),
+            ("a & (b & c)", "a & b & c"),
+            ("a | (b | c)", "a | b | c"),
+            ("a ^ (b ^ c)", "a ^ b ^ c"),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(printed(source, "u<8>"), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn bitwise_operators_and_comparisons_that_mix_are_parenthesized() {
+        let cases = [
+            ("a | (b & c)", "u<8>", "a | (b & c)"),
+            ("(a & b) | c", "u<8>", "(a & b) | c"),
+            ("(a ^ b) | c", "u<8>", "(a ^ b) | c"),
+            ("a ^ (b & c)", "u<8>", "a ^ (b & c)"),
+            ("(a == b) & s", "bool", "(a == b) & s"),
+            ("s | (a != b)", "bool", "s | (a != b)"),
+            ("(a < b) ^ s", "bool", "(a < b) ^ s"),
+            ("(a < b) == s", "bool", "(a < b) == s"),
+            ("(a == b) == s", "bool", "(a == b) == s"),
+            ("s != (a <= b)", "bool", "s != (a <= b)"),
+        ];
+        for (source, output, expected) in cases {
+            assert_eq!(printed(source, output), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn arithmetic_in_a_bitwise_operator_is_parenthesized() {
+        assert_eq!(printed("(a +% b) & c", "u<8>"), "(a + b) & c");
+        assert_eq!(printed("a | (b *% c)", "u<8>"), "a | (b * c)");
+        assert_eq!(printed("(a -% b) ^ (a / c)", "u<8>"), "(a - b) ^ (a / c)");
+        assert_eq!(printed("(a % b) | c", "u<8>"), "(a % b) | c");
+    }
+
+    #[test]
+    fn arithmetic_in_a_shift_is_parenthesized() {
+        assert_eq!(printed("(a +% b) >> n", "u<8>"), "(a + b) >> n");
+        assert_eq!(printed("(a -% b) << n", "u<8>"), "(a - b) << n");
+        assert_eq!(printed("(a *% b) << n", "u<8>"), "(a * b) << n");
+        assert_eq!(printed("a << (n +% 1)", "u<8>"), "a << (n + 3'd1)");
+        // A shift binds tighter than a bitwise operator.
+        assert_eq!(printed("a | (b >> n)", "u<8>"), "a | b >> n");
+    }
+
+    #[test]
+    fn a_unary_operand_is_a_name_or_parenthesized() {
+        assert_eq!(printed("!(a & b)", "u<8>"), "~(a & b)");
+        assert_eq!(printed("!(a +% b)", "u<8>"), "~(a + b)");
+        assert_eq!(printed("!a & b", "u<8>"), "~a & b");
+        // `^~a` and `~&a` would be other operators.
+        assert_eq!(printed("(!a).parity()", "bool"), "^(~a)");
+        assert_eq!(printed("!(a.all())", "bool"), "~(&a)");
+        assert_eq!(printed("(a | b).any()", "bool"), "|(a | b)");
+        assert_eq!(printed("!(a[2:0] ++ b[4:0])", "u<8>"), "~{a[2:0], b[4:0]}");
+    }
+
+    #[test]
+    fn a_choice_is_parenthesized_except_as_the_last_arm() {
+        let cases = [
+            ("(if s { a } else { b }) +% c", "(s ? a : b) + c"),
+            ("c & (if s { a } else { b })", "c & (s ? a : b)"),
+            (
+                "if s { if t { a } else { b } } else { c }",
+                "s ? (t ? a : b) : c",
+            ),
+            ("if s { a } else if t { b } else { c }", "s ? a : t ? b : c"),
+            (
+                "if (if s { t } else { u }) { a } else { b }",
+                "(s ? t : u) ? a : b",
+            ),
+            (
+                "if a == b { a +% c } else { b | c }",
+                "a == b ? a + c : b | c",
+            ),
+        ];
+        for (source, expected) in cases {
+            assert_eq!(printed(source, "u<8>"), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn signed_operators_nest_inside_their_conversions() {
+        let out = verilog(
+            "module M(c: in s<8>, d: in s<8>, n: in u<3>) -> (y: out bool, z: out s<8>) {
+                y = (c +% d) < (c -% d);
+                z = (c ^ d) >> (n +% 1);
+            }",
+        );
+        assert!(
+            out.contains("assign y = $signed(_t0 + _t1) < $signed(_t0 - _t1);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("$unsigned($signed(_t0 ^ _t1) >>> (n + 3'd1))"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_temporary_read_twice_keeps_its_wire() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {
+                y = (a +% b) & (a +% b);
+                z = (a -% b) ^ 1;
+            }",
+        );
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(" = a + b;"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let wire = line.trim().strip_prefix("wire [7:0] ").unwrap();
+        let wire = wire.strip_suffix(" = a + b;").unwrap();
+        assert!(
+            out.contains(&format!("assign y = {wire} & {wire};")),
+            "{out}"
+        );
+        assert!(out.contains("assign z = (a - b) ^ 8'd1;"), "{out}");
+    }
+
+    #[test]
+    fn a_selected_temporary_keeps_its_wire() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in u<8>, c: in s<4>, d: in s<4>)
+                -> (y: out u<4>, z: out u<8>, w: out s<8>) {
+                y = (a +% b)[5:2];
+                z = (a -% b).reverse();
+                w = (c +% d) as s<8>;
+            }",
+        );
+        let named = |expression: &str| {
+            let suffix = format!(" = {expression};");
+            let line = out
+                .lines()
+                .find(|line| line.ends_with(&suffix))
+                .unwrap_or_else(|| panic!("{out}"));
+            let name = line.trim().split(' ').nth(2).unwrap();
+            name.to_string()
+        };
+        let sum = named("a + b");
+        assert!(out.contains(&format!("assign y = {sum}[5:2];")), "{out}");
+        let difference = named("a - b");
+        assert!(
+            out.contains(&format!("{{{difference}[0], {difference}[1], ")),
+            "{out}"
+        );
+        let signed = named("_t2 + _t3");
+        let extension = format!("{{{{4{{{signed}[3]}}}}, {signed}}}");
+        assert!(
+            out.contains(&format!("assign w = $signed({extension});")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_own_reset_keeps_its_wire() {
+        let out = verilog(
+            "module M(s: in bool, t: in bool, d: in u<4>) -> (y: out u<4>) {
+                #[reset(s || t)]
+                reg r: u<4> = 3;
+                r.next = d +% 1;
+                y = r;
+            }",
+        );
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(" = s | t;"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let wire = line.trim().strip_prefix("wire ").unwrap();
+        let wire = wire.strip_suffix(" = s | t;").unwrap();
+        assert!(
+            out.contains(&format!("always @(posedge clk or posedge {wire}) begin")),
+            "{out}"
+        );
+        assert!(out.contains("r <= d + 4'd1;"), "{out}");
+    }
+
+    #[test]
+    fn an_instance_connection_is_a_name_or_a_literal() {
+        let out = verilog(
+            "module Pass(x: in u<4>, k: in u<4>) -> (y: out u<4>) { y = x ^ k; }
+            module Neg(a: in s<4>) -> (y: out s<4>) { y = a +% 1; }
+            #[top]
+            module Top(a: in u<4>, b: in u<4>, c: in s<4>) -> (y: out u<4>, z: out s<4>) {
+                y = Pass(a +% b, 5);
+                z = Neg(c +% c);
+            }",
+        );
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(" = a + b;"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let wire = line.trim().strip_prefix("wire [3:0] ").unwrap();
+        let wire = wire.strip_suffix(" = a + b;").unwrap();
+        assert!(out.contains(&format!(".x({wire}), .k(4'd5)")), "{out}");
+        // The conversion at a signed input is a wire, which takes an expression.
+        assert!(out.contains(" = $signed(_t2 + _t2);\n    Neg "), "{out}");
+    }
+
+    #[test]
+    fn edge_statements_and_assertions_nest() {
+        let out = verilog(
+            "module M(we: in bool, a: in u<2>, d: in u<4>, e: in u<4>) -> (y: out u<4>) {
+                mem m: [u<4>; 4];
+                comb {
+                    if we & (d != 0) { m.write(a +% 1, d ^ e); }
+                }
+                y = m.read(a -% 1);
+                assert (d & e) != 15, \"never all ones\";
+            }",
+        );
+        let write = "if (we & (d != 4'd0) ? 1'b1 : 1'b0) m[a + 2'd1] <= d ^ e;";
+        assert!(out.contains(write), "{out}");
+        assert!(out.contains("<= m[a - 2'd1];"), "{out}");
+        assert!(out.contains("if (!((d & e) != 4'hf)) $error("), "{out}");
+    }
+
+    #[test]
+    fn an_escaped_name_keeps_its_space_inside_parentheses() {
+        let out = verilog(
+            "module M(a: in u<4>, begin: in u<4>, c: in u<4>) -> (y: out u<4>) {
+                y = (a +% begin) *% c;
+            }",
+        );
+        assert!(out.contains("assign y = (a + \\begin ) * c;"), "{out}");
+    }
+
+    #[test]
+    fn a_dynamic_bit_select_inside_its_value_is_a_select() {
+        let out = verilog("module M(x: in u<8>, i: in u<3>) -> (y: out bool) { y = x[i]; }");
+        assert!(out.contains("assign y = x[i];"), "{out}");
+        assert!(!out.contains(">>"), "{out}");
+
+        // A 3-bit index can leave a 6-bit value, where `x[i]` is `x`.
+        let out = verilog("module M(x: in u<6>, i: in Index<6>) -> (y: out bool) { y = x[i]; }");
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(" = x >> i;"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let wire = line.trim().strip_prefix("wire [5:0] ").unwrap();
+        let wire = wire.strip_suffix(" = x >> i;").unwrap();
+        assert!(out.contains(&format!("assign y = {wire}[0];")), "{out}");
+
+        // A 16-bit value wants a 4-bit index.
+        let out = verilog("module M(x: in u<16>, i: in u<3>) -> (y: out bool) { y = x[i]; }");
+        assert!(out.contains(" = x >> i;"), "{out}");
+        assert!(!out.contains("x[i]"), "{out}");
+
+        // The value of the select is a name.
+        let out = verilog(
+            "module M(x: in u<8>, w: in u<8>, i: in u<3>) -> (y: out bool) { y = (x ^ w)[i]; }",
+        );
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(" = x ^ w;"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let wire = line.trim().strip_prefix("wire [7:0] ").unwrap();
+        let wire = wire.strip_suffix(" = x ^ w;").unwrap();
+        assert!(out.contains(&format!("assign y = {wire}[i];")), "{out}");
+    }
+
+    #[test]
+    fn a_line_too_long_puts_its_widest_nested_temporary_on_a_wire() {
+        let out = verilog(
+            "module M(first_operand_with_a_long_name: in u<8>, second_operand_with_a_long_name: in u<8>,
+                third: in u<8>) -> (y: out u<8>) {
+                y = (first_operand_with_a_long_name +% second_operand_with_a_long_name)
+                    ^ (first_operand_with_a_long_name -% third) ^ third;
+            }",
+        );
+        for line in out.lines() {
+            assert!(line.len() <= LINE_LIMIT, "{line}");
+        }
+        let sum = "first_operand_with_a_long_name + second_operand_with_a_long_name";
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(&format!(" = {sum};")))
+            .unwrap_or_else(|| panic!("{out}"));
+        // The output's line is too long, so its left operand goes on a wire.
+        // That line is too long too, so the sum does.
+        let sum = line.trim().split(' ').nth(2).unwrap();
+        let left = format!(" = {sum} ^ (first_operand_with_a_long_name - third);");
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(&left))
+            .unwrap_or_else(|| panic!("{out}"));
+        let left = line.trim().split(' ').nth(2).unwrap();
+        assert!(
+            out.contains(&format!("assign y = {left} ^ third;")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn of_equally_wide_nested_temporaries_the_leftmost_goes() {
+        let out = verilog(
+            "module M(an_operand_with_a_long_name: in u<8>, another_with_a_long_name: in u<8>)
+                -> (y: out u<8>) {
+                y = (an_operand_with_a_long_name +% another_with_a_long_name)
+                    ^ (an_operand_with_a_long_name -% another_with_a_long_name);
+            }",
+        );
+        let sum = "an_operand_with_a_long_name + another_with_a_long_name";
+        let difference = "an_operand_with_a_long_name - another_with_a_long_name";
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(&format!(" = {sum};")))
+            .unwrap_or_else(|| panic!("{out}"));
+        let wire = line.trim().split(' ').nth(2).unwrap();
+        assert!(
+            out.contains(&format!("assign y = {wire} ^ ({difference});")),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_line_without_a_nested_temporary_may_be_longer() {
+        let name = "an_operand_with_a_name_long_enough_to_fill_half_a_line";
+        let out = verilog(&format!(
+            "module M({name}: in u<8>, {name}_too: in u<8>) -> (y: out u<8>) {{
+                y = {name} +% {name}_too;
+            }}"
+        ));
+        let line = format!("    assign y = {name} + {name}_too;");
+        assert!(line.len() > LINE_LIMIT);
+        assert!(out.contains(&line), "{out}");
+    }
+
+    #[test]
+    fn a_one_bit_sign_extension_is_a_replication() {
+        let out =
+            verilog("module M(p: in s<1>, q: in s<1>) -> (y: out s<4>) { y = (p ^ q) as s<4>; }");
+        assert!(out.contains("assign y = $signed({4{_t0 ^ _t1}});"), "{out}");
+    }
+
+    #[test]
+    fn a_deep_chain_of_temporaries_prints_on_a_small_stack() {
+        let out = std::thread::Builder::new()
+            .stack_size(1 << 20)
+            .spawn(|| {
+                verilog(
+                    "module M(a: in u<4096>) -> (y: out u<16>) {
+                        comb {
+                            y = 0;
+                            for i in 0..4096 { y = y +% (a[i] as u<16>); }
+                        }
+                    }",
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(out.lines().all(|line| line.len() <= LINE_LIMIT));
     }
 }

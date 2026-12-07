@@ -9,13 +9,11 @@ module past__N_1__T_u3__D_Pix (
     initial age = 1'b0;
     wire _t11 = age == 1'b1;
     wire [2:0] _t4;
-    wire _t8 = age + 1'b1;
-    wire _t9 = _t11 ? age : _t8;
     always @(posedge pclk) begin
         if (prst) begin
             age <= 1'b0;
         end else begin
-            age <= _t9;
+            age <= _t11 ? age : age + 1'b1;
         end
     end
     delay__N_1__T_u3__D_Pix held (.pclk(pclk), .prst(prst), .x(x), .y(_t4));

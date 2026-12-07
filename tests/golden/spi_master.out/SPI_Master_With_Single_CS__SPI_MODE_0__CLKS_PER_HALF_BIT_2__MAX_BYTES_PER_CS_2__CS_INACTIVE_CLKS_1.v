@@ -18,42 +18,21 @@ module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER
     reg [3:0] state;
     reg cs_n;
     reg [1:0] rx_count;
-    wire _t72 = ~i_TX_DV;
     wire [1:0] _t73 = state[3:2];
     wire _t75 = _t73 == 2'd0;
     wire _t80 = _t73 == 2'd1;
     wire _t14;
     wire [1:0] _t77 = state[1:0];
     wire _t83 = _t77 != 2'd0;
-    wire _t84 = _t14 & _t83;
-    wire _t86 = _t80 ? _t84 : 1'b0;
-    wire _t87 = _t75 ? 1'b1 : _t86;
     wire _t15;
     wire [7:0] _t16;
     wire _t17;
     wire _t18;
-    wire [1:0] _t27 = i_TX_Count - 2'd1;
-    wire [3:0] _t29 = {2'd1, _t27};
-    wire _t30 = i_TX_DV ? 1'b0 : cs_n;
-    wire [3:0] _t31 = i_TX_DV ? _t29 : state;
     wire [1:0] _t40 = _t77 - 2'd1;
-    wire [3:0] _t42 = {2'd1, _t40};
-    wire [3:0] _t43 = i_TX_DV ? _t42 : state;
-    wire [3:0] _t47 = {2'd2, 2'd1};
-    wire _t48 = _t83 ? cs_n : 1'b1;
-    wire [3:0] _t49 = _t83 ? _t43 : _t47;
-    wire _t50 = _t14 ? _t48 : cs_n;
-    wire [3:0] _t51 = _t14 ? _t49 : state;
-    wire [3:0] _t58 = {2'd2, _t40};
-    wire [3:0] _t61 = {2'd0, 2'd0};
-    wire [3:0] _t62 = _t83 ? _t58 : _t61;
-    wire _t63 = _t80 ? _t50 : cs_n;
-    wire [3:0] _t64 = _t80 ? _t51 : _t62;
-    wire _t65 = _t75 ? _t30 : _t63;
-    wire [3:0] _t66 = _t75 ? _t31 : _t64;
-    wire [1:0] _t69 = rx_count + 2'd1;
-    wire [1:0] _t70 = _t15 ? _t69 : rx_count;
-    wire [1:0] _t71 = cs_n ? 2'd0 : _t70;
+    wire [3:0] _t51 = _t14 ? (_t83 ? (i_TX_DV ? {2'd1, _t40} : state) : {2'd2, 2'd1}) : state;
+    wire [3:0] _t64 = _t80 ? _t51 : _t83 ? {2'd2, _t40} : {2'd0, 2'd0};
+    wire _t65 = _t75 ? (i_TX_DV ? 1'b0 : cs_n) : _t80 ? (_t14 ? (_t83 ? cs_n : 1'b1) : cs_n) : cs_n;
+    wire [3:0] _t66 = _t75 ? (i_TX_DV ? {2'd1, i_TX_Count - 2'd1} : state) : _t64;
     always @(posedge i_Clk or negedge i_Rst_L) begin
         if (!i_Rst_L) begin
             state <= 4'd0;
@@ -64,10 +43,10 @@ module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER
         end
     end
     always @(posedge i_Clk) begin
-        rx_count <= _t71;
+        rx_count <= cs_n ? 2'd0 : _t15 ? rx_count + 2'd1 : rx_count;
     end
     SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 master (.i_Clk(i_Clk), .i_Rst_L(i_Rst_L), .i_TX_Byte(i_TX_Byte), .i_TX_DV(i_TX_DV), .i_SPI_MISO(i_SPI_MISO), .o_TX_Ready(_t14), .o_RX_DV(_t15), .o_RX_Byte(_t16), .o_SPI_Clk(_t17), .o_SPI_MOSI(_t18));
-    assign o_TX_Ready = _t72 & _t87;
+    assign o_TX_Ready = ~i_TX_DV & (_t75 ? 1'b1 : _t80 ? _t14 & _t83 : 1'b0);
     assign o_RX_Count = rx_count;
     assign o_RX_DV = _t15;
     assign o_RX_Byte = _t16;

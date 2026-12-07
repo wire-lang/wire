@@ -22,39 +22,20 @@ module Fifo__T_u8__DEPTH_3__D_Sys (
     wire _t12 = count != 2'd0;
     wire push = src_valid & _t10;
     wire [1:0] _t21 = 2'd3 - 2'd1;
-    wire _t22 = _t21 <= tail;
-    wire [1:0] _t23 = tail - _t21;
-    wire [1:0] _t24 = tail + 2'd1;
-    wire [1:0] _t25 = _t22 ? _t23 : _t24;
-    wire [1:0] _t26 = push ? _t25 : tail;
-    wire _t28 = push ? 1'b1 : 1'b0;
     wire pop = dst_ready & _t12;
-    wire _t36 = _t21 <= head;
-    wire [1:0] _t37 = head - _t21;
-    wire [1:0] _t38 = head + 2'd1;
-    wire [1:0] _t39 = _t36 ? _t37 : _t38;
-    wire [1:0] _t40 = pop ? _t39 : head;
-    wire _t41 = ~pop;
-    wire _t42 = push & _t41;
-    wire [1:0] _t44 = count + 2'd1;
-    wire _t45 = ~push;
-    wire _t46 = pop & _t45;
-    wire [1:0] _t48 = count - 2'd1;
-    wire [1:0] _t49 = _t46 ? _t48 : count;
-    wire [1:0] _t50 = _t42 ? _t44 : _t49;
     always @(posedge clk) begin
         if (rst) begin
             head <= 2'd0;
             tail <= 2'd0;
             count <= 2'd0;
         end else begin
-            head <= _t40;
-            tail <= _t26;
-            count <= _t50;
+            head <= pop ? (_t21 <= head ? head - _t21 : head + 2'd1) : head;
+            tail <= push ? (_t21 <= tail ? tail - _t21 : tail + 2'd1) : tail;
+            count <= push & ~pop ? count + 2'd1 : pop & ~push ? count - 2'd1 : count;
         end
     end
     always @(posedge clk) begin
-        if (_t28) words[tail] <= src_data;
+        if (push ? 1'b1 : 1'b0) words[tail] <= src_data;
     end
     assign src_ready = _t10;
     assign dst_valid = _t12;

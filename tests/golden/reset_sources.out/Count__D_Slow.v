@@ -8,12 +8,11 @@ module Count__D_Slow (
     /* verilator lint_off SYNCASYNCNET */
     reg [3:0] c;
     initial c = 4'd0;
-    wire [3:0] _t4 = c + 4'd1;
     always @(posedge sclk) begin
         if (!srst_n) begin
             c <= 4'd0;
         end else begin
-            c <= _t4;
+            c <= c + 4'd1;
         end
     end
     assign count = c;

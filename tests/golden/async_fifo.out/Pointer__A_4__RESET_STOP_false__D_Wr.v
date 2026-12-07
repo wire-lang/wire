@@ -16,20 +16,10 @@ module Pointer__A_4__RESET_STOP_false__D_Wr (
     reg [4:0] code;
     reg at_limit;
     reg before_limit;
-    wire _t10 = ~at_limit;
-    wire _t11 = inc & _t10;
-    wire [4:0] _t13 = count + 5'd1;
-    wire [4:0] next = _t11 ? _t13 : count;
-    wire [4:0] _t17 = next >> 1;
-    wire [4:0] _t18 = next ^ _t17;
-    wire _t22 = _t18 == limit;
+    wire [4:0] next = inc & ~at_limit ? count + 5'd1 : count;
+    wire [4:0] _t18 = next ^ next >> 1;
     wire [4:0] _t24 = next + 5'd1;
-    wire [4:0] _t26 = _t24 >> 1;
-    wire [4:0] _t27 = _t24 ^ _t26;
-    wire _t28 = _t27 == limit;
-    wire [4:0] _t30 = count >> 1;
-    wire [4:0] _t31 = count ^ _t30;
-    wire _t32 = code == _t31;
+    wire _t32 = code == (count ^ count >> 1);
     always @(posedge wclk or negedge wrst_n) begin
         if (!wrst_n) begin
             count <= 5'd0;
@@ -39,8 +29,8 @@ module Pointer__A_4__RESET_STOP_false__D_Wr (
         end else begin
             count <= next;
             code <= _t18;
-            at_limit <= _t22;
-            before_limit <= _t28;
+            at_limit <= _t18 == limit;
+            before_limit <= (_t24 ^ _t24 >> 1) == limit;
         end
     end
 `ifndef SYNTHESIS

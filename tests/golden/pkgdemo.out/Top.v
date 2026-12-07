@@ -11,24 +11,17 @@ module Top (
 );
     /* verilator lint_off CMPCONST */
     /* verilator lint_off UNSIGNED */
-    wire _t8 = 2'd0 == 2'd0;
     wire [7:0] _t9 = a + b;
-    wire _t11 = 2'd0 == 2'd1;
     wire [7:0] _t12 = a - b;
     wire [7:0] _t13 = a ^ b;
-    wire [7:0] _t14 = _t11 ? _t12 : _t13;
-    wire _t16 = b < a;
-    wire [1:0] op = _t16 ? 2'd1 : 2'd2;
+    wire [1:0] op = b < a ? 2'd1 : 2'd2;
     wire _t22 = op == 2'd1;
-    wire _t24 = op == 2'd0;
-    wire [7:0] _t30 = _t22 ? _t12 : _t13;
-    wire [7:0] _t31 = _t24 ? _t9 : _t30;
     wire [3:0] _t34;
     wire [3:0] _t35;
     Counter__S_3 _i0 (.clk(clk), .rst(rst), .n(_t34));
     Counter _i1 (.clk(clk), .rst(rst), .n(_t35));
-    assign sum = _t8 ? _t9 : _t14;
-    assign diff = _t22 ? _t31 : 8'd0;
+    assign sum = 2'd0 == 2'd0 ? _t9 : 2'd0 == 2'd1 ? _t12 : _t13;
+    assign diff = _t22 ? (op == 2'd0 ? _t9 : _t22 ? _t12 : _t13) : 8'd0;
     assign fast = _t34;
     assign slow = _t35;
     /* verilator lint_on UNSIGNED */

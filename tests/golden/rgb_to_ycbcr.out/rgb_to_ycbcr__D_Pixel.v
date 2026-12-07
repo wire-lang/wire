@@ -25,51 +25,22 @@ module rgb_to_ycbcr__D_Pixel (
     /* verilator lint_off UNUSEDSIGNAL */
     reg [16:0] cr_s2;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] _t90 = y_s2[15:8];
-    wire [7:0] _t92 = cb_s2[15:8];
-    wire [15:0] _t93 = {_t90, _t92};
-    wire [7:0] _t95 = cr_s2[15:8];
-    wire [7:0] _t2 = p[23:16];
-    wire [15:0] _t4 = {8'd0, 8'h42};
-    wire [15:0] _t5 = {8'd0, _t2};
-    wire [15:0] yr = _t4 * _t5;
-    wire [7:0] _t8 = p[15:8];
-    wire [15:0] _t10 = {8'd0, 8'h81};
-    wire [15:0] _t11 = {8'd0, _t8};
-    wire [15:0] yg = _t10 * _t11;
-    wire [7:0] _t14 = p[7:0];
-    wire [15:0] _t16 = {8'd0, 8'h19};
-    wire [15:0] _t17 = {8'd0, _t14};
-    wire [15:0] yb = _t16 * _t17;
-    wire [15:0] _t22 = {8'd0, 8'h26};
-    wire [15:0] ur = _t22 * _t5;
-    wire [15:0] _t28 = {8'd0, 8'h4a};
-    wire [15:0] ug = _t28 * _t11;
+    wire [15:0] _t5 = {8'd0, p[23:16]};
+    wire [15:0] yr = {8'd0, 8'h42} * _t5;
+    wire [15:0] _t11 = {8'd0, p[15:8]};
+    wire [15:0] yg = {8'd0, 8'h81} * _t11;
+    wire [15:0] _t17 = {8'd0, p[7:0]};
+    wire [15:0] yb = {8'd0, 8'h19} * _t17;
+    wire [15:0] ur = {8'd0, 8'h26} * _t5;
+    wire [15:0] ug = {8'd0, 8'h4a} * _t11;
     wire [15:0] _t34 = {8'd0, 8'h70};
     wire [15:0] ub = _t34 * _t17;
     wire [15:0] vr = _t34 * _t5;
-    wire [15:0] _t46 = {8'd0, 8'h5e};
-    wire [15:0] vg = _t46 * _t11;
-    wire [15:0] _t52 = {8'd0, 8'h12};
-    wire [15:0] vb = _t52 * _t17;
-    wire [16:0] _t57 = {1'b0, yr_s1};
-    wire [16:0] _t59 = {1'b0, yg_s1};
-    wire [16:0] _t60 = _t57 + _t59;
-    wire [16:0] _t62 = {1'b0, yb_s1};
-    wire [16:0] _t63 = _t60 + _t62;
-    wire [16:0] y = _t63 + 17'h1080;
-    wire [16:0] _t68 = {1'b0, ub_s1};
-    wire [16:0] _t70 = _t68 + 17'h8080;
-    wire [16:0] _t72 = {1'b0, ur_s1};
-    wire [16:0] _t73 = _t70 - _t72;
-    wire [16:0] _t75 = {1'b0, ug_s1};
-    wire [16:0] cb = _t73 - _t75;
-    wire [16:0] _t79 = {1'b0, vr_s1};
-    wire [16:0] _t81 = _t79 + 17'h8080;
-    wire [16:0] _t83 = {1'b0, vg_s1};
-    wire [16:0] _t84 = _t81 - _t83;
-    wire [16:0] _t86 = {1'b0, vb_s1};
-    wire [16:0] cr = _t84 - _t86;
+    wire [15:0] vg = {8'd0, 8'h5e} * _t11;
+    wire [15:0] vb = {8'd0, 8'h12} * _t17;
+    wire [16:0] y = {1'b0, yr_s1} + {1'b0, yg_s1} + {1'b0, yb_s1} + 17'h1080;
+    wire [16:0] cb = {1'b0, ub_s1} + 17'h8080 - {1'b0, ur_s1} - {1'b0, ug_s1};
+    wire [16:0] cr = {1'b0, vr_s1} + 17'h8080 - {1'b0, vg_s1} - {1'b0, vb_s1};
     always @(posedge pix_clk) begin
         yr_s1 <= yr;
         yg_s1 <= yg;
@@ -84,5 +55,5 @@ module rgb_to_ycbcr__D_Pixel (
         cb_s2 <= cb;
         cr_s2 <= cr;
     end
-    assign out = {_t93, _t95};
+    assign out = {{y_s2[15:8], cb_s2[15:8]}, cr_s2[15:8]};
 endmodule

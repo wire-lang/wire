@@ -20,8 +20,6 @@ module Top (
     wire [3:0] _t10;
     wire [3:0] _t12;
     wire _t22;
-    wire [3:0] _t16 = p[3:0];
-    wire [7:0] _t20 = {_t14, _t16};
     wire held = ~b;
     always @(posedge clk) begin
         if (rst) begin
@@ -29,7 +27,7 @@ module Top (
             p <= 8'd0;
         end else begin
             c <= _t14;
-            p <= _t20;
+            p <= {_t14, p[3:0]};
         end
     end
     Pick__K_0 _i0 (.a(a), .y(_t10));

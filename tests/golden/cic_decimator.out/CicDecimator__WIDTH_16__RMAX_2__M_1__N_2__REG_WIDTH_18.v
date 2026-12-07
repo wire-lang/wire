@@ -21,53 +21,25 @@ module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
     reg [35:0] diffs;
     initial diffs = 36'd0;
     wire [15:0] _t0 = $unsigned(input_tdata);
-    wire _t12 = cycle != 2'd0;
-    wire _t13 = output_tready | _t12;
+    wire _t13 = output_tready | (cycle != 2'd0);
     wire [17:0] _t68 = diffs[35:18];
-    wire _t15 = cycle == 2'd0;
-    wire _t16 = input_tvalid & _t15;
+    wire _t16 = input_tvalid & (cycle == 2'd0);
     wire take = input_tvalid & _t13;
-    wire _t20 = cycle < 2'd1;
-    wire _t22 = rate == 2'd0;
-    wire [2:0] _t24 = {1'b0, cycle};
-    wire [2:0] _t25 = {1'b0, 2'd1};
-    wire [2:0] _t26 = _t24 + _t25;
-    wire [2:0] _t27 = {1'b0, rate};
-    wire _t28 = _t26 < _t27;
-    wire _t29 = _t22 | _t28;
-    wire more = _t20 & _t29;
-    wire [1:0] _t33 = cycle + 2'd1;
-    wire [1:0] _t35 = more ? _t33 : 2'd0;
-    wire [1:0] _t36 = take ? _t35 : cycle;
+    wire more = (cycle < 2'd1) & ((rate == 2'd0) | ({1'b0, cycle} + {1'b0, 2'd1} < {1'b0, rate}));
     wire [17:0] _t37 = sums[17:0];
-    wire [17:0] _t38 = {{2{_t0[15]}}, _t0};
-    wire [17:0] _t39 = _t37 + _t38;
     wire [17:0] _t40 = sums[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [35:0] _t41 = {_t40, _t39};
+    wire [35:0] _t41 = {_t40, _t37 + {{2{_t0[15]}}, _t0}};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [17:0] _t44 = _t40 + _t37;
-    wire [17:0] _t45 = _t41[17:0];
-    wire [35:0] _t46 = {_t44, _t45};
-    wire [35:0] _t47 = take ? _t46 : sums;
     wire give = _t16 & output_tready;
-    wire [17:0] _t51 = lines[17:0];
     wire [17:0] _t52 = lines[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
     wire [35:0] _t53 = {_t52, _t40};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [17:0] _t55 = _t40 - _t51;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [35:0] _t57 = {_t68, _t55};
+    wire [35:0] _t57 = {_t68, _t40 - lines[17:0]};
     /* verilator lint_on UNUSEDSIGNAL */
     wire [17:0] _t58 = diffs[17:0];
-    wire [17:0] _t60 = _t53[17:0];
-    wire [35:0] _t61 = {_t58, _t60};
-    wire [17:0] _t63 = _t58 - _t52;
-    wire [17:0] _t64 = _t57[17:0];
-    wire [35:0] _t65 = {_t63, _t64};
-    wire [35:0] _t66 = give ? _t61 : lines;
-    wire [35:0] _t67 = give ? _t65 : diffs;
     always @(posedge clk) begin
         if (rst) begin
             cycle <= 2'd0;
@@ -75,10 +47,10 @@ module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
             lines <= 36'd0;
             diffs <= 36'd0;
         end else begin
-            cycle <= _t36;
-            sums <= _t47;
-            lines <= _t66;
-            diffs <= _t67;
+            cycle <= take ? (more ? cycle + 2'd1 : 2'd0) : cycle;
+            sums <= take ? {_t40 + _t37, _t41[17:0]} : sums;
+            lines <= give ? {_t58, _t53[17:0]} : lines;
+            diffs <= give ? {_t58 - _t52, _t57[17:0]} : diffs;
         end
     end
     assign input_tready = _t13;

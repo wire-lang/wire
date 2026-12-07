@@ -8,14 +8,10 @@ module Delta (
 );
     /* verilator lint_off CMPCONST */
     /* verilator lint_off UNSIGNED */
-    wire [8:0] _t5 = {1'b0, a};
-    wire [8:0] _t6 = {1'b0, b};
-    wire [8:0] _t7 = _t5 - _t6;
-    wire _t11 = $signed(_t7) < $signed(9'h19c);
-    wire [8:0] _t13 = _t11 ? 9'h19c : _t7;
+    wire [8:0] _t7 = {1'b0, a} - {1'b0, b};
     assign diff = $signed(_t7);
     assign a_bigger = $signed(9'd0) < $signed(_t7);
-    assign clamped = $signed(_t13);
+    assign clamped = $signed($signed(_t7) < $signed(9'h19c) ? 9'h19c : _t7);
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

@@ -8,13 +8,11 @@ module Counter (
 );
     reg [7:0] n;
     initial n = 8'd0;
-    wire [7:0] _t6 = n + 8'd1;
-    wire [7:0] _t7 = out_ready ? _t6 : n;
     always @(posedge clk) begin
         if (rst) begin
             n <= 8'd0;
         end else begin
-            n <= _t7;
+            n <= out_ready ? n + 8'd1 : n;
         end
     end
     assign out_valid = 1'b1;

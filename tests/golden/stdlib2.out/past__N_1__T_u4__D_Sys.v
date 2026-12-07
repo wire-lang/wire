@@ -9,13 +9,11 @@ module past__N_1__T_u4__D_Sys (
     initial age = 1'b0;
     wire _t11 = age == 1'b1;
     wire [3:0] _t4;
-    wire _t8 = age + 1'b1;
-    wire _t9 = _t11 ? age : _t8;
     always @(posedge clk) begin
         if (rst) begin
             age <= 1'b0;
         end else begin
-            age <= _t9;
+            age <= _t11 ? age : age + 1'b1;
         end
     end
     delay__N_1__T_u4__D_Sys held (.clk(clk), .rst(rst), .x(x), .y(_t4));

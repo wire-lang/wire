@@ -529,15 +529,11 @@ module LaneRam__WIDTH_8__ADDR_WIDTH_9 (
     reg [7:0] word_0;
     initial word_0 = 8'd0;
     wire selected_0 = 1'b1;
-    wire _t12 = write & selected_0;
-    wire _t15 = _t12 ? 1'b1 : 1'b0;
-    wire [7:0] _t16 = bank_0[read_addr];
-    wire [7:0] _t17 = read ? _t16 : word_0;
     always @(posedge clk) begin
-        word_0 <= _t17;
+        word_0 <= read ? bank_0[read_addr] : word_0;
     end
     always @(posedge clk) begin
-        if (_t15) bank_0[write_addr] <= write_data;
+        if (write & selected_0 ? 1'b1 : 1'b0) bank_0[write_addr] <= write_data;
     end
     assign read_data = word_0;
 endmodule

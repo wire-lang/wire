@@ -7,13 +7,11 @@ module Counter__W_12__STEP_3 (
 );
     reg [11:0] c;
     initial c = 12'd0;
-    wire [11:0] _t4 = c + 12'd3;
-    wire [11:0] _t5 = en ? _t4 : c;
     always @(posedge clk) begin
         if (rst) begin
             c <= 12'd0;
         end else begin
-            c <= _t5;
+            c <= en ? c + 12'd3 : c;
         end
     end
     assign count = c;

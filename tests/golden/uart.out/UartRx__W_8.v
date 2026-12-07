@@ -29,72 +29,29 @@ module UartRx__W_8 (
     initial framing = 1'b0;
     reg [7:0] shift;
     initial shift = 8'd0;
-    wire _t20 = valid & dst_ready;
-    wire _t22 = _t20 ? 1'b0 : valid;
+    wire _t22 = valid & dst_ready ? 1'b0 : valid;
     wire _t24 = timer != 19'd0;
-    wire [18:0] _t26 = timer - 19'd1;
     wire [1:0] _t27 = state[4:3];
     wire _t29 = _t27 == 2'd0;
     wire _t31 = ~line;
     wire [18:0] _t35 = {prescale, 3'd0};
-    wire [18:0] _t37 = _t35 >> 1;
-    wire [18:0] _t39 = _t37 - 19'd2;
-    wire [4:0] _t42 = {2'd1, 3'd0};
-    wire [18:0] _t43 = _t31 ? _t39 : timer;
-    wire _t44 = _t31 ? 1'b1 : 1'b0;
-    wire [7:0] _t45 = _t31 ? 8'd0 : shift;
-    wire [4:0] _t46 = _t31 ? _t42 : state;
     wire _t49 = _t27 == 2'd1;
     wire [4:0] _t52 = {2'd0, 3'd0};
     wire [18:0] _t56 = _t35 - 19'd1;
-    wire [4:0] _t59 = {2'd2, 3'd0};
-    wire [18:0] _t60 = line ? timer : _t56;
-    wire [4:0] _t61 = line ? _t52 : _t59;
     wire [2:0] _t62 = state[2:0];
     wire _t65 = _t27 == 2'd2;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [8:0] _t67 = {line, shift};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] _t68 = _t67[8:1];
-    wire _t74 = _t62 == 3'd7;
-    wire [4:0] _t77 = {2'd3, 3'd0};
-    wire [2:0] _t79 = _t62 + 3'd1;
-    wire [4:0] _t81 = {2'd2, _t79};
-    wire [4:0] _t82 = _t74 ? _t77 : _t81;
-    wire _t88 = line ? valid : 1'b0;
-    wire _t89 = line ? 1'b0 : 1'b1;
-    wire _t90 = line ? 1'b1 : _t22;
-    wire [7:0] _t91 = line ? shift : word;
-    wire _t92 = _t65 ? 1'b0 : _t88;
-    wire _t93 = _t65 ? 1'b0 : _t89;
-    wire _t94 = _t65 ? _t22 : _t90;
-    wire [18:0] _t95 = _t65 ? _t56 : timer;
-    wire [7:0] _t96 = _t65 ? _t68 : shift;
-    wire [4:0] _t97 = _t65 ? _t82 : _t52;
-    wire [7:0] _t98 = _t65 ? word : _t91;
-    wire _t99 = _t49 ? 1'b0 : _t92;
-    wire _t100 = _t49 ? 1'b0 : _t93;
-    wire _t101 = _t49 ? _t22 : _t94;
-    wire [18:0] _t102 = _t49 ? _t60 : _t95;
-    wire [7:0] _t103 = _t49 ? shift : _t96;
-    wire [4:0] _t104 = _t49 ? _t61 : _t97;
-    wire [7:0] _t105 = _t49 ? word : _t98;
-    wire _t106 = _t29 ? 1'b0 : _t99;
-    wire _t107 = _t29 ? 1'b0 : _t100;
-    wire _t108 = _t29 ? _t22 : _t101;
-    wire [18:0] _t109 = _t29 ? _t43 : _t102;
-    wire _t110 = _t29 ? _t44 : receiving;
-    wire [7:0] _t111 = _t29 ? _t45 : _t103;
-    wire [4:0] _t112 = _t29 ? _t46 : _t104;
-    wire [7:0] _t113 = _t29 ? word : _t105;
-    wire _t114 = _t24 ? 1'b0 : _t106;
-    wire _t115 = _t24 ? 1'b0 : _t107;
-    wire _t116 = _t24 ? _t22 : _t108;
-    wire [18:0] _t117 = _t24 ? _t26 : _t109;
-    wire _t118 = _t24 ? receiving : _t110;
+    wire [4:0] _t97 = _t65 ? (_t62 == 3'd7 ? {2'd3, 3'd0} : {2'd2, _t62 + 3'd1}) : _t52;
+    wire [18:0] _t102 = _t49 ? (line ? timer : _t56) : _t65 ? _t56 : timer;
+    wire [4:0] _t104 = _t49 ? (line ? _t52 : {2'd2, 3'd0}) : _t97;
+    wire [18:0] _t109 = _t29 ? (_t31 ? (_t35 >> 1) - 19'd2 : timer) : _t102;
+    wire [7:0] _t111 = _t29 ? (_t31 ? 8'd0 : shift) : _t49 ? shift : _t65 ? _t67[8:1] : shift;
+    wire [4:0] _t112 = _t29 ? (_t31 ? {2'd1, 3'd0} : state) : _t104;
+    wire [18:0] _t117 = _t24 ? timer - 19'd1 : _t109;
     wire [7:0] _t119 = _t24 ? shift : _t111;
     wire [4:0] _t120 = _t24 ? state : _t112;
-    wire [7:0] _t121 = _t24 ? word : _t113;
     always @(posedge clk) begin
         if (rst) begin
             state <= 5'd0;
@@ -109,11 +66,11 @@ module UartRx__W_8 (
             state <= _t120;
             timer <= _t117;
             line <= rxd;
-            receiving <= _t118;
-            word <= _t121;
-            valid <= _t116;
-            overrun <= _t114;
-            framing <= _t115;
+            receiving <= _t24 ? receiving : _t29 ? (_t31 ? 1'b1 : 1'b0) : receiving;
+            word <= _t24 ? word : _t29 ? word : _t49 ? word : _t65 ? word : line ? shift : word;
+            valid <= _t24 ? _t22 : _t29 ? _t22 : _t49 ? _t22 : _t65 ? _t22 : line ? 1'b1 : _t22;
+            overrun <= _t24 ? 1'b0 : _t29 ? 1'b0 : _t49 ? 1'b0 : _t65 ? 1'b0 : line ? valid : 1'b0;
+            framing <= _t24 ? 1'b0 : _t29 ? 1'b0 : _t49 ? 1'b0 : _t65 ? 1'b0 : line ? 1'b0 : 1'b1;
         end
     end
     always @(posedge clk) begin

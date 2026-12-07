@@ -623,6 +623,37 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn nested_expressions_match_verilator() {
+        differential(
+            "module Nested(a: in u<8>, b: in u<8>, c: in u<8>, n: in u<3>, i: in u<3>,
+                p: in s<8>, q: in s<8>, s: in bool, t: in bool) -> (
+                y0: out u<8>, y1: out u<8>, y2: out u<8>, y3: out u<8>, y4: out u<8>,
+                y5: out u<8>, y6: out u<8>, y7: out u<8>, y8: out u<16>, y9: out s<8>,
+                z0: out bool, z1: out bool, z2: out bool, z3: out bool,
+            ) {
+                reg r: u<8> = 0;
+                r.next = if s { (r +% a) >> n } else { r -% (b -% c) };
+                y0 = r;
+                y1 = (a +% b) *% (a -% c) +% (b << (n +% 1));
+                y2 = a -% (b -% c) ^ (a | (b & c));
+                y3 = (if s { a } else { b }) +% (if t { c } else { a } & b);
+                y4 = !(a & b) ^ (!a +% c);
+                y5 = if s { if t { a } else { b } } else if a < b { c } else { a ^ c };
+                y6 = (a / (b | 1)) % ((c >> 1) | 1);
+                y7 = (a ^ b) << ((n +% i) & 3);
+                y8 = ((a +% b) ++ (a -% b)) >> n;
+                y9 = (p +% q) >> n;
+                z0 = ((a == b) & s) | ((a < c) ^ t);
+                z1 = (a ^ b)[i] | c[i];
+                z2 = (p -% q) < (q +% p);
+                z3 = (!(a | c)).parity() ^ ((a & b).any() == s);
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn shifts_and_bit_access_match_verilator() {
         differential(
             "module Shifts(x: in u<8>, s: in s<8>, n: in u<4>, m: in u<3>) -> (

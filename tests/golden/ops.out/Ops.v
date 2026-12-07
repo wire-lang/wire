@@ -22,87 +22,33 @@ module Ops (
     wire [7:0] _t2 = $unsigned(c);
     wire [7:0] _t3 = $unsigned(d);
     wire _t60 = $signed(_t2) < $signed(_t3);
-    wire [7:0] _t61 = a + b;
-    wire [7:0] _t62 = _t61 >> n;
-    wire [7:0] _t63 = a - b;
-    wire [7:0] _t64 = _t63 << n;
     wire [8:0] _t16 = {1'b0, a};
     wire [8:0] _t17 = {1'b0, b};
-    wire [8:0] _t18 = _t16 + _t17;
-    wire [16:0] _t23 = {8'd0, _t18};
     /* verilator lint_off UNUSEDSIGNAL */
     wire [8:0] _t21 = _t16 - _t17;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] _t22 = _t21[7:0];
-    wire [16:0] _t24 = {9'd0, _t22};
-    wire [16:0] _t25 = _t23 * _t24;
-    wire [17:0] _t27 = {1'b0, _t25};
-    wire [16:0] _t26 = {9'd0, a};
-    wire [17:0] _t28 = {1'b0, _t26};
     wire _t32 = _t3 == 8'd0;
     wire [8:0] _t34 = {{1{_t2[7]}}, _t2};
     wire [8:0] _t35 = {{1{_t3[7]}}, _t3};
-    wire [8:0] _t36 = $unsigned($signed(_t34) / $signed(_t35));
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0] q = _t32 ? 9'd0 : _t36;
+    wire [8:0] q = _t32 ? 9'd0 : $unsigned($signed(_t34) / $signed(_t35));
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] _t38 = q[7:0];
     /* verilator lint_off UNUSEDSIGNAL */
     wire [8:0] _t45 = $unsigned($signed(_t34) % $signed(_t35));
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] _t46 = _t45[7:0];
-    wire [7:0] r = _t32 ? 8'd0 : _t46;
-    wire [7:0] _t48 = _t38 + r;
-    wire [7:0] _t49 = $unsigned($signed(_t48) >>> n);
-    wire _t54 = a < b;
-    wire _t55 = _t60 != _t54;
-    wire _t56 = $signed(_t3) <= $signed(_t2);
-    wire _t57 = a <= b;
-    wire _t58 = _t56 & _t57;
-    wire [15:0] _t66 = {a, b};
+    wire [7:0] r = _t32 ? 8'd0 : _t45[7:0];
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [15:0] _t67 = _t66 >> n;
+    wire [15:0] _t67 = {a, b} >> n;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] _t68 = _t67[11:4];
-    wire [3:0] _t69 = b[7:4];
-    wire [3:0] _t70 = a[3:0];
-    wire [7:0] _t71 = {_t69, _t70};
-    /* verilator lint_off UNUSEDSIGNAL */
-    wire [7:0] _t72 = a >> n;
-    /* verilator lint_on UNUSEDSIGNAL */
-    wire _t73 = _t72[0];
-    wire [7:0] _t75 = {_t73, 7'd0};
-    wire [7:0] _t77 = b >> 1;
-    wire [7:0] _t78 = _t75 | _t77;
-    wire [7:0] _t79 = _t71 + _t78;
-    wire [15:0] _t81 = {{8{_t2[7]}}, _t2};
-    wire [15:0] _t83 = _t81 * 16'd3;
-    wire [15:0] _t84 = {{8{_t3[7]}}, _t3};
-    wire [15:0] _t85 = _t83 - _t84;
-    wire [69:0] _t86 = w + v;
-    wire [69:0] _t87 = w >> n;
-    wire [69:0] _t88 = _t86 ^ _t87;
-    wire [69:0] _t89 = v << n;
-    wire [69:0] _t91 = _t89 - 70'h2aaaaaaaaaaaaaaaaa;
-    wire _t93 = w < v;
-    wire _t94 = a[0];
-    wire _t95 = _t93 == _t94;
-    wire [7:0] _t96 = w[69:62];
-    wire [7:0] _t97 = _t96 + a;
-    wire [7:0] _t98 = ~b;
-    wire [7:0] _t100 = _t98 + 8'd1;
-    wire [7:0] _t50 = $unsigned($signed(_t2) >>> n);
-    wire [7:0] _t51 = _t3 << n;
-    wire [7:0] _t52 = _t50 + _t51;
-    assign y0 = _t60 ? _t62 : _t64;
-    assign y1 = _t27 + _t28;
-    assign y2 = $signed(_t49);
-    assign y3 = _t55 | _t58;
-    assign y4 = _t68 ^ _t79;
-    assign y5 = $signed(_t85);
-    assign y6 = _t88 ^ _t91;
-    assign y7 = _t95 ? _t97 : _t100;
-    assign y8 = $signed(_t52);
+    assign y0 = _t60 ? (a + b) >> n : (a - b) << n;
+    assign y1 = {1'b0, {8'd0, _t16 + _t17} * {9'd0, _t21[7:0]}} + {1'b0, {9'd0, a}};
+    assign y2 = $signed($unsigned($signed(q[7:0] + r) >>> n));
+    assign y3 = (_t60 != (a < b)) | (($signed(_t3) <= $signed(_t2)) & (a <= b));
+    assign y4 = _t67[11:4] ^ ({b[7:4], a[3:0]} + ({a[n], 7'd0} | b >> 1));
+    assign y5 = $signed({{8{_t2[7]}}, _t2} * 16'd3 - {{8{_t3[7]}}, _t3});
+    assign y6 = (w + v) ^ w >> n ^ ((v << n) - 70'h2aaaaaaaaaaaaaaaaa);
+    assign y7 = (w < v) == a[0] ? w[69:62] + a : ~b + 8'd1;
+    assign y8 = $signed($unsigned($signed(_t2) >>> n) + (_t3 << n));
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

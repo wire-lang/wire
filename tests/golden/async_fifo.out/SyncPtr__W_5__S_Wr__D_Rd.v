@@ -11,10 +11,7 @@ module SyncPtr__W_5__S_Wr__D_Rd (
     wire _t19;
     wire _t16;
     wire _t13;
-    wire [1:0] _t8 = {_t16, _t13};
-    wire [2:0] _t9 = {_t19, _t8};
-    wire [3:0] _t10 = {_t22, _t9};
-    wire [4:0] bits = {_t25, _t10};
+    wire [4:0] bits = {_t25, {_t22, {_t19, {_t16, _t13}}}};
     wire _t14 = ptr[0];
     wire _t17 = ptr[1];
     wire _t20 = ptr[2];

@@ -7,13 +7,11 @@ module Counter (
 );
     reg [7:0] c;
     initial c = 8'd0;
-    wire [7:0] _t4 = c + 8'd1;
-    wire [7:0] _t5 = en ? _t4 : c;
     always @(posedge clk) begin
         if (rst) begin
             c <= 8'd0;
         end else begin
-            c <= _t5;
+            c <= en ? c + 8'd1 : c;
         end
     end
     assign count = c;

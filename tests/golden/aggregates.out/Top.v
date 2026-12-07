@@ -19,38 +19,24 @@ module Top (
     reg [11:0] acc;
     initial acc = 12'd0;
     wire [3:0] r = p[11:8];
-    wire [4:0] _t21 = {1'b0, r};
     wire [3:0] g = p[7:4];
-    wire [4:0] _t22 = {1'b0, g};
-    wire [4:0] _t23 = _t21 + _t22;
-    wire [5:0] _t24 = {1'b0, _t23};
     wire [3:0] b = p[3:0];
-    wire [5:0] _t25 = {2'd0, b};
-    wire [7:0] _t27 = {b, g};
-    wire [11:0] _t28 = {_t27, r};
+    wire [11:0] _t28 = {{b, g}, r};
     wire [3:0] _t30 = code[7:4];
-    wire [4:0] _t31 = {1'b0, _t30};
-    wire _t33 = _t31 < 5'ha;
-    wire [3:0] _t35 = _t33 ? _t30 : {4{1'bx}};
-    wire [3:0] _t36 = code[3:0];
     wire [3:0] _t44 = acc[11:8];
-    wire [3:0] _t40 = _t44 + 4'd1;
-    wire [7:0] _t41 = acc[7:0];
-    wire [11:0] _t42 = {_t40, _t41};
-    wire [11:0] _t43 = valid ? _t42 : acc;
     always @(posedge clk) begin
         if (rst) begin
             acc <= 12'd0;
         end else begin
-            acc <= _t43;
+            acc <= valid ? {_t44 + 4'd1, acc[7:0]} : acc;
         end
     end
-    assign gray = _t24 + _t25;
+    assign gray = {1'b0, {1'b0, r} + {1'b0, g}} + {2'd0, b};
     assign swapped = _t28;
     assign decoded = raw;
     assign same = raw == p;
     assign \tagged = {_t28, valid};
-    assign cmd = {_t35, _t36};
+    assign cmd = {{1'b0, _t30} < 5'ha ? _t30 : {4{1'bx}}, code[3:0]};
     assign count = _t44;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */

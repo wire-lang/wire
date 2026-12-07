@@ -13,38 +13,20 @@ module GrayCount__W_3__S_Sys__D_Pix (
     initial first = 3'd0;
     reg [2:0] second;
     initial second = 3'd0;
-    wire [2:0] _t33 = second >> 2;
-    wire _t34 = ^_t33;
-    wire [1:0] _t23 = second[2:1];
-    wire [2:0] _t21 = second >> 0;
-    wire _t22 = ^_t21;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [2:0] _t24 = {_t23, _t22};
+    wire [2:0] _t24 = {second[2:1], ^(second >> 0)};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire _t30 = _t24[2];
-    wire [2:0] _t26 = second >> 1;
-    wire _t27 = ^_t26;
-    wire _t28 = _t24[0];
-    wire [1:0] _t29 = {_t27, _t28};
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [2:0] _t31 = {_t30, _t29};
+    wire [2:0] _t31 = {_t24[2], {^(second >> 1), _t24[0]}};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [1:0] _t35 = _t31[1:0];
     wire [2:0] _t6;
     wire _t8;
-    wire [2:0] _t10 = _t6 + 3'd1;
-    wire _t11 = x == _t10;
-    wire _t12 = _t8 | _t11;
-    wire [2:0] _t14 = _t6 - 3'd1;
-    wire _t15 = x == _t14;
-    wire _t16 = _t12 | _t15;
-    wire [2:0] _t18 = x >> 1;
-    wire [2:0] _t19 = x ^ _t18;
+    wire _t16 = _t8 | (x == _t6 + 3'd1) | (x == _t6 - 3'd1);
     always @(posedge clk) begin
         if (rst) begin
             code <= 3'd0;
         end else begin
-            code <= _t19;
+            code <= x ^ x >> 1;
         end
     end
     always @(posedge pclk) begin
@@ -65,5 +47,5 @@ module GrayCount__W_3__S_Sys__D_Pix (
         end
     end
 `endif
-    assign y = {_t34, _t35};
+    assign y = {^(second >> 2), _t31[1:0]};
 endmodule

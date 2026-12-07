@@ -11,14 +11,11 @@ module Synchronizer__D_Fast__S_Sys__STAGES_2 (
     /* verilator lint_off UNUSEDSIGNAL */
     wire [1:0] _t5 = {_t9, 1'b0};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire _t6 = stages[0];
-    wire _t7 = _t5[0];
-    wire [1:0] _t8 = {_t6, _t7};
     always @(posedge fclk or posedge raw) begin
         if (raw) begin
             stages <= 2'd3;
         end else begin
-            stages <= _t8;
+            stages <= {stages[0], _t5[0]};
         end
     end
     assign rst = _t9;

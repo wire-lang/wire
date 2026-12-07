@@ -9,14 +9,11 @@ module Count (
     /* verilator lint_off UNSIGNED */
     reg [3:0] c;
     initial c = 4'd0;
-    wire [3:0] _t3 = c + 4'd1;
-    wire _t5 = c <= 4'he;
-    wire _t7 = c == 4'd3;
     always @(posedge clk_pix or negedge rst_n) begin
         if (!rst_n) begin
             c <= 4'd0;
         end else begin
-            c <= _t3;
+            c <= c + 4'd1;
         end
     end
 `ifndef SYNTHESIS
@@ -24,8 +21,8 @@ module Count (
     initial _cover0 = 1'b0;
     always @(posedge clk_pix) begin
         if (!(!rst_n)) begin
-            if (!_t5) $error("bounded");
-            if (_t7 && !_cover0) begin
+            if (!(c <= 4'he)) $error("bounded");
+            if (c == 4'd3 && !_cover0) begin
                 _cover0 <= 1'b1;
                 $display("wire$cover %m 0");
             end

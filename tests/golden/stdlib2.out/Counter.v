@@ -10,19 +10,14 @@ module Counter (
 );
     reg [7:0] n;
     initial n = 8'd0;
-    wire [2:0] _t10 = n[2:0];
-    wire _t12 = _t10 == 3'd7;
-    wire _t6 = en & out_ready;
-    wire [7:0] _t8 = n + 8'd1;
-    wire [7:0] _t9 = _t6 ? _t8 : n;
     always @(posedge clk) begin
         if (rst) begin
             n <= 8'd0;
         end else begin
-            n <= _t9;
+            n <= en & out_ready ? n + 8'd1 : n;
         end
     end
     assign out_valid = en;
     assign out_data = n;
-    assign last = _t12 & out_ready;
+    assign last = (n[2:0] == 3'd7) & out_ready;
 endmodule

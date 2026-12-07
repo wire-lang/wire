@@ -28,15 +28,6 @@ module DspMult__WIDTH_16 (
     wire [15:0] _t2 = $unsigned(input_b_tdata);
     wire _t17 = input_a_tvalid & input_b_tvalid;
     wire transfer = _t17 & output_tready;
-    wire [31:0] _t21 = {{16{a1[15]}}, a1};
-    wire [31:0] _t22 = {{16{b1[15]}}, b1};
-    wire [31:0] _t23 = _t21 * _t22;
-    wire [15:0] _t24 = transfer ? _t0 : a0;
-    wire [15:0] _t25 = transfer ? a0 : a1;
-    wire [15:0] _t26 = transfer ? _t2 : b0;
-    wire [15:0] _t27 = transfer ? b0 : b1;
-    wire [31:0] _t28 = transfer ? _t23 : product;
-    wire [31:0] _t29 = transfer ? product : result;
     always @(posedge clk) begin
         if (rst) begin
             a0 <= 16'd0;
@@ -46,12 +37,12 @@ module DspMult__WIDTH_16 (
             product <= 32'd0;
             result <= 32'd0;
         end else begin
-            a0 <= _t24;
-            a1 <= _t25;
-            b0 <= _t26;
-            b1 <= _t27;
-            product <= _t28;
-            result <= _t29;
+            a0 <= transfer ? _t0 : a0;
+            a1 <= transfer ? a0 : a1;
+            b0 <= transfer ? _t2 : b0;
+            b1 <= transfer ? b0 : b1;
+            product <= transfer ? {{16{a1[15]}}, a1} * {{16{b1[15]}}, b1} : product;
+            result <= transfer ? product : result;
         end
     end
     assign input_a_tready = input_b_tvalid & output_tready;

@@ -11,9 +11,8 @@ module Top (
     output wire [7:0] d,
     output wire [7:0] w
 );
-    wire [4:0] _t10 = {i, 3'd0};
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [31:0] _t11 = 32'hc82a1105 >> _t10;
+    wire [31:0] _t11 = 32'hc82a1105 >> {i, 3'd0};
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] _t16;
     wire [7:0] _t18;

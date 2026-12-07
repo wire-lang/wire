@@ -19,12 +19,11 @@ module Top (
     initial sum_q = 4'd0;
     wire [3:0] _t5;
     wire [3:0] sum_q_1 = _t5 ^ a;
-    wire [3:0] _t9 = _t5 + sum_q_1;
     always @(posedge clk) begin
         if (rst) begin
             sum_q <= 4'd0;
         end else begin
-            sum_q <= _t9;
+            sum_q <= _t5 + sum_q_1;
         end
     end
     always @(posedge clk) begin

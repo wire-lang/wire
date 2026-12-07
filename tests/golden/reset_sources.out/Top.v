@@ -22,20 +22,18 @@ module Top (
     wire _t19 = phase[1];
     wire _t12;
     wire _t14;
-    wire [1:0] _t18 = phase + 2'd1;
-    wire [3:0] _t21 = h + 4'd1;
     always @(posedge fclk or posedge frst) begin
         if (frst) begin
             phase <= 2'd0;
         end else begin
-            phase <= _t18;
+            phase <= phase + 2'd1;
         end
     end
     always @(posedge fclk or posedge _t19) begin
         if (_t19) begin
             h <= 4'd0;
         end else begin
-            h <= _t21;
+            h <= h + 4'd1;
         end
     end
     Synchronizer__D_Fast__S_Sys__STAGES_2 sync (.fclk(fclk), .raw(raw), .rst(frst));

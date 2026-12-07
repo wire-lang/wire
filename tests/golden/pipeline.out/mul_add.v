@@ -17,16 +17,10 @@ module mul_add (
     wire [3:0] _t2 = $unsigned(c);
     wire [16:0] _t19;
     wire [16:0] r = _t19;
-    wire _t25 = $signed(c_s3) < $signed(4'd0);
-    wire [15:0] _t4 = {8'd0, a};
-    wire [15:0] _t5 = {8'd0, b};
-    wire [15:0] p = _t4 * _t5;
+    wire [15:0] p = {8'd0, a} * {8'd0, b};
     wire [7:0] _t9;
     wire [7:0] n = _t9;
-    wire [15:0] _t12 = {8'd0, n};
-    wire [16:0] _t13 = {1'b0, p_s1};
-    wire [16:0] _t14 = {1'b0, _t12};
-    wire [16:0] s = _t13 + _t14;
+    wire [16:0] s = {1'b0, p_s1} + {1'b0, {8'd0, n}};
     always @(posedge clk) begin
         p_s1 <= p;
         s_s2 <= s;
@@ -36,7 +30,7 @@ module mul_add (
     end
     inc__T_u8 _i0 (.clk(clk), .rst(rst), .x(a), .out(_t9));
     inc__T_u17 _i1 (.clk(clk), .rst(rst), .x(s_s2), .out(_t19));
-    assign out = {r, _t25};
+    assign out = {r, $signed(c_s3) < $signed(4'd0)};
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

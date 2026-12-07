@@ -26,8 +26,7 @@ module AsyncFifo__DSIZE_8__ASIZE_4 (
     wire [4:0] _t13;
     wire [4:0] _t25;
     wire [4:0] _t19;
-    wire _t31 = ~_t10;
-    wire _t32 = winc & _t31;
+    wire _t32 = winc & ~_t10;
     Pointer__A_4__RESET_STOP_false__D_Wr w (.wclk(wclk), .wrst_n(wrst_n), .inc(winc), .limit(_t23), .stop(_t10), .near(_t11), .addr(_t12), .ptr(_t13));
     Pointer__A_4__RESET_STOP_true__D_Rd r (.rclk(rclk), .rrst_n(rrst_n), .inc(rinc), .limit(_t25), .stop(_t16), .near(_t17), .addr(_t18), .ptr(_t19));
     SyncPtr__W_5__S_Rd__D_Wr _i2_1 (.wclk(wclk), .wrst_n(wrst_n), .ptr(_t19), .y(_t21));
