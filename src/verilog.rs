@@ -1220,9 +1220,11 @@ fn write_operands(memory: &Memory) -> impl Iterator<Item = NodeId> + '_ {
 }
 
 /// What a register or a sync read from a declared memory reads at a clock
-/// edge: its next value or its address.
+/// edge: its next value or its address. A register always in reset reads
+/// nothing.
 fn edge_operand(module: &Module, node: &Node) -> Option<NodeId> {
     match node.kind {
+        NodeKind::Reg { reset, .. } if own_reset(module, reset) == OwnReset::Constant(true) => None,
         NodeKind::Reg { next, .. } => Some(next),
         NodeKind::MemRead {
             memory,
@@ -3425,6 +3427,8 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("posedge 1"), "{out}");
+        // Nothing reads its next value.
+        assert!(waived(&out, "input wire [3:0] d,"), "{out}");
     }
 
     #[test]
