@@ -478,9 +478,8 @@ impl<'a> Lowerer<'a, '_> {
                     .ty
                     .as_enum()
                     .expect("a variant pattern on an enum");
-                let tag_ty = Ty::U(definition.tag_width);
-                let tag = self.slice(scrutinee, definition.payload_width(), tag_ty, span);
-                let expected = self.push_const(definition.variants[*index].tag.clone(), span);
+                let tag = self.tag_of(scrutinee, span);
+                let expected = self.push_tag(scrutinee.ty, *index, span);
                 let mut test =
                     Some(self.push(NodeKind::Binary(BinaryOp::Eq, tag.node, expected), 1, span));
                 for (pat, part) in pats.iter().zip(definition.parts(*index)) {

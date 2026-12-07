@@ -707,3 +707,63 @@ fn alternatives_bind_no_names_and_strings_match_no_hardware() {
         ElabErrorKind::PatternMismatch { .. }
     ));
 }
+
+#[test]
+fn variant_tests_and_values_are_labelled() {
+    use crate::ir::{EnumId, Label};
+    let design = lower_source(&format!(
+        "{STATE} module M(s: in State) -> (y: out bool, n: out State) {{
+            y = match s {{ State::Run(_) => true, _ => false }};
+            n = State::Done;
+        }}"
+    ))
+    .unwrap();
+    assert_eq!(design.enums.len(), 1);
+    let enumeration = &design.enums[0];
+    assert_eq!(enumeration.name.as_str(), "State");
+    assert_eq!(enumeration.item.as_str(), "State");
+    assert_eq!(enumeration.arguments, "");
+    let variants: Vec<(&str, u64)> = enumeration
+        .variants
+        .iter()
+        .map(|(name, tag)| (name.as_str(), tag.to_biguint().try_into().unwrap()))
+        .collect();
+    assert_eq!(variants, [("Idle", 0), ("Run", 1), ("Done", 2)]);
+
+    let module = design.top();
+    let labels: Vec<(Label, &NodeKind)> = module
+        .nodes
+        .iter()
+        .filter_map(|node| node.label.map(|label| (label, &node.kind)))
+        .collect();
+    let id = EnumId(0);
+    assert!(labels.iter().any(|(label, kind)| {
+        *label == Label::Tag(id) && matches!(kind, NodeKind::Slice { lo: 4, .. })
+    }));
+    for variant in [1, 2] {
+        assert!(labels.iter().any(|(label, kind)| {
+            *label
+                == Label::Variant {
+                    enumeration: id,
+                    variant,
+                }
+                && matches!(kind, NodeKind::Const(_))
+        }));
+    }
+    assert!(labels.iter().all(|(label, kind)| match label {
+        Label::Tag(_) => matches!(kind, NodeKind::Slice { .. }),
+        Label::Variant { .. } => matches!(kind, NodeKind::Const(_)),
+    }));
+}
+
+#[test]
+fn a_generic_enum_records_its_arguments() {
+    let design = lower_source(
+        "enum Slot<T> { Empty, Full(T) }
+        module M(a: in u<8>) -> (y: out Slot<u<8>>) { y = Slot::Full(a); }",
+    )
+    .unwrap();
+    let enumeration = &design.enums[0];
+    assert_eq!(enumeration.name.as_str(), "Slot");
+    assert_eq!(enumeration.arguments, "_u8");
+}

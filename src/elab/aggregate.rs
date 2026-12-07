@@ -1038,7 +1038,7 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> Value {
         let definition = ty.as_enum().expect("an enum type");
-        let tag = self.push_const(definition.variants[index].tag.clone(), span);
+        let tag = self.push_tag(ty, index, span);
         let mut value = Value {
             node: tag,
             ty: Ty::U(definition.tag_width),

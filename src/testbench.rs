@@ -654,6 +654,43 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn enum_variants_by_name_match_verilator() {
+        differential(
+            "enum State { Idle, Data(Index<8>), Stop }
+            enum Mode { Off, Slow, Fast }
+            enum Slot<T> { Empty, Full(T) }
+            #[encoding(one_hot)]
+            enum Hot { A, B, C }
+            module Machines(go: in bool, m: in Mode, a: in u<8>, code: in u<2>) -> (
+                busy: out bool, bit: out u<3>, y: out u<8>, z: out bool, h: out Hot, w: out u<8>,
+            ) {
+                reg state: State = State::Idle;
+                comb {
+                    match state {
+                        State::Idle => { if go { state.next = State::Data(0); } }
+                        State::Data(n) => {
+                            state.next = if n == 7 { State::Stop } else { State::Data(n +% 1) };
+                        }
+                        State::Stop => { state.next = State::Idle; }
+                    }
+                }
+                busy = match state { State::Idle => false, _ => true };
+                bit = match state { State::Data(n) => n as u<3>, _ => 0 };
+                y = match m { Mode::Off => 0, Mode::Slow => a, Mode::Fast => a << 1 };
+                z = match Mode::from_bits(code & 1) { Mode::Slow => true, _ => false };
+                reg hot: Hot = Hot::A;
+                hot.next = match hot { Hot::A => if go { Hot::B } else { Hot::A }, Hot::B => Hot::C, Hot::C => Hot::A };
+                h = hot;
+                reg slot: Slot<u<8>> = Slot::Empty;
+                slot.next = if go { Slot::Full(a) } else { Slot::Empty };
+                w = match slot { Slot::Full(x) => x, Slot::Empty => 0 };
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn shifts_and_bit_access_match_verilator() {
         differential(
             "module Shifts(x: in u<8>, s: in s<8>, n: in u<4>, m: in u<3>) -> (

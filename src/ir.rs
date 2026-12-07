@@ -23,6 +23,9 @@ pub struct MemoryId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DomainId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EnumId(pub u32);
+
 #[derive(Debug, Clone)]
 pub struct Design {
     pub modules: Vec<Module>,
@@ -30,6 +33,30 @@ pub struct Design {
     pub top: ModuleId,
     /// The top module's `#[formal(reset_cycles)]`, 1 without it.
     pub reset_cycles: u64,
+    /// The enums that node labels name.
+    pub enums: Vec<Enum>,
+}
+
+/// An enum that node labels name, for the Verilog output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Enum {
+    /// Its item's path from the root package: `a::TxState`.
+    pub item: Symbol,
+    /// Its name as declared: `TxState`.
+    pub name: Symbol,
+    /// Its generic arguments as in its mangled name: `_8`, or empty.
+    pub arguments: String,
+    /// Each variant's name and tag, in declaration order.
+    pub variants: Vec<(Symbol, Bits)>,
+}
+
+/// What a node is to an enum. No backend's meaning depends on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Label {
+    /// A `Const` holding the tag of a variant.
+    Variant { enumeration: EnumId, variant: u32 },
+    /// A `Slice` selecting the tag of a value of the enum.
+    Tag(EnumId),
 }
 
 impl Design {
@@ -43,6 +70,10 @@ impl Design {
 
     pub fn domain(&self, id: DomainId) -> &Domain {
         &self.domains[id.0 as usize]
+    }
+
+    pub fn enumeration(&self, id: EnumId) -> &Enum {
+        &self.enums[id.0 as usize]
     }
 
     /// The design as simulation sees it: each extern instance replaced by
@@ -109,6 +140,7 @@ impl Design {
                             pinned: false,
                             domain: Some(output.domain),
                             iteration: instance.iteration.clone(),
+                            label: None,
                         });
                     }
                 }
@@ -154,6 +186,7 @@ impl Design {
             domains: self.domains.clone(),
             top: self.top,
             reset_cycles: self.reset_cycles,
+            enums: self.enums.clone(),
         })
     }
 
@@ -813,6 +846,8 @@ pub struct Node {
     pub domain: Option<DomainId>,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,
+    /// What it is to an enum, which only names things in the Verilog output.
+    pub label: Option<Label>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

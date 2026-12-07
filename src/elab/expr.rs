@@ -1353,12 +1353,11 @@ impl<'a> Lowerer<'a, '_> {
         match value.ty {
             Ty::Enum { .. } => {
                 let definition = value.ty.as_enum().expect("an enum type");
-                let tag_ty = Ty::U(definition.tag_width);
-                let tag = self.slice(value, definition.payload_width(), tag_ty, span);
+                let tag = self.tag_of(value, span);
 
                 // A tag that is no variant's is poison.
                 let mut result = self.push(NodeKind::Poison, value.ty.width(), span);
-                for (index, variant) in definition.variants.iter().enumerate().rev() {
+                for index in (0..definition.variants.len()).rev() {
                     let parts: Vec<Value> = definition
                         .parts(index)
                         .into_iter()
@@ -1371,7 +1370,7 @@ impl<'a> Lowerer<'a, '_> {
                         })
                         .collect();
                     let normalized = self.variant_value(value.ty, index, &parts, span);
-                    let expected = self.push_const(variant.tag.clone(), span);
+                    let expected = self.push_tag(value.ty, index, span);
                     let select =
                         self.push(NodeKind::Binary(BinaryOp::Eq, tag.node, expected), 1, span);
                     result = self.push(

@@ -1716,6 +1716,7 @@ mod tests {
             pinned: false,
             domain: None,
             iteration: Vec::new(),
+            label: None,
         }
     }
 

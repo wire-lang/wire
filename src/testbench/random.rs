@@ -140,6 +140,7 @@ impl Builder<'_> {
             pinned: false,
             domain,
             iteration,
+            label: None,
         });
         self.values.push((id, domain));
         id
@@ -697,6 +698,7 @@ pub(crate) fn random_design(seed: u64) -> Design {
         modules: generator.modules,
         domains: generator.domains,
         reset_cycles: 1,
+        enums: Vec::new(),
     }
 }
 

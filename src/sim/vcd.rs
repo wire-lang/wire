@@ -399,6 +399,17 @@ fn scope(
             register,
         );
     }
+    for &tag in &signals.tags {
+        let traced = Source::Node(at(tag));
+        let width = module.node(tag).width;
+        add(
+            &mut vars,
+            traced,
+            plain(&signals.nodes[tag.0 as usize]),
+            width,
+            false,
+        );
+    }
 
     Scope {
         name,
@@ -586,6 +597,21 @@ b10 %
         );
         // An escaped name is traced without its escape.
         assert!(text.contains(" wire [3:0] $end"), "{text}");
+    }
+
+    #[test]
+    fn the_tag_of_a_named_value_is_traced_under_its_verilog_name() {
+        let text = trace(
+            "enum State { Idle, Run(u<4>) }
+            module Top(go: in bool) -> (busy: out bool) {
+                reg state: State = State::Idle;
+                state.next = match state { State::Idle => if go { State::Run(2) } else { state }, State::Run(_) => State::Idle };
+                busy = match state { State::Run(_) => true, _ => false };
+            }",
+            |_| {},
+        );
+        assert!(text.contains(" state_tag $end"), "{text}");
+        assert!(!text.contains("_is_"), "{text}");
     }
 
     #[test]

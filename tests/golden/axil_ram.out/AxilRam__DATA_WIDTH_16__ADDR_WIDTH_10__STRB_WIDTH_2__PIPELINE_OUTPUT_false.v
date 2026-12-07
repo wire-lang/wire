@@ -30,6 +30,7 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
     output wire [1:0] s_axil_rresp,
     output wire s_axil_rvalid
 );
+    localparam [1:0] Resp_Okay = 2'd0;
     reg write_ready;
     initial write_ready = 1'b0;
     reg bvalid;
@@ -68,10 +69,10 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
     LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (.clk(clk), .rst(rst), .write(_t59), .write_addr(_t49), .write_data(_t61), .read(read), .read_addr(_t57), .read_data(_t39));
     assign s_axil_awready = write_ready;
     assign s_axil_wready = write_ready;
-    assign s_axil_bresp = 2'd0;
+    assign s_axil_bresp = Resp_Okay;
     assign s_axil_bvalid = bvalid;
     assign s_axil_arready = arready;
     assign s_axil_rdata = rdata;
-    assign s_axil_rresp = 2'd0;
+    assign s_axil_rresp = Resp_Okay;
     assign s_axil_rvalid = rvalid;
 endmodule

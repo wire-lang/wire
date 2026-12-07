@@ -1,15 +1,15 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::bits::Bits;
 use crate::ir::{
-    AssertionKind, BinaryOp, Clocking, Design, Domain, DomainId, Edge, Extern, Init, Memory,
-    Module, Node, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind,
-    ResetPolarity, ShiftKind, Signal, loop_suffix,
+    AssertionKind, BinaryOp, Clocking, Design, Domain, DomainId, Edge, EnumId, Extern, Init, Label,
+    Memory, Module, Node, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset,
+    ResetKind, ResetPolarity, ShiftKind, Signal, loop_suffix,
 };
 use crate::lexer::Symbol;
 
@@ -32,6 +32,8 @@ pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
 pub struct SignalNames {
     pub nodes: Vec<String>,
     pub instances: Vec<String>,
+    /// The tags of named values, which are named after their values.
+    pub tags: Vec<NodeId>,
 }
 
 /// The names in the Verilog of each emitted module of `design`, by module
@@ -127,7 +129,7 @@ fn async_block(design: &Design, module: &Module) -> bool {
             .is_some_and(|reset| reset.kind == ResetKind::Async)
     };
     let literals = literals(module);
-    let printing = Printing::new(module, &literals);
+    let printing = Printing::new(design, module, &literals);
     let registers = module
         .nodes
         .iter()
@@ -187,15 +189,26 @@ fn emit_module(
     }
 
     let inside = |index: usize| &declarations[module.instances[index].module.0 as usize];
-    let (names, instance_names, memory_names) = node_names(module, &mut taken, &inside);
-    let name = |id: NodeId| names[id.0 as usize].as_str();
+    let (mut names, instance_names, memory_names) = node_names(module, &mut taken, &inside);
 
     // Constants and poison print in place, except where a select needs a
     // name. Aliases print as their drivers, and named wires and outputs take
     // the temporaries that feed them.
-    let literals = literals(module);
-    let printing = Printing::new(module, &literals);
+    let mut literals = literals(module);
+    let printing = Printing::new(design, module, &literals);
     let bases = select_bases(module, &literals, &printing);
+
+    // The variants of enums print as `localparam`s, and the tags of named
+    // values and the tests of variants on them are named after them.
+    let enums = enum_names(
+        design,
+        module,
+        &printing,
+        &mut literals,
+        &mut names,
+        &mut taken,
+    );
+    let name = |id: NodeId| names[id.0 as usize].as_str();
 
     let (read, unused) = reads(module, &literals, &printing);
 
@@ -378,6 +391,10 @@ fn emit_module(
         writeln!(out, "    /* verilator lint_off UNSIGNED */").unwrap();
     }
 
+    for localparam in &enums.localparams {
+        writeln!(out, "    {localparam}").unwrap();
+    }
+
     // The clocks and resets the module sources or drives and needs.
     for &clocking in &module.needs {
         let driven = clocking.signal == Signal::Reset && module.driver(clocking.domain).is_some();
@@ -473,7 +490,10 @@ fn emit_module(
     }
 
     let flags = cover_flags(module, &mut taken);
-    let nesting = nesting(design, module, &literals, &printing);
+    let mut nesting = nesting(design, module, &literals, &printing);
+    for tag in &enums.tags {
+        nesting.nested[tag.0 as usize] = false;
+    }
 
     // Everything from the wires on, printed by `printer`.
     let print_body = |printer: &Printer| {
@@ -816,6 +836,7 @@ fn emit_module(
     let signals = SignalNames {
         nodes: names,
         instances: instance_names,
+        tags: enums.tags,
     };
     (out, taken, signals)
 }
@@ -1370,6 +1391,8 @@ fn reads(
 
 /// How the nodes of a module print where they are read.
 struct Printing {
+    /// For each enum of the design, the first one that shares its `localparam`s.
+    groups: Vec<EnumId>,
     /// The node each node prints as: itself, or for an alias, what its
     /// driver prints as.
     canon: Vec<NodeId>,
@@ -1389,13 +1412,14 @@ struct Printing {
 }
 
 impl Printing {
-    fn new(module: &Module, literals: &[Option<String>]) -> Self {
+    fn new(design: &Design, module: &Module, literals: &[Option<String>]) -> Self {
         let count = module.nodes.len();
         // An alias prints as its driver does. A temporary or literal equal to
         // an earlier one, by operator, width and what its operands print as,
         // prints as that one.
         let mut canon: Vec<NodeId> = (0..count as u32).map(NodeId).collect();
         let mut first: HashMap<(u32, Shared), NodeId> = HashMap::new();
+        let groups = enum_groups(design);
         for &id in &module.order {
             let node = module.node(id);
             let index = id.0 as usize;
@@ -1403,13 +1427,14 @@ impl Printing {
                 && node.name.is_none()
             {
                 canon[index] = canon[driver.0 as usize];
-            } else if let Some(key) = shared(module, literals, id, &canon) {
+            } else if let Some(key) = shared(&groups, module, literals, id, &canon) {
                 canon[index] = *first.entry((node.width, key)).or_insert(id);
             }
         }
 
         let (live, memories) = live(module, &canon);
         let mut printing = Self {
+            groups,
             canon,
             taker: vec![None; count],
             took: vec![None; count],
@@ -1501,6 +1526,154 @@ impl Printing {
     }
 }
 
+/// What a module declares and names after enums.
+struct EnumNames {
+    /// The `localparam` declarations, one per line.
+    localparams: Vec<String>,
+    /// The tags of named values, each always a `wire` named after its value.
+    tags: Vec<NodeId>,
+}
+
+/// Declares a `localparam` for each variant whose labelled constant
+/// something emitted reads, and makes every labelled constant of it print
+/// as its name. Names the tag of each named value `v_tag`, and each test of
+/// a variant on it or on a named value without a payload `v_is_Variant`.
+/// Claims the names in that order.
+fn enum_names(
+    design: &Design,
+    module: &Module,
+    printing: &Printing,
+    literals: &mut [Option<String>],
+    names: &mut [String],
+    taken: &mut HashSet<String>,
+) -> EnumNames {
+    // Each labelled constant's enum, as the first enum sharing its `localparam`s, and variant.
+    let variant_label = |id: NodeId| match module.node(id).label {
+        Some(Label::Variant {
+            enumeration,
+            variant,
+        }) => Some((printing.groups[enumeration.0 as usize], variant)),
+        _ => None,
+    };
+
+    // The variants read, by enum, in the order of each enum's first read constant.
+    let mut read: Vec<(EnumId, BTreeSet<u32>)> = Vec::new();
+    for index in 0..module.nodes.len() {
+        let id = NodeId(index as u32);
+        let Some((group, variant)) = variant_label(id) else {
+            continue;
+        };
+        if printing.canon[index] != id || printing.readers[index] == 0 {
+            continue;
+        }
+        match read.iter_mut().find(|(other, _)| *other == group) {
+            Some((_, variants)) => {
+                variants.insert(variant);
+            }
+            None => read.push((group, BTreeSet::from([variant]))),
+        }
+    }
+
+    let mut localparams = Vec::new();
+    let mut declared: HashMap<(EnumId, u32), String> = HashMap::new();
+    for (group, variants) in &read {
+        let enumeration = design.enumeration(*group);
+        // Enums of one item with different tags tell their names apart by their arguments.
+        let clash = read.iter().any(|(other, _)| {
+            other != group && design.enumeration(*other).item == enumeration.item
+        });
+        let base = match clash {
+            true => format!("{}{}", enumeration.name, enumeration.arguments),
+            false => enumeration.name.to_string(),
+        };
+        for &variant in variants {
+            let (variant_name, tag) = &enumeration.variants[variant as usize];
+            let unique = fresh(taken, format!("{base}_{variant_name}"));
+            let name = ident(&Symbol::from(unique.as_str())).into_owned();
+            localparams.push(format!(
+                "localparam {}{} = {};",
+                range(tag.width()),
+                name.trim_end(),
+                constant_literal(tag)
+            ));
+            declared.insert((*group, variant), name);
+        }
+    }
+    for (index, literal) in literals.iter_mut().enumerate() {
+        if let Some(label) = variant_label(NodeId(index as u32))
+            && let Some(name) = declared.get(&label)
+        {
+            *literal = Some(name.clone());
+        }
+    }
+
+    // The name of a node that prints as a source name, without its escape.
+    let source_name = |names: &[String], id: NodeId| {
+        let node = module.node(id);
+        let named = match node.kind {
+            NodeKind::Input(port) => !module.inputs[port].signed,
+            _ => node.name.is_some(),
+        };
+        named.then(|| unescaped(&names[id.0 as usize]).to_string())
+    };
+    let own_name =
+        |index: usize| printing.taker[index].is_none() && printing.assigned[index].is_none();
+
+    let mut tagged = vec![false; module.nodes.len()];
+    for (index, node) in module.nodes.iter().enumerate() {
+        if let Some(Label::Tag(_)) = node.label {
+            tagged[printing.canon[index].0 as usize] = true;
+        }
+    }
+    // The value each named tag is the tag of.
+    let mut tags = Vec::new();
+    let mut values: HashMap<NodeId, String> = HashMap::new();
+    for (index, node) in module.nodes.iter().enumerate() {
+        let NodeKind::Slice { value, .. } = node.kind else {
+            continue;
+        };
+        if !tagged[index] || !own_name(index) {
+            continue;
+        }
+        let Some(value) = source_name(names, printing.shown(value)) else {
+            continue;
+        };
+        let unique = fresh(taken, format!("{value}_tag"));
+        names[index] = ident(&Symbol::from(unique.as_str())).into_owned();
+        tags.push(NodeId(index as u32));
+        values.insert(NodeId(index as u32), value);
+    }
+
+    for (index, node) in module.nodes.iter().enumerate() {
+        let NodeKind::Binary(BinaryOp::Eq, left, right) = node.kind else {
+            continue;
+        };
+        if printing.canon[index].0 as usize != index || !own_name(index) {
+            continue;
+        }
+        let canon = |id: NodeId| printing.canon[id.0 as usize];
+        let (label, other) = match (variant_label(canon(left)), variant_label(canon(right))) {
+            (Some(label), _) => (label, right),
+            (None, Some(label)) => (label, left),
+            (None, None) => continue,
+        };
+        let shown = printing.shown(other);
+        let value = match values.get(&shown) {
+            Some(value) => value.clone(),
+            None => match source_name(names, shown) {
+                Some(value) => value,
+                None => continue,
+            },
+        };
+        let (group, variant) = label;
+        let variant = &design.enumeration(group).variants[variant as usize].0;
+        let unique = fresh(taken, format!("{value}_is_{variant}"));
+        names[index] = ident(&Symbol::from(unique.as_str())).into_owned();
+    }
+
+    EnumNames { localparams, tags }
+}
+
 /// Which nodes and memories are emitted: what an output, an instance input
 /// or an assertion reads, as printed, and what an emitted node or memory
 /// reads in turn. An emitted register also reads its next value, an
@@ -1538,13 +1711,29 @@ fn live(module: &Module, canon: &[NodeId]) -> (Vec<bool>, Vec<bool>) {
     (live, memories)
 }
 
-/// What makes two nodes print as one: the value of a constant, poison, or
-/// an operator over what its operands print as.
+/// What makes two nodes print as one: the value of a constant, the
+/// variant of an enum a labelled constant holds the tag of, poison, or an
+/// operator over what its operands print as.
 #[derive(PartialEq, Eq, Hash)]
 enum Shared {
     Const(Bits),
+    Variant(EnumId, u32),
     Poison,
     Operator(NodeKind),
+}
+
+/// For each enum of `design`, the first enum that shares its `localparam`s:
+/// the same item with the same variants and tags.
+fn enum_groups(design: &Design) -> Vec<EnumId> {
+    let mut groups: Vec<EnumId> = Vec::with_capacity(design.enums.len());
+    for (index, enumeration) in design.enums.iter().enumerate() {
+        let first = (0..index).find(|&other| {
+            let other = &design.enums[other];
+            other.item == enumeration.item && other.variants == enumeration.variants
+        });
+        groups.push(EnumId(first.unwrap_or(index) as u32));
+    }
+    groups
 }
 
 /// The key under which `id` prints as the first node with the same key and
@@ -1552,6 +1741,7 @@ enum Shared {
 /// name, and every node but a temporary and a literal. A sync read stays
 /// apart, since each has its own address register.
 fn shared(
+    groups: &[EnumId],
     module: &Module,
     literals: &[Option<String>],
     id: NodeId,
@@ -1562,6 +1752,14 @@ fn shared(
         return None;
     }
     match node.kind {
+        NodeKind::Const(_)
+            if let Some(Label::Variant {
+                enumeration,
+                variant,
+            }) = node.label =>
+        {
+            Some(Shared::Variant(groups[enumeration.0 as usize], variant))
+        }
         NodeKind::Const(constant) => Some(Shared::Const(module.constant(constant).clone())),
         _ if literals[id.0 as usize].is_some() => Some(Shared::Poison),
         NodeKind::MemRead {
@@ -3432,6 +3630,21 @@ mod tests {
     }
 
     #[test]
+    fn a_register_always_in_reset_reads_no_variant() {
+        let out = verilog(
+            "enum S { A, B, C }
+            module M(go: in bool) -> (y: out S) {
+                #[reset(true)]
+                reg s: S = S::A;
+                s.next = if go { S::B } else { S::C };
+                y = s;
+            }",
+        );
+        assert!(!out.contains("localparam"), "{out}");
+        assert!(waived(&out, "input wire go,"), "{out}");
+    }
+
+    #[test]
     fn a_reset_output_drives_the_reset_wire() {
         let out = verilog(
             "domain D { clock: dclk, reset: drst_n sync low }
@@ -4246,6 +4459,216 @@ mod tests {
         let out =
             verilog("module M(p: in s<1>, q: in s<1>) -> (y: out s<4>) { y = (p ^ q) as s<4>; }");
         assert!(out.contains("assign y = $signed({4{_t0 ^ _t1}});"), "{out}");
+    }
+
+    /// Whether `out` holds each of `lines`, trimmed, in this order.
+    fn holds_in_order(out: &str, lines: &[&str]) -> bool {
+        let mut rest = out.lines().map(str::trim);
+        lines.iter().all(|line| rest.any(|other| other == *line))
+    }
+
+    #[test]
+    fn enum_variants_print_by_name() {
+        let out = verilog(
+            "enum State { Idle, Run(u<4>), Done }
+            module Top(start: in bool) -> (busy: out bool, left: out u<4>) {
+                reg state: State = State::Idle;
+                comb {
+                    match state {
+                        State::Idle => { if start { state.next = State::Run(3); } }
+                        State::Run(0) => { state.next = State::Done; }
+                        State::Run(n) => { state.next = State::Run(n -% 1); }
+                        State::Done => { state.next = State::Idle; }
+                    }
+                }
+                busy = match state { State::Run(_) => true, _ => false };
+                left = match state { State::Run(n) => n, _ => 0 };
+            }",
+        );
+        assert!(
+            holds_in_order(
+                &out,
+                &[
+                    ");",
+                    "localparam [1:0] State_Idle = 2'd0;",
+                    "localparam [1:0] State_Run = 2'd1;",
+                    "localparam [1:0] State_Done = 2'd2;",
+                    "reg [5:0] state;",
+                    "wire [1:0] state_tag = state[5:4];",
+                    "wire state_is_Run = state_tag == State_Run;",
+                ]
+            ),
+            "{out}"
+        );
+        // A test that one place reads prints inside it.
+        assert!(
+            out.contains("state_tag == State_Idle ? (start ? {State_Run, 4'd3} : state)"),
+            "{out}"
+        );
+        assert!(out.contains("{State_Done, 4'd0}"), "{out}");
+        // Reset and initial values are literals.
+        assert!(out.contains("initial state = 6'd0;"), "{out}");
+        assert!(out.contains("state <= 6'd0;"), "{out}");
+    }
+
+    #[test]
+    fn an_enum_without_a_payload_compares_the_value_itself() {
+        let out = verilog(
+            "enum Mode { Off, Slow, Fast }
+            module Top(m: in Mode, a: in u<8>) -> (y: out u<8>, z: out bool) {
+                y = match m { Mode::Off => 0, Mode::Slow => a, Mode::Fast => a << 1 };
+                z = match m { Mode::Fast => true, _ => false } & (a == 0)
+                    | match m { Mode::Fast => a[0], _ => false };
+            }",
+        );
+        assert!(!out.contains("m_tag"), "{out}");
+        assert!(out.contains("wire m_is_Fast = m == Mode_Fast;"), "{out}");
+        assert!(
+            out.contains("assign y = m == Mode_Off ? 8'd0 : m == Mode_Slow ? a : a << 1;"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_variant_nothing_reads_has_no_localparam() {
+        let out = verilog(
+            "enum Tx { Idle, Busy }
+            enum Rx { Idle, Busy, Done }
+            module Top(a: in bool, b: in bool) -> (x: out bool, y: out bool) {
+                reg t: Tx = Tx::Idle;
+                reg r: Rx = Rx::Idle;
+                t.next = if a { Tx::Busy } else { Tx::Idle };
+                r.next = if b { Rx::Done } else { Rx::Idle };
+                x = t == Tx::Busy;
+                y = match r { Rx::Done => true, _ => false };
+            }",
+        );
+        // Two enums with variants of the same name keep them apart by the enum's name.
+        assert!(
+            holds_in_order(
+                &out,
+                &[
+                    "localparam Tx_Idle = 1'b0;",
+                    "localparam Tx_Busy = 1'b1;",
+                    "localparam [1:0] Rx_Idle = 2'd0;",
+                    "localparam [1:0] Rx_Done = 2'd2;",
+                ]
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("Rx_Busy"), "{out}");
+        assert!(out.contains("r <= b ? Rx_Done : Rx_Idle;"), "{out}");
+    }
+
+    #[test]
+    fn a_one_hot_enum_names_its_bits() {
+        let out = verilog(
+            "#[encoding(one_hot)]
+            enum S { A, B, C }
+            module Top(go: in bool) -> (y: out S) {
+                reg s: S = S::A;
+                s.next = match s { S::A => if go { S::B } else { S::A }, S::B => S::C, S::C => S::A };
+                y = s;
+            }",
+        );
+        assert!(
+            holds_in_order(
+                &out,
+                &[
+                    "localparam [2:0] S_A = 3'd1;",
+                    "localparam [2:0] S_B = 3'd2;",
+                    "localparam [2:0] S_C = 3'd4;",
+                ]
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("s <= s == S_A ? (go ? S_B : S_A) : s == S_B ? S_C : S_A;"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_generic_enum_is_named_without_its_arguments() {
+        let out = verilog(
+            "enum Slot<T> { Empty, Full(T) }
+            module Top(a: in u<8>, b: in u<4>, v: in bool) -> (y: out u<8>, z: out u<4>) {
+                let s: Slot<u<8>> = if v { Slot::Full(a) } else { Slot::Empty };
+                let t: Slot<u<4>> = if v { Slot::Full(b) } else { Slot::Empty };
+                y = match s { Slot::Full(x) => x, Slot::Empty => 0 };
+                z = match t { Slot::Full(x) => x, Slot::Empty => 0 };
+            }",
+        );
+        assert!(out.contains("localparam Slot_Empty = 1'b0;"), "{out}");
+        assert!(out.contains("localparam Slot_Full = 1'b1;"), "{out}");
+        assert!(out.contains("wire s_tag = s[8];"), "{out}");
+        assert!(out.contains("wire t_tag = t[4];"), "{out}");
+        assert!(out.contains("s_tag == Slot_Full"), "{out}");
+        assert!(out.contains("t_tag == Slot_Full"), "{out}");
+    }
+
+    #[test]
+    fn one_enum_with_different_tags_names_its_arguments() {
+        let out = verilog(
+            "enum E<const N: uint> { A = N, B }
+            module Top(a: in bool) -> (x: out bool, y: out bool) {
+                let p: E<1> = if a { E::A } else { E::B };
+                let q: E<4> = if a { E::A } else { E::B };
+                x = match p { E::A => true, _ => false };
+                y = match q { E::A => true, _ => false };
+            }",
+        );
+        assert!(
+            holds_in_order(
+                &out,
+                &[
+                    "localparam [1:0] E_1_A = 2'd1;",
+                    "localparam [1:0] E_1_B = 2'd2;",
+                    "localparam [2:0] E_4_A = 3'd4;",
+                    "localparam [2:0] E_4_B = 3'd5;",
+                ]
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("assign y = q == E_4_A ? 1'b1 : 1'b0;"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn enum_names_take_suffixes_and_escapes() {
+        let out = verilog(
+            "enum Slot<T> { Empty, Full(T) }
+            module Top(a: in u<8>, v: in bool) -> (y: out u<8>, z: out bool) {
+                let Slot_Full: bool = v;
+                reg bit: Slot<u<8>> = Slot::Empty;
+                let bit_tag: bool = !v;
+                bit.next = if v { Slot::Full(a) } else { Slot::Empty };
+                y = match bit { Slot::Full(x) => x, Slot::Empty => 0 };
+                z = Slot_Full ^ bit_tag;
+            }",
+        );
+        assert!(out.contains("localparam Slot_Full_1 = 1'b1;"), "{out}");
+        assert!(out.contains("wire bit_tag_1 = \\bit [8];"), "{out}");
+        assert!(
+            out.contains("assign y = bit_tag_1 == Slot_Full_1 ? \\bit [7:0] : 8'd0;"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_tag_of_an_unnamed_value_is_a_temporary() {
+        let out = verilog(
+            "enum Op { Add(u<4>), Neg(u<4>) }
+            module Inner(x: in u<5>) -> (y: out Op) { y = Op::from_bits(x); }
+            #[top]
+            module Top(x: in u<5>) -> (y: out u<4>) {
+                y = match Inner(x) { Op::Add(v) => v +% 1, Op::Neg(v) => 0 -% v };
+            }",
+        );
+        assert!(!out.contains("_tag"), "{out}");
+        assert!(out.contains("assign y = _t3[4] == Op_Add ?"), "{out}");
     }
 
     #[test]

@@ -30,9 +30,9 @@ use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
 use crate::elab::generics::{NO_PARAMS, Params, Partial, Unbound, check_no_domains};
 use crate::ir::{
-    self, Clocking, ConstId, Design, DomainId, Instance, Module, ModuleId, ModuleKind, Node,
-    NodeId, NodeKind, Observed, ObservedKind, Output, Port, ResetKind, ResetPolarity,
-    Signal as ClockSignal,
+    self, Clocking, ConstId, Design, DomainId, EnumId, Instance, Label, Module, ModuleId,
+    ModuleKind, Node, NodeId, NodeKind, Observed, ObservedKind, Output, Port, ResetKind,
+    ResetPolarity, Signal as ClockSignal,
 };
 use crate::lexer::Symbol;
 use crate::resolve::{FileId, ItemId, Program, Resolver};
@@ -333,6 +333,9 @@ struct Elaborator<'a> {
     taken: HashSet<Symbol>,
     /// The instances being elaborated, outermost first.
     active: Vec<(Symbol, Params)>,
+    /// The enums that node labels name, and each one's id by type.
+    enums: Vec<ir::Enum>,
+    enum_ids: HashMap<Ty, EnumId>,
     program: &'a Program,
     resolver: &'a Resolver,
 }
@@ -876,6 +879,8 @@ fn elaborate(
         ids: HashMap::new(),
         taken: HashSet::new(),
         active: Vec::new(),
+        enums: Vec::new(),
+        enum_ids: HashMap::new(),
         program,
         resolver,
     };
@@ -891,6 +896,7 @@ fn elaborate(
         domains: elaborator.domains.list,
         top,
         reset_cycles,
+        enums: elaborator.enums,
     };
     Ok((design, settings))
 }
@@ -1999,6 +2005,7 @@ impl<'a> Lowerer<'a, '_> {
             pinned: false,
             domain: None,
             iteration: Vec::new(),
+            label: None,
         });
         self.record_stage(id, stage);
         id
@@ -2034,6 +2041,68 @@ impl<'a> Lowerer<'a, '_> {
         let lowered = lower(self);
         self.path.pop();
         lowered
+    }
+
+    /// The id node labels name enum `ty` by.
+    fn enumeration(&mut self, ty: Ty) -> EnumId {
+        let elaborator = &mut *self.elaborator;
+        if let Some(&id) = elaborator.enum_ids.get(&ty) {
+            return id;
+        }
+        let definition = ty.as_enum().expect("an enum type");
+        let item = definition.origin.item.clone();
+        let name = item.as_str().rsplit("::").next().unwrap_or_default();
+        let prefix = format!("{}{name}", name.len());
+        let arguments = definition
+            .mangled
+            .as_str()
+            .strip_prefix(&prefix)
+            .expect("a mangled name starts with the item's name")
+            .to_string();
+        let id = EnumId(elaborator.enums.len() as u32);
+        elaborator.enums.push(ir::Enum {
+            name: Symbol::from(name),
+            item,
+            arguments,
+            variants: definition
+                .variants
+                .iter()
+                .map(|variant| (variant.name.clone(), variant.tag.clone()))
+                .collect(),
+        });
+        elaborator.enum_ids.insert(ty, id);
+        id
+    }
+
+    /// The tag of variant `index` of enum `ty`, a labelled `Const`.
+    fn push_tag(&mut self, ty: Ty, index: usize, span: Span) -> NodeId {
+        let enumeration = self.enumeration(ty);
+        let tag = self.elaborator.enums[enumeration.0 as usize].variants[index]
+            .1
+            .clone();
+        let node = self.push_const(tag, span);
+        self.nodes[node.0 as usize].label = Some(Label::Variant {
+            enumeration,
+            variant: index as u32,
+        });
+        node
+    }
+
+    /// The tag of `value`, of enum type: a labelled `Slice`, or the value
+    /// itself for an enum without a payload.
+    fn tag_of(&mut self, value: Value, span: Span) -> Value {
+        let definition = value.ty.as_enum().expect("an enum type");
+        let tag = self.slice(
+            value,
+            definition.payload_width(),
+            Ty::U(definition.tag_width),
+            span,
+        );
+        if tag.node != value.node {
+            let enumeration = self.enumeration(value.ty);
+            self.nodes[tag.node.0 as usize].label = Some(Label::Tag(enumeration));
+        }
+        tag
     }
 
     fn push_const(&mut self, bits: Bits, span: Span) -> NodeId {
