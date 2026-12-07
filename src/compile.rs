@@ -7,7 +7,7 @@ use crate::lexer::{LexError, Symbol, lex};
 use crate::parser::{ParseError, parse_source_file};
 use crate::resolve::{Program, ProgramFile, Resolver};
 use crate::source::{SourceId, SourceMap, Span};
-use crate::spool::{Spool, SpoolError, TopRequest};
+use crate::spool::{Spool, SpoolError, TopName, TopRequest};
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum CompileError {
@@ -63,32 +63,35 @@ pub fn compile_in(
         text: source,
         directory: directory.to_path_buf(),
     };
-    compile_sources(&[root], None)
+    compile_sources(&[root], None, None)
 }
 
 /// Lexes, parses and elaborates the program made of `sources`, whose top
-/// module `top` names, if given.
+/// module `top` names, if given, under the name `name` gives, if given.
 pub fn compile_sources(
     sources: &[Source],
     top: Option<&TopRequest>,
+    name: Option<&TopName>,
 ) -> Result<Design, CompileError> {
     on_compiler_thread(|| {
         let program = parse(sources)?;
         let resolver = Resolver::new(&program).map_err(ElabError::rendered)?;
-        elaborate(&program, &resolver, top)
+        elaborate(&program, &resolver, top, name)
     })
 }
 
-/// Elaborates the top module of `program` that `top` names, if given.
+/// Elaborates the top module of `program` that `top` names, if given,
+/// under the name `name` gives, if given.
 pub fn elaborate(
     program: &Program,
     resolver: &Resolver,
     top: Option<&TopRequest>,
+    name: Option<&TopName>,
 ) -> Result<Design, CompileError> {
     if !has_module(program) {
         return Err(CompileError::NoModule);
     }
-    Ok(lower_design(program, resolver, top)?)
+    Ok(lower_design(program, resolver, top, name)?)
 }
 
 /// Lexes and parses `source`, then elaborates each test module whose name
@@ -146,13 +149,15 @@ pub fn spool_sources<'s>(spool: &Spool, sources: &'s SourceMap) -> Vec<Source<'s
         .collect()
 }
 
-/// Compiles `spool`, whose top module `top` names, if given.
+/// Compiles `spool`, whose top module `top` names, if given, under the
+/// name `name` gives, if given.
 pub fn compile_spool(
     spool: &Spool,
     sources: &SourceMap,
     top: Option<&TopRequest>,
+    name: Option<&TopName>,
 ) -> Result<Design, CompileError> {
-    compile_sources(&spool_sources(spool, sources), top)
+    compile_sources(&spool_sources(spool, sources), top, name)
 }
 
 /// The parsed files of `sources`, after an empty file for the root

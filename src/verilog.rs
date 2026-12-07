@@ -3094,11 +3094,25 @@ fn generated(taken: &mut HashSet<String>, base: String) -> String {
     ident(&Symbol::from(fresh(taken, base).as_str())).into_owned()
 }
 
+/// Whether `name` is a Verilog identifier: `[A-Za-z_][A-Za-z0-9_$]*`.
+pub fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+/// Whether `name` is a Verilog-2005 or SystemVerilog-2017 keyword.
+pub fn is_keyword(name: &str) -> bool {
+    KEYWORDS.binary_search(&name).is_ok()
+}
+
 /// Escapes names that are reserved in Verilog or SystemVerilog, e.g. `bit`
 /// becomes `\bit `. The trailing space ends the escaped identifier.
 pub fn ident(name: &Symbol) -> Cow<'_, str> {
     let name = name.as_str();
-    if KEYWORDS.binary_search(&name).is_ok() {
+    if is_keyword(name) {
         Cow::Owned(format!("\\{name} "))
     } else {
         Cow::Borrowed(name)

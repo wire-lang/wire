@@ -45,6 +45,33 @@ pub struct Manifest {
 pub struct Target {
     pub name: String,
     pub top: TopRequest,
+    /// The top module's name in the Verilog output, from the key `name`.
+    pub top_name: Option<TopName>,
+}
+
+/// The name a target's `name` or `--top-name` gives the top module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopName {
+    pub name: Symbol,
+    /// Where `wire.toml` writes it, or the command line for `--top-name`.
+    pub span: Span,
+}
+
+impl TopName {
+    /// The name `text`, written at `span`, else why the top module cannot
+    /// have it.
+    pub fn new(text: &str, span: Span) -> Result<Self, String> {
+        if !crate::verilog::is_identifier(text) {
+            return Err(format!("`{text}` is not a Verilog identifier"));
+        }
+        if crate::verilog::is_keyword(text) {
+            return Err(format!("`{text}` is a Verilog keyword"));
+        }
+        Ok(TopName {
+            name: Symbol::from(text),
+            span,
+        })
+    }
 }
 
 impl Manifest {
@@ -501,8 +528,18 @@ fn target(
     };
 
     let mut top = None;
+    let mut top_name = None;
     for (key, value) in settings {
         match key.get_ref().as_ref() {
+            "name" => {
+                let DeValue::String(name) = value.get_ref() else {
+                    return Err(invalid("`name` is not a string".to_owned(), value.span()));
+                };
+                let range = value.span();
+                let name = TopName::new(name, span(range.clone()))
+                    .map_err(|message| invalid(message, range))?;
+                top_name = Some(name);
+            }
             "top" => {
                 let DeValue::String(top_text) = value.get_ref() else {
                     return Err(invalid("`top` is not a string".to_owned(), value.span()));
@@ -526,6 +563,7 @@ fn target(
     Ok(Target {
         name: target_name.to_owned(),
         top,
+        top_name,
     })
 }
 
@@ -736,6 +774,45 @@ top = 'Top'
         let none = parsed("[spool]\nname = \"x\"\n").unwrap();
         assert!(none.targets.is_empty());
         assert_eq!(none.default, None);
+    }
+
+    #[test]
+    fn reads_the_top_module_name() {
+        let text = "[spool]\nname = \"x\"\n[target.t]\ntop = \"Core::<4>\"\nname = \"core_4\"\n";
+        let manifest = parsed(text).unwrap();
+        let given = manifest.targets[0].top_name.as_ref().unwrap();
+        assert_eq!(given.name, Symbol::from("core_4"));
+        assert_eq!(
+            &text[given.span.start as usize..given.span.end as usize],
+            "\"core_4\""
+        );
+        let without = parsed("[spool]\nname = \"x\"\n[target.t]\ntop = \"Core\"\n").unwrap();
+        assert_eq!(without.targets[0].top_name, None);
+
+        let target =
+            |name: &str| format!("[spool]\nname = \"x\"\n[target.t]\ntop = \"A\"\nname = {name}\n");
+        let manifest = parsed(&target("\"_a$b_1\"")).unwrap();
+        let given = manifest.targets[0].top_name.as_ref().unwrap();
+        assert_eq!(given.name, Symbol::from("_a$b_1"));
+
+        let text = target("\"1x\"");
+        let (message, at) = invalid_at(&text);
+        assert_eq!(message, "`1x` is not a Verilog identifier");
+        assert_eq!(at, "\"1x\"");
+        assert_eq!(invalid(&target("\"\"")), "`` is not a Verilog identifier");
+        assert_eq!(
+            invalid(&target("\"a-b\"")),
+            "`a-b` is not a Verilog identifier"
+        );
+        assert_eq!(
+            invalid(&target("\"begin\"")),
+            "`begin` is a Verilog keyword"
+        );
+        assert_eq!(
+            invalid(&target("\"logic\"")),
+            "`logic` is a Verilog keyword"
+        );
+        assert_eq!(invalid(&target("4")), "`name` is not a string");
     }
 
     #[test]

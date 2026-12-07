@@ -38,7 +38,7 @@ use crate::lexer::Symbol;
 use crate::resolve::{FileId, ItemId, Program, Resolver};
 use crate::schedule;
 use crate::source::Span;
-use crate::spool::TopRequest;
+use crate::spool::{TopName, TopRequest};
 
 use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
 pub use assertion::TestSettings;
@@ -332,6 +332,12 @@ struct Elaborator<'a> {
     ids: HashMap<(Symbol, Params), ModuleId>,
     /// The Verilog names modules have taken, elaborated or still being elaborated.
     taken: HashSet<Symbol>,
+    /// The name a target's `name` or `--top-name` gives the top module.
+    top_name: Option<TopName>,
+    /// The modules that would have taken the given top module name: the
+    /// name each took instead, where it is instantiated, and how messages
+    /// name it.
+    displaced: Vec<(Symbol, Span, Symbol)>,
     /// The instances being elaborated, outermost first.
     active: Vec<(Symbol, Params)>,
     /// The enums that node labels name, and each one's id by type.
@@ -494,9 +500,10 @@ pub fn lower_design(
     program: &Program,
     resolver: &Resolver,
     top: Option<&TopRequest>,
+    name: Option<&TopName>,
 ) -> ElabResult<Design> {
     let lowered = Types::scope(|| {
-        elaborate(program, resolver, Choice::Top(top)).map_err(ElabError::rendered)
+        elaborate(program, resolver, Choice::Top(top, name)).map_err(ElabError::rendered)
     });
     lowered.map(|(design, _)| design)
 }
@@ -544,8 +551,10 @@ fn is_test(item: &ast::Item) -> bool {
 /// Which module `elaborate` makes the top.
 #[derive(Clone, Copy)]
 enum Choice<'r> {
-    /// The one a target's `top` names, else the one `#[top]` marks, else the only one.
-    Top(Option<&'r TopRequest>),
+    /// The one a target's `top` names, else the one `#[top]` marks, else
+    /// the only one. It takes the name a target's `name` or `--top-name`
+    /// gives, if given.
+    Top(Option<&'r TopRequest>, Option<&'r TopName>),
     Test(ItemId),
 }
 
@@ -731,7 +740,7 @@ fn elaborate(
     // The file's constants have a budget of their own. Running out of it
     // names the top module.
     let top = match choice {
-        Choice::Top(request) => select_top(program, resolver, request),
+        Choice::Top(request, _) => select_top(program, resolver, request),
         Choice::Test(test) => Ok(Some(test)),
     };
     let owner = match &top {
@@ -879,6 +888,11 @@ fn elaborate(
         glitches: reset::Glitches::default(),
         ids: HashMap::new(),
         taken: HashSet::new(),
+        top_name: match choice {
+            Choice::Top(_, name) => name.cloned(),
+            Choice::Test(_) => None,
+        },
+        displaced: Vec::new(),
         active: Vec::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
@@ -886,11 +900,11 @@ fn elaborate(
         resolver,
     };
     let request = match choice {
-        Choice::Top(request) => request,
+        Choice::Top(request, _) => request,
         Choice::Test(_) => None,
     };
     let top = elaborator.instantiate_top(&top_key, top_item, request)?;
-    elaborator.check_external_names(top)?;
+    elaborator.check_emitted_names(top)?;
 
     let design = Design {
         modules: elaborator.modules,
@@ -1318,23 +1332,18 @@ impl<'a> Elaborator<'a> {
             ));
         }
 
-        // Modules with a body take names as their elaboration starts. Hashed
+        // Modules with a body take names as their elaboration starts, the
+        // top module first, under its given name or its declared one. Hashed
         // arguments and items of the same name in different packages can
-        // collide, and a later module then gets `__2`, `__3`, ... An extern
-        // module emits no module, so it takes no name.
+        // collide, and a later module then gets `__2`, `__3`, ... A given
+        // name is never displaced. An extern module emits no module, so it
+        // takes no name.
         let external = self.externs.contains_key(&key.0);
-        let name = (!external).then(|| {
-            let base = key.1.mangled(&item.signature.name.value, &self.domains);
-            let name = match self.taken.contains(&base) {
-                false => base,
-                true => (2..)
-                    .map(|count| Symbol::from(format!("{base}__{count}").as_str()))
-                    .find(|name| !self.taken.contains(name))
-                    .expect("some suffix is free"),
-            };
-            self.taken.insert(name.clone());
-            name
-        });
+        let top = self.active.is_empty();
+        let name = match external {
+            true => None,
+            false => Some(self.module_name(&key.1, item, top, &written, site)),
+        };
 
         self.active.push(key.clone());
         let lowered = match self.externs.get(&key.0).copied() {
@@ -1373,10 +1382,48 @@ impl<'a> Elaborator<'a> {
         Ok(id)
     }
 
-    /// `DuplicateName` if an extern module that `top` reaches has the
-    /// external name of a module that is emitted: one `top` reaches through
-    /// instances of modules other than extern modules.
-    fn check_external_names(&self, top: ModuleId) -> ElabResult<()> {
+    /// The name module `item` with `params` takes, `top` if it is the top
+    /// module, and claims it. A module that would take the given top module
+    /// name is recorded in `displaced`.
+    fn module_name(
+        &mut self,
+        params: &Params,
+        item: &ast::ModuleItem,
+        top: bool,
+        written: &Symbol,
+        site: Option<Span>,
+    ) -> Symbol {
+        let declared = &item.signature.name.value;
+        let base = match (top, &self.top_name) {
+            (true, Some(given)) => given.name.clone(),
+            (true, None) => declared.clone(),
+            (false, _) => params.mangled(declared, &self.domains),
+        };
+        let displaced = !top
+            && self
+                .top_name
+                .as_ref()
+                .is_some_and(|given| given.name == base);
+        let name = match self.taken.contains(&base) {
+            false => base,
+            true => (2..)
+                .map(|count| Symbol::from(format!("{base}__{count}").as_str()))
+                .find(|name| !self.taken.contains(name))
+                .expect("some suffix is free"),
+        };
+        self.taken.insert(name.clone());
+        if displaced {
+            let at = site.unwrap_or(item.signature.name.span);
+            self.displaced.push((name.clone(), at, written.clone()));
+        }
+        name
+    }
+
+    /// `DuplicateName` if an emitted module would have taken the given top
+    /// module name, or if an extern module that `top` reaches has the
+    /// external name of an emitted module. A module is emitted if `top`
+    /// reaches it through instances of modules other than extern modules.
+    fn check_emitted_names(&self, top: ModuleId) -> ElabResult<()> {
         let mut emitted: HashMap<&Symbol, ModuleId> = HashMap::new();
         let mut externs = Vec::new();
         let mut stack = vec![top];
@@ -1389,6 +1436,25 @@ impl<'a> Elaborator<'a> {
             if emitted.insert(&module.name, id).is_none() {
                 stack.extend(module.instances.iter().map(|instance| instance.module));
             }
+        }
+
+        if let Some(given) = &self.top_name
+            && let Some((_, at, written)) = self
+                .displaced
+                .iter()
+                .find(|(name, ..)| emitted.contains_key(name))
+        {
+            let mut duplicate = error(ElabErrorKind::DuplicateName(given.name.clone()), given.span)
+                .with_label(
+                    *at,
+                    format!("module `{written}` is emitted under the same name"),
+                );
+            // A name from the command line has no location to show.
+            if given.span.source == crate::source::SourceId::COMMAND_LINE {
+                duplicate =
+                    duplicate.with_label(given.span, "`--top-name` gives the top module this name");
+            }
+            return Err(duplicate);
         }
 
         externs.sort_unstable_by_key(|id| id.0);
@@ -1413,9 +1479,14 @@ impl<'a> Elaborator<'a> {
             let named =
                 extern_module::external_name_span(item).unwrap_or(self.spans[id.0 as usize]);
             let written = &self.written[other.0 as usize];
+            // A given top module name is labelled where it is given.
+            let at = match &self.top_name {
+                Some(given) if other == top => given.span,
+                _ => self.spans[other.0 as usize],
+            };
             return Err(
                 error(ElabErrorKind::DuplicateName(definition.name.clone()), named).with_label(
-                    self.spans[other.0 as usize],
+                    at,
                     format!("module `{written}` is emitted under the same name"),
                 ),
             );

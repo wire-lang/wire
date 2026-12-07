@@ -1,5 +1,5 @@
 `timescale 1ns / 1ns
-module SPI_Master_With_Single_CS__SPI_MODE_0__CLKS_PER_HALF_BIT_2__MAX_BYTES_PER_CS_2__CS_INACTIVE_CLKS_1 (
+module SPI_Master_With_Single_CS (
     input wire i_Clk,
     input wire i_Rst_L,
     input wire [1:0] i_TX_Count,

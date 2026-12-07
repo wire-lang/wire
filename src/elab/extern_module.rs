@@ -107,15 +107,6 @@ pub(super) fn external_name_span(item: &ast::Item) -> Option<Span> {
         .map(|expr| expr.span)
 }
 
-/// Whether `name` is a Verilog identifier: `[A-Za-z_][A-Za-z0-9_$]*`.
-fn is_verilog_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
-}
-
 /// The extern module `item` with `params`: its ports, external name and
 /// parameters, and its model, elaborated now. `attributes` are the item's.
 pub(super) fn lower_extern<'a>(
@@ -366,7 +357,9 @@ impl<'a> Lowerer<'a, '_> {
     pub(super) fn external_name(&self, attribute: &ast::Attribute) -> ElabResult<(Symbol, Span)> {
         let expr = super::attribute_argument(attribute, NAME_ARGUMENTS)?;
         match super::comptime::require(expr, self.names())? {
-            Comptime::Str(name) if is_verilog_identifier(name.as_str()) => Ok((name, expr.span)),
+            Comptime::Str(name) if crate::verilog::is_identifier(name.as_str()) => {
+                Ok((name, expr.span))
+            }
             _ => Err(invalid_attribute_arguments(attribute, NAME_ARGUMENTS)),
         }
     }

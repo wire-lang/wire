@@ -558,7 +558,7 @@ pub(crate) mod tests {
             directory: std::path::PathBuf::new(),
         };
         let sources = [source(0, "", root), source(1, "a", a), source(2, "b", b)];
-        let design = compile_sources(&sources, None).expect("the program compiles");
+        let design = compile_sources(&sources, None, None).expect("the program compiles");
         let names: Vec<&str> = design
             .modules
             .iter()
@@ -591,10 +591,17 @@ pub(crate) mod tests {
             None,
         )
         .unwrap();
-        let design = compile_sources(&sources, Some(&top)).expect("the program compiles");
-        let top = design.top();
-        assert_eq!(top.name.as_str(), "Acc__W_12__T_4Pair_5__S_6");
-        assert_eq!(top.inputs[0].width, 10);
+        let design = compile_sources(&sources, Some(&top), None).expect("the program compiles");
+        assert_eq!(design.top().name.as_str(), "Acc");
+        assert_eq!(design.top().inputs[0].width, 10);
+        differential_design(design, 200);
+
+        // Under a given name, which the testbench instantiates.
+        let name =
+            crate::spool::TopName::new("acc_top", crate::source::Span::command_line()).unwrap();
+        let design =
+            compile_sources(&sources, Some(&top), Some(&name)).expect("the program compiles");
+        assert_eq!(design.top().name.as_str(), "acc_top");
         differential_design(design, 200);
     }
 

@@ -1,5 +1,5 @@
 `timescale 1ns / 1ns
-module DspMult__WIDTH_16 (
+module DspMult (
     input wire clk,
     input wire rst,
     input wire signed [15:0] input_a_tdata,

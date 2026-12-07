@@ -1,5 +1,5 @@
 `timescale 1ns / 1ns
-module CicDecimator__WIDTH_16__RMAX_2__M_1__N_2__REG_WIDTH_18 (
+module CicDecimator (
     input wire clk,
     input wire rst,
     input wire signed [15:0] input_tdata,

@@ -1,5 +1,5 @@
 `timescale 1ns / 1ns
-module FemtoRV32__RESET_ADDR_0__ADDR_WIDTH_24__D_Fpga (
+module FemtoRV32 (
     input wire clk,
     input wire [31:0] mem_rdata,
     input wire mem_rbusy,

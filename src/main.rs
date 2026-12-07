@@ -39,8 +39,8 @@ use crate::compile::{CompileError, compile_spool, source_tests, spool_sources};
 use crate::diagnostics::{Diagnostic, located};
 use crate::ir::{Design, Port};
 use crate::sim::{SimError, Value, shown};
-use crate::source::SourceMap;
-use crate::spool::{Spool, TopRequest};
+use crate::source::{SourceMap, Span};
+use crate::spool::{Spool, TopName, TopRequest};
 use crate::testing::{Failure as TestFailure, missing_model, run_test, sim_diagnostic};
 
 /// Compile and simulate wire designs
@@ -101,6 +101,10 @@ enum Command {
             complete_shell(DIRECTORY)
         )]
         out: Option<PathBuf>,
+
+        /// The top module's name in the Verilog, with --file
+        #[bpaf(long, argument("NAME"))]
+        top_name: Option<String>,
 
         #[bpaf(external(sources))]
         sources: Sources,
@@ -349,10 +353,11 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         }
         Command::Verilog {
             out,
+            top_name,
             sources,
             target,
         } => {
-            let loaded = load(&sources, target.as_deref())?;
+            let loaded = load_named(&sources, target.as_deref(), top_name.as_deref())?;
             emit(&loaded.design, out.as_deref(), loaded.build.as_deref())?;
             Ok(ExitCode::SUCCESS)
         }
@@ -634,16 +639,31 @@ struct Loaded {
 struct Selection<'s> {
     /// The target's top module, if the spool has targets.
     top: Option<&'s TopRequest>,
+    /// The top module's name, from the target's `name` or `--top-name`.
+    name: Option<TopName>,
     /// The build directory, if the spool has one.
     build: Option<PathBuf>,
 }
 
 /// What the target `target` names selects, else the spool's default
-/// target.
-fn select<'s>(spool: &'s Spool, target: Option<&str>) -> Result<Selection<'s>, Box<dyn Error>> {
+/// target. `top_name` is the `--top-name` given with `--file`.
+fn select<'s>(
+    spool: &'s Spool,
+    target: Option<&str>,
+    top_name: Option<&str>,
+) -> Result<Selection<'s>, Box<dyn Error>> {
     if target.is_some() && spool.manifest.is_none() {
         return Err("`--target` cannot be combined with `--file`, which has no targets".into());
     }
+    if top_name.is_some() && spool.manifest.is_some() {
+        let message = "`--top-name` needs `--file`: in a spool, give the top module's name with \
+                       the key `name` of its target in `wire.toml`";
+        return Err(message.into());
+    }
+    let given = top_name
+        .map(|text| TopName::new(text, Span::command_line()))
+        .transpose()
+        .map_err(|message| format!("`--top-name`: {message}"))?;
 
     let (target, build) = match (&spool.manifest, &spool.directory) {
         (Some(manifest), Some(directory)) => {
@@ -655,6 +675,7 @@ fn select<'s>(spool: &'s Spool, target: Option<&str>) -> Result<Selection<'s>, B
     };
     Ok(Selection {
         top: target.map(|target| &target.top),
+        name: given.or_else(|| target.and_then(|target| target.top_name.clone())),
         build,
     })
 }
@@ -662,10 +683,21 @@ fn select<'s>(spool: &'s Spool, target: Option<&str>) -> Result<Selection<'s>, B
 /// Reads and compiles the design `from` names, whose top module is the
 /// top of the target `target` names, else of the spool's default target.
 fn load(from: &Sources, target: Option<&str>) -> Result<Loaded, Box<dyn Error>> {
-    let (spool, sources) = read(from)?;
-    let Selection { top, build } = select(&spool, target)?;
+    load_named(from, target, None)
+}
 
-    let design = compile_spool(&spool, &sources, top).map_err(|error| rendered(error, &sources))?;
+/// `load`, with the top module named `top_name`, the `--top-name` given
+/// with `--file`.
+fn load_named(
+    from: &Sources,
+    target: Option<&str>,
+    top_name: Option<&str>,
+) -> Result<Loaded, Box<dyn Error>> {
+    let (spool, sources) = read(from)?;
+    let Selection { top, name, build } = select(&spool, target, top_name)?;
+
+    let design = compile_spool(&spool, &sources, top, name.as_ref())
+        .map_err(|error| rendered(error, &sources))?;
     Ok(Loaded {
         design,
         sources,
@@ -696,10 +728,10 @@ fn check(from: &Sources, target: Option<&str>) -> Result<ExitCode, Box<dyn Error
 /// top module's first, then the test modules' in order.
 fn check_diagnostics(from: &Sources, target: Option<&str>) -> Result<Vec<String>, Box<dyn Error>> {
     let (spool, sources) = read(from)?;
-    let top = select(&spool, target)?.top;
+    let Selection { top, name, .. } = select(&spool, target, None)?;
 
     let mut errors = Vec::new();
-    if let Err(error) = compile_spool(&spool, &sources, top) {
+    if let Err(error) = compile_spool(&spool, &sources, top, name.as_ref()) {
         errors.push(error);
     }
     match source_tests(&spool_sources(&spool, &sources), "") {
@@ -1171,11 +1203,11 @@ module Other(x: in bool) -> (y: out bool) { y = x; }
         };
 
         let loaded = load(&spool, None).unwrap();
-        assert_eq!(loaded.design.top().name.as_str(), "Core__W_4");
+        assert_eq!(loaded.design.top().inputs[0].width, 4);
         assert_eq!(loaded.build, Some(root.join("build/narrow")));
 
         let loaded = load(&spool, Some("wide")).unwrap();
-        assert_eq!(loaded.design.top().name.as_str(), "Core__W_16");
+        assert_eq!(loaded.design.top().inputs[0].width, 16);
         assert_eq!(loaded.build, Some(root.join("build/wide")));
 
         let error = load(&spool, Some("big")).unwrap_err();
@@ -1210,6 +1242,121 @@ module Other(x: in bool) -> (y: out bool) { y = x; }
         assert_eq!(
             error.to_string(),
             "`--spool` and `--file` cannot be combined"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn targets_name_their_top_modules() {
+        let root = scratch("top-names");
+        let manifest = "[spool]
+name = \"chip\"
+default = \"narrow\"
+
+[target.narrow]
+top = \"Core::<4>\"
+name = \"core_narrow\"
+
+[target.wide]
+top = \"Core::<16>\"
+name = \"core_wide\"
+
+[target.plain]
+top = \"Core::<8>\"
+
+[target.clash]
+top = \"Core::<8>\"
+name = \"Inv\"
+";
+        let source = "module Inv(x: in bool) -> (y: out bool) { y = !x; }
+module Core<const W: uint>(x: in u<W>) -> (y: out u<W>, z: out bool) {
+    y = x;
+    z = Inv(x[0]);
+}
+";
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(spool::MANIFEST), manifest).unwrap();
+        fs::write(root.join("src/root.wire"), source).unwrap();
+        let spool = Sources {
+            spool: Some(root.clone()),
+            file: None,
+        };
+
+        // Each target's top module, in its own build directory, under its name.
+        for (target, name, width) in [
+            ("narrow", "core_narrow", 4),
+            ("wide", "core_wide", 16),
+            ("plain", "Core", 8),
+        ] {
+            let loaded = load(&spool, Some(target)).unwrap();
+            assert_eq!(loaded.design.top().name.as_str(), name);
+            assert_eq!(loaded.design.top().inputs[0].width, width);
+            emit(&loaded.design, None, loaded.build.as_deref()).unwrap();
+            let build = root.join("build").join(target);
+            let mut files: Vec<String> = fs::read_dir(&build)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let mut expected = [format!("{name}.v"), "Inv.v".to_owned()];
+            files.sort();
+            expected.sort();
+            assert_eq!(files, expected);
+            let text = fs::read_to_string(build.join(format!("{name}.v"))).unwrap();
+            assert!(text.contains(&format!("module {name} (")), "{text}");
+        }
+
+        // `wire check` and `wire verilog` both report a name another module takes.
+        let error = load(&spool, Some("clash")).unwrap_err().to_string();
+        assert!(
+            error.contains("error[DuplicateName]: `Inv` is defined more than once"),
+            "{error}"
+        );
+        assert!(error.contains("wire.toml:18:8"), "{error}");
+        let diagnostics = check_diagnostics(&spool, Some("clash")).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert!(
+            diagnostics[0].contains("DuplicateName"),
+            "{}",
+            diagnostics[0]
+        );
+
+        // `--top-name` names the top module of a single file only.
+        let error = load_named(&spool, None, Some("core")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`--top-name` needs `--file`: in a spool, give the top module's name with the key \
+             `name` of its target in `wire.toml`"
+        );
+        let file = root.join("single.wire");
+        let defaulted = source.replace(
+            "module Core<const W: uint>",
+            "#[top]\nmodule Core<const W: uint = 2>",
+        );
+        fs::write(&file, defaulted).unwrap();
+        let single = Sources {
+            spool: None,
+            file: Some(file),
+        };
+        let loaded = load(&single, None).unwrap();
+        assert_eq!(loaded.design.top().name.as_str(), "Core");
+        let loaded = load_named(&single, None, Some("core_2")).unwrap();
+        assert_eq!(loaded.design.top().name.as_str(), "core_2");
+        let error = load_named(&single, None, Some("wire")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`--top-name`: `wire` is a Verilog keyword"
+        );
+        let error = load_named(&single, None, Some("a.b")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`--top-name`: `a.b` is not a Verilog identifier"
+        );
+        let error = load_named(&single, None, Some("Inv"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("error[DuplicateName]: `Inv` is defined more than once"),
+            "{error}"
         );
         let _ = fs::remove_dir_all(&root);
     }

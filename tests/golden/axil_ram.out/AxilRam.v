@@ -1,5 +1,5 @@
 `timescale 1ns / 1ns
-module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_false (
+module AxilRam (
     input wire clk,
     input wire rst,
     /* verilator lint_off UNUSEDSIGNAL */

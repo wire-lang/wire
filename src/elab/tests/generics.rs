@@ -124,7 +124,8 @@ fn generic_top_modules_use_their_defaults() {
     let design =
         lower_source("module M<const W: uint = 3>(a: in u<W>) -> (y: out u<W>) { y = a; }")
             .unwrap();
-    assert_eq!(design.top().name.as_str(), "M__W_3");
+    assert_eq!(design.top().name.as_str(), "M");
+    assert_eq!(design.top().inputs[0].width, 3);
 
     assert_eq!(
         lower_error("module M<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }"),

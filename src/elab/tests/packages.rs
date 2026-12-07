@@ -27,7 +27,7 @@ fn compile_top(files: &[(&str, &str)], top: Option<&str>) -> Result<Design, Comp
     let top = top.map(|text| {
         TopRequest::parse(text, Span::command_line(), None).expect("a top module path")
     });
-    compile_sources(&sources(files), top.as_ref())
+    compile_sources(&sources(files), top.as_ref(), None)
 }
 
 fn lower_program(files: &[(&str, &str)]) -> Design {
@@ -775,7 +775,7 @@ fn top_error(files: &[(&str, &str)], top: &str) -> (ElabErrorKind, String) {
     let source = SourceId::new(files.len() as u32);
     let span = Span::new(source, 0, top.len() as u32);
     let request = TopRequest::parse(top, span, Some(0)).expect("a top module path");
-    let error = match compile_sources(&sources(files), Some(&request)) {
+    let error = match compile_sources(&sources(files), Some(&request), None) {
         Err(CompileError::Elab(error)) => error,
         other => panic!("the program should fail to elaborate: {other:?}"),
     };
@@ -795,11 +795,11 @@ fn top_module_paths_give_generic_arguments() {
 
     let design = compile_top(&files, Some("a::Core::<4>")).unwrap();
     assert_eq!(design.top().inputs[0].width, 4);
-    assert_eq!(design.top().name.as_str(), "Core__W_4__B_1");
+    assert_eq!(design.top().name.as_str(), "Core");
     assert_eq!(outputs(&design, &[15]), [0], "`B` takes its default");
 
     let design = compile_top(&files, Some("Core::<2 * 4, 3>")).unwrap();
-    assert_eq!(design.top().name.as_str(), "Core__W_8__B_3");
+    assert_eq!(design.top().inputs[0].width, 8);
     assert_eq!(outputs(&design, &[1]), [4]);
 
     // The arguments see the root package's file: its items and imports.
@@ -826,7 +826,7 @@ fn top_module_paths_bind_domains() {
     let root = "domain Fast { clock: fclk, reset: frst sync high }
         module Inv<domain D>(a: in bool @D) -> (y: out bool @D) { y = !a; }";
     let design = compile_top(&[("", root)], Some("Inv::<Fast>")).unwrap();
-    assert_eq!(design.top().name.as_str(), "Inv__D_Fast");
+    assert_eq!(design.top().name.as_str(), "Inv");
     let domain = design.top().inputs[0].domain;
     assert_eq!(design.domain(domain).name.as_str(), "Fast");
 
@@ -964,4 +964,185 @@ fn top_module_paths_are_parsed_with_the_parser() {
     ] {
         assert_eq!(parse(text).unwrap_err(), message, "{text}");
     }
+}
+
+/// The program `files` compiled with the top module `top` names, if
+/// given, under the name `given`, which is the whole of its own source as
+/// a target's `name` would be, quotes included. Also the error's span, as
+/// the text it covers in `given`, or `None` if it is elsewhere.
+fn compile_named(
+    files: &[(&str, &str)],
+    top: Option<&str>,
+    given: &str,
+) -> (Result<Design, CompileError>, Option<String>) {
+    let source = SourceId::new(files.len() as u32);
+    let span = Span::new(source, 0, given.len() as u32);
+    let name = TopName::new(given.trim_matches('"'), span).expect("a top module name");
+    let top = top.map(|text| {
+        TopRequest::parse(text, Span::command_line(), None).expect("a top module path")
+    });
+    let result = compile_sources(&sources(files), top.as_ref(), Some(&name));
+    let at = match &result {
+        Err(CompileError::Elab(error)) if error.span.source == source => {
+            Some(given[error.span.start as usize..error.span.end as usize].to_owned())
+        }
+        _ => None,
+    };
+    (result, at)
+}
+
+fn module_names(design: &Design) -> Vec<&str> {
+    design
+        .modules
+        .iter()
+        .filter(|module| module.as_extern().is_none())
+        .map(|module| module.name.as_str())
+        .collect()
+}
+
+#[test]
+fn the_top_module_takes_its_declared_name() {
+    let files = [("", "use a::Core;"), ("a", CORE)];
+    let design = compile_top(&files, Some("Core::<4, 2>")).unwrap();
+    assert_eq!(design.top().name.as_str(), "Core");
+    assert_eq!(design.top().declared.as_str(), "Core");
+
+    // Instances of the same module below the top keep their generated names.
+    let root = "module Leaf(x: in bool) -> (y: out bool) { y = !x; }
+        module Tree<const N: uint>(x: in bool) -> (y: out bool) {
+            if N > 0 { y = Tree::<N - 1>(x); } else { y = Leaf(x); }
+        }";
+    let design = compile_top(&[("", root)], Some("Tree::<2>")).unwrap();
+    assert_eq!(
+        module_names(&design),
+        ["Leaf", "Tree__N_0", "Tree__N_1", "Tree"]
+    );
+
+    // A module of another package with the top module's name takes a suffix.
+    let root = "#[top]
+        module Top(x: in bool) -> (y: out bool) { y = b::Top(x); }";
+    let other = "pub module Top(x: in bool) -> (y: out bool) { y = !x; }";
+    let design = compile_top(&[("", root), ("b", other)], None).unwrap();
+    assert_eq!(module_names(&design), ["Top__2", "Top"]);
+}
+
+#[test]
+fn a_given_name_names_the_top_module() {
+    let files = [("", "use a::Core;"), ("a", CORE)];
+    let (design, _) = compile_named(&files, Some("Core::<4>"), "\"core_4\"");
+    let design = design.unwrap();
+    assert_eq!(design.top().name.as_str(), "core_4");
+    assert_eq!(design.top().declared.as_str(), "Core");
+    let verilog = crate::verilog::emit_verilog(&design);
+    assert_eq!(verilog[0].0.as_str(), "core_4");
+    assert!(verilog[0].1.contains("module core_4 ("), "{}", verilog[0].1);
+
+    // A name equal to a name the top module's own module could take below it.
+    let root = "module Leaf(x: in bool) -> (y: out bool) { y = x; }
+        #[top]
+        module Top(x: in bool) -> (y: out bool) { y = Leaf(x); }";
+    let (design, _) = compile_named(&[("", root)], None, "\"Top\"");
+    assert_eq!(module_names(&design.unwrap()), ["Leaf", "Top"]);
+}
+
+#[test]
+fn a_given_name_another_module_takes_is_a_duplicate() {
+    let root = "module Leaf<const W: uint>(x: in u<W>) -> (y: out u<W>) { y = x; }
+        #[top]
+        module Top(x: in u<4>) -> (y: out u<4>) {
+            let a = Leaf::<4>(x);
+            y = Leaf::<4>(a);
+        }";
+    let (result, at) = compile_named(&[("", root)], None, "\"Leaf__W_4\"");
+    let Err(CompileError::Elab(error)) = result else {
+        panic!("the program should fail to elaborate: {result:?}");
+    };
+    assert_eq!(error.kind, ElabErrorKind::DuplicateName(name("Leaf__W_4")));
+    assert_eq!(at.as_deref(), Some("\"Leaf__W_4\""));
+    assert_eq!(error.labels.len(), 1);
+    let (span, label) = &error.labels[0];
+    assert_eq!(&root[span.start as usize..span.end as usize], "Leaf::<4>");
+    assert_eq!(label, "module `Leaf::<4>` is emitted under the same name");
+
+    // A non-generic module's name, and in another package.
+    let root = "#[top]
+        module Top(x: in bool) -> (y: out bool) { y = b::Inner(x); }";
+    let other = "pub module Inner(x: in bool) -> (y: out bool) { y = !x; }";
+    let (result, at) = compile_named(&[("", root), ("b", other)], None, "\"Inner\"");
+    let Err(CompileError::Elab(error)) = result else {
+        panic!("the program should fail to elaborate: {result:?}");
+    };
+    assert_eq!(error.kind, ElabErrorKind::DuplicateName(name("Inner")));
+    assert_eq!(at.as_deref(), Some("\"Inner\""));
+}
+
+#[test]
+fn a_given_name_an_extern_module_has_is_a_duplicate() {
+    let root = "#[name(\"ip_core\")]
+        extern module Ip(x: in bool) -> (y: out bool);
+        #[top]
+        module Top(x: in bool) -> (y: out bool) { y = Ip(x); }";
+    let (result, _) = compile_named(&[("", root)], None, "\"ip_core\"");
+    let Err(CompileError::Elab(error)) = result else {
+        panic!("the program should fail to elaborate: {result:?}");
+    };
+    assert_eq!(error.kind, ElabErrorKind::DuplicateName(name("ip_core")));
+    let at = &root[error.span.start as usize..error.span.end as usize];
+    assert_eq!(at, "\"ip_core\"");
+    let (span, label) = &error.labels[0];
+    assert_eq!(
+        span.source,
+        SourceId::new(1),
+        "the label is at the given name"
+    );
+    assert_eq!((span.start, span.end), (0, 9));
+    assert_eq!(label, "module `Top` is emitted under the same name");
+}
+
+#[test]
+fn a_given_name_a_model_takes_is_free() {
+    // A model is not emitted, so the top module may have its name.
+    let root = "module IpModel(x: in bool) -> (y: out bool) { y = !x; }
+        #[name(\"ip_core\"), sim(IpModel)]
+        extern module Ip(x: in bool) -> (y: out bool);
+        #[top]
+        module Top(x: in bool) -> (y: out bool) { y = Ip(x); }";
+    let (design, _) = compile_named(&[("", root)], None, "\"IpModel\"");
+    let design = design.unwrap();
+    assert_eq!(design.top().name.as_str(), "IpModel");
+    let verilog = crate::verilog::emit_verilog(&design);
+    let names: Vec<&str> = verilog.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["IpModel"]);
+
+    // Nor is `--top-name` checked against it.
+    let name = TopName::new("IpModel", Span::command_line()).unwrap();
+    let design = compile_sources(&sources(&[("", root)]), None, Some(&name)).unwrap();
+    assert_eq!(design.top().name.as_str(), "IpModel");
+}
+
+#[test]
+fn a_duplicate_top_name_from_the_command_line_says_so() {
+    let root = "module Leaf(x: in bool) -> (y: out bool) { y = !x; }
+        #[top]
+        module Top(x: in bool) -> (y: out bool) { y = Leaf(x); }";
+    let given = TopName::new("Leaf", Span::command_line()).unwrap();
+    let Err(CompileError::Elab(error)) =
+        compile_sources(&sources(&[("", root)]), None, Some(&given))
+    else {
+        panic!("the program should fail to elaborate");
+    };
+    assert_eq!(error.kind, ElabErrorKind::DuplicateName(name("Leaf")));
+    assert_eq!(error.span, Span::command_line());
+    let labels: Vec<&str> = error
+        .labels
+        .iter()
+        .map(|(_, label)| label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "module `Leaf` is emitted under the same name",
+            "`--top-name` gives the top module this name"
+        ]
+    );
 }

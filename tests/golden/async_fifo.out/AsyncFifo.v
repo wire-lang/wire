@@ -1,5 +1,5 @@
 `timescale 1ns / 1ns
-module AsyncFifo__DSIZE_8__ASIZE_4 (
+module AsyncFifo (
     input wire wclk,
     input wire wrst_n,
     input wire rclk,

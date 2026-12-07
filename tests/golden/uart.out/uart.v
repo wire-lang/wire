@@ -1,5 +1,5 @@
 `timescale 1ns / 1ns
-module uart__DATA_WIDTH_8 (
+module uart (
     input wire clk,
     input wire rst,
     input wire [7:0] s_axis_tdata,

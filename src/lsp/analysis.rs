@@ -219,10 +219,11 @@ fn elaborate_all(spool: &Spool, program: &Program, resolver: &Resolver) -> Vec<C
         .as_ref()
         .map_or(&[][..], |manifest| &manifest.targets[..]);
     match targets {
-        [] => errors.extend(elaborate(program, resolver, None).err()),
+        [] => errors.extend(elaborate(program, resolver, None, None).err()),
         targets => {
             for target in targets {
-                errors.extend(elaborate(program, resolver, Some(&target.top)).err());
+                let name = target.top_name.as_ref();
+                errors.extend(elaborate(program, resolver, Some(&target.top), name).err());
             }
         }
     }

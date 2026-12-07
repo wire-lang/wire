@@ -1,5 +1,5 @@
 `timescale 1ns / 1ns
-module Counter__W_12__STEP_3 (
+module Counter (
     input wire clk,
     input wire rst,
     input wire en,
