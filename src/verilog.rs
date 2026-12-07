@@ -1768,10 +1768,31 @@ fn shared(
         } => None,
         kind if temporary_kind(module, literals, id) => {
             let operand = |operand: NodeId| canon[operand.0 as usize];
-            Some(Shared::Operator(with_operands(kind, operand)))
+            let key = match with_operands(kind, operand) {
+                // The order of a commutative operator's operands changes nothing.
+                NodeKind::Binary(op, left, right) if commutative(op) && right.0 < left.0 => {
+                    NodeKind::Binary(op, right, left)
+                }
+                key => key,
+            };
+            Some(Shared::Operator(key))
         }
         _ => None,
     }
+}
+
+/// Whether `a op b` equals `b op a`.
+fn commutative(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::And
+            | BinaryOp::Or
+            | BinaryOp::Xor
+            | BinaryOp::Add
+            | BinaryOp::Mul
+            | BinaryOp::Eq
+            | BinaryOp::Ne
+    )
 }
 
 /// `kind` with each combinational operand replaced by `f` of it.
@@ -3627,6 +3648,30 @@ mod tests {
         assert!(!out.contains("posedge 1"), "{out}");
         // Nothing reads its next value.
         assert!(waived(&out, "input wire [3:0] d,"), "{out}");
+    }
+
+    #[test]
+    fn commutative_expressions_with_swapped_operands_print_as_one_wire() {
+        let out = verilog(
+            "enum Mode { Off, Slow, Fast }
+            module M(m: in Mode, a: in u<8>, b: in u<8>, c: in bool) -> (
+                x: out bool, y: out bool, s: out u<8>, t: out u<8>, d: out u<8>, e: out u<8>,
+            ) {
+                x = (Mode::Fast == m) ^ c;
+                y = (m == Mode::Fast) & c;
+                s = (a +% b) ^ a;
+                t = (b +% a) | b;
+                d = (a -% b) ^ a;
+                e = (b -% a) | b;
+            }",
+        );
+        assert!(out.contains("wire m_is_Fast = Mode_Fast == m;"), "{out}");
+        assert!(!out.contains("m_is_Fast_1"), "{out}");
+        assert!(out.contains("assign y = m_is_Fast & c;"), "{out}");
+        assert_eq!(out.matches("a + b").count(), 1, "{out}");
+        assert!(!out.contains("b + a"), "{out}");
+        assert!(out.contains("a - b"), "{out}");
+        assert!(out.contains("b - a"), "{out}");
     }
 
     #[test]
