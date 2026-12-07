@@ -1388,6 +1388,62 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn case_statements_match_verilator() {
+        // `late` selects on a register without a reset value, which starts
+        // as poison. Verilator's `case` takes an arm for whatever value it
+        // starts with, which the poison in the simulator's output allows.
+        let source = "enum Op: u<2> { Add = 0, Sub = 1, Shl = 2 }
+            enum Alu: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
+            enum State { Idle, Run(u<4>), Done, Halt }
+
+            module Cases(code: in u<2>, f: in Alu, a: in u<8>, b: in u<8>, go: in bool) -> (
+                op: out Op, late: out Op, y: out u<8>, left: out u<4>
+            ) {
+                op = Op::from_bits(code);
+                reg r: u<2>;
+                r.next = code;
+                late = Op::from_bits(r);
+                y = match f {
+                    Alu::Add => a +% b,
+                    Alu::Slt => (a < b) as u<8>,
+                    Alu::Xor => a ^ b,
+                    Alu::Or | Alu::And => a | b,
+                    _ => a,
+                };
+                reg state: State = State::Idle;
+                comb {
+                    match state {
+                        State::Idle => { if go { state.next = State::Run(5); } }
+                        State::Run(0) => { state.next = State::Done; }
+                        State::Run(n) => { state.next = State::Run(n -% 1); }
+                        State::Done => { state.next = State::Halt; }
+                        State::Halt => { state.next = State::Idle; }
+                    }
+                }
+                left = match state {
+                    State::Idle => 15,
+                    State::Done => 14,
+                    State::Halt => 13,
+                    State::Run(n) => n,
+                };
+            }";
+        let design = compile(SourceId::new(0), source).expect("source compiles");
+        let verilog: String = emit_verilog(&design)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(verilog.matches("case (").count(), 4, "{verilog}");
+        assert!(verilog.contains("case (r)"), "{verilog}");
+
+        let simulation = design.simulation().unwrap();
+        let mut simulator = Simulator::new(&simulation);
+        let late = simulator.peek("late").unwrap();
+        assert!(!late.poison.is_zero(), "`late` starts as poison");
+        differential_design(design, 500);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn functions_match_verilator() {
         differential(
             "const WIDTH: uint = 12;

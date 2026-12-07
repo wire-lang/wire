@@ -79,16 +79,21 @@ module Quark__RESET_ADDR_0__ADDR_WIDTH_24__D_Fpga (
     wire [3:0] _t379 = size_is_Byte ? 4'd1 << _t347 : size_is_Half ? (_t358 ? 4'hc : 4'd3) : 4'hf;
     wire [35:0] lanes = {_t366, _t379};
     wire _t384 = _t15 == State_Execute;
-    wire [3:0] _t57 = (_t270 & 5'd2) == 5'd2 ? Class_Jal : Class_Other;
-    wire [3:0] _t58 = _t270 == 5'h18 ? Class_Branch : _t57;
-    wire [3:0] _t59 = _t270 == 5'd5 ? Class_Auipc : _t58;
-    wire [3:0] _t60 = _t270 == 5'hd ? Class_Lui : _t59;
-    wire [3:0] _t61 = _t270 == 5'h19 ? Class_Jalr : _t60;
-    wire [3:0] _t62 = _t270 == 5'h1c ? Class_System : _t61;
-    wire [3:0] _t63 = _t270 == 5'hc ? Class_AluReg : _t62;
-    wire [3:0] _t64 = _t270 == 5'd8 ? Class_Store : _t63;
-    wire [3:0] _t65 = _t270 == 5'd4 ? Class_AluImm : _t64;
-    wire [3:0] \class = _t270 == 5'd0 ? Class_Load : _t65;
+    reg [3:0] \class ;
+    always @* begin
+        case (_t270)
+            5'd0: \class = Class_Load;
+            5'd4: \class = Class_AluImm;
+            5'd8: \class = Class_Store;
+            5'hc: \class = Class_AluReg;
+            5'h1c: \class = Class_System;
+            5'h19: \class = Class_Jalr;
+            5'hd: \class = Class_Lui;
+            5'd5: \class = Class_Auipc;
+            5'h18: \class = Class_Branch;
+            default: \class = (_t270 & 5'd2) == 5'd2 ? Class_Jal : Class_Other;
+        endcase
+    end
     wire class_is_Store = \class == Class_Store;
     wire class_is_Load = \class == Class_Load;
     wire alu_busy = shamt != 5'd0;
@@ -115,27 +120,30 @@ module Quark__RESET_ADDR_0__ADDR_WIDTH_24__D_Fpga (
     wire _t148 = _t147[32];
     wire [34:0] cmp = {{{_t149, _t149 == 32'd0}, _t154 != alu_in2[31] ? _t154 : _t148}, _t148};
     wire [31:0] alu_plus = alu_in1 + alu_in2;
-    wire [31:0] _t165 = class_is_AluReg & _t131 ? cmp[34:3] : alu_plus;
     wire _t168 = cmp[1];
     wire _t172 = cmp[0];
-    wire [31:0] _t183 = op == AluOp_And ? alu_in1 & alu_in2 : shifted;
-    wire [31:0] _t184 = op == AluOp_Or ? alu_in1 | alu_in2 : _t183;
-    wire [31:0] _t185 = op == AluOp_Xor ? alu_in1 ^ alu_in2 : _t184;
-    wire [31:0] _t186 = op == AluOp_Sltu ? {31'd0, _t172} : _t185;
-    wire [31:0] _t187 = op == AluOp_Slt ? {31'd0, _t168} : _t186;
-    wire [31:0] alu_out = op == AluOp_Add ? _t165 : _t187;
-    wire class_is_Auipc = \class == Class_Auipc;
+    reg [31:0] alu_out;
+    always @* begin
+        case (op)
+            AluOp_Add: alu_out = class_is_AluReg & _t131 ? cmp[34:3] : alu_plus;
+            AluOp_Slt: alu_out = {31'd0, _t168};
+            AluOp_Sltu: alu_out = {31'd0, _t172};
+            AluOp_Xor: alu_out = alu_in1 ^ alu_in2;
+            AluOp_Or: alu_out = alu_in1 | alu_in2;
+            AluOp_And: alu_out = alu_in1 & alu_in2;
+            default: alu_out = shifted;
+        endcase
+    end
     wire class_is_Jal = \class == Class_Jal;
     wire _t195 = _t272[6];
     wire [5:0] _t204 = _t272[5:0];
     wire [20:0] _t210 = {{{{{{_t195, _t115}, op}, _t277[0]}, _t204}, _t277[4:1]}, 1'b0};
     wire [12:0] _t235 = {{{{_t195, _t273[0]}, _t204}, _t273[4:1]}, 1'b0};
-    wire [31:0] _t237 = class_is_Auipc ? _t120 : {{19{_t235[12]}}, _t235};
+    wire [31:0] _t237 = \class == Class_Auipc ? _t120 : {{19{_t235[12]}}, _t235};
     /* verilator lint_off UNUSEDSIGNAL */
     wire [31:0] pc_offset = class_is_Jal ? {{11{_t210[20]}}, _t210} : _t237;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [23:0] pc_plus_imm = pc + pc_offset[23:0];
-    wire class_is_Jalr = \class == Class_Jalr;
     wire [23:0] pc_plus4 = pc + 24'd4;
     wire _t268 = op[2];
     wire [15:0] _t289 = _t358 ? bus_rdata[31:16] : bus_rdata[15:0];
@@ -143,12 +151,18 @@ module Quark__RESET_ADDR_0__ADDR_WIDTH_24__D_Fpga (
     wire [31:0] _t303 = _t268 ? {16'd0, _t289} : {{16{_t289[15]}}, _t289};
     wire [31:0] _t304 = size_is_Half ? _t303 : bus_rdata;
     wire [31:0] _t305 = size_is_Byte ? (_t268 ? {24'd0, _t293} : {{24{_t293[7]}}, _t293}) : _t304;
-    wire [31:0] _t307 = class_is_Load ? _t305 : 32'd0;
-    wire [31:0] _t308 = class_is_Jal | class_is_Jalr ? {8'd0, pc_plus4} : _t307;
-    wire [31:0] _t309 = class_is_Auipc ? {8'd0, pc_plus_imm} : _t308;
-    wire [31:0] _t310 = is_alu ? alu_out : _t309;
-    wire [31:0] _t311 = \class == Class_Lui ? _t120 : _t310;
-    wire [31:0] write_back_data = \class == Class_System ? cycles : _t311;
+    reg [31:0] write_back_data;
+    always @* begin
+        case (\class )
+            Class_System: write_back_data = cycles;
+            Class_Lui: write_back_data = _t120;
+            Class_AluImm, Class_AluReg: write_back_data = alu_out;
+            Class_Auipc: write_back_data = {8'd0, pc_plus_imm};
+            Class_Jal, Class_Jalr: write_back_data = {8'd0, pc_plus4};
+            Class_Load: write_back_data = _t305;
+            default: write_back_data = 32'd0;
+        endcase
+    end
     wire alu_wr = _t384 & is_alu;
     wire _t320 = alu_wr & is_shift;
     wire [31:0] _t336 = op_is_Sll ? shifted << 1 : {_t131 & shifted[31], shifted[31:1]};
@@ -156,13 +170,21 @@ module Quark__RESET_ADDR_0__ADDR_WIDTH_24__D_Fpga (
     wire _t399 = ~reset;
     wire _t404 = ~bus_rbusy;
     wire _t427 = cmp[2];
-    wire _t449 = op == 3'd5 ? ~_t168 : op == 3'd6 ? _t172 : op == 3'd7 ? ~_t172 : 1'b0;
-    wire _t450 = op == 3'd4 ? _t168 : _t449;
-    wire _t451 = op == 3'd1 ? ~_t427 : _t450;
-    wire _t452 = op == 3'd0 ? _t427 : _t451;
-    wire _t453 = class_is_Branch & _t452;
-    wire jump = class_is_Jal | _t453;
-    wire [23:0] _t457 = class_is_Jalr ? {alu_plus[23:1], 1'b0} : jump ? pc_plus_imm : pc_plus4;
+    reg _t452;
+    always @* begin
+        case (op)
+            3'd0: _t452 = _t427;
+            3'd1: _t452 = ~_t427;
+            3'd4: _t452 = _t168;
+            3'd5: _t452 = ~_t168;
+            3'd6: _t452 = _t172;
+            3'd7: _t452 = ~_t172;
+            default: _t452 = 1'b0;
+        endcase
+    end
+    wire jump = class_is_Jal | (class_is_Branch & _t452);
+    wire [23:0] _t456 = jump ? pc_plus_imm : pc_plus4;
+    wire [23:0] _t457 = \class == Class_Jalr ? {alu_plus[23:1], 1'b0} : _t456;
     wire [23:0] _t458 = _t384 ? _t457 : pc;
     wire [23:0] _t459 = _t342 ? pc : _t458;
     wire [23:0] _t463 = _t399 ? _t151[23:0] : _t459;

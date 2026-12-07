@@ -78,8 +78,10 @@ pub fn synth(root: &Path) -> Result<()> {
          output. It was written with {version}, and other versions give other \
          counts. Yosys's results also depend on names that do not change the \
          logic: reading the same FemtoRV32 Verilog from different file paths gave \
-         between 904 and 1042 cells on Xilinx. So a small change in a count can \
-         be noise.\n\n\
+         between 904 and 1042 cells on Xilinx. Its Xilinx LUT counts also \
+         depend on the order of a choice's arms: the six orders of one \
+         three-arm choice in FemtoRV32 gave between 537 and 617 LUTs. So a \
+         small change in a count can be noise.\n\n\
          - Cells: every cell Yosys reports, except `$scopeinfo`, which only \
          records where an instance was flattened.\n\
          - RAM: block RAM and LUT RAM primitives.\n\

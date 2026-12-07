@@ -508,6 +508,14 @@ fn emit_module(
             if !printing.emitted(id) || printer.inside(id) {
                 continue;
             }
+            if let Some(case) = printing.cases.get(&id) {
+                let declared = printing.shown(id);
+                let target = printer.name(declared);
+                let declaration = format!("reg {}{target};", range(node.width));
+                declare(&mut out, unused[declared.0 as usize], &declaration);
+                print_case(&mut out, printer, case, target.trim_end());
+                continue;
+            }
             let value = match node.kind {
                 NodeKind::Input(port) if module.inputs[port].signed => {
                     format!("$unsigned({})", ident(&module.inputs[port].name))
@@ -1331,7 +1339,7 @@ fn reads(
         if !printing.reads_operands(module, NodeId(index as u32)) {
             continue;
         }
-        for operand in verilog_operands(module, node.kind) {
+        for operand in printing.operands(module, NodeId(index as u32)) {
             let selects = selected(module, node) == Some(operand);
             if literal(operand) && !selects {
                 continue;
@@ -1409,6 +1417,8 @@ struct Printing {
     /// How many places read each node as printed, a node that reads an
     /// operand twice counting twice.
     readers: Vec<usize>,
+    /// The chains that print as a `case` statement, by their first `Mux`.
+    cases: HashMap<NodeId, Case>,
 }
 
 impl Printing {
@@ -1432,7 +1442,26 @@ impl Printing {
             }
         }
 
-        let (live, memories) = live(module, &canon);
+        // Chains are found on the nodes as they print without them, and
+        // then read what their `case` statements read.
+        let printing = Self::reading(module, literals, groups, canon, HashMap::new());
+        let cases = chains(module, literals, &printing);
+        if cases.is_empty() {
+            return printing;
+        }
+        Self::reading(module, literals, printing.groups, printing.canon, cases)
+    }
+
+    /// What is emitted, taken and read when `cases` print as `case` statements.
+    fn reading(
+        module: &Module,
+        literals: &[Option<String>],
+        groups: Vec<EnumId>,
+        canon: Vec<NodeId>,
+        cases: HashMap<NodeId, Case>,
+    ) -> Self {
+        let count = module.nodes.len();
+        let (live, memories) = live(module, &canon, &cases);
         let mut printing = Self {
             groups,
             canon,
@@ -1442,6 +1471,7 @@ impl Printing {
             live,
             memories,
             readers: vec![0; count],
+            cases,
         };
 
         // An emitted named wire takes the temporary its driver prints as,
@@ -1464,9 +1494,10 @@ impl Printing {
         // An unsigned output takes the temporary its driver prints as when
         // nothing else reads it.
         let mut readers = vec![0; count];
-        for (index, node) in module.nodes.iter().enumerate() {
-            if printing.reads_operands(module, NodeId(index as u32)) {
-                for operand in verilog_operands(module, node.kind) {
+        for index in 0..count {
+            let id = NodeId(index as u32);
+            if printing.reads_operands(module, id) {
+                for operand in printing.operands(module, id) {
                     readers[printing.canon[operand.0 as usize].0 as usize] += 1;
                 }
             }
@@ -1493,6 +1524,7 @@ impl Printing {
             if !output.signed
                 && temporary_kind(module, literals, temporary)
                 && printing.taker[at].is_none()
+                && !printing.cases.contains_key(&temporary)
                 && readers[at] == 1
             {
                 printing.assigned[at] = Some(index);
@@ -1514,6 +1546,15 @@ impl Printing {
     fn emitted(&self, id: NodeId) -> bool {
         let index = id.0 as usize;
         self.canon[index] == id && self.live[index]
+    }
+
+    /// What the Verilog of `id` reads: the operands of its node, or those
+    /// of its `case` statement.
+    fn operands(&self, module: &Module, id: NodeId) -> Vec<NodeId> {
+        match self.cases.get(&id) {
+            Some(case) => case.operands().collect(),
+            None => verilog_operands(module, module.node(id).kind).collect(),
+        }
     }
 
     /// Whether the Verilog of `id` reads its operands: every emitted node
@@ -1674,12 +1715,208 @@ fn enum_names(
     EnumNames { localparams, tags }
 }
 
+/// A chain of `Mux` nodes that prints as one `case` statement.
+struct Case {
+    /// The value every test compares.
+    subject: NodeId,
+    /// Each arm's labels, the constants its test compares the subject
+    /// with, and its value, in chain order.
+    arms: Vec<(Vec<NodeId>, NodeId)>,
+    /// The last `otherwise`.
+    default: NodeId,
+}
+
+impl Case {
+    /// What the `case` statement reads: its subject, then each arm's
+    /// labels and value, then its default.
+    fn operands(&self) -> impl Iterator<Item = NodeId> + '_ {
+        let arms = self
+            .arms
+            .iter()
+            .flat_map(|(labels, value)| labels.iter().copied().chain([*value]));
+        std::iter::once(self.subject)
+            .chain(arms)
+            .chain([self.default])
+    }
+}
+
+/// The fewest `Mux` nodes a chain has.
+const CHAIN_LENGTH: usize = 3;
+
+/// The chains of a module, by their first `Mux`, found from the last node
+/// in `order` back. A chain is at least `CHAIN_LENGTH` `Mux` nodes whose
+/// selects test one value against distinct constants, each `otherwise` but
+/// the last being the next `Mux`, which exactly one place reads and no
+/// named wire takes. The subject doesn't print as a literal: simulators
+/// never run an `always @*` block that reads no signal.
+fn chains(
+    module: &Module,
+    literals: &[Option<String>],
+    printing: &Printing,
+) -> HashMap<NodeId, Case> {
+    let canon = |id: NodeId| printing.canon[id.0 as usize];
+    let mut linked = vec![false; module.nodes.len()];
+    let mut cases = HashMap::new();
+    for &head in module.order.iter().rev() {
+        if linked[head.0 as usize] || !printing.emitted(head) {
+            continue;
+        }
+        let NodeKind::Mux {
+            select,
+            then,
+            otherwise,
+        } = module.node(head).kind
+        else {
+            continue;
+        };
+        let Some((subject, labels)) = tested(module, literals, &printing.canon, select) else {
+            continue;
+        };
+        let mut seen: HashSet<&Bits> = HashSet::new();
+        if !distinct(module, &printing.canon, &labels, &mut seen) {
+            continue;
+        }
+
+        let mut links = vec![head];
+        let mut arms = vec![(labels, then)];
+        let mut default = otherwise;
+        loop {
+            let next = canon(default);
+            let index = next.0 as usize;
+            let NodeKind::Mux {
+                select,
+                then,
+                otherwise,
+            } = module.node(next).kind
+            else {
+                break;
+            };
+            if !printing.emitted(next)
+                || !temporary_kind(module, literals, next)
+                || printing.readers[index] != 1
+                || printing.taker[index].is_some()
+            {
+                break;
+            }
+            let Some((other, labels)) = tested(module, literals, &printing.canon, select) else {
+                break;
+            };
+            if other != subject || !distinct(module, &printing.canon, &labels, &mut seen) {
+                break;
+            }
+            links.push(next);
+            arms.push((labels, then));
+            default = otherwise;
+        }
+
+        if arms.len() < CHAIN_LENGTH {
+            continue;
+        }
+        let arms = merged(arms, default, &printing.canon);
+        if arms.is_empty() {
+            continue;
+        }
+        for link in links {
+            linked[link.0 as usize] = true;
+        }
+        let case = Case {
+            subject,
+            arms,
+            default,
+        };
+        cases.insert(head, case);
+    }
+    cases
+}
+
+/// `arms` without those whose values print the same as `default`, and with
+/// the arms whose values print the same as one: the first of them, with the
+/// labels of the others after its own.
+fn merged(
+    arms: Vec<(Vec<NodeId>, NodeId)>,
+    default: NodeId,
+    canon: &[NodeId],
+) -> Vec<(Vec<NodeId>, NodeId)> {
+    let default = canon[default.0 as usize];
+    let mut merged: Vec<(Vec<NodeId>, NodeId)> = Vec::new();
+    let mut first: HashMap<NodeId, usize> = HashMap::new();
+    for (labels, value) in arms {
+        if canon[value.0 as usize] == default {
+            continue;
+        }
+        match first.get(&canon[value.0 as usize]) {
+            Some(&index) => merged[index].0.extend(labels),
+            None => {
+                first.insert(canon[value.0 as usize], merged.len());
+                merged.push((labels, value));
+            }
+        }
+    }
+    merged
+}
+
+/// The value `select` tests and the constants it compares it with: an `Eq`
+/// of a value that doesn't print as a literal and a `Const`, or an `Or` of
+/// such tests of one value. The constants come in the order the `Or` reads
+/// them.
+fn tested(
+    module: &Module,
+    literals: &[Option<String>],
+    canon: &[NodeId],
+    select: NodeId,
+) -> Option<(NodeId, Vec<NodeId>)> {
+    let canon_of = |id: NodeId| canon[id.0 as usize];
+    let constant = |id: NodeId| matches!(module.node(canon_of(id)).kind, NodeKind::Const(_));
+    let mut subject = None;
+    let mut labels = Vec::new();
+    // The tests left to read, the next one last.
+    let mut pending = vec![select];
+    while let Some(test) = pending.pop() {
+        match module.node(canon_of(test)).kind {
+            NodeKind::Binary(BinaryOp::Eq, left, right) => {
+                let (value, label) = match (constant(left), constant(right)) {
+                    (false, true) => (canon_of(left), right),
+                    (true, false) => (canon_of(right), left),
+                    _ => return None,
+                };
+                if literals[value.0 as usize].is_some() || *subject.get_or_insert(value) != value {
+                    return None;
+                }
+                labels.push(label);
+            }
+            NodeKind::Binary(BinaryOp::Or, left, right) => pending.extend([right, left]),
+            _ => return None,
+        }
+    }
+    subject.map(|subject| (subject, labels))
+}
+
+/// Whether the values of `labels` differ from each other and from `seen`,
+/// which gains them.
+fn distinct<'m>(
+    module: &'m Module,
+    canon: &[NodeId],
+    labels: &[NodeId],
+    seen: &mut HashSet<&'m Bits>,
+) -> bool {
+    labels.iter().all(|label| {
+        let NodeKind::Const(constant) = module.node(canon[label.0 as usize]).kind else {
+            unreachable!("a label is a constant");
+        };
+        seen.insert(module.constant(constant))
+    })
+}
+
 /// Which nodes and memories are emitted: what an output, an instance input
 /// or an assertion reads, as printed, and what an emitted node or memory
 /// reads in turn. An emitted register also reads its next value, an
 /// emitted sync read its address, and an emitted memory its write ports'
 /// operands. A memory is emitted when an emitted read reads it.
-fn live(module: &Module, canon: &[NodeId]) -> (Vec<bool>, Vec<bool>) {
+fn live(
+    module: &Module,
+    canon: &[NodeId],
+    cases: &HashMap<NodeId, Case>,
+) -> (Vec<bool>, Vec<bool>) {
     let mut live = vec![false; module.nodes.len()];
     let mut memories = vec![false; module.memories.len()];
     let outputs = module.outputs.iter().map(|output| output.node());
@@ -1698,7 +1935,11 @@ fn live(module: &Module, canon: &[NodeId]) -> (Vec<bool>, Vec<bool>) {
             continue;
         }
         let node = module.node(id);
-        let operands = verilog_operands(module, node.kind).chain(edge_operand(module, node));
+        let operands: Vec<NodeId> = match cases.get(&id) {
+            Some(case) => case.operands().collect(),
+            None => verilog_operands(module, node.kind).collect(),
+        };
+        let operands = operands.into_iter().chain(edge_operand(module, node));
         stack.extend(operands.map(|operand| canon[operand.0 as usize]));
         if let NodeKind::MemRead { memory, .. } = node.kind
             && declared(module.memory(memory))
@@ -1974,6 +2215,7 @@ fn nesting(
             let id = NodeId(index as u32);
             printing.emitted(id)
                 && temporary_kind(module, literals, id)
+                && !printing.cases.contains_key(&id)
                 && printing.readers[index] == 1
                 && printing.taker[index].is_none()
                 && printing.assigned[index].is_none()
@@ -2018,6 +2260,27 @@ fn nesting(
             && let OwnReset::Node(reset) = own_reset(module, reset)
         {
             nested[canon(reset)] = false;
+        }
+    }
+
+    // An async memory read inside a `case` block would make Icarus's `@*`
+    // sensitive to every word of the memory, which `-Wall` reports.
+    for case in printing.cases.values() {
+        let mut pending: Vec<usize> = case.operands().map(canon).collect();
+        while let Some(index) = pending.pop() {
+            if !nested[index] {
+                continue;
+            }
+            let kind = module.nodes[index].kind;
+            if let NodeKind::MemRead {
+                kind: ReadKind::Async,
+                ..
+            } = kind
+            {
+                nested[index] = false;
+            } else {
+                pending.extend(verilog_operands(module, kind).map(canon));
+            }
         }
     }
 
@@ -2479,6 +2742,26 @@ impl<'p> Printer<'p> {
         }
         line
     }
+}
+
+/// The `always @*` block of a chain's `case` statement, which assigns `target`.
+fn print_case(out: &mut String, printer: &Printer, case: &Case, target: &str) {
+    writeln!(out, "    always @* begin").unwrap();
+    let subject = format!("case ({})", printer.value(case.subject).text);
+    writeln!(out, "        {}", printer.fit(8, subject)).unwrap();
+    for (labels, value) in &case.arms {
+        let labels: Vec<&str> = labels.iter().map(|&label| printer.text(label)).collect();
+        let line = format!(
+            "{}: {target} = {};",
+            labels.join(", "),
+            printer.value(*value).text
+        );
+        writeln!(out, "            {}", printer.fit(12, line)).unwrap();
+    }
+    let line = format!("default: {target} = {};", printer.value(case.default).text);
+    writeln!(out, "            {}", printer.fit(12, line)).unwrap();
+    writeln!(out, "        endcase").unwrap();
+    writeln!(out, "    end").unwrap();
 }
 
 /// Writes `declaration`, between UNUSEDSIGNAL waivers if `unread`.
@@ -4734,5 +5017,212 @@ mod tests {
             .join()
             .unwrap();
         assert!(out.lines().all(|line| line.len() <= LINE_LIMIT));
+    }
+
+    #[test]
+    fn a_chain_of_three_tests_prints_as_a_case() {
+        let out = verilog(
+            "enum Op: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
+            module Sel(op: in Op, a: in u<8>, b: in u<8>, s: in u<8>) -> (y: out u<8>) {
+                y = match op {
+                    Op::Add => a +% b,
+                    Op::Slt => (a < b) as u<8>,
+                    Op::Xor => a ^ b,
+                    Op::Or | Op::And => a | b,
+                    _ => s,
+                };
+            }",
+        );
+        let case = "    always @* begin
+        case (op)
+            Op_Add: _t24 = a + b;
+            Op_Slt: _t24 = {7'd0, a < b};
+            Op_Xor: _t24 = a ^ b;
+            Op_Or, Op_And: _t24 = a | b;
+            default: _t24 = s;
+        endcase
+    end
+";
+        assert!(
+            out.contains(&format!("    reg [7:0] _t24;\n{case}")),
+            "{out}"
+        );
+        assert!(out.contains("assign y = _t24;"), "{out}");
+        assert!(!out.contains('?'), "{out}");
+        assert!(!out.contains("=="), "{out}");
+    }
+
+    #[test]
+    fn arms_that_print_the_same_are_one_arm() {
+        let out = verilog(
+            "enum Op: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
+            module Sel(op: in Op, a: in u<8>, b: in u<8>, s: in u<8>) -> (y: out u<8>) {
+                y = match op {
+                    Op::Add => a +% b,
+                    Op::Slt => a ^ b,
+                    Op::Xor | Op::Sll => b +% a,
+                    Op::Or => a ^ b,
+                    _ => s,
+                };
+            }",
+        );
+        let case = "        case (op)
+            Op_Add, Op_Xor, Op_Sll: _t23 = a + b;
+            Op_Slt, Op_Or: _t23 = a ^ b;
+            default: _t23 = s;
+        endcase
+";
+        assert!(out.contains(case), "{out}");
+    }
+
+    #[test]
+    fn an_async_memory_read_stays_out_of_a_case() {
+        let out = verilog(
+            "module Sel(ra: in u<3>, sel: in u<2>, a: in u<8>) -> (y: out u<8>) {
+                #[read(async)]
+                mem ram: [u<8>; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+                y = match sel { 0 => ram.read(ra) +% a, 1 => a, 2 => a ^ 3, _ => 0 };
+            }",
+        );
+        assert!(out.contains("    wire [7:0] _t"), "{out}");
+        assert!(out.contains(" = ram[ra];\n"), "{out}");
+        let case = out.split("case (sel)").nth(1).unwrap();
+        assert!(!case.contains("ram"), "{out}");
+    }
+
+    #[test]
+    fn an_arm_that_prints_as_the_default_is_left_out() {
+        let out = verilog(
+            "enum Op: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
+            module Sel(op: in Op, a: in u<8>, b: in u<8>, s: in u<8>) -> (y: out u<8>) {
+                y = match op { Op::Add => a +% b, Op::Slt => s, Op::Xor => a ^ b, _ => s };
+            }",
+        );
+        let case = "        case (op)
+            Op_Add: _t15 = a + b;
+            Op_Xor: _t15 = a ^ b;
+            default: _t15 = s;
+        endcase
+";
+        assert!(out.contains(case), "{out}");
+    }
+
+    #[test]
+    fn a_chain_whose_arms_all_print_as_the_default_stays_a_choice() {
+        let out = verilog(
+            "enum Op: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
+            module Sel(op: in Op, a: in u<8>, s: in u<8>) -> (y: out u<8>) {
+                y = match op { Op::Add => s, Op::Slt => s, Op::Xor => s, _ => s };
+            }",
+        );
+        assert!(!out.contains("case"), "{out}");
+    }
+
+    #[test]
+    fn a_chain_of_two_tests_stays_a_choice() {
+        let out = verilog(
+            "module Sel(op: in u<2>, a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+                y = match op { 0 => a, 1 => b, _ => a ^ b };
+            }",
+        );
+        assert!(
+            out.contains("assign y = op == 2'd0 ? a : op == 2'd1 ? b : a ^ b;"),
+            "{out}"
+        );
+        assert!(!out.contains("case"), "{out}");
+    }
+
+    #[test]
+    fn a_named_wire_takes_a_chain_as_a_reg() {
+        let out = verilog(
+            "module Sel(op: in u<2>, a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {
+                let class = match op { 0 => a, 1 => b, 2 => a +% b, _ => a -% b };
+                y = class;
+                z = class ^ a;
+            }",
+        );
+        assert!(
+            out.contains("    reg [7:0] \\class ;\n    always @* begin\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("        case (op)\n            2'd0: \\class = a;"),
+            "{out}"
+        );
+        assert!(
+            out.contains("            default: \\class = a - b;"),
+            "{out}"
+        );
+        assert!(out.contains("assign y = \\class ;"), "{out}");
+    }
+
+    #[test]
+    fn a_chain_reads_its_subject_and_not_its_tests() {
+        let out = verilog(
+            "enum State { Idle, Run(u<4>), Done, Halt }
+            module M(s: in State, a: in u<4>) -> (y: out u<4>, idle: out bool) {
+                y = match s {
+                    State::Idle => a,
+                    State::Done => a +% 1,
+                    State::Halt => 0,
+                    State::Run(n) => n,
+                };
+                idle = match s { State::Idle => true, _ => false };
+            }",
+        );
+        assert!(out.contains("wire [1:0] s_tag = s[5:4];"), "{out}");
+        assert!(out.contains("        case (s_tag)\n"), "{out}");
+        assert!(out.contains("            State_Halt: "), "{out}");
+        assert!(out.contains("            default: _t"), "{out}");
+        // The test of `Idle` the output reads is printed once, for the output.
+        assert!(
+            out.contains("assign idle = s_tag == State_Idle ? 1'b1 : 1'b0;"),
+            "{out}"
+        );
+        assert_eq!(out.matches("== State_Idle").count(), 1, "{out}");
+        assert!(!out.contains("== State_Done"), "{out}");
+    }
+
+    #[test]
+    fn a_chain_on_a_literal_stays_a_choice() {
+        let out = verilog(
+            "const K: u<2> = 1;
+            module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+                y = match K { 0 => a, 1 => b, 2 => a +% b, _ => a -% b };
+            }",
+        );
+        assert!(!out.contains("case"), "{out}");
+        assert!(out.contains("2'd1 == 2'd0 ? a : 2'd1 == 2'd1 ? b"), "{out}");
+    }
+
+    #[test]
+    fn a_repeated_constant_ends_a_chain() {
+        let out = verilog(
+            "module Top(x: in u<3>, a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+                y = match x { 0 => a, 1 => b, 2 => a ^ b, 2 => a & b, 3 => a | b, _ => a -% b };
+            }",
+        );
+        assert!(out.contains("            3'd2: _t"), "{out}");
+        assert!(
+            out.contains("= x == 3'd2 ? a & b : x == 3'd3 ? a | b : a - b;"),
+            "{out}"
+        );
+        assert_eq!(out.matches("3'd2").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn a_long_arm_splits_its_widest_temporary() {
+        let out = verilog(
+            "module Top(x: in u<2>, a: in u<64>, b: in u<64>, c: in u<64>) -> (y: out u<64>) {
+                y = match x {
+                    0 => (a +% b) ^ (b -% c) ^ (a & c) ^ (a | c) ^ (b *% c),
+                    1 => a,
+                    2 => b,
+                    _ => c,
+                };
+            }",
+        );
+        assert!(out.contains("case (x)"), "{out}");
+        assert!(out.lines().all(|line| line.len() <= LINE_LIMIT), "{out}");
     }
 }
