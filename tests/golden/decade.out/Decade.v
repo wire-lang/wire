@@ -8,14 +8,14 @@ module Decade (
 );
     reg [7:0] c;
     initial c = 8'd0;
-    wire _t5 = c == 8'd9;
+    wire done_t0 = c == 8'd9;
     always @(posedge clk) begin
         if (rst) begin
             c <= 8'd0;
         end else begin
-            c <= _t5 ? 8'd0 : en ? c + 8'd1 : c;
+            c <= done_t0 ? 8'd0 : en ? c + 8'd1 : c;
         end
     end
     assign count = c;
-    assign done = _t5;
+    assign done = done_t0;
 endmodule

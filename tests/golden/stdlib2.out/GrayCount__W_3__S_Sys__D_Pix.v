@@ -14,14 +14,14 @@ module GrayCount__W_3__S_Sys__D_Pix (
     reg [2:0] second;
     initial second = 3'd0;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [2:0] _t24 = {second[2:1], ^(second >> 0)};
+    wire [2:0] y_t0 = {second[2:1], ^(second >> 0)};
     /* verilator lint_on UNUSEDSIGNAL */
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [2:0] _t31 = {_t24[2], {^(second >> 1), _t24[0]}};
+    wire [2:0] y_t1 = {y_t0[2], {^(second >> 1), y_t0[0]}};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [2:0] _t6;
-    wire _t8;
-    wire _t16 = _t8 | (x == _t6 + 3'd1) | (x == _t6 - 3'd1);
+    wire [2:0] before_y;
+    wire stable_0_y;
+    wire _t0 = stable_0_y | (x == before_y + 3'd1) | (x == before_y - 3'd1);
     always @(posedge clk) begin
         if (rst) begin
             code <= 3'd0;
@@ -38,14 +38,14 @@ module GrayCount__W_3__S_Sys__D_Pix (
             second <= first;
         end
     end
-    past__N_1__T_u3__D_Sys \before (.clk(clk), .rst(rst), .x(x), .y(_t6));
-    stable__T_u3__D_Sys _i1 (.clk(clk), .rst(rst), .x(x), .y(_t8));
+    past__N_1__T_u3__D_Sys \before (.clk(clk), .rst(rst), .x(x), .y(before_y));
+    stable__T_u3__D_Sys stable_0 (.clk(clk), .rst(rst), .x(x), .y(stable_0_y));
 `ifndef SYNTHESIS
     always @(posedge clk) begin
         if (!(rst)) begin
-            if (!_t16) $error("the count changes by more than one between edges");
+            if (!_t0) $error("the count changes by more than one between edges");
         end
     end
 `endif
-    assign y = {^(second >> 2), _t31[1:0]};
+    assign y = {^(second >> 2), y_t1[1:0]};
 endmodule

@@ -16,26 +16,26 @@ module uart__DATA_WIDTH_8 (
     output wire rx_overrun_error,
     output wire rx_frame_error
 );
-    wire _t30;
-    wire _t24;
-    wire [7:0] _t17;
-    wire _t16;
-    wire _t31;
-    wire _t32;
-    wire _t18;
-    wire _t19;
-    wire _t20;
-    wire _t25;
-    wire [7:0] _t26;
-    UartRx__W_8 rx (.clk(clk), .rst(rst), .rxd(rxd), .prescale(prescale), .dst_ready(m_axis_tready), .dst_valid(_t16), .dst_data(_t17), .busy(_t18), .overrun_error(_t19), .frame_error(_t20));
-    AsStream__T_u8 s_axis (.data(s_axis_tdata), .valid(s_axis_tvalid), .dst_ready(_t30), .ready(_t24), .dst_valid(_t25), .dst_data(_t26));
-    UartTx__W_8 tx (.clk(clk), .rst(rst), .src_valid(_t25), .src_data(_t26), .prescale(prescale), .src_ready(_t30), .txd(_t31), .busy(_t32));
-    assign s_axis_tready = _t24;
-    assign m_axis_tdata = _t17;
-    assign m_axis_tvalid = _t16;
-    assign txd = _t31;
-    assign tx_busy = _t32;
-    assign rx_busy = _t18;
-    assign rx_overrun_error = _t19;
-    assign rx_frame_error = _t20;
+    wire tx_src_ready;
+    wire s_axis_ready;
+    wire [7:0] rx_dst_data;
+    wire rx_dst_valid;
+    wire tx_txd;
+    wire tx_busy_1;
+    wire rx_busy_1;
+    wire rx_overrun_error_1;
+    wire rx_frame_error_1;
+    wire s_axis_dst_valid;
+    wire [7:0] s_axis_dst_data;
+    UartRx__W_8 rx (.clk(clk), .rst(rst), .rxd(rxd), .prescale(prescale), .dst_ready(m_axis_tready), .dst_valid(rx_dst_valid), .dst_data(rx_dst_data), .busy(rx_busy_1), .overrun_error(rx_overrun_error_1), .frame_error(rx_frame_error_1));
+    AsStream__T_u8 s_axis (.data(s_axis_tdata), .valid(s_axis_tvalid), .dst_ready(tx_src_ready), .ready(s_axis_ready), .dst_valid(s_axis_dst_valid), .dst_data(s_axis_dst_data));
+    UartTx__W_8 tx (.clk(clk), .rst(rst), .src_valid(s_axis_dst_valid), .src_data(s_axis_dst_data), .prescale(prescale), .src_ready(tx_src_ready), .txd(tx_txd), .busy(tx_busy_1));
+    assign s_axis_tready = s_axis_ready;
+    assign m_axis_tdata = rx_dst_data;
+    assign m_axis_tvalid = rx_dst_valid;
+    assign txd = tx_txd;
+    assign tx_busy = tx_busy_1;
+    assign rx_busy = rx_busy_1;
+    assign rx_overrun_error = rx_overrun_error_1;
+    assign rx_frame_error = rx_frame_error_1;
 endmodule

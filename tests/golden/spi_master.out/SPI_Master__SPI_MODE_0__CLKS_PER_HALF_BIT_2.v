@@ -26,17 +26,20 @@ module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
     reg [7:0] rx_byte;
     reg [2:0] rx_bit;
     reg spi_clk_out;
-    wire _t27 = edges_left != 5'd0;
+    wire ready_t0 = edges_left != 5'd0;
     wire at_leading = tick == 2'd1;
     wire at_trailing = tick == 2'd3;
-    wire _t37 = at_leading | at_trailing;
-    wire [4:0] _t53 = i_TX_DV ? 5'h10 : _t27 ? (_t37 ? edges_left - 5'd1 : edges_left) : edges_left;
-    wire _t59 = tx_dv & 1'b1;
+    wire edges_left_t0 = at_leading | at_trailing;
+    wire [4:0] edges_left_t1 = edges_left_t0 ? edges_left - 5'd1 : edges_left;
+    wire [4:0] edges_left_t2 = ready_t0 ? edges_left_t1 : edges_left;
+    wire [4:0] edges_left_t3 = i_TX_DV ? 5'h10 : edges_left_t2;
+    wire spi_clk_t0 = i_TX_DV ? spi_clk : ready_t0 ? (edges_left_t0 ? ~spi_clk : spi_clk) : spi_clk;
+    wire mosi_t0 = tx_dv & 1'b1;
     wire shift_edge = trailing;
     wire sample_edge = leading;
-    wire [7:0] _t82 = (rx_byte & ~(8'd1 << rx_bit)) | {7'd0, i_SPI_MISO} << rx_bit;
-    wire [7:0] _t89 = sample_edge ? _t82 : rx_byte;
-    wire [7:0] _t92 = ready ? rx_byte : _t89;
+    wire [7:0] rx_byte_t0 = (rx_byte & ~(8'd1 << rx_bit)) | {7'd0, i_SPI_MISO} << rx_bit;
+    wire [7:0] rx_byte_t1 = sample_edge ? rx_byte_t0 : rx_byte;
+    wire [7:0] rx_byte_t2 = ready ? rx_byte : rx_byte_t1;
     always @(posedge i_Clk or negedge i_Rst_L) begin
         if (!i_Rst_L) begin
             ready <= 1'b0;
@@ -54,18 +57,18 @@ module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
             rx_bit <= 3'd7;
             spi_clk_out <= 1'b0;
         end else begin
-            ready <= i_TX_DV ? 1'b0 : _t27 ? 1'b0 : 1'b1;
-            edges_left <= _t53;
-            tick <= i_TX_DV ? tick : _t27 ? tick + 2'd1 : tick;
-            spi_clk <= i_TX_DV ? spi_clk : _t27 ? (_t37 ? ~spi_clk : spi_clk) : spi_clk;
-            leading <= i_TX_DV ? 1'b0 : _t27 ? at_leading : 1'b0;
-            trailing <= i_TX_DV ? 1'b0 : _t27 ? at_trailing : 1'b0;
+            ready <= i_TX_DV ? 1'b0 : ready_t0 ? 1'b0 : 1'b1;
+            edges_left <= edges_left_t3;
+            tick <= i_TX_DV ? tick : ready_t0 ? tick + 2'd1 : tick;
+            spi_clk <= spi_clk_t0;
+            leading <= i_TX_DV ? 1'b0 : ready_t0 ? at_leading : 1'b0;
+            trailing <= i_TX_DV ? 1'b0 : ready_t0 ? at_trailing : 1'b0;
             tx_dv <= i_TX_DV;
             tx_byte <= i_TX_DV ? i_TX_Byte : tx_byte;
-            mosi <= ready ? mosi : _t59 ? tx_byte[7] : shift_edge ? tx_byte[tx_bit] : mosi;
-            tx_bit <= ready ? 3'd7 : _t59 ? 3'd6 : shift_edge ? tx_bit - 3'd1 : tx_bit;
+            mosi <= ready ? mosi : mosi_t0 ? tx_byte[7] : shift_edge ? tx_byte[tx_bit] : mosi;
+            tx_bit <= ready ? 3'd7 : mosi_t0 ? 3'd6 : shift_edge ? tx_bit - 3'd1 : tx_bit;
             rx_dv <= ready ? 1'b0 : sample_edge ? rx_bit == 3'd0 : 1'b0;
-            rx_byte <= _t92;
+            rx_byte <= rx_byte_t2;
             rx_bit <= ready ? 3'd7 : sample_edge ? rx_bit - 3'd1 : rx_bit;
             spi_clk_out <= spi_clk;
         end

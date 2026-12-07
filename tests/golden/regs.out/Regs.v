@@ -11,15 +11,15 @@ module Regs (
     reg [31:0] file;
     initial file = 32'd0;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [31:0] _t8 = file >> {raddr, 3'd0};
+    wire [31:0] rdata_t0 = file >> {raddr, 3'd0};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [4:0] _t11 = {waddr, 3'd0};
+    wire [4:0] file_t0 = {waddr, 3'd0};
     always @(posedge clk) begin
         if (rst) begin
             file <= 32'd0;
         end else begin
-            file <= we ? (file & ~(32'hff << _t11)) | {24'd0, wdata} << _t11 : file;
+            file <= we ? (file & ~(32'hff << file_t0)) | {24'd0, wdata} << file_t0 : file;
         end
     end
-    assign rdata = _t8[7:0];
+    assign rdata = rdata_t0[7:0];
 endmodule

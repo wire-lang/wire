@@ -9,14 +9,14 @@ module Top (
     output wire neg,
     output wire [7:0] d
 );
-    wire [3:0] _t2 = $unsigned(c);
-    wire [17:0] _t9;
-    wire [17:0] s = _t9;
-    wire [7:0] _t14;
-    wire signed [3:0] _i0_1_c = $signed(_t2);
-    mul_add _i0_1 (.clk(clk), .rst(rst), .a(a), .b(b), .c(_i0_1_c), .out(_t9));
-    delay__N_2 _i1 (.clk(clk), .rst(rst), .x(a), .out(_t14));
+    wire [3:0] c_u = $unsigned(c);
+    wire [17:0] mul_add_0_out;
+    wire [17:0] s = mul_add_0_out;
+    wire [7:0] delay_0_out;
+    wire signed [3:0] mul_add_0_c = $signed(c_u);
+    mul_add mul_add_0 (.clk(clk), .rst(rst), .a(a), .b(b), .c(mul_add_0_c), .out(mul_add_0_out));
+    delay__N_2 delay_0 (.clk(clk), .rst(rst), .x(a), .out(delay_0_out));
     assign sum = s[17:1];
     assign neg = s[0];
-    assign d = _t14;
+    assign d = delay_0_out;
 endmodule

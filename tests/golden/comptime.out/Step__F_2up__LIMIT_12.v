@@ -10,13 +10,13 @@ module Step__F_2up__LIMIT_12 (
     reg [7:0] r;
     initial r = 8'd1;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [15:0] _t5 = 16'h30c;
+    wire [15:0] r_t0 = 16'h30c;
     /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge clk) begin
         if (rst) begin
             r <= 8'd1;
         end else begin
-            r <= 8'hc <= r ? x : r + _t5[15:8];
+            r <= 8'hc <= r ? x : r + r_t0[15:8];
         end
     end
     assign y = r;

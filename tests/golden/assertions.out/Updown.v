@@ -11,25 +11,25 @@ module Updown (
     /* verilator lint_off UNSIGNED */
     reg [3:0] c;
     initial c = 4'd0;
-    wire _t7 = up & (c != 4'hf);
-    wire _t10 = c != 4'd0;
-    wire [3:0] _t13 = c + 4'd1;
-    wire [3:0] _t15 = c - 4'd1;
-    wire _t19 = down & _t10;
-    wire [3:0] _t28 = 1'b0 ? _t13 : _t15;
+    wire c_t0 = up & (c != 4'hf);
+    wire c_t1 = c != 4'd0;
+    wire [3:0] c_t2 = c + 4'd1;
+    wire [3:0] c_t3 = c - 4'd1;
+    wire c_t4 = down & c_t1;
+    wire [3:0] c_t5 = 1'b0 ? c_t2 : c_t3;
     always @(posedge clk) begin
         if (rst) begin
             c <= 4'd0;
         end else begin
-            c <= _t7 ? (1'b1 ? _t13 : _t15) : _t19 ? _t28 : c;
+            c <= c_t0 ? (1'b1 ? c_t2 : c_t3) : c_t4 ? c_t5 : c;
         end
     end
 `ifndef SYNTHESIS
     always @(posedge clk) begin
         if (!(rst)) begin
-            if (_t7 && !(1'b1 | _t10)) $error("never below 0");
-            if (!_t7 && _t19 && !(1'b0 | _t10)) $error("never below 0");
-            if (!_t7 && _t19 && !(_t28 < 4'hf)) $error("steps down");
+            if (c_t0 && !(1'b1 | c_t1)) $error("never below 0");
+            if (!c_t0 && c_t4 && !(1'b0 | c_t1)) $error("never below 0");
+            if (!c_t0 && c_t4 && !(c_t5 < 4'hf)) $error("steps down");
             if (!(~(up & down))) $error("one direction at a time");
         end
     end

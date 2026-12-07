@@ -24,24 +24,25 @@ module UartTx__W_8 (
     initial sending = 1'b0;
     reg [7:0] shift;
     initial shift = 8'd0;
-    wire _t14 = timer != 19'd0;
+    wire state_t0 = timer != 19'd0;
     wire [1:0] state_tag = state[4:3];
     wire state_is_Idle = state_tag == TxState_Idle;
-    wire [18:0] _t27 = {prescale, 3'd0};
-    wire [18:0] _t29 = _t27 - 19'd1;
-    wire [2:0] _t39 = state[2:0];
+    wire [18:0] timer_t0 = {prescale, 3'd0};
+    wire [18:0] timer_t1 = timer_t0 - 19'd1;
+    wire [2:0] state_t1 = state[2:0];
     wire state_is_Data = state_tag == TxState_Data;
-    wire [4:0] _t60 = _t39 == 3'd7 ? {TxState_Stop, 3'd0} : {TxState_Data, _t39 + 3'd1};
-    wire [7:0] _t68 = state_is_Data ? shift >> 1 : shift;
-    wire [4:0] _t70 = state_is_Data ? _t60 : {TxState_Idle, 3'd0};
-    wire [18:0] _t72 = state_is_Idle ? (src_valid ? _t29 : timer) : state_is_Data ? _t29 : _t27;
-    wire [7:0] _t74 = state_is_Idle ? (src_valid ? src_data : shift) : _t68;
-    wire _t75 = state_is_Idle ? (src_valid ? 1'b0 : line) : state_is_Data ? shift[0] : 1'b1;
-    wire [4:0] _t76 = state_is_Idle ? (src_valid ? {TxState_Data, 3'd0} : state) : _t70;
-    wire [18:0] _t78 = _t14 ? timer - 19'd1 : _t72;
-    wire [7:0] _t80 = _t14 ? shift : _t74;
-    wire _t81 = _t14 ? line : _t75;
-    wire [4:0] _t82 = _t14 ? state : _t76;
+    wire [4:0] state_t2 = state_t1 == 3'd7 ? {TxState_Stop, 3'd0} : {TxState_Data, state_t1 + 3'd1};
+    wire [18:0] timer_t2 = state_is_Data ? timer_t1 : timer_t0;
+    wire [7:0] shift_t0 = state_is_Data ? shift >> 1 : shift;
+    wire [4:0] state_t3 = state_is_Data ? state_t2 : {TxState_Idle, 3'd0};
+    wire [18:0] timer_t3 = state_is_Idle ? (src_valid ? timer_t1 : timer) : timer_t2;
+    wire [7:0] shift_t1 = state_is_Idle ? (src_valid ? src_data : shift) : shift_t0;
+    wire line_t0 = state_is_Idle ? (src_valid ? 1'b0 : line) : state_is_Data ? shift[0] : 1'b1;
+    wire [4:0] state_t4 = state_is_Idle ? (src_valid ? {TxState_Data, 3'd0} : state) : state_t3;
+    wire [18:0] timer_t4 = state_t0 ? timer - 19'd1 : timer_t3;
+    wire [7:0] shift_t2 = state_t0 ? shift : shift_t1;
+    wire line_t1 = state_t0 ? line : line_t0;
+    wire [4:0] state_t5 = state_t0 ? state : state_t4;
     always @(posedge clk) begin
         if (rst) begin
             state <= 5'd0;
@@ -50,15 +51,15 @@ module UartTx__W_8 (
             line <= 1'b1;
             sending <= 1'b0;
         end else begin
-            state <= _t82;
-            timer <= _t78;
-            ready <= _t14 ? 1'b0 : state_is_Idle ? (src_valid ? ~ready : 1'b1) : ready;
-            line <= _t81;
-            sending <= _t14 ? sending : state_is_Idle ? (src_valid ? 1'b1 : 1'b0) : sending;
+            state <= state_t5;
+            timer <= timer_t4;
+            ready <= state_t0 ? 1'b0 : state_is_Idle ? (src_valid ? ~ready : 1'b1) : ready;
+            line <= line_t1;
+            sending <= state_t0 ? sending : state_is_Idle ? (src_valid ? 1'b1 : 1'b0) : sending;
         end
     end
     always @(posedge clk) begin
-        shift <= _t80;
+        shift <= shift_t2;
     end
     assign src_ready = ready;
     assign txd = line;

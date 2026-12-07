@@ -14,22 +14,22 @@ module Top (
         store[2] = 4'd3;
         store[3] = 4'd4;
     end
-    reg [3:0] _t10;
+    reg [3:0] store_rdata;
     reg [3:0] sum_q;
     initial sum_q = 4'd0;
-    wire [3:0] _t5;
-    wire [3:0] sum_q_1 = _t5 ^ a;
+    wire [3:0] u_acc_y;
+    wire [3:0] sum_q_1 = u_acc_y ^ a;
     always @(posedge clk) begin
         if (rst) begin
             sum_q <= 4'd0;
         end else begin
-            sum_q <= _t5 + sum_q_1;
+            sum_q <= u_acc_y + sum_q_1;
         end
     end
     always @(posedge clk) begin
-        _t10 <= store[sel];
+        store_rdata <= store[sel];
     end
-    Accumulate u_acc (.clk(clk), .rst(rst), .x(a), .y(_t5));
+    Accumulate u_acc (.clk(clk), .rst(rst), .x(a), .y(u_acc_y));
     assign total = sum_q;
-    assign picked = _t10;
+    assign picked = store_rdata;
 endmodule

@@ -10,18 +10,22 @@ module Updown (
 );
     reg [3:0] c;
     initial c = 4'd0;
-    wire _t9 = up & ~down;
-    wire _t11 = c == 4'hf;
-    wire _t18 = down & ~up;
-    wire _t20 = c == 4'd0;
-    wire _t28 = _t9 ? (_t11 ? 1'b1 : 1'b0) : _t18 ? (_t20 ? 1'b1 : 1'b0) : 1'b0;
+    wire at_limit_t0 = up & ~down;
+    wire at_limit_t1 = c == 4'hf;
+    wire at_limit_t2 = down & ~up;
+    wire at_limit_t3 = c == 4'd0;
+    wire at_limit_t4 = at_limit_t2 ? (at_limit_t3 ? 1'b1 : 1'b0) : 1'b0;
+    wire at_limit_t5 = at_limit_t0 ? (at_limit_t1 ? 1'b1 : 1'b0) : at_limit_t4;
+    wire [3:0] c_t0 = at_limit_t2 ? (at_limit_t3 ? c : c - 4'd1) : c;
+    wire [3:0] c_t1 = at_limit_t0 ? (at_limit_t1 ? c : c + 4'd1) : c_t0;
+    wire [3:0] c_t2 = clear ? 4'd0 : c_t1;
     always @(posedge clk) begin
         if (rst) begin
             c <= 4'd0;
         end else begin
-            c <= clear ? 4'd0 : _t9 ? (_t11 ? c : c + 4'd1) : _t18 ? (_t20 ? c : c - 4'd1) : c;
+            c <= c_t2;
         end
     end
     assign count = c;
-    assign at_limit = clear ? 1'b0 : _t28;
+    assign at_limit = clear ? 1'b0 : at_limit_t5;
 endmodule

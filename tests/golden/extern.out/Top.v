@@ -14,12 +14,12 @@ module Top (
     wire clk_fb;
     reg [7:0] count;
     initial count = 8'd0;
-    wire [7:0] _t0 = $unsigned(a);
-    wire [7:0] _t1 = $unsigned(b);
-    wire signed [31:0] _i1_p;
-    wire [31:0] _t9 = $unsigned(_i1_p);
-    wire _t5;
-    wire _t13 = count[7];
+    wire [7:0] a_u = $unsigned(a);
+    wire [7:0] b_u = $unsigned(b);
+    wire signed [31:0] Mac_0_p;
+    wire [31:0] Mac_0_p_u = $unsigned(Mac_0_p);
+    wire pll_LOCKED;
+    wire Pad_0_t0 = count[7];
     always @(posedge clk_pix) begin
         if (rst_pix) begin
             count <= 8'd0;
@@ -27,12 +27,12 @@ module Top (
             count <= count + 8'd1;
         end
     end
-    PLLE2_BASE #(.CLKFBOUT_MULT(10), .CLKOUT0_DIVIDE(40), .BANDWIDTH("OPTIMIZED")) pll (.CLKIN1(clk), .CLKFBIN(clk_fb), .CLKOUT0(clk_pix), .CLKFBOUT(clk_fb), .LOCKED(_t5));
-    wire signed [7:0] _i1_a = $signed(_t0);
-    wire signed [7:0] _i1_b = $signed(_t1);
-    dsp_mac #(.WIDTH(8)) _i1 (.clk(clk), .rst(rst), .a(_i1_a), .b(_i1_b), .p(_i1_p));
-    Pad _i2 (.o(_t13), .io(led));
-    assign p = $signed(_t9);
-    assign locked = _t5;
+    PLLE2_BASE #(.CLKFBOUT_MULT(10), .CLKOUT0_DIVIDE(40), .BANDWIDTH("OPTIMIZED")) pll (.CLKIN1(clk), .CLKFBIN(clk_fb), .CLKOUT0(clk_pix), .CLKFBOUT(clk_fb), .LOCKED(pll_LOCKED));
+    wire signed [7:0] Mac_0_a = $signed(a_u);
+    wire signed [7:0] Mac_0_b = $signed(b_u);
+    dsp_mac #(.WIDTH(8)) Mac_0 (.clk(clk), .rst(rst), .a(Mac_0_a), .b(Mac_0_b), .p(Mac_0_p));
+    Pad Pad_0 (.o(Pad_0_t0), .io(led));
+    assign p = $signed(Mac_0_p_u);
+    assign locked = pll_LOCKED;
     assign frame = count;
 endmodule

@@ -5,7 +5,7 @@ module Top (
     input wire en,
     output wire [3:0] n
 );
-    wire [3:0] _t3;
-    Count _i0 (.clk(clk), .rst(rst), .en(en), .n(_t3));
-    assign n = _t3;
+    wire [3:0] Count_0_n;
+    Count Count_0 (.clk(clk), .rst(rst), .en(en), .n(Count_0_n));
+    assign n = Count_0_n;
 endmodule

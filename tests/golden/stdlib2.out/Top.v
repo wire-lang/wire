@@ -13,23 +13,23 @@ module Top (
 );
     reg [3:0] n;
     initial n = 4'd0;
-    wire _t31;
-    wire [7:0] _t32;
-    wire [3:0] _t36;
-    wire _t38;
-    wire _t18;
-    wire _t10;
-    wire [1:0] _t14 = {go, _t10};
-    wire _t12;
-    wire _t8;
-    wire [7:0] _t9;
-    wire _t24;
-    wire _t19;
-    wire [7:0] _t20;
-    wire _t30;
-    wire _t25;
-    wire [7:0] _t26;
-    wire _t41 = go & (n == 4'd0);
+    wire AsyncFifo_0_dst_valid;
+    wire [7:0] AsyncFifo_0_dst_data;
+    wire [3:0] GrayCount_0_y;
+    wire PulseSync_0_y;
+    wire Fifo_0_src_ready;
+    wire source_last;
+    wire [1:0] sending_t0 = {go, source_last};
+    wire sending_y;
+    wire source_out_valid;
+    wire [7:0] source_out_data;
+    wire Skid_0_src_ready;
+    wire Fifo_0_dst_valid;
+    wire [7:0] Fifo_0_dst_data;
+    wire AsyncFifo_0_src_ready;
+    wire Skid_0_dst_valid;
+    wire [7:0] Skid_0_dst_data;
+    wire PulseSync_0_t0 = go & (n == 4'd0);
     always @(posedge clk) begin
         if (rst) begin
             n <= 4'd0;
@@ -37,15 +37,15 @@ module Top (
             n <= n + 4'd1;
         end
     end
-    Counter source (.clk(clk), .rst(rst), .en(_t12), .out_ready(_t18), .out_valid(_t8), .out_data(_t9), .last(_t10));
-    Mealy__S_4Mode__I_t2_bool_bool__O_bool__step_9mode_step__init_x0__D_Sys sending (.clk(clk), .rst(rst), .x(_t14), .y(_t12));
-    Fifo__T_u8__DEPTH_3__D_Sys _i2 (.clk(clk), .rst(rst), .src_valid(_t8), .src_data(_t9), .dst_ready(_t24), .src_ready(_t18), .dst_valid(_t19), .dst_data(_t20));
-    Skid__T_u8__D_Sys _i3 (.clk(clk), .rst(rst), .src_valid(_t19), .src_data(_t20), .dst_ready(_t30), .src_ready(_t24), .dst_valid(_t25), .dst_data(_t26));
-    AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix _i4 (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .src_valid(_t25), .src_data(_t26), .dst_ready(words_ready), .src_ready(_t30), .dst_valid(_t31), .dst_data(_t32));
-    GrayCount__W_4__S_Sys__D_Pix _i5 (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(n), .y(_t36));
-    PulseSync__S_Sys__D_Pix _i6 (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(_t41), .y(_t38));
-    assign words_valid = _t31;
-    assign words_data = _t32;
-    assign ticks = _t36;
-    assign started = _t38;
+    Counter source (.clk(clk), .rst(rst), .en(sending_y), .out_ready(Fifo_0_src_ready), .out_valid(source_out_valid), .out_data(source_out_data), .last(source_last));
+    Mealy__S_4Mode__I_t2_bool_bool__O_bool__step_9mode_step__init_x0__D_Sys sending (.clk(clk), .rst(rst), .x(sending_t0), .y(sending_y));
+    Fifo__T_u8__DEPTH_3__D_Sys Fifo_0 (.clk(clk), .rst(rst), .src_valid(source_out_valid), .src_data(source_out_data), .dst_ready(Skid_0_src_ready), .src_ready(Fifo_0_src_ready), .dst_valid(Fifo_0_dst_valid), .dst_data(Fifo_0_dst_data));
+    Skid__T_u8__D_Sys Skid_0 (.clk(clk), .rst(rst), .src_valid(Fifo_0_dst_valid), .src_data(Fifo_0_dst_data), .dst_ready(AsyncFifo_0_src_ready), .src_ready(Skid_0_src_ready), .dst_valid(Skid_0_dst_valid), .dst_data(Skid_0_dst_data));
+    AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix AsyncFifo_0 (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .src_valid(Skid_0_dst_valid), .src_data(Skid_0_dst_data), .dst_ready(words_ready), .src_ready(AsyncFifo_0_src_ready), .dst_valid(AsyncFifo_0_dst_valid), .dst_data(AsyncFifo_0_dst_data));
+    GrayCount__W_4__S_Sys__D_Pix GrayCount_0 (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(n), .y(GrayCount_0_y));
+    PulseSync__S_Sys__D_Pix PulseSync_0 (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(PulseSync_0_t0), .y(PulseSync_0_y));
+    assign words_valid = AsyncFifo_0_dst_valid;
+    assign words_data = AsyncFifo_0_dst_data;
+    assign ticks = GrayCount_0_y;
+    assign started = PulseSync_0_y;
 endmodule

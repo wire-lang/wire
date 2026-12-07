@@ -10,12 +10,12 @@ module DecadeIndex (
     /* verilator lint_off UNSIGNED */
     reg [3:0] c;
     initial c = 4'd0;
-    wire [3:0] _t6 = 4'ha - 4'd1;
+    wire [3:0] c_t0 = 4'ha - 4'd1;
     always @(posedge clk) begin
         if (rst) begin
             c <= 4'd0;
         end else begin
-            c <= en ? (_t6 <= c ? c - _t6 : c + 4'd1) : c;
+            c <= en ? (c_t0 <= c ? c - c_t0 : c + 4'd1) : c;
         end
     end
     assign count = c;

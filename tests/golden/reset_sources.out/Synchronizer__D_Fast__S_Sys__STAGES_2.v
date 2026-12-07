@@ -7,17 +7,17 @@ module Synchronizer__D_Fast__S_Sys__STAGES_2 (
     /* verilator lint_off SYNCASYNCNET */
     reg [1:0] stages;
     initial stages = 2'd3;
-    wire _t9 = stages[1];
+    wire rst_t0 = stages[1];
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [1:0] _t5 = {_t9, 1'b0};
+    wire [1:0] stages_t0 = {rst_t0, 1'b0};
     /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge fclk or posedge raw) begin
         if (raw) begin
             stages <= 2'd3;
         end else begin
-            stages <= {stages[0], _t5[0]};
+            stages <= {stages[0], stages_t0[0]};
         end
     end
-    assign rst = _t9;
+    assign rst = rst_t0;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

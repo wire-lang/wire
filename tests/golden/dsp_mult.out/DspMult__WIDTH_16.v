@@ -24,10 +24,10 @@ module DspMult__WIDTH_16 (
     initial product = 32'd0;
     reg [31:0] result;
     initial result = 32'd0;
-    wire [15:0] _t0 = $unsigned(input_a_tdata);
-    wire [15:0] _t2 = $unsigned(input_b_tdata);
-    wire _t17 = input_a_tvalid & input_b_tvalid;
-    wire transfer = _t17 & output_tready;
+    wire [15:0] input_a_tdata_u = $unsigned(input_a_tdata);
+    wire [15:0] input_b_tdata_u = $unsigned(input_b_tdata);
+    wire output_tvalid_t0 = input_a_tvalid & input_b_tvalid;
+    wire transfer = output_tvalid_t0 & output_tready;
     always @(posedge clk) begin
         if (rst) begin
             a0 <= 16'd0;
@@ -37,9 +37,9 @@ module DspMult__WIDTH_16 (
             product <= 32'd0;
             result <= 32'd0;
         end else begin
-            a0 <= transfer ? _t0 : a0;
+            a0 <= transfer ? input_a_tdata_u : a0;
             a1 <= transfer ? a0 : a1;
-            b0 <= transfer ? _t2 : b0;
+            b0 <= transfer ? input_b_tdata_u : b0;
             b1 <= transfer ? b0 : b1;
             product <= transfer ? {{16{a1[15]}}, a1} * {{16{b1[15]}}, b1} : product;
             result <= transfer ? product : result;
@@ -48,5 +48,5 @@ module DspMult__WIDTH_16 (
     assign input_a_tready = input_b_tvalid & output_tready;
     assign input_b_tready = input_a_tvalid & output_tready;
     assign output_tdata = $signed(result);
-    assign output_tvalid = _t17;
+    assign output_tvalid = output_tvalid_t0;
 endmodule

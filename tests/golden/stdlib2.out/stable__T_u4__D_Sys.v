@@ -7,7 +7,7 @@ module stable__T_u4__D_Sys (
 );
     reg armed;
     initial armed = 1'b0;
-    wire [3:0] _t6;
+    wire [3:0] delay_0_y;
     always @(posedge clk) begin
         if (rst) begin
             armed <= 1'b0;
@@ -15,6 +15,6 @@ module stable__T_u4__D_Sys (
             armed <= 1'b1;
         end
     end
-    delay__N_1__T_u4__D_Sys _i0 (.clk(clk), .rst(rst), .x(x), .y(_t6));
-    assign y = ~armed | (x == _t6);
+    delay__N_1__T_u4__D_Sys delay_0 (.clk(clk), .rst(rst), .x(x), .y(delay_0_y));
+    assign y = ~armed | (x == delay_0_y);
 endmodule

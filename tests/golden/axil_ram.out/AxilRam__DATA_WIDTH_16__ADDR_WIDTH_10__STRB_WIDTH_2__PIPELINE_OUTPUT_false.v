@@ -39,19 +39,19 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
     initial arready = 1'b0;
     reg rvalid;
     initial rvalid = 1'b0;
-    wire [7:0] _t39;
-    wire [7:0] _t33;
-    wire [15:0] lanes = {_t39, _t33};
+    wire [7:0] lane_1_read_data;
+    wire [7:0] lane_0_read_data;
+    wire [15:0] lanes = {lane_1_read_data, lane_0_read_data};
     wire [15:0] rdata = lanes;
     wire taken = s_axil_rready;
     wire write = s_axil_awvalid & s_axil_wvalid & (~bvalid | s_axil_bready) & ~write_ready;
-    wire _t48 = write & s_axil_wstrb[0];
-    wire [8:0] _t49 = s_axil_awaddr[9:1];
-    wire [7:0] _t50 = s_axil_wdata[7:0];
+    wire lane_0_t0 = write & s_axil_wstrb[0];
+    wire [8:0] lane_0_t1 = s_axil_awaddr[9:1];
+    wire [7:0] lane_0_t2 = s_axil_wdata[7:0];
     wire read = s_axil_arvalid & (~rvalid | taken) & ~arready;
-    wire [8:0] _t57 = s_axil_araddr[9:1];
-    wire _t59 = write & s_axil_wstrb[1];
-    wire [7:0] _t61 = s_axil_wdata[15:8];
+    wire [8:0] lane_0_t3 = s_axil_araddr[9:1];
+    wire lane_1_t0 = write & s_axil_wstrb[1];
+    wire [7:0] lane_1_t1 = s_axil_wdata[15:8];
     always @(posedge clk) begin
         if (rst) begin
             write_ready <= 1'b0;
@@ -65,8 +65,8 @@ module AxilRam__DATA_WIDTH_16__ADDR_WIDTH_10__STRB_WIDTH_2__PIPELINE_OUTPUT_fals
             rvalid <= read | (rvalid & ~taken);
         end
     end
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_0 (.clk(clk), .rst(rst), .write(_t48), .write_addr(_t49), .write_data(_t50), .read(read), .read_addr(_t57), .read_data(_t33));
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (.clk(clk), .rst(rst), .write(_t59), .write_addr(_t49), .write_data(_t61), .read(read), .read_addr(_t57), .read_data(_t39));
+    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_0 (.clk(clk), .rst(rst), .write(lane_0_t0), .write_addr(lane_0_t1), .write_data(lane_0_t2), .read(read), .read_addr(lane_0_t3), .read_data(lane_0_read_data));
+    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (.clk(clk), .rst(rst), .write(lane_1_t0), .write_addr(lane_0_t1), .write_data(lane_1_t1), .read(read), .read_addr(lane_0_t3), .read_data(lane_1_read_data));
     assign s_axil_awready = write_ready;
     assign s_axil_wready = write_ready;
     assign s_axil_bresp = Resp_Okay;

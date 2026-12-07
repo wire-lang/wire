@@ -6,22 +6,22 @@ module SyncPtr__W_5__S_Wr__D_Rd (
     output wire [4:0] y
 );
     /* verilator lint_off SYNCASYNCNET */
-    wire _t25;
-    wire _t22;
-    wire _t19;
-    wire _t16;
-    wire _t13;
-    wire [4:0] bits = {_t25, {_t22, {_t19, {_t16, _t13}}}};
-    wire _t14 = ptr[0];
-    wire _t17 = ptr[1];
-    wire _t20 = ptr[2];
-    wire _t23 = ptr[3];
-    wire _t26 = ptr[4];
-    Sync2__S_Wr__D_Rd _i0 (.rclk(rclk), .rrst_n(rrst_n), .x(_t14), .y(_t13));
-    Sync2__S_Wr__D_Rd _i1 (.rclk(rclk), .rrst_n(rrst_n), .x(_t17), .y(_t16));
-    Sync2__S_Wr__D_Rd _i2 (.rclk(rclk), .rrst_n(rrst_n), .x(_t20), .y(_t19));
-    Sync2__S_Wr__D_Rd _i3 (.rclk(rclk), .rrst_n(rrst_n), .x(_t23), .y(_t22));
-    Sync2__S_Wr__D_Rd _i4 (.rclk(rclk), .rrst_n(rrst_n), .x(_t26), .y(_t25));
+    wire Sync2_4_y;
+    wire Sync2_3_y;
+    wire Sync2_2_y;
+    wire Sync2_1_y;
+    wire Sync2_0_y;
+    wire [4:0] bits = {Sync2_4_y, {Sync2_3_y, {Sync2_2_y, {Sync2_1_y, Sync2_0_y}}}};
+    wire Sync2_0_t0 = ptr[0];
+    wire Sync2_1_t0 = ptr[1];
+    wire Sync2_2_t0 = ptr[2];
+    wire Sync2_3_t0 = ptr[3];
+    wire Sync2_4_t0 = ptr[4];
+    Sync2__S_Wr__D_Rd Sync2_0 (.rclk(rclk), .rrst_n(rrst_n), .x(Sync2_0_t0), .y(Sync2_0_y));
+    Sync2__S_Wr__D_Rd Sync2_1 (.rclk(rclk), .rrst_n(rrst_n), .x(Sync2_1_t0), .y(Sync2_1_y));
+    Sync2__S_Wr__D_Rd Sync2_2 (.rclk(rclk), .rrst_n(rrst_n), .x(Sync2_2_t0), .y(Sync2_2_y));
+    Sync2__S_Wr__D_Rd Sync2_3 (.rclk(rclk), .rrst_n(rrst_n), .x(Sync2_3_t0), .y(Sync2_3_y));
+    Sync2__S_Wr__D_Rd Sync2_4 (.rclk(rclk), .rrst_n(rrst_n), .x(Sync2_4_t0), .y(Sync2_4_y));
     assign y = bits;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

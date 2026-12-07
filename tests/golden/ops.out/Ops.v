@@ -19,36 +19,36 @@ module Ops (
 );
     /* verilator lint_off CMPCONST */
     /* verilator lint_off UNSIGNED */
-    wire [7:0] _t2 = $unsigned(c);
-    wire [7:0] _t3 = $unsigned(d);
-    wire _t60 = $signed(_t2) < $signed(_t3);
-    wire [8:0] _t16 = {1'b0, a};
-    wire [8:0] _t17 = {1'b0, b};
+    wire [7:0] c_u = $unsigned(c);
+    wire [7:0] d_u = $unsigned(d);
+    wire y0_t0 = $signed(c_u) < $signed(d_u);
+    wire [8:0] y1_t0 = {1'b0, a};
+    wire [8:0] y1_t1 = {1'b0, b};
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0] _t21 = _t16 - _t17;
+    wire [8:0] y1_t2 = y1_t0 - y1_t1;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire _t32 = _t3 == 8'd0;
-    wire [8:0] _t34 = {{1{_t2[7]}}, _t2};
-    wire [8:0] _t35 = {{1{_t3[7]}}, _t3};
+    wire q_t0 = d_u == 8'd0;
+    wire [8:0] q_t1 = {{1{c_u[7]}}, c_u};
+    wire [8:0] q_t2 = {{1{d_u[7]}}, d_u};
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0] q = _t32 ? 9'd0 : $unsigned($signed(_t34) / $signed(_t35));
+    wire [8:0] q = q_t0 ? 9'd0 : $unsigned($signed(q_t1) / $signed(q_t2));
     /* verilator lint_on UNUSEDSIGNAL */
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [8:0] _t45 = $unsigned($signed(_t34) % $signed(_t35));
+    wire [8:0] r_t0 = $unsigned($signed(q_t1) % $signed(q_t2));
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] r = _t32 ? 8'd0 : _t45[7:0];
+    wire [7:0] r = q_t0 ? 8'd0 : r_t0[7:0];
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [15:0] _t67 = {a, b} >> n;
+    wire [15:0] y4_t0 = {a, b} >> n;
     /* verilator lint_on UNUSEDSIGNAL */
-    assign y0 = _t60 ? (a + b) >> n : (a - b) << n;
-    assign y1 = {1'b0, {8'd0, _t16 + _t17} * {9'd0, _t21[7:0]}} + {1'b0, {9'd0, a}};
+    assign y0 = y0_t0 ? (a + b) >> n : (a - b) << n;
+    assign y1 = {1'b0, {8'd0, y1_t0 + y1_t1} * {9'd0, y1_t2[7:0]}} + {1'b0, {9'd0, a}};
     assign y2 = $signed($unsigned($signed(q[7:0] + r) >>> n));
-    assign y3 = (_t60 != (a < b)) | (($signed(_t3) <= $signed(_t2)) & (a <= b));
-    assign y4 = _t67[11:4] ^ ({b[7:4], a[3:0]} + ({a[n], 7'd0} | b >> 1));
-    assign y5 = $signed({{8{_t2[7]}}, _t2} * 16'd3 - {{8{_t3[7]}}, _t3});
+    assign y3 = (y0_t0 != (a < b)) | (($signed(d_u) <= $signed(c_u)) & (a <= b));
+    assign y4 = y4_t0[11:4] ^ ({b[7:4], a[3:0]} + ({a[n], 7'd0} | b >> 1));
+    assign y5 = $signed({{8{c_u[7]}}, c_u} * 16'd3 - {{8{d_u[7]}}, d_u});
     assign y6 = (w + v) ^ w >> n ^ ((v << n) - 70'h2aaaaaaaaaaaaaaaaa);
     assign y7 = (w < v) == a[0] ? w[69:62] + a : ~b + 8'd1;
-    assign y8 = $signed($unsigned($signed(_t2) >>> n) + (_t3 << n));
+    assign y8 = $signed($unsigned($signed(c_u) >>> n) + (d_u << n));
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

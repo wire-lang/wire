@@ -11,16 +11,16 @@ module ColorConvert (
     output wire out_hsync,
     output wire out_vsync
 );
-    wire [23:0] _t9;
-    wire _t11;
-    wire _t13;
-    wire _t15;
-    rgb_to_ycbcr__D_Pixel _i0 (.pix_clk(pix_clk), .pix_rst(pix_rst), .p(pixel), .out(_t9));
-    delay__N_2__T_bool__D_Pixel _i1 (.pix_clk(pix_clk), .pix_rst(pix_rst), .x(valid), .out(_t11));
-    delay__N_2__T_bool__D_Pixel _i2 (.pix_clk(pix_clk), .pix_rst(pix_rst), .x(hsync), .out(_t13));
-    delay__N_2__T_bool__D_Pixel _i3 (.pix_clk(pix_clk), .pix_rst(pix_rst), .x(vsync), .out(_t15));
-    assign out_pixel = _t9;
-    assign out_valid = _t11;
-    assign out_hsync = _t13;
-    assign out_vsync = _t15;
+    wire [23:0] rgb_to_ycbcr_0_out;
+    wire delay_0_out;
+    wire delay_1_out;
+    wire delay_2_out;
+    rgb_to_ycbcr__D_Pixel rgb_to_ycbcr_0 (.pix_clk(pix_clk), .pix_rst(pix_rst), .p(pixel), .out(rgb_to_ycbcr_0_out));
+    delay__N_2__T_bool__D_Pixel delay_0 (.pix_clk(pix_clk), .pix_rst(pix_rst), .x(valid), .out(delay_0_out));
+    delay__N_2__T_bool__D_Pixel delay_1 (.pix_clk(pix_clk), .pix_rst(pix_rst), .x(hsync), .out(delay_1_out));
+    delay__N_2__T_bool__D_Pixel delay_2 (.pix_clk(pix_clk), .pix_rst(pix_rst), .x(vsync), .out(delay_2_out));
+    assign out_pixel = rgb_to_ycbcr_0_out;
+    assign out_valid = delay_0_out;
+    assign out_hsync = delay_1_out;
+    assign out_vsync = delay_2_out;
 endmodule

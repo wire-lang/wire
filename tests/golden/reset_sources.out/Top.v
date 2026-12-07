@@ -17,11 +17,11 @@ module Top (
     initial phase = 2'd0;
     reg [3:0] h;
     initial h = 4'd0;
-    wire [3:0] _t11;
-    wire [3:0] _t13;
-    wire _t19 = phase[1];
-    wire _t12;
-    wire _t14;
+    wire [3:0] f_count;
+    wire [3:0] s_count;
+    wire h_reset = phase[1];
+    wire f_async_reset;
+    wire s_async_reset;
     always @(posedge fclk or posedge frst) begin
         if (frst) begin
             phase <= 2'd0;
@@ -29,8 +29,8 @@ module Top (
             phase <= phase + 2'd1;
         end
     end
-    always @(posedge fclk or posedge _t19) begin
-        if (_t19) begin
+    always @(posedge fclk or posedge h_reset) begin
+        if (h_reset) begin
             h <= 4'd0;
         end else begin
             h <= h + 4'd1;
@@ -38,12 +38,12 @@ module Top (
     end
     Synchronizer__D_Fast__S_Sys__STAGES_2 sync (.fclk(fclk), .raw(raw), .rst(frst));
     Watchdog dog (.sclk(sclk), .kick(kick), .expired(srst_n));
-    Count__D_Fast f (.fclk(fclk), .frst(frst), .count(_t11), .async_reset(_t12));
-    Count__D_Slow s (.sclk(sclk), .srst_n(srst_n), .count(_t13), .async_reset(_t14));
-    assign fast = _t11;
-    assign slow = _t13;
+    Count__D_Fast f (.fclk(fclk), .frst(frst), .count(f_count), .async_reset(f_async_reset));
+    Count__D_Slow s (.sclk(sclk), .srst_n(srst_n), .count(s_count), .async_reset(s_async_reset));
+    assign fast = f_count;
+    assign slow = s_count;
     assign held = h;
-    assign fast_async = _t12;
-    assign slow_async = _t14;
+    assign fast_async = f_async_reset;
+    assign slow_async = s_async_reset;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

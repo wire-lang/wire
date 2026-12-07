@@ -584,6 +584,7 @@ impl Builder<'_> {
 
         Module {
             name: Symbol::from(name),
+            declared: Symbol::from(name),
             kind: ModuleKind::Normal,
             inputs,
             outputs,

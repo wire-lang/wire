@@ -1750,6 +1750,7 @@ mod tests {
                 .unwrap_or_default();
             let module = Module {
                 name: Symbol::from("M"),
+                declared: Symbol::from("M"),
                 kind: ModuleKind::Normal,
                 inputs: widths
                     .iter()

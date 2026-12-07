@@ -1444,6 +1444,66 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn generated_names_match_verilator() {
+        // Unnamed instances, their outputs and signed conversions, sync
+        // reads, an own reset, a `case` register and temporaries of owners.
+        let source = "enum Op: u<2> { Add = 0, Sub = 1, And = 2, Or = 3 }
+            module Sync2(d: in bool) -> (q: out bool) {
+                reg first: bool = false;
+                reg second: bool = false;
+                first.next = d;
+                second.next = first;
+                q = second;
+            }
+            module Neg(a: in s<4>) -> (y: out s<4>) { y = 0 -% a; }
+            #[top]
+            module Top(we: in bool, wa: in u<4>, wd: in u<8>, ra: in u<4>, a: in u<8>,
+                b: in u<8>, code: in u<2>, s: in bool, n: in s<4>)
+                -> (rd: out u<8>, old: out u<8>, alu: out u<8>, flag: out bool, sum: out u<8>,
+                    h_out: out u<8>, neg: out s<4>) {
+                #[read(sync), read_during_write(new)]
+                mem ram: [u<8>; 16];
+                mem back: [u<8>; 16];
+                comb { if we { ram.write(wa, wd); back.write(wa, wd ^ a); } }
+                rd = ram.read(ra);
+                old = back.read(ra);
+                alu = match Op::from_bits(code) {
+                    Op::Add => a +% b,
+                    Op::Sub => a -% b,
+                    Op::And => a & b,
+                    Op::Or => a | b,
+                };
+                flag = Sync2(d: s) ^ Sync2(d: !s);
+                sum = (a ^ b) +% ((a ^ b) >> 1);
+                reg phase: u<2> = 0;
+                phase.next = phase +% 1;
+                #[reset(phase[1])]
+                reg h: u<8> = 0;
+                h.next = h +% a;
+                h_out = h;
+                neg = Neg(n);
+            }";
+        let design = compile(SourceId::new(0), source).expect("source compiles");
+        let verilog: String = emit_verilog(&design)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        for name in [
+            "Sync2_1",
+            "Neg_0_y_u",
+            "n_u",
+            "ram_raddr",
+            "back_rdata",
+            "h_reset",
+            "alu_t0",
+        ] {
+            assert!(verilog.contains(name), "{name}: {verilog}");
+        }
+        differential_design(design, 500);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn functions_match_verilator() {
         differential(
             "const WIDTH: uint = 12;

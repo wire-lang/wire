@@ -46,14 +46,14 @@ module Top (
         font[2] = 8'h7e;
         font[3] = 8'h42;
     end
-    reg [7:0] _t27;
-    reg [2:0] _t28_address;
+    reg [7:0] ram_rdata;
+    reg [2:0] shadow_raddr;
     reg [3:0] n;
     initial n = 4'd0;
-    wire [7:0] _t26 = squares[ra];
-    wire [7:0] _t28 = shadow[_t28_address];
-    wire [2:0] _t16 = n[2:0];
-    wire _t21 = we ? 1'b1 : 1'b0;
+    wire [7:0] square_t0 = squares[ra];
+    wire [7:0] shadow_rdata = shadow[shadow_raddr];
+    wire [2:0] ram_t0 = n[2:0];
+    wire ram_t1 = we ? 1'b1 : 1'b0;
     always @(posedge clk) begin
         if (rst) begin
             n <= 4'd0;
@@ -62,20 +62,20 @@ module Top (
         end
     end
     always @(posedge clk) begin
-        if (_t21) ram[wa] <= wd;
-        if (we ? 1'b0 : 1'b1) ram[_t16] <= squares[_t16];
-        _t27 <= ram[ra];
+        if (ram_t1) ram[wa] <= wd;
+        if (we ? 1'b0 : 1'b1) ram[ram_t0] <= squares[ram_t0];
+        ram_rdata <= ram[ra];
     end
     always @(posedge clk) begin
-        if (_t21) shadow[wa] <= wd;
-        _t28_address <= ra;
+        if (ram_t1) shadow[wa] <= wd;
+        shadow_raddr <= ra;
     end
-    assign square = _t26;
-    assign old = _t27;
-    assign latest = _t28;
+    assign square = square_t0;
+    assign old = ram_rdata;
+    assign latest = shadow_rdata;
     assign glyph = font[n[1:0]];
     assign count = n;
-    assign picked = sel == 3'd0 ? _t26 : sel < 3'd3 ? _t27 : we ? _t28 : 8'd0;
+    assign picked = sel == 3'd0 ? square_t0 : sel < 3'd3 ? ram_rdata : we ? shadow_rdata : 8'd0;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

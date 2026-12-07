@@ -6,13 +6,13 @@ module Chain (
     output wire [3:0] low,
     output wire [3:0] high
 );
-    wire [3:0] _t4;
-    wire [3:0] _t7;
-    wire _t5;
-    Counter first (.clk(clk), .rst(rst), .en(en), .count(_t4), .wrap(_t5));
+    wire [3:0] first_count;
+    wire [3:0] second_count;
+    wire first_wrap;
+    Counter first (.clk(clk), .rst(rst), .en(en), .count(first_count), .wrap(first_wrap));
     /* verilator lint_off PINCONNECTEMPTY */
-    Counter second (.clk(clk), .rst(rst), .en(_t5), .count(_t7), .wrap());
+    Counter second (.clk(clk), .rst(rst), .en(first_wrap), .count(second_count), .wrap());
     /* verilator lint_on PINCONNECTEMPTY */
-    assign low = _t4;
-    assign high = _t7;
+    assign low = first_count;
+    assign high = second_count;
 endmodule

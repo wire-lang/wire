@@ -6,10 +6,10 @@ module Delay__N_2__T_u8 (
     output wire [7:0] y
 );
     reg [7:0] r;
-    wire [7:0] _t4;
+    wire [7:0] Delay_0_y;
     always @(posedge clk) begin
         r <= x;
     end
-    Delay__N_1__T_u8 _i0 (.clk(clk), .rst(rst), .x(r), .y(_t4));
-    assign y = _t4;
+    Delay__N_1__T_u8 Delay_0 (.clk(clk), .rst(rst), .x(r), .y(Delay_0_y));
+    assign y = Delay_0_y;
 endmodule

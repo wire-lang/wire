@@ -17,26 +17,28 @@ module AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix (
     reg [2:0] read;
     initial read = 3'd0;
     reg [7:0] head;
-    wire [2:0] _t9;
-    wire full = written - _t9 == 3'd4;
-    wire _t18 = ~full;
-    wire [2:0] _t12;
-    wire _t35 = read != _t12;
-    wire _t20 = src_valid & _t18;
-    wire [4:0] _t23 = {written[1:0], 3'd0};
-    wire [2:0] next_read = _t35 & dst_ready ? read + 3'd1 : read;
+    wire [2:0] read_in_w_y;
+    wire full = written - read_in_w_y == 3'd4;
+    wire src_ready_t0 = ~full;
+    wire [2:0] written_in_r_y;
+    wire dst_valid_t0 = read != written_in_r_y;
+    wire written_t0 = src_valid & src_ready_t0;
+    wire [4:0] words_t0 = {written[1:0], 3'd0};
+    wire [31:0] words_t1 = (words & ~(32'hff << words_t0)) | {24'd0, src_data} << words_t0;
+    wire [31:0] words_t2 = written_t0 ? words_t1 : words;
+    wire [2:0] next_read = dst_valid_t0 & dst_ready ? read + 3'd1 : read;
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [31:0] _t44 = words >> {next_read[1:0], 3'd0};
+    wire [31:0] head_t0 = words >> {next_read[1:0], 3'd0};
     /* verilator lint_on UNUSEDSIGNAL */
     always @(posedge clk) begin
         if (rst) begin
             written <= 3'd0;
         end else begin
-            written <= _t20 ? written + 3'd1 : written;
+            written <= written_t0 ? written + 3'd1 : written;
         end
     end
     always @(posedge clk) begin
-        words <= _t20 ? (words & ~(32'hff << _t23)) | {24'd0, src_data} << _t23 : words;
+        words <= words_t2;
     end
     always @(posedge pclk) begin
         if (prst) begin
@@ -46,11 +48,11 @@ module AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix (
         end
     end
     always @(posedge pclk) begin
-        head <= _t44[7:0];
+        head <= head_t0[7:0];
     end
-    GrayCount__W_3__S_Pix__D_Sys read_in_w (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(read), .y(_t9));
-    GrayCount__W_3__S_Sys__D_Pix written_in_r (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(written), .y(_t12));
-    assign src_ready = _t18;
-    assign dst_valid = _t35;
+    GrayCount__W_3__S_Pix__D_Sys read_in_w (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(read), .y(read_in_w_y));
+    GrayCount__W_3__S_Sys__D_Pix written_in_r (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(written), .y(written_in_r_y));
+    assign src_ready = src_ready_t0;
+    assign dst_valid = dst_valid_t0;
     assign dst_data = head;
 endmodule

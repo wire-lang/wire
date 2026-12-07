@@ -7,7 +7,7 @@ module stable__T_u3__D_Pix (
 );
     reg armed;
     initial armed = 1'b0;
-    wire [2:0] _t6;
+    wire [2:0] delay_0_y;
     always @(posedge pclk) begin
         if (prst) begin
             armed <= 1'b0;
@@ -15,6 +15,6 @@ module stable__T_u3__D_Pix (
             armed <= 1'b1;
         end
     end
-    delay__N_1__T_u3__D_Pix _i0 (.pclk(pclk), .prst(prst), .x(x), .y(_t6));
-    assign y = ~armed | (x == _t6);
+    delay__N_1__T_u3__D_Pix delay_0 (.pclk(pclk), .prst(prst), .x(x), .y(delay_0_y));
+    assign y = ~armed | (x == delay_0_y);
 endmodule

@@ -11,7 +11,7 @@ module PulseSync__S_Sys__D_Pix (
     initial toggle = 1'b0;
     reg last;
     initial last = 1'b0;
-    wire _t4;
+    wire seen_y;
     always @(posedge clk) begin
         if (rst) begin
             toggle <= 1'b0;
@@ -23,9 +23,9 @@ module PulseSync__S_Sys__D_Pix (
         if (prst) begin
             last <= 1'b0;
         end else begin
-            last <= _t4;
+            last <= seen_y;
         end
     end
-    Sync2__S_Sys__D_Pix seen (.pclk(pclk), .prst(prst), .x(toggle), .y(_t4));
-    assign y = _t4 ^ last;
+    Sync2__S_Sys__D_Pix seen (.pclk(pclk), .prst(prst), .x(toggle), .y(seen_y));
+    assign y = seen_y ^ last;
 endmodule

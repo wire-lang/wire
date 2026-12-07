@@ -10,7 +10,7 @@ module Top (
 );
     reg slow;
     initial slow = 1'b0;
-    wire _t5;
+    wire Sync2_0_y;
     always @(posedge clk) begin
         if (rst) begin
             slow <= 1'b0;
@@ -18,7 +18,7 @@ module Top (
             slow <= a;
         end
     end
-    Sync2 _i0 (.fclk(fclk), .frst(frst), .a(slow), .y(_t5));
+    Sync2 Sync2_0 (.fclk(fclk), .frst(frst), .a(slow), .y(Sync2_0_y));
     assign x = slow;
-    assign y = _t5;
+    assign y = Sync2_0_y;
 endmodule

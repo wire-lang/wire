@@ -14,28 +14,28 @@ module AsyncFifo__DSIZE_8__ASIZE_4 (
     output wire arempty
 );
     /* verilator lint_off SYNCASYNCNET */
-    wire _t10;
-    wire _t11;
-    wire [3:0] _t18;
-    wire [7:0] _t30;
-    wire _t16;
-    wire _t17;
-    wire [4:0] _t21;
-    wire [4:0] _t23 = _t21 ^ 5'h18;
-    wire [3:0] _t12;
-    wire [4:0] _t13;
-    wire [4:0] _t25;
-    wire [4:0] _t19;
-    wire _t32 = winc & ~_t10;
-    Pointer__A_4__RESET_STOP_false__D_Wr w (.wclk(wclk), .wrst_n(wrst_n), .inc(winc), .limit(_t23), .stop(_t10), .near(_t11), .addr(_t12), .ptr(_t13));
-    Pointer__A_4__RESET_STOP_true__D_Rd r (.rclk(rclk), .rrst_n(rrst_n), .inc(rinc), .limit(_t25), .stop(_t16), .near(_t17), .addr(_t18), .ptr(_t19));
-    SyncPtr__W_5__S_Rd__D_Wr _i2_1 (.wclk(wclk), .wrst_n(wrst_n), .ptr(_t19), .y(_t21));
-    SyncPtr__W_5__S_Wr__D_Rd _i3_1 (.rclk(rclk), .rrst_n(rrst_n), .ptr(_t13), .y(_t25));
-    FifoMem__DSIZE_8__ASIZE_4 _i4 (.wclk(wclk), .wrst_n(wrst_n), .we(_t32), .waddr(_t12), .wdata(wdata), .raddr(_t18), .rdata(_t30));
-    assign wfull = _t10;
-    assign awfull = _t11;
-    assign rdata = _t30;
-    assign rempty = _t16;
-    assign arempty = _t17;
+    wire w_stop;
+    wire w_near;
+    wire [3:0] r_addr;
+    wire [7:0] FifoMem_0_rdata;
+    wire r_stop;
+    wire r_near;
+    wire [4:0] SyncPtr_0_y;
+    wire [4:0] w_t0 = SyncPtr_0_y ^ 5'h18;
+    wire [3:0] w_addr;
+    wire [4:0] w_ptr;
+    wire [4:0] SyncPtr_1_y;
+    wire [4:0] r_ptr;
+    wire FifoMem_0_t0 = winc & ~w_stop;
+    Pointer__A_4__RESET_STOP_false__D_Wr w (.wclk(wclk), .wrst_n(wrst_n), .inc(winc), .limit(w_t0), .stop(w_stop), .near(w_near), .addr(w_addr), .ptr(w_ptr));
+    Pointer__A_4__RESET_STOP_true__D_Rd r (.rclk(rclk), .rrst_n(rrst_n), .inc(rinc), .limit(SyncPtr_1_y), .stop(r_stop), .near(r_near), .addr(r_addr), .ptr(r_ptr));
+    SyncPtr__W_5__S_Rd__D_Wr SyncPtr_0 (.wclk(wclk), .wrst_n(wrst_n), .ptr(r_ptr), .y(SyncPtr_0_y));
+    SyncPtr__W_5__S_Wr__D_Rd SyncPtr_1 (.rclk(rclk), .rrst_n(rrst_n), .ptr(w_ptr), .y(SyncPtr_1_y));
+    FifoMem__DSIZE_8__ASIZE_4 FifoMem_0 (.wclk(wclk), .wrst_n(wrst_n), .we(FifoMem_0_t0), .waddr(w_addr), .wdata(wdata), .raddr(r_addr), .rdata(FifoMem_0_rdata));
+    assign wfull = w_stop;
+    assign awfull = w_near;
+    assign rdata = FifoMem_0_rdata;
+    assign rempty = r_stop;
+    assign arempty = r_near;
     /* verilator lint_on SYNCASYNCNET */
 endmodule

@@ -7,9 +7,9 @@ module Top (
     output wire [3:0] count,
     output wire full
 );
-    wire [3:0] _t6;
-    wire _t7;
-    Updown counter (.clk(clk), .rst(rst), .up(up), .down(down), .count(_t6), .full(_t7));
-    assign count = _t6;
-    assign full = _t7;
+    wire [3:0] counter_count;
+    wire counter_full;
+    Updown counter (.clk(clk), .rst(rst), .up(up), .down(down), .count(counter_count), .full(counter_full));
+    assign count = counter_count;
+    assign full = counter_full;
 endmodule

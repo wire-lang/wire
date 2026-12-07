@@ -7,7 +7,7 @@ module Chain__N_1 (
 );
     reg [7:0] r;
     initial r = 8'd0;
-    wire [7:0] _t4;
+    wire [7:0] Chain_0_q;
     always @(posedge clk) begin
         if (rst) begin
             r <= 8'd0;
@@ -15,6 +15,6 @@ module Chain__N_1 (
             r <= d;
         end
     end
-    Chain__N_0 _i0 (.d(r), .q(_t4));
-    assign q = _t4;
+    Chain__N_0 Chain_0 (.d(r), .q(Chain_0_q));
+    assign q = Chain_0_q;
 endmodule

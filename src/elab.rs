@@ -1719,6 +1719,7 @@ fn lower<'a>(
         .collect();
     let module = Module {
         name,
+        declared: signature.name.value.clone(),
         kind: ModuleKind::Normal,
         inputs,
         outputs,

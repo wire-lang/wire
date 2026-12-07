@@ -319,6 +319,7 @@ pub(super) fn lower_extern<'a>(
     };
     let module = Module {
         name,
+        declared: signature.name.value.clone(),
         kind: ModuleKind::Extern(Box::new(definition)),
         inputs,
         outputs,

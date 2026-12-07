@@ -7,15 +7,15 @@ module past__N_1__T_u3__D_Pix (
 );
     reg age;
     initial age = 1'b0;
-    wire _t11 = age == 1'b1;
-    wire [2:0] _t4;
+    wire y_t0 = age == 1'b1;
+    wire [2:0] held_y;
     always @(posedge pclk) begin
         if (prst) begin
             age <= 1'b0;
         end else begin
-            age <= _t11 ? age : age + 1'b1;
+            age <= y_t0 ? age : age + 1'b1;
         end
     end
-    delay__N_1__T_u3__D_Pix held (.pclk(pclk), .prst(prst), .x(x), .y(_t4));
-    assign y = _t11 ? _t4 : {3{1'bx}};
+    delay__N_1__T_u3__D_Pix held (.pclk(pclk), .prst(prst), .x(x), .y(held_y));
+    assign y = y_t0 ? held_y : {3{1'bx}};
 endmodule

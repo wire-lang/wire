@@ -12,16 +12,16 @@ module Skid__T_u8 (
     reg full;
     initial full = 1'b0;
     reg [7:0] held;
-    wire _t14 = src_valid & ~dst_ready;
+    wire full_t0 = src_valid & ~dst_ready;
     always @(posedge clk) begin
         if (rst) begin
             full <= 1'b0;
         end else begin
-            full <= full ? (dst_ready ? 1'b0 : full) : _t14 ? 1'b1 : full;
+            full <= full ? (dst_ready ? 1'b0 : full) : full_t0 ? 1'b1 : full;
         end
     end
     always @(posedge clk) begin
-        held <= full ? held : _t14 ? src_data : held;
+        held <= full ? held : full_t0 ? src_data : held;
     end
     assign src_ready = ~full;
     assign dst_valid = full | src_valid;

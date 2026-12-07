@@ -199,6 +199,7 @@ impl Design {
         let top = self.top();
         let mut flat = Module {
             name: top.name.clone(),
+            declared: top.declared.clone(),
             kind: ModuleKind::Normal,
             inputs: top.inputs.clone(),
             outputs: Vec::new(),
@@ -428,6 +429,8 @@ pub struct Instance {
 #[derive(Debug, Clone)]
 pub struct Module {
     pub name: Symbol,
+    /// Its item's name as declared, without generic arguments: `SyncPtr`.
+    pub declared: Symbol,
     pub kind: ModuleKind,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Output>,

@@ -7,18 +7,18 @@ module Top (
     output wire [7:0] dst_data,
     output wire taken
 );
-    wire _t5;
-    wire _t11;
-    wire _t17;
-    wire [7:0] _t6;
-    wire [7:0] _t12;
-    wire [7:0] _t18;
-    wire _t10;
-    wire _t16;
-    Counter _i0 (.clk(clk), .rst(rst), .out_ready(_t10), .out_valid(_t5), .out_data(_t6));
-    Skid__T_u8 _i1 (.clk(clk), .rst(rst), .src_valid(_t5), .src_data(_t6), .dst_ready(_t16), .src_ready(_t10), .dst_valid(_t11), .dst_data(_t12));
-    Skid__T_u8 _i2 (.clk(clk), .rst(rst), .src_valid(_t11), .src_data(_t12), .dst_ready(dst_ready), .src_ready(_t16), .dst_valid(_t17), .dst_data(_t18));
-    assign dst_valid = _t17;
-    assign dst_data = _t18;
-    assign taken = _t17 & dst_ready;
+    wire Counter_0_out_valid;
+    wire Skid_0_dst_valid;
+    wire Skid_1_dst_valid;
+    wire [7:0] Counter_0_out_data;
+    wire [7:0] Skid_0_dst_data;
+    wire [7:0] Skid_1_dst_data;
+    wire Skid_0_src_ready;
+    wire Skid_1_src_ready;
+    Counter Counter_0 (.clk(clk), .rst(rst), .out_ready(Skid_0_src_ready), .out_valid(Counter_0_out_valid), .out_data(Counter_0_out_data));
+    Skid__T_u8 Skid_0 (.clk(clk), .rst(rst), .src_valid(Counter_0_out_valid), .src_data(Counter_0_out_data), .dst_ready(Skid_1_src_ready), .src_ready(Skid_0_src_ready), .dst_valid(Skid_0_dst_valid), .dst_data(Skid_0_dst_data));
+    Skid__T_u8 Skid_1 (.clk(clk), .rst(rst), .src_valid(Skid_0_dst_valid), .src_data(Skid_0_dst_data), .dst_ready(dst_ready), .src_ready(Skid_1_src_ready), .dst_valid(Skid_1_dst_valid), .dst_data(Skid_1_dst_data));
+    assign dst_valid = Skid_1_dst_valid;
+    assign dst_data = Skid_1_dst_data;
+    assign taken = Skid_1_dst_valid & dst_ready;
 endmodule

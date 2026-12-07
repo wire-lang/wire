@@ -12,18 +12,18 @@ module Top (
     output wire [7:0] w
 );
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [31:0] _t11 = 32'hc82a1105 >> {i, 3'd0};
+    wire [31:0] t_t0 = 32'hc82a1105 >> {i, 3'd0};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] _t16;
-    wire [7:0] _t18;
-    wire [7:0] _t20;
-    Step__F_2up__LIMIT_12 _i0 (.clk(clk), .rst(rst), .x(a), .y(_t16));
-    Step__F_4down__LIMIT_250 _i1 (.clk(clk), .rst(rst), .x(a), .y(_t18));
-    Step__F_5twice_u8__LIMIT_100 _i2 (.clk(clk), .rst(rst), .x(a), .y(_t20));
-    assign t = _t11[7:0];
+    wire [7:0] Step_0_y;
+    wire [7:0] Step_1_y;
+    wire [7:0] Step_2_y;
+    Step__F_2up__LIMIT_12 Step_0 (.clk(clk), .rst(rst), .x(a), .y(Step_0_y));
+    Step__F_4down__LIMIT_250 Step_1 (.clk(clk), .rst(rst), .x(a), .y(Step_1_y));
+    Step__F_5twice_u8__LIMIT_100 Step_2 (.clk(clk), .rst(rst), .x(a), .y(Step_2_y));
+    assign t = t_t0[7:0];
     assign s = 10'h108;
     assign c = 4'd6;
-    assign u = _t16;
-    assign d = _t18;
-    assign w = _t20;
+    assign u = Step_0_y;
+    assign d = Step_1_y;
+    assign w = Step_2_y;
 endmodule

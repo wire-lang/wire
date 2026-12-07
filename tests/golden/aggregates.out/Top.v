@@ -21,23 +21,23 @@ module Top (
     wire [3:0] r = p[11:8];
     wire [3:0] g = p[7:4];
     wire [3:0] b = p[3:0];
-    wire [11:0] _t28 = {{b, g}, r};
-    wire [3:0] _t30 = code[7:4];
-    wire [3:0] _t44 = acc[11:8];
+    wire [11:0] swapped_t0 = {{b, g}, r};
+    wire [3:0] cmd_t0 = code[7:4];
+    wire [3:0] count_t0 = acc[11:8];
     always @(posedge clk) begin
         if (rst) begin
             acc <= 12'd0;
         end else begin
-            acc <= valid ? {_t44 + 4'd1, acc[7:0]} : acc;
+            acc <= valid ? {count_t0 + 4'd1, acc[7:0]} : acc;
         end
     end
     assign gray = {1'b0, {1'b0, r} + {1'b0, g}} + {2'd0, b};
-    assign swapped = _t28;
+    assign swapped = swapped_t0;
     assign decoded = raw;
     assign same = raw == p;
-    assign \tagged = {_t28, valid};
-    assign cmd = {{1'b0, _t30} < 5'ha ? _t30 : {4{1'bx}}, code[3:0]};
-    assign count = _t44;
+    assign \tagged = {swapped_t0, valid};
+    assign cmd = {{1'b0, cmd_t0} < 5'ha ? cmd_t0 : {4{1'bx}}, code[3:0]};
+    assign count = count_t0;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

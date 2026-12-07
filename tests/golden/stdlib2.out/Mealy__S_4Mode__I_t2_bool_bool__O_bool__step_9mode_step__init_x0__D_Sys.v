@@ -9,11 +9,11 @@ module Mealy__S_4Mode__I_t2_bool_bool__O_bool__step_9mode_step__init_x0__D_Sys (
     localparam Mode_Send = 1'b1;
     reg state;
     initial state = 1'b0;
-    wire [1:0] _t9 = {Mode_Send, 1'b1};
-    wire [1:0] _t13 = x[1] ? _t9 : {Mode_Idle, 1'b0};
-    wire [1:0] _t21 = state == Mode_Idle ? _t13 : x[0] ? {Mode_Idle, 1'b1} : _t9;
-    wire \output = _t21[0];
-    wire next = _t21[1];
+    wire [1:0] next_t0 = {Mode_Send, 1'b1};
+    wire [1:0] next_t1 = x[1] ? next_t0 : {Mode_Idle, 1'b0};
+    wire [1:0] next_t2 = state == Mode_Idle ? next_t1 : x[0] ? {Mode_Idle, 1'b1} : next_t0;
+    wire \output = next_t2[0];
+    wire next = next_t2[1];
     always @(posedge clk) begin
         if (rst) begin
             state <= 1'b0;
