@@ -600,6 +600,67 @@ b10 %
     }
 
     #[test]
+    fn unnamed_instances_and_models_are_scopes_named_as_in_verilog() {
+        // The extern instance without outputs is left out of the simulation.
+        let text = trace(
+            "module Leaf(x: in u<4>) -> (y: out u<4>) {
+                reg r: u<4> = 0;
+                r.next = x;
+                y = r;
+            }
+            module Model(a: in u<4>) -> (y: out u<4>) { y = a; }
+            extern module Probe(a: in u<4>) -> ();
+            #[sim(Model)]
+            extern module Ip(a: in u<4>) -> (y: out u<4>);
+            #[top]
+            module Top(a: in u<4>) -> (b: out u<4>, c: out u<4>) {
+                let probe = Probe(a);
+                b = Leaf(a);
+                c = Ip(a);
+            }",
+            |_| {},
+        );
+        let scopes: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with("$scope"))
+            .collect();
+        assert_eq!(
+            scopes,
+            [
+                "$scope module Top $end",
+                "$scope module Leaf_0 $end",
+                "$scope module Ip_0 $end",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_model_keeps_its_names_when_its_extern_instance_shares_one() {
+        let text = trace(
+            "module Model(a: in u<4>) -> (y: out u<4>) {
+                let m = a +% 1;
+                y = m;
+            }
+            #[sim(Model)]
+            extern module Ip(a: in u<4>) -> (y: out u<4>);
+            #[top]
+            module Top(a: in u<4>) -> (b: out u<4>, c: out u<4>) {
+                let m = Ip(a);
+                b = m;
+                let direct = Model(a);
+                c = direct;
+            }",
+            |_| {},
+        );
+        assert!(!text.contains("m_1"), "{text}");
+        let named = text
+            .lines()
+            .filter(|line| line.starts_with("$var") && line.contains(" m [3:0] "))
+            .count();
+        assert_eq!(named, 2, "{text}");
+    }
+
+    #[test]
     fn the_tag_of_a_named_value_is_traced_under_its_verilog_name() {
         let text = trace(
             "enum State { Idle, Run(u<4>) }

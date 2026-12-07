@@ -280,6 +280,7 @@ impl InstanceSlot {
                 .map(|inout| inout.expect("every `inout` port is connected"))
                 .collect(),
             pinned: self.pinned.is_some(),
+            model: false,
             name: self.pinned.or(self.name),
             span: self.span,
             iteration: self.iteration,

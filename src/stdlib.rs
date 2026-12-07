@@ -207,7 +207,7 @@ mod tests {
             "the third edge after the reset edge fails: {rendered}"
         );
         assert!(
-            rendered.contains("t.wire:5:17: note: in this instance"),
+            rendered.contains("t.wire:5:17: note: in `expect_0`, instantiated here"),
             "the call is labelled: {rendered}"
         );
     }

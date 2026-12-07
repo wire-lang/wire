@@ -413,6 +413,7 @@ impl Builder<'_> {
             inouts: Vec::new(),
             name,
             pinned: false,
+            model: false,
             span: Span::command_line(),
             iteration,
         });

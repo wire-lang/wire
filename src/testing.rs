@@ -356,6 +356,28 @@ mod tests {
     }
 
     #[test]
+    fn a_message_names_an_unnamed_instance_as_the_verilog_does() {
+        let source = "module Count(en: in bool) -> (n: out u<4>) {
+                reg c: u<4> = 0;
+                c.next = if en { c +% 1 } else { c };
+                n = c;
+                cover c == 9, \"reaches 9\";
+            }
+            #[test(cycles = 3)]
+            module t() {
+                cover Count(en: true) == 2;
+            }";
+        let (design, settings) = test(source);
+        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+            panic!("the simulator reports it");
+        };
+        assert_eq!(
+            diagnostic.message,
+            "`cover` was never hit, in `Count_0`: reaches 9"
+        );
+    }
+
+    #[test]
     fn observed_poison_fails_the_test() {
         let source = "#[test(cycles = 2)]
             module t() {

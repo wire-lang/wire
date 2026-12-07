@@ -84,6 +84,17 @@ impl Design {
     /// to the top. Summaries are left as they are.
     pub fn simulation(&self) -> Result<Design, MissingModel> {
         let mut modules = self.modules.clone();
+        // Instances take their names in the Verilog output, so that messages
+        // and traces name them as the Verilog does. A model's instance takes
+        // the name of the extern instance it stands for.
+        let mut named = vec![false; modules.len()];
+        let verilog = crate::verilog::signal_names(self);
+        for (index, names) in verilog.iter().enumerate() {
+            if let Some(names) = names {
+                name_instances(&mut modules[index], &names.instances);
+                named[index] = true;
+            }
+        }
 
         // Instances come before the modules that instantiate them.
         for index in 0..modules.len() {
@@ -153,6 +164,7 @@ impl Design {
                     inputs,
                     outputs,
                     inouts: Vec::new(),
+                    model: true,
                     ..instance.clone()
                 });
             }
@@ -181,13 +193,24 @@ impl Design {
             module.driven = driven;
         }
 
-        Ok(Design {
+        let mut design = Design {
             modules,
             domains: self.domains.clone(),
             top: self.top,
             reset_cycles: self.reset_cycles,
             enums: self.enums.clone(),
-        })
+        };
+        // The instances inside models, which the Verilog output doesn't have,
+        // as the simulated design's Verilog would name them.
+        let simulated = crate::verilog::signal_names(&design);
+        for (index, names) in simulated.iter().enumerate() {
+            if let Some(names) = names
+                && !named[index]
+            {
+                name_instances(&mut design.modules[index], &names.instances);
+            }
+        }
+        Ok(design)
     }
 
     /// The design as one module without instances: every instance's
@@ -401,6 +424,14 @@ pub struct Placement {
     pub parent: Option<(usize, InstanceId)>,
 }
 
+/// Gives each instance of `module` its name in `names`, pinned.
+fn name_instances(module: &mut Module, names: &[String]) {
+    for (instance, name) in module.instances.iter_mut().zip(names) {
+        instance.name = Some(Symbol::from(crate::verilog::unescaped(name)));
+        instance.pinned = true;
+    }
+}
+
 /// An extern instance without a model, in a design being simulated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingModel {
@@ -421,6 +452,9 @@ pub struct Instance {
     pub name: Option<Symbol>,
     /// Whether `name` is pinned by `#[name]`, so it is used exactly.
     pub pinned: bool,
+    /// Whether it is a model standing for an extern instance, in a
+    /// simulated design.
+    pub model: bool,
     pub span: Span,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,

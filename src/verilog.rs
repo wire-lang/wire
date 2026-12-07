@@ -53,10 +53,15 @@ fn emit(design: &Design) -> (Vec<(Symbol, String)>, Vec<Option<SignalNames>>) {
         }
     }
     // The pinned names of each module's instances, which nothing inside the
-    // module may take.
+    // module may take. A model's instance reserves nothing, as the extern
+    // instance it stands for reserves nothing inside the model.
     let mut reserved: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
     for module in &design.modules {
-        for instance in module.instances.iter().filter(|instance| instance.pinned) {
+        for instance in module
+            .instances
+            .iter()
+            .filter(|instance| instance.pinned && !instance.model)
+        {
             let name = instance
                 .name
                 .as_ref()
@@ -3075,7 +3080,7 @@ fn fresh_avoiding(taken: &mut HashSet<String>, base: String, avoid: &HashSet<Str
 }
 
 /// A name as `ident` wrote it, without the escape: `\bit ` is `bit`.
-fn unescaped(name: &str) -> &str {
+pub(crate) fn unescaped(name: &str) -> &str {
     name.strip_prefix('\\').map_or(name, str::trim_end)
 }
 
