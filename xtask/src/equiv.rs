@@ -1,6 +1,7 @@
-//! `cargo xtask equiv [REV]`: proves with Yosys that the Verilog the working
-//! tree emits for each golden case has the same next-state and output
-//! functions as the golden Verilog of `REV`, by default `HEAD`.
+//! `cargo xtask equiv [--renames FILE] [REV]`: proves with Yosys that the
+//! Verilog the working tree emits for each golden case has the same
+//! next-state and output functions as the golden Verilog of `REV`, by
+//! default `HEAD`.
 //!
 //! The working tree's Verilog comes from the golden test with
 //! `WIRE_GOLDEN_OUT`. `REV`'s comes from `git archive`. Each side is read,
@@ -8,6 +9,12 @@
 //! the registers and the memory words is then hidden, so `equiv_make` pairs
 //! only those by name and a renamed or renumbered temporary changes nothing.
 //! `equiv_simple` and `equiv_induct` must prove every pair.
+//!
+//! A change that renames registers or instances leaves their registers
+//! unpaired. `--renames FILE` renames them on `REV`'s side first: each line
+//! of the file is `<case> <module> <old> <new>`, a register or instance of
+//! the module, by its Verilog name without the escape. A wrong line can
+//! only leave a pair unproven, since every pair must still be proven.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -29,11 +36,32 @@ enum Verdict {
     Failed(String),
 }
 
+const USAGE: &str = "usage: cargo xtask equiv [--renames FILE] [REV]";
+
+/// A rename of `REV`'s side: in `module`, `old` becomes `new`.
+struct Rename {
+    case: String,
+    module: String,
+    old: String,
+    new: String,
+}
+
 pub fn equiv(root: &Path, mut args: impl Iterator<Item = String>) -> Result<()> {
-    let rev = args.next().unwrap_or_else(|| "HEAD".to_string());
-    if let Some(extra) = args.next() {
-        bail!("unexpected argument `{extra}`\nusage: cargo xtask equiv [REV]");
+    let mut rev = None;
+    let mut renames = Vec::new();
+    while let Some(arg) = args.next() {
+        if arg == "--renames" {
+            let file = args
+                .next()
+                .with_context(|| format!("`--renames` needs a file\n{USAGE}"))?;
+            renames = read_renames(Path::new(&file))?;
+        } else if rev.is_none() {
+            rev = Some(arg);
+        } else {
+            bail!("unexpected argument `{arg}`\n{USAGE}");
+        }
     }
+    let rev = rev.unwrap_or_else(|| "HEAD".to_string());
     let commit = git_output(
         root,
         &["rev-parse", "--verify", &format!("{rev}^{{commit}}")],
@@ -76,7 +104,11 @@ pub fn equiv(root: &Path, mut args: impl Iterator<Item = String>) -> Result<()> 
         let stubs = root.join(GOLDEN).join(format!("{case}.stubs.v"));
         let stubs = stubs.is_file().then_some(stubs);
         let log = logs.join(format!("{case}.log"));
-        let verdict = prove(&gold, &gate, stubs.as_deref(), &log);
+        let renames: Vec<&Rename> = renames
+            .iter()
+            .filter(|rename| rename.case == **case)
+            .collect();
+        let verdict = prove(&gold, &gate, stubs.as_deref(), &renames, &log);
         (verdict, log)
     });
 
@@ -108,6 +140,30 @@ pub fn equiv(root: &Path, mut args: impl Iterator<Item = String>) -> Result<()> 
         bail!("{failed} cases not proven equivalent to {rev}");
     }
     Ok(())
+}
+
+/// The renames in `file`, one `<case> <module> <old> <new>` per line.
+fn read_renames(file: &Path) -> Result<Vec<Rename>> {
+    let text = fs::read_to_string(file).with_context(|| format!("reading {file:?}"))?;
+    let mut renames = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        match words[..] {
+            [] => {}
+            [case, module, old, new] => renames.push(Rename {
+                case: case.to_string(),
+                module: module.to_string(),
+                old: old.to_string(),
+                new: new.to_string(),
+            }),
+            _ => bail!(
+                "{}:{}: expected `<case> <module> <old> <new>`",
+                file.display(),
+                number + 1
+            ),
+        }
+    }
+    Ok(renames)
 }
 
 /// Runs the golden test with `WIRE_GOLDEN_OUT`, which writes each case's
@@ -189,11 +245,31 @@ fn verilog_files(directory: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// The Yosys commands that read one side of a case and leave it stashed as
-/// a module named `name`.
-fn side(script: &mut String, name: &str, files: &[PathBuf], stubs: Option<&Path>) {
+/// The Yosys commands that read one side of a case, apply `renames`, and
+/// leave it stashed as a module named `name`.
+fn side(
+    script: &mut String,
+    name: &str,
+    files: &[PathBuf],
+    stubs: Option<&Path>,
+    renames: &[&Rename],
+) {
     for file in files.iter().map(PathBuf::as_path).chain(stubs) {
         writeln!(script, "read_verilog -DSYNTHESIS \"{}\"", file.display()).unwrap();
+    }
+    // Through names of their own first, so that a new name may be another
+    // object's old one.
+    for (step, rename) in renames.iter().enumerate() {
+        let temporary = format!("equiv_rename_{step}");
+        writeln!(script, "cd {}", rename.module).unwrap();
+        writeln!(script, "rename {} {temporary}", rename.old).unwrap();
+        writeln!(script, "cd ..").unwrap();
+    }
+    for (step, rename) in renames.iter().enumerate() {
+        let temporary = format!("equiv_rename_{step}");
+        writeln!(script, "cd {}", rename.module).unwrap();
+        writeln!(script, "rename {temporary} {}", rename.new).unwrap();
+        writeln!(script, "cd ..").unwrap();
     }
     // Hiding comes before async2sync, which moves the name of a register
     // with an async reset off its flop.
@@ -213,11 +289,17 @@ design -stash {name}
     ));
 }
 
-fn prove(gold: &Path, gate: &Path, stubs: Option<&Path>, log: &Path) -> Verdict {
+fn prove(
+    gold: &Path,
+    gate: &Path,
+    stubs: Option<&Path>,
+    renames: &[&Rename],
+    log: &Path,
+) -> Verdict {
     let files = |directory: &Path| verilog_files(directory).unwrap_or_default();
     let mut script = String::new();
-    side(&mut script, "gold", &files(gold), stubs);
-    side(&mut script, "gate", &files(gate), stubs);
+    side(&mut script, "gold", &files(gold), stubs, renames);
+    side(&mut script, "gate", &files(gate), stubs, &[]);
     script.push_str(
         "design -copy-from gold -as gold gold
 design -copy-from gate -as gate gate

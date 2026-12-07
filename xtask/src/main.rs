@@ -7,7 +7,7 @@
 //! - `install-hooks` points git at `.githooks`, which run `precommit` and
 //!   `commit-msg` on every commit.
 //! - `commit-msg FILE` checks a commit message is a Conventional Commit.
-//! - `equiv [REV]` proves the working tree's Verilog of each golden case
+//! - `equiv [--renames FILE] [REV]` proves the working tree's Verilog of each golden case
 //!   equivalent to the golden Verilog of `REV` with Yosys. See `equiv.rs`.
 //! - `synth` writes `tests/synth.md`, what Yosys synthesizes from the golden
 //!   Verilog of the open-source rewrites. See `synth.rs`.
@@ -31,7 +31,7 @@ const USAGE: &str = "usage: cargo xtask <task>
   release [--dry-run] [major|minor|patch|X.Y.Z]   bump, update the changelog, commit and tag
   install-hooks                                   use the git hooks in .githooks
   commit-msg FILE                                 check a commit message
-  equiv [REV]                                     prove the emitted Verilog equivalent to REV's goldens
+  equiv [--renames FILE] [REV]                    prove the emitted Verilog equivalent to REV's goldens
   synth                                           write tests/synth.md with Yosys";
 
 fn main() -> Result<()> {
