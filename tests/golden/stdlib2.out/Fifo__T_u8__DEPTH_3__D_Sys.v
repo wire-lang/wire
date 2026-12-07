@@ -18,11 +18,9 @@ module Fifo__T_u8__DEPTH_3__D_Sys (
     initial tail = 2'd0;
     reg [1:0] count;
     initial count = 2'd0;
-    wire src_ready_t0 = count != 2'd3;
-    wire dst_valid_t0 = count != 2'd0;
-    wire push = src_valid & src_ready_t0;
+    wire push = src_valid & src_ready;
     wire [1:0] head_t0 = 2'd3 - 2'd1;
-    wire pop = dst_ready & dst_valid_t0;
+    wire pop = dst_ready & dst_valid;
     always @(posedge clk) begin
         if (rst) begin
             head <= 2'd0;
@@ -37,8 +35,8 @@ module Fifo__T_u8__DEPTH_3__D_Sys (
     always @(posedge clk) begin
         if (push ? 1'b1 : 1'b0) words[tail] <= src_data;
     end
-    assign src_ready = src_ready_t0;
-    assign dst_valid = dst_valid_t0;
+    assign src_ready = count != 2'd3;
+    assign dst_valid = count != 2'd0;
     assign dst_data = words[head];
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */

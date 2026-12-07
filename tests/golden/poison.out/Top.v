@@ -16,7 +16,6 @@ module Top (
 );
     reg [7:0] free;
     reg [3:0] w;
-    wire [15:0] joined_t0 = {free, d};
     always @(posedge clk) begin
         free <= d;
     end
@@ -28,8 +27,8 @@ module Top (
         end
     end
     assign held = free;
-    assign joined = joined_t0;
-    assign low = joined_t0[7:0];
+    assign joined = {free, d};
+    assign low = joined[7:0];
     assign picked = sel ? d : {8{1'bx}};
     assign warm = w;
 endmodule

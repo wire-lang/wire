@@ -11,11 +11,10 @@ module Bits (
     output wire signed [7:0] halved
 );
     wire [7:0] sample_u = $unsigned(sample);
-    wire [3:0] nibble_t0 = word[7:4];
     assign top = word[7];
     assign picked = word[sel];
-    assign nibble = nibble_t0;
-    assign swapped = {word[3:0], nibble_t0};
+    assign nibble = word[7:4];
+    assign swapped = {word[3:0], nibble};
     assign scaled = word << 2;
     assign halved = $signed($unsigned($signed(sample_u) >>> 1));
 endmodule

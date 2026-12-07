@@ -6,9 +6,7 @@ module Adder (
     output wire [7:0] low,
     output wire carry
 );
-    wire [8:0] sum_t0 = {1'b0, a} + {1'b0, b};
-    wire [7:0] low_t0 = sum_t0[7:0];
-    assign sum = sum_t0;
-    assign low = low_t0;
-    assign carry = sum_t0 != {1'b0, low_t0};
+    assign sum = {1'b0, a} + {1'b0, b};
+    assign low = sum[7:0];
+    assign carry = sum != {1'b0, low};
 endmodule

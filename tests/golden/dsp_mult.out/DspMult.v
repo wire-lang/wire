@@ -26,8 +26,7 @@ module DspMult (
     initial result = 32'd0;
     wire [15:0] input_a_tdata_u = $unsigned(input_a_tdata);
     wire [15:0] input_b_tdata_u = $unsigned(input_b_tdata);
-    wire output_tvalid_t0 = input_a_tvalid & input_b_tvalid;
-    wire transfer = output_tvalid_t0 & output_tready;
+    wire transfer = output_tvalid & output_tready;
     always @(posedge clk) begin
         if (rst) begin
             a0 <= 16'd0;
@@ -48,5 +47,5 @@ module DspMult (
     assign input_a_tready = input_b_tvalid & output_tready;
     assign input_b_tready = input_a_tvalid & output_tready;
     assign output_tdata = $signed(result);
-    assign output_tvalid = output_tvalid_t0;
+    assign output_tvalid = input_a_tvalid & input_b_tvalid;
 endmodule

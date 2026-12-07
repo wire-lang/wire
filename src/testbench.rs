@@ -1451,6 +1451,58 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn outputs_read_inside_their_module_match_verilator() {
+        // Outputs that take temporaries other logic reads: as a select's
+        // base, an instance input, an own reset and a variant test's tag.
+        let source = "enum State { Idle, Run(u<4>), Done }
+            module Inc(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }
+            #[top]
+            module Top(a: in u<8>, b: in u<8>, d: in bool, e: in bool, start: in bool) -> (
+                sum: out u<9>, low: out u<8>, carry: out bool, x: out u<8>, y: out u<8>,
+                t: out u<8>, r: out bool, q: out u<8>, tag: out u<2>, busy: out bool
+            ) {
+                sum = a + b;
+                low = sum.trunc::<8>();
+                carry = sum != (low as u<9>);
+                x = a ^ b;
+                y = a ^ b;
+                let inc = Inc(x: low);
+                t = inc.y;
+                reg p: bool = false;
+                reg h: bool = false;
+                p.next = d;
+                h.next = e;
+                r = p || h;
+                #[reset(r)]
+                reg c: u<8> = 0;
+                c.next = c +% x;
+                q = c;
+                reg state: State = State::Idle;
+                comb {
+                    match state {
+                        State::Idle => { if start { state.next = State::Run(3); } }
+                        State::Run(0) => { state.next = State::Done; }
+                        State::Run(n) => { state.next = State::Run(n -% 1); }
+                        State::Done => { state.next = State::Idle; }
+                    }
+                }
+                tag = state.bits()[5:4];
+                busy = match state { State::Run(_) => true, _ => false };
+            }";
+        let design = compile(SourceId::new(0), source).expect("source compiles");
+        let verilog: String = emit_verilog(&design)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert!(verilog.contains("assign low = sum[7:0];"), "{verilog}");
+        assert!(verilog.contains("assign y = x;"), "{verilog}");
+        assert!(verilog.contains("posedge r"), "{verilog}");
+        assert!(verilog.contains("tag_is_Run"), "{verilog}");
+        differential_design(design, 500);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn generated_names_match_verilator() {
         // Unnamed instances, their outputs and signed conversions, sync
         // reads, an own reset, a `case` register and temporaries of owners.

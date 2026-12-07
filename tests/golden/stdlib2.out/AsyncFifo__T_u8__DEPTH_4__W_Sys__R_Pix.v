@@ -19,14 +19,12 @@ module AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix (
     reg [7:0] head;
     wire [2:0] read_in_w_y;
     wire full = written - read_in_w_y == 3'd4;
-    wire src_ready_t0 = ~full;
     wire [2:0] written_in_r_y;
-    wire dst_valid_t0 = read != written_in_r_y;
-    wire written_t0 = src_valid & src_ready_t0;
+    wire written_t0 = src_valid & src_ready;
     wire [4:0] words_t0 = {written[1:0], 3'd0};
     wire [31:0] words_t1 = (words & ~(32'hff << words_t0)) | {24'd0, src_data} << words_t0;
     wire [31:0] words_t2 = written_t0 ? words_t1 : words;
-    wire [2:0] next_read = dst_valid_t0 & dst_ready ? read + 3'd1 : read;
+    wire [2:0] next_read = dst_valid & dst_ready ? read + 3'd1 : read;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [31:0] head_t0 = words >> {next_read[1:0], 3'd0};
     /* verilator lint_on UNUSEDSIGNAL */
@@ -52,7 +50,7 @@ module AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix (
     end
     GrayCount__W_3__S_Pix__D_Sys read_in_w (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(read), .y(read_in_w_y));
     GrayCount__W_3__S_Sys__D_Pix written_in_r (.clk(clk), .rst(rst), .pclk(pclk), .prst(prst), .x(written), .y(written_in_r_y));
-    assign src_ready = src_ready_t0;
-    assign dst_valid = dst_valid_t0;
+    assign src_ready = ~full;
+    assign dst_valid = read != written_in_r_y;
     assign dst_data = head;
 endmodule

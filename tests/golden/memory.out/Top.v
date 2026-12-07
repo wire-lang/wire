@@ -50,7 +50,6 @@ module Top (
     reg [2:0] shadow_raddr;
     reg [3:0] n;
     initial n = 4'd0;
-    wire [7:0] square_t0 = squares[ra];
     wire [7:0] shadow_rdata = shadow[shadow_raddr];
     wire [2:0] ram_t0 = n[2:0];
     wire ram_t1 = we ? 1'b1 : 1'b0;
@@ -70,12 +69,12 @@ module Top (
         if (ram_t1) shadow[wa] <= wd;
         shadow_raddr <= ra;
     end
-    assign square = square_t0;
+    assign square = squares[ra];
     assign old = ram_rdata;
     assign latest = shadow_rdata;
     assign glyph = font[n[1:0]];
     assign count = n;
-    assign picked = sel == 3'd0 ? square_t0 : sel < 3'd3 ? ram_rdata : we ? shadow_rdata : 8'd0;
+    assign picked = sel == 3'd0 ? square : sel < 3'd3 ? ram_rdata : we ? shadow_rdata : 8'd0;
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule

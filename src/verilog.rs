@@ -261,7 +261,8 @@ fn emit_module(
         }
     }
 
-    // An own reset without a name is named after the first register it resets.
+    // An own reset without a name is named after the first register it
+    // resets, unless an output takes it.
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Reg { reset, .. } = node.kind
             && printing.emitted(NodeId(index as u32))
@@ -269,7 +270,10 @@ fn emit_module(
             && let Some(register) = names[index].clone()
         {
             let shown = printing.shown(reset).0 as usize;
-            if names[shown].is_none() && literals[shown].is_none() {
+            if names[shown].is_none()
+                && literals[shown].is_none()
+                && printing.assigned[shown].is_none()
+            {
                 let reset = format!("{}_reset", unescaped(&register));
                 names[shown] = Some(generated(&mut taken, reset));
             }
@@ -1087,10 +1091,21 @@ fn sync_read_names(
 /// them: the first of the outputs, the emitted nodes with a source name,
 /// the emitted memories and the instances that reads it, directly or
 /// through nodes without a source name other than sync reads and
-/// temporaries that another named `Wire` takes.
+/// temporaries that another named `Wire` or another output takes.
 struct Owners {
     names: Vec<String>,
     of: Vec<Option<usize>>,
+}
+
+/// What claims the temporaries its operands reach.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claimant {
+    /// A node with a source name.
+    Node(NodeId),
+    /// An output, by index.
+    Output(usize),
+    /// A memory or an instance.
+    Other,
 }
 
 fn owners(
@@ -1112,7 +1127,8 @@ fn owners(
         }
         operands
     };
-    let mut claim = |name: &str, operands: Vec<NodeId>, claimant: Option<NodeId>| {
+    // A claimant is the named node or the output whose operands are walked.
+    let mut claim = |name: &str, operands: Vec<NodeId>, claimant: Claimant| {
         let rank = owners.names.len();
         owners.names.push(unescaped(name).to_string());
         let mut stack = operands;
@@ -1128,7 +1144,10 @@ fn owners(
                         ..
                     }
                 );
-            let taken = printing.taker[index].is_some_and(|taker| Some(taker) != claimant);
+            let taken = printing.taker[index]
+                .is_some_and(|taker| claimant != Claimant::Node(taker))
+                || printing.assigned[index]
+                    .is_some_and(|output| claimant != Claimant::Output(output));
             if through && !taken && owners.of[index].is_none() {
                 owners.of[index] = Some(rank);
                 stack.extend(reads(id));
@@ -1136,8 +1155,12 @@ fn owners(
         }
     };
 
-    for output in &module.outputs {
-        claim(output.name.as_str(), vec![output.node()], None);
+    for (index, output) in module.outputs.iter().enumerate() {
+        claim(
+            output.name.as_str(),
+            vec![output.node()],
+            Claimant::Output(index),
+        );
     }
     for (index, node) in module.nodes.iter().enumerate() {
         let id = NodeId(index as u32);
@@ -1145,7 +1168,7 @@ fn owners(
             && node.name.is_some()
             && printing.emitted(id)
         {
-            claim(name, reads(id), Some(id));
+            claim(name, reads(id), Claimant::Node(id));
         }
     }
     for (index, memory) in module.memories.iter().enumerate() {
@@ -1165,18 +1188,23 @@ fn owners(
                 operands.push(address);
             }
         }
-        claim(&memory_names[index], operands, None);
+        claim(&memory_names[index], operands, Claimant::Other);
     }
     for (index, instance) in module.instances.iter().enumerate() {
-        claim(&instance_names[index], instance.inputs.clone(), None);
+        claim(
+            &instance_names[index],
+            instance.inputs.clone(),
+            Claimant::Other,
+        );
     }
     owners
 }
 
-/// Every node's name: `names` where it has one, `<owner>_t<k>` for a
-/// temporary the body declares while `inside` says which temporaries print
-/// inside their readers, or `_t<k>` for one without an owner, and nothing
-/// for any other node. `k` counts in node order, per owner. Returns the
+/// Every node's name: `names` where it has one, the output's name for a
+/// temporary an output takes, `<owner>_t<k>` for a temporary the body
+/// declares while `inside` says which temporaries print inside their
+/// readers, or `_t<k>` for one without an owner, and nothing for any other
+/// node. `k` counts in node order, per owner. Returns the
 /// names and `taken` with the temporaries' names claimed.
 #[allow(clippy::too_many_arguments)]
 fn temporary_names(
@@ -1198,10 +1226,13 @@ fn temporary_names(
             continue;
         }
         let id = NodeId(index as u32);
+        if let Some(output) = printing.assigned[index] {
+            all.push(ident(&module.outputs[output].name).into_owned());
+            continue;
+        }
         let declared = printing.emitted(id)
             && !inside(id)
             && printing.taker[index].is_none()
-            && printing.assigned[index].is_none()
             && match module.node(id).kind {
                 _ if literals[index].is_some() => bases[index],
                 NodeKind::Input(_)
@@ -1744,8 +1775,8 @@ impl Printing {
             }
         }
 
-        // An unsigned output takes the temporary its driver prints as when
-        // nothing else reads it.
+        // An unsigned output takes the temporary its driver prints as, unless
+        // a named wire or an earlier output took it.
         let mut readers = vec![0; count];
         for index in 0..count {
             let id = NodeId(index as u32);
@@ -1777,8 +1808,8 @@ impl Printing {
             if !output.signed
                 && temporary_kind(module, literals, temporary)
                 && printing.taker[at].is_none()
+                && printing.assigned[at].is_none()
                 && !printing.cases.contains_key(&temporary)
-                && readers[at] == 1
             {
                 printing.assigned[at] = Some(index);
             }
@@ -1901,8 +1932,12 @@ fn enum_names(
         }
     }
 
-    // The name of a node that prints as a source name, without its escape.
+    // The name of a node that prints as a source name, or of the output that
+    // takes it, without its escape.
     let source_name = |names: &[Option<String>], id: NodeId| {
+        if let Some(output) = printing.assigned[id.0 as usize] {
+            return Some(module.outputs[output].name.to_string());
+        }
         let node = module.node(id);
         let named = match node.kind {
             NodeKind::Input(port) => !module.inputs[port].signed,
@@ -4503,6 +4538,183 @@ mod tests {
     }
 
     #[test]
+    fn an_output_takes_the_operator_of_a_temporary_others_read() {
+        let out = verilog(
+            "module Adder(a: in u<8>, b: in u<8>) -> (sum: out u<9>, low: out u<8>, carry: out bool) {
+                sum = a + b;
+                low = sum.trunc::<8>();
+                carry = sum != (low as u<9>);
+            }",
+        );
+        assert!(
+            holds_in_order(
+                &out,
+                &[
+                    ");",
+                    "assign sum = {1'b0, a} + {1'b0, b};",
+                    "assign low = sum[7:0];",
+                    "assign carry = sum != {1'b0, low};",
+                    "endmodule",
+                ]
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("    wire "), "{out}");
+    }
+
+    #[test]
+    fn the_first_of_two_outputs_with_one_temporary_takes_it() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in u<8>) -> (x: out u<8>, y: out u<8>) {
+                x = a ^ b;
+                y = a ^ b;
+            }",
+        );
+        assert!(out.contains("    assign x = a ^ b;\n"), "{out}");
+        assert!(out.contains("    assign y = x;\n"), "{out}");
+        assert!(!out.contains("_t0"), "{out}");
+    }
+
+    #[test]
+    fn outputs_that_take_no_temporary_keep_its_wire() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in u<8>, sel: in u<2>, d: in s<8>)
+                -> (n: out u<8>, w: out u<9>, sd: out s<9>, low: out u<4>, m: out u<8>) {
+                let s = a & b;
+                n = s;
+                w = s + 1;
+                sd = d + d;
+                low = sd.bits().trunc::<4>();
+                m = match sel { 0 => a, 1 => b, 2 => a | b, _ => a ^ 15 };
+            }",
+        );
+        // A named wire takes the temporary first.
+        assert!(out.contains("    wire [7:0] s = a & b;\n"), "{out}");
+        assert!(out.contains("    assign n = s;\n"), "{out}");
+        // A signed output keeps the unsigned wire, which others read.
+        assert!(
+            out.contains("    wire [8:0] sd_t1 = sd_t0 + sd_t0;\n"),
+            "{out}"
+        );
+        assert!(out.contains("    assign sd = $signed(sd_t1);\n"), "{out}");
+        assert!(out.contains("    assign low = sd_t1[3:0];\n"), "{out}");
+        // A chain is a `reg`, which an `output wire` cannot be.
+        assert!(out.contains("    reg [7:0] m_t0;\n"), "{out}");
+        assert!(out.contains("    assign m = m_t0;\n"), "{out}");
+    }
+
+    #[test]
+    fn an_output_that_takes_a_temporary_owns_those_under_it() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in u<8>) -> (x: out u<8>, y: out u<8>) {
+                x = y ^ 1;
+                y = (a * b).trunc::<8>();
+            }",
+        );
+        assert!(
+            out.contains("    wire [15:0] y_t0 = {8'd0, a} * {8'd0, b};\n"),
+            "{out}"
+        );
+        assert!(out.contains("    assign x = y ^ 8'd1;\n"), "{out}");
+        assert!(out.contains("    assign y = y_t0[7:0];\n"), "{out}");
+    }
+
+    #[test]
+    fn an_output_read_by_an_instance_and_a_sensitivity_list_is_named() {
+        let out = verilog(
+            "module Inc(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }
+            #[top]
+            module M(a: in u<8>, b: in u<8>, d: in bool, e: in bool)
+                -> (s: out u<8>, t: out u<8>, r: out bool, q: out u<8>) {
+                s = a ^ b;
+                let inc = Inc(x: s);
+                t = inc.y;
+                reg p: bool = false;
+                reg h: bool = false;
+                p.next = d;
+                h.next = e;
+                r = p || h;
+                #[reset(r)]
+                reg c: u<8> = 0;
+                c.next = c +% 1;
+                q = c;
+            }",
+        );
+        assert!(out.contains(".x(s)"), "{out}");
+        assert!(
+            out.contains("always @(posedge clk or posedge r) begin"),
+            "{out}"
+        );
+        assert!(!out.contains("c_reset"), "{out}");
+        assert!(out.contains("    assign s = a ^ b;\n"), "{out}");
+        assert!(out.contains("    assign r = p | h;\n"), "{out}");
+    }
+
+    #[test]
+    fn a_variant_test_of_a_tag_an_output_takes_is_named_after_it() {
+        let out = verilog(
+            "enum State { Idle, Run(u<4>), Done }
+            module M(start: in bool) -> (tag: out u<2>, busy: out bool) {
+                reg state: State = State::Idle;
+                comb {
+                    match state {
+                        State::Idle => { if start { state.next = State::Run(3); } }
+                        State::Run(0) => { state.next = State::Done; }
+                        State::Run(n) => { state.next = State::Run(n -% 1); }
+                        State::Done => { state.next = State::Idle; }
+                    }
+                }
+                tag = state.bits()[5:4];
+                busy = match state { State::Run(_) => true, _ => false };
+            }",
+        );
+        assert!(
+            out.contains("    wire tag_is_Run = tag == State_Run;\n"),
+            "{out}"
+        );
+        assert!(out.contains("    assign tag = state[5:4];\n"), "{out}");
+        assert!(!out.contains("state_tag"), "{out}");
+    }
+
+    #[test]
+    fn an_enum_value_an_output_takes_names_its_tag() {
+        let out = verilog(
+            "enum State { Idle, Run(u<4>), Done }
+            module M(start: in bool, n: in u<4>) -> (o: out State, busy: out bool, left: out u<4>) {
+                o = if start { State::Run(n) } else { State::Idle };
+                busy = match o { State::Run(_) => true, _ => false };
+                left = match o { State::Run(k) => k, _ => 0 };
+            }",
+        );
+        assert!(
+            holds_in_order(
+                &out,
+                &[
+                    "wire [1:0] o_tag = o[5:4];",
+                    "wire o_is_Run = o_tag == State_Run;",
+                    "assign o = start ? {State_Run, n} : {State_Idle, 4'd0};",
+                    "assign left = o_is_Run ? o[3:0] : 4'd0;",
+                ]
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn readers_name_an_escaped_output() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in u<8>) -> (tagged: out u<8>, low: out u<4>, z: out bool) {
+                tagged = a ^ b;
+                low = tagged.trunc::<4>();
+                z = tagged == 0;
+            }",
+        );
+        assert!(out.contains("    assign \\tagged = a ^ b;\n"), "{out}");
+        assert!(out.contains("    assign low = \\tagged [3:0];\n"), "{out}");
+        assert!(out.contains("    assign z = \\tagged == 8'd0;\n"), "{out}");
+    }
+
+    #[test]
     fn an_output_takes_the_operator_of_a_temporary_only_it_reads() {
         let out = verilog(
             "module M(a: in u<4>, b: in u<4>, s: in s<4>) -> (y: out u<4>, z: out s<4>) {
@@ -4529,15 +4741,9 @@ mod tests {
             }",
         );
         assert_eq!(out.matches(" = a + 4'd1;").count(), 1, "{out}");
-        let line = out
-            .lines()
-            .find(|line| line.ends_with(" = a + 4'd1;"))
-            .unwrap_or_else(|| panic!("{out}"));
-        let wire = line.trim().strip_prefix("wire [3:0] ").unwrap();
-        let wire = wire.strip_suffix(" = a + 4'd1;").unwrap();
-        // Two readers, so the output names the wire.
-        assert!(out.contains(&format!("r <= {wire};")), "{out}");
-        assert!(out.contains(&format!("assign y = {wire};")), "{out}");
+        // The output takes it, and the register names the output.
+        assert!(out.contains("assign y = a + 4'd1;"), "{out}");
+        assert!(out.contains("r <= y;"), "{out}");
     }
 
     #[test]

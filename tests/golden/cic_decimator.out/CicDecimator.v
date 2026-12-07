@@ -21,17 +21,15 @@ module CicDecimator (
     reg [35:0] diffs;
     initial diffs = 36'd0;
     wire [15:0] input_tdata_u = $unsigned(input_tdata);
-    wire input_tready_t0 = output_tready | (cycle != 2'd0);
     wire [17:0] output_tdata_t0 = diffs[35:18];
-    wire output_tvalid_t0 = input_tvalid & (cycle == 2'd0);
-    wire take = input_tvalid & input_tready_t0;
+    wire take = input_tvalid & input_tready;
     wire more = (cycle < 2'd1) & ((rate == 2'd0) | ({1'b0, cycle} + {1'b0, 2'd1} < {1'b0, rate}));
     wire [17:0] sums_t0 = sums[17:0];
     wire [17:0] sums_t1 = sums[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
     wire [35:0] sums_t2 = {sums_t1, sums_t0 + {{2{input_tdata_u[15]}}, input_tdata_u}};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire give = output_tvalid_t0 & output_tready;
+    wire give = output_tvalid & output_tready;
     wire [17:0] lines_t0 = lines[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
     wire [35:0] lines_t1 = {lines_t0, sums_t1};
@@ -53,9 +51,9 @@ module CicDecimator (
             diffs <= give ? {lines_t2 - lines_t0, diffs_t0[17:0]} : diffs;
         end
     end
-    assign input_tready = input_tready_t0;
+    assign input_tready = output_tready | (cycle != 2'd0);
     assign output_tdata = $signed(output_tdata_t0);
-    assign output_tvalid = output_tvalid_t0;
+    assign output_tvalid = input_tvalid & (cycle == 2'd0);
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */
 endmodule
