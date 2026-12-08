@@ -7,9 +7,9 @@ use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::bits::Bits;
 use crate::ir::{
-    AssertionKind, BinaryOp, Clocking, Design, Domain, DomainId, Edge, EnumId, Extern, Init, Label,
-    Memory, Module, Node, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind, ReduceOp, Reset,
-    ResetKind, ResetPolarity, ShiftKind, Signal, loop_suffix,
+    AssertionKind, BinaryOp, Clocking, Contents, Design, Domain, DomainId, Edge, EnumId, Extern,
+    Init, Label, Memory, Module, Node, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind,
+    ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind, Signal, loop_suffix,
 };
 use crate::lexer::Symbol;
 
@@ -214,6 +214,9 @@ fn emit_module(
     // Each sync read is named after its memory, and so is the register
     // holding the address of each one with `new`.
     let registered = sync_read_names(module, &printing, &memory_names, &mut names, &mut taken);
+
+    // The loop variables of each memory's contents are named after it.
+    let loop_variables = loop_variables(module, &printing, &memory_names, &mut taken);
 
     // The variants of enums print as `localparam`s, and the tags of named
     // values and the tests of variants on them are named after them.
@@ -457,15 +460,20 @@ fn emit_module(
         )
         .unwrap();
         if contents && !memory.init.is_empty() {
-            writeln!(out, "    initial begin").unwrap();
-            for (word, bits) in memory.init.iter().enumerate() {
-                writeln!(
-                    out,
-                    "        {memory_name}[{word}] = {};",
-                    constant_literal(&bits)
-                )
-                .unwrap();
+            let variables = &loop_variables[index];
+            for variable in variables {
+                writeln!(out, "    integer {variable};").unwrap();
             }
+            writeln!(out, "    initial begin").unwrap();
+            let word = |address: u32| constant_literal(&memory.init.get(address).unwrap());
+            fills(&memory.init, &mut |fill| match fill {
+                Fill::Word(address) => {
+                    writeln!(out, "        {memory_name}[{address}] = {};", word(address)).unwrap();
+                }
+                Fill::Nest(nest) => {
+                    nest.print(&mut out, memory_name, variables, &word(nest.start));
+                }
+            });
             writeln!(out, "    end").unwrap();
         }
     }
@@ -1302,6 +1310,143 @@ impl Claim<'_> {
             }
         }
     }
+}
+
+/// The fewest equal words in a row that are assigned by loops.
+const LOOP_RUN: u32 = 16;
+
+/// The most iterations of one loop.
+const LOOP_COUNT: u32 = 2048;
+
+/// The iterations of each loop inside the outer loop of a nest.
+const LOOP_BLOCK: u32 = 1024;
+
+/// The suffixes of a memory's loop variables, outermost first.
+const LOOP_VARIABLES: [&str; 3] = ["i", "j", "k"];
+
+/// One step of the `initial` block that assigns a memory's contents.
+#[derive(Clone, Copy)]
+enum Fill {
+    /// The word at this address, on its own line.
+    Word(u32),
+    Nest(Nest),
+}
+
+/// Calls `each` with the steps that assign the words of `contents`, in
+/// address order: a nest of loops for each run of at least `LOOP_RUN`
+/// equal words, and one step per other word.
+fn fills(contents: &Contents, each: &mut impl FnMut(Fill)) {
+    let mut start = 0;
+    let mut value: Option<Bits> = None;
+    for (address, word) in contents.iter().enumerate() {
+        let address = address as u32;
+        if value.as_ref() != Some(&word) {
+            if value.is_some() {
+                run_fills(start, address - start, each);
+            }
+            start = address;
+            value = Some(word);
+        }
+    }
+    if value.is_some() {
+        run_fills(start, contents.len() - start, each);
+    }
+}
+
+/// The steps for `len` equal words from `start`. A run of at most
+/// `LOOP_COUNT` words is one loop. A longer one is a nest whose inner loops
+/// cover blocks of a power of `LOOP_BLOCK` words, as many blocks as the outer
+/// loop's `LOOP_COUNT` allows. The words left after them are a run of their own.
+fn run_fills(mut start: u32, mut len: u32, each: &mut impl FnMut(Fill)) {
+    while len >= LOOP_RUN {
+        let (mut block, mut levels) = (1, 1);
+        while len / block > LOOP_COUNT {
+            block *= LOOP_BLOCK;
+            levels += 1;
+        }
+        let count = len / block;
+        each(Fill::Nest(Nest {
+            start,
+            levels,
+            count,
+        }));
+        start += count * block;
+        len -= count * block;
+    }
+    for address in start..start + len {
+        each(Fill::Word(address));
+    }
+}
+
+/// A nest of `levels` loops that assigns one value to the words from
+/// `start`. The outer loop runs `count` times, and each loop inside it
+/// `LOOP_BLOCK` times.
+#[derive(Clone, Copy)]
+struct Nest {
+    start: u32,
+    levels: u32,
+    count: u32,
+}
+
+impl Nest {
+    /// Prints the loops over `variables`, outermost first, around the
+    /// assignment of `value` to each word of `memory`.
+    fn print(&self, out: &mut String, memory: &str, variables: &[String], value: &str) {
+        let mut terms = Vec::new();
+        if self.start > 0 {
+            terms.push(self.start.to_string());
+        }
+        for level in 0..self.levels {
+            let indent = "    ".repeat(level as usize + 2);
+            let variable = &variables[level as usize];
+            let bound = if level == 0 { self.count } else { LOOP_BLOCK };
+            writeln!(
+                out,
+                "{indent}for ({variable} = 0; {variable} < {bound}; {variable} = {variable} + 1) begin"
+            )
+            .unwrap();
+            let step = LOOP_BLOCK.pow(self.levels - 1 - level);
+            terms.push(match step {
+                1 => variable.clone(),
+                step => format!("{variable} * {step}"),
+            });
+        }
+        let indent = "    ".repeat(self.levels as usize + 2);
+        writeln!(out, "{indent}{memory}[{}] = {value};", terms.join(" + ")).unwrap();
+        for level in (0..self.levels).rev() {
+            writeln!(out, "{}end", "    ".repeat(level as usize + 2)).unwrap();
+        }
+    }
+}
+
+/// Names the loop variables of each emitted memory's contents
+/// `<memory>_i`, `<memory>_j` and `<memory>_k`, as many as its deepest nest
+/// of loops needs.
+fn loop_variables(
+    module: &Module,
+    printing: &Printing,
+    memory_names: &[String],
+    taken: &mut HashSet<String>,
+) -> Vec<Vec<String>> {
+    let mut variables = Vec::new();
+    for (index, memory) in module.memories.iter().enumerate() {
+        let mut levels = 0;
+        if printing.memories[index] {
+            fills(&memory.init, &mut |fill| {
+                if let Fill::Nest(nest) = fill {
+                    levels = levels.max(nest.levels);
+                }
+            });
+        }
+        let base = unescaped(&memory_names[index]);
+        variables.push(
+            LOOP_VARIABLES[..levels as usize]
+                .iter()
+                .map(|suffix| generated(taken, format!("{base}_{suffix}")))
+                .collect(),
+        );
+    }
+    variables
 }
 
 /// Whether a memory is declared: one without write ports or contents holds
@@ -4003,6 +4148,183 @@ mod tests {
             "module M(s: in bool, d: in u<8>) -> (y: out u<8>) { y = if s { d } else { dontcare }; }",
         );
         assert!(out.contains(" = s ? d : {8{1'bx}};"), "{out}");
+    }
+
+    /// The declarations and `initial` block of memory `ram` of `M`, whose
+    /// write and async read of `ram` keep it emitted.
+    fn contents(depth: u32, width: u32, init: &str) -> String {
+        let address = crate::ir::address_width(depth);
+        let out = verilog(&format!(
+            "module M(we: in bool, a: in u<{address}>, d: in u<{width}>) -> (q: out u<{width}>) {{
+                #[read(async)]
+                mem ram: [u<{width}>; {depth}] = {init};
+                comb {{ if we {{ ram.write(a, d); }} }}
+                q = ram.read(a);
+            }}"
+        ));
+        let start = out.find("    reg ").expect("a memory");
+        let end = start + out[start..].find("\n    end\n").expect("an initial block");
+        out[start..end + "\n    end\n".len()].to_string()
+    }
+
+    /// The steps that assign `contents`.
+    fn steps(contents: &Contents) -> Vec<String> {
+        let mut steps = Vec::new();
+        fills(contents, &mut |fill| {
+            steps.push(match fill {
+                Fill::Word(address) => format!("word {address}"),
+                Fill::Nest(nest) => format!("{} x{} from {}", nest.levels, nest.count, nest.start),
+            })
+        });
+        steps
+    }
+
+    #[test]
+    fn fifteen_equal_words_are_assigned_one_per_line() {
+        let out = contents(16, 8, "[3; 15] ++ [0]");
+        assert!(!out.contains("integer"), "{out}");
+        assert!(!out.contains("for"), "{out}");
+        assert!(
+            out.contains("        ram[14] = 8'd3;\n        ram[15] = 8'd0;\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn sixteen_equal_words_are_one_loop() {
+        assert_eq!(
+            contents(16, 8, "[0x5a; 16]"),
+            "    reg [7:0] ram [0:15];
+    integer ram_i;
+    initial begin
+        for (ram_i = 0; ram_i < 16; ram_i = ram_i + 1) begin
+            ram[ram_i] = 8'h5a;
+        end
+    end
+"
+        );
+    }
+
+    #[test]
+    fn a_run_of_more_than_2048_words_is_a_nest_of_loops() {
+        let out = contents(4096, 4, "[1; 2048] ++ [2; 2048]");
+        assert!(!out.contains("ram_j"), "{out}");
+        assert!(out.contains("ram_i < 2048;"), "{out}");
+        assert!(
+            out.contains("            ram[2048 + ram_i] = 4'd2;\n"),
+            "{out}"
+        );
+
+        let out = contents(4096, 4, "[1; 2049] ++ [2; 2047]");
+        assert!(
+            out.contains(
+                "    integer ram_i;
+    integer ram_j;
+    initial begin
+        for (ram_i = 0; ram_i < 2; ram_i = ram_i + 1) begin
+            for (ram_j = 0; ram_j < 1024; ram_j = ram_j + 1) begin
+                ram[ram_i * 1024 + ram_j] = 4'd1;
+            end
+        end
+        ram[2048] = 4'd1;
+        for (ram_i = 0; ram_i < 2047; ram_i = ram_i + 1) begin
+            ram[2049 + ram_i] = 4'd2;
+        end
+    end
+"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn words_left_after_the_blocks_are_a_run_of_their_own() {
+        let out = contents(4096, 1, "[1; 4076] ++ [0; 20]");
+        assert!(out.contains("ram_i < 3;"), "{out}");
+        assert!(out.contains("for (ram_i = 0; ram_i < 1004; ram_i = ram_i + 1) begin\n            ram[3072 + ram_i] = 1'b1;"), "{out}");
+    }
+
+    #[test]
+    fn a_run_past_2048_blocks_takes_a_third_loop() {
+        let words = |count: u32| Contents::zeros(1, count);
+        assert_eq!(steps(&words(2048 * 1024)), ["2 x2048 from 0"]);
+        assert_eq!(
+            steps(&words(2048 * 1024 + 1039)),
+            ["3 x2 from 0", "1 x1039 from 2097152"]
+        );
+        let mut expected = vec!["3 x2 from 0".to_string(), "2 x3 from 2097152".to_string()];
+        expected.extend((2100224..2100229).map(|address| format!("word {address}")));
+        assert_eq!(steps(&words(2048 * 1024 + 3 * 1024 + 5)), expected);
+
+        let out = contents(1 << 22, 1, "[0; 1 << 22]");
+        assert!(
+            out.contains(
+                "    integer ram_i;
+    integer ram_j;
+    integer ram_k;
+    initial begin
+        for (ram_i = 0; ram_i < 4; ram_i = ram_i + 1) begin
+            for (ram_j = 0; ram_j < 1024; ram_j = ram_j + 1) begin
+                for (ram_k = 0; ram_k < 1024; ram_k = ram_k + 1) begin
+                    ram[ram_i * 1048576 + ram_j * 1024 + ram_k] = 1'b0;
+                end
+            end
+        end
+    end
+"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn equal_words_around_other_words_are_loops() {
+        let out = contents(128, 8, "[0; 50] ++ [1] ++ [0; 60] ++ [2, 3] ++ [0; 15]");
+        assert!(
+            out.contains(
+                "        for (ram_i = 0; ram_i < 50; ram_i = ram_i + 1) begin
+            ram[ram_i] = 8'd0;
+        end
+        ram[50] = 8'd1;
+        for (ram_i = 0; ram_i < 60; ram_i = ram_i + 1) begin
+            ram[51 + ram_i] = 8'd0;
+        end
+        ram[111] = 8'd2;
+        ram[112] = 8'd3;
+        ram[113] = 8'd0;
+"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("        ram[127] = 8'd0;\n    end\n"), "{out}");
+    }
+
+    #[test]
+    fn words_without_contents_are_not_assigned() {
+        // As `#[init_file]` leaves them: contents for the first words only.
+        let mut words = Contents::zeros(8, 64);
+        words.truncate(20);
+        assert_eq!(steps(&words), ["1 x20 from 0"]);
+    }
+
+    #[test]
+    fn loop_variables_come_after_source_names() {
+        let out = verilog(
+            "module M(we: in bool, a: in u<5>, d: in u<8>) -> (q: out u<8>, r: out u<8>) {
+                #[read(async)]
+                mem table: [u<8>; 32] = [7; 32];
+                let table_i = d +% 1;
+                comb { if we { table.write(a, table_i); } }
+                q = table.read(a);
+                r = table_i;
+            }",
+        );
+        assert!(out.contains("    integer table_i_1;\n"), "{out}");
+        assert!(
+            out.contains("        \\table [table_i_1] = 8'd7;\n"),
+            "{out}"
+        );
+        assert!(out.contains("    wire [7:0] table_i = d + 8'd1;"), "{out}");
     }
 
     #[test]

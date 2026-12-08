@@ -1,0 +1,4 @@
+warning: output `end_q` holds poison
+        0 ps [Sys]: q=3 rom_q=1 file_q=60 end_q=x
+    10000 ps [Sys]: q=3 rom_q=1 file_q=60 end_q=x
+    20000 ps [Sys]: q=3 rom_q=1 file_q=60 end_q=x

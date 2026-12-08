@@ -1,0 +1,21 @@
+// sim: --cycles 3 --set we=0 --set a=3083 --set r=50 --set f=39
+module Top(we: in bool, a: in u<12>, d: in u<2>, r: in u<7>, f: in u<6>) -> (
+    q: out u<2>, rom_q: out u<8>, file_q: out u<8>, end_q: out u<8>,
+) {
+    // Five single words, a nest of two loops from address 5, three words
+    // left after it, two other words and one loop.
+    #[read(async)]
+    mem ram: [u<2>; 4096] = [1; 5] ++ [2; 3077] ++ [1, 3] ++ [2; 1012];
+    // Loops around one word, two words, and 15 equal words one per line.
+    #[read(async)]
+    mem rom: [u<8>; 128] = [0x5a; 50] ++ [1] ++ [0x5a; 60] ++ [2, 3] ++ [0x5a; 15];
+    // 39 equal words, one other, and 24 words without contents.
+    #[read(async), init_file("memory_loops.hex")]
+    mem tail: [u<8>; 64];
+
+    comb { if we { ram.write(a, d); } }
+    q = ram.read(a);
+    rom_q = rom.read(r);
+    file_q = tail.read(f);
+    end_q = tail.read(f +% 1);
+}

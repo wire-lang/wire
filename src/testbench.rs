@@ -1811,6 +1811,50 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn contents_assigned_by_loops_match_verilator() {
+        // Three nested loops, two, five single words, two other words, two
+        // loops, and 1000 words without contents, read at random and in
+        // windows across the ends of the runs.
+        let directory = scratch_directory();
+        let file = directory.join("rom.hex");
+        let mut words = String::new();
+        for (count, word) in [(3_148_805, "5a"), (1, "01"), (1, "02"), (1_044_497, "33")] {
+            for _ in 0..count {
+                words.push_str(word);
+                words.push('\n');
+            }
+        }
+        fs::write(&file, words).unwrap();
+        let source = format!(
+            "module Rom(ra: in u<22>, lo: in u<4>)
+                -> (q: out u<8>, a: out u<8>, b: out u<8>, c: out u<8>, d: out u<8>)
+            {{
+                #[read(async), init_file(\"{}\")]
+                mem rom: [u<8>; 1 << 22];
+                let before: u<18> = 0x2ffff;
+                let after: u<18> = 0x30000;
+                let rest: u<18> = 0x300c0;
+                let tail: u<18> = 0x3ffc1;
+                q = rom.read(ra);
+                a = rom.read(before ++ lo);
+                b = rom.read(after ++ lo);
+                c = rom.read(rest ++ lo);
+                d = rom.read(tail ++ lo);
+            }}",
+            file.display()
+        );
+        let design = compile(SourceId::new(0), &source).expect("source compiles");
+        let verilog: String = emit_verilog(&design)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(verilog.matches("for (").count(), 8, "{verilog}");
+        differential_design(design, 200);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn memories_in_other_domains_match_verilator() {
         differential(
             "domain Fast { clock: fclk, reset: frst async low, edge: falling, period_ps: 4_000 }
