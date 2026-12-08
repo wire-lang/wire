@@ -438,6 +438,14 @@ fn emit_module(
 
     writeln!(out, "{TIMESCALE}").unwrap();
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
+
+    // Verilator reports a signal that is both an async reset and data
+    // wherever inlining leaves it, and a use through a wire at the signal's
+    // declaration, which for a port is in the port list.
+    if asynchronous {
+        writeln!(out, "    /* verilator lint_off SYNCASYNCNET */").unwrap();
+    }
+
     for (index, (port, unread, name)) in ports.iter().enumerate() {
         // An escaped name's terminating space is redundant before a line break.
         let line = if index + 1 == ports.len() {
@@ -456,12 +464,6 @@ fn emit_module(
         }
     }
     writeln!(out, ");").unwrap();
-
-    // Verilator reports a signal that is both an async reset and data
-    // wherever inlining leaves it.
-    if asynchronous {
-        writeln!(out, "    /* verilator lint_off SYNCASYNCNET */").unwrap();
-    }
 
     // Verilator reports orderings it proves constant.
     let ordering = module.nodes.iter().enumerate().any(|(index, node)| {
@@ -4263,7 +4265,7 @@ mod tests {
         );
         assert!(
             out.contains(
-                "module M (\n    input wire fclk,\n    input wire fast_n,\n    input wire [3:0] a,"
+                "module M (\n    /* verilator lint_off SYNCASYNCNET */\n    input wire fclk,\n    input wire fast_n,\n    input wire [3:0] a,"
             ),
             "{out}"
         );
@@ -4726,17 +4728,51 @@ mod tests {
             }",
         );
         for module in out.split_inclusive("endmodule\n") {
-            let body = module.split_once(");\n").expect("a port list").1;
+            let ports = module.split_once(" (\n").expect("a module line").1;
             assert!(
-                body.starts_with("    /* verilator lint_off SYNCASYNCNET */\n"),
+                ports.starts_with("    /* verilator lint_off SYNCASYNCNET */\n"),
                 "{module}"
             );
             assert!(
-                body.ends_with("    /* verilator lint_on SYNCASYNCNET */\nendmodule\n"),
+                ports.ends_with("    /* verilator lint_on SYNCASYNCNET */\nendmodule\n"),
                 "{module}"
             );
         }
         assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn a_port_as_own_reset_and_data_is_waived_in_the_port_list() {
+        let out = verilog(
+            "module M(a: in u<4>, d: in u<8>) -> (y: out u<8>, z: out u<4>) {
+                #[reset(d[0])]
+                reg own: u<4> = 5;
+                own.next = a;
+                let next = d +% 1;
+                reg q: u<8> = 0;
+                q.next = next;
+                y = q;
+                z = own;
+            }",
+        );
+        assert!(
+            out.contains(
+                "module M (
+    /* verilator lint_off SYNCASYNCNET */
+    input wire clk,
+    input wire rst,
+    input wire [3:0] a,
+    input wire [7:0] d,"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("    wire own_reset = d[0];\n"), "{out}");
+        assert!(out.contains("    wire [7:0] next = d + 8'd1;\n"), "{out}");
+        assert!(
+            out.ends_with("    /* verilator lint_on SYNCASYNCNET */\nendmodule\n"),
+            "{out}"
+        );
+        assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 1, "{out}");
     }
 
     #[test]

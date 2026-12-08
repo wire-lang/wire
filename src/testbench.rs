@@ -2227,6 +2227,25 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn a_port_as_own_reset_and_data_matches_verilator() {
+        differential(
+            "#[top]
+            module Top(a: in u<4>, d: in u<8>) -> (y: out u<8>, z: out u<4>) {
+                #[reset(d[0])]
+                reg own: u<4> = 5;
+                own.next = a;
+                let next = d +% 1;
+                reg q: u<8> = 0;
+                q.next = next;
+                y = q;
+                z = own;
+            }",
+            200,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn reset_outputs_match_verilator() {
         differential(
             "domain S { clock: sclk, reset: srst_n sync low, period_ps: 9_000 }

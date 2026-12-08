@@ -1,11 +1,11 @@
 `timescale 1ns / 1ns
 module Count__D_Slow (
+    /* verilator lint_off SYNCASYNCNET */
     input wire sclk,
     input wire srst_n,
     output wire [3:0] count,
     output wire async_reset
 );
-    /* verilator lint_off SYNCASYNCNET */
     reg [3:0] c;
     initial c = 4'd0;
     always @(posedge sclk) begin

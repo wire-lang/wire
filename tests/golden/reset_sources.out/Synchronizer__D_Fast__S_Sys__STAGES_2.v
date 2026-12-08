@@ -1,10 +1,10 @@
 `timescale 1ns / 1ns
 module Synchronizer__D_Fast__S_Sys__STAGES_2 (
+    /* verilator lint_off SYNCASYNCNET */
     input wire fclk,
     input wire raw,
     output wire rst
 );
-    /* verilator lint_off SYNCASYNCNET */
     reg [1:0] stages;
     initial stages = 2'd3;
     /* verilator lint_off UNUSEDSIGNAL */

@@ -1,11 +1,11 @@
 `timescale 1ns / 1ns
 module SyncPtr__W_5__S_Rd__D_Wr (
+    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     input wire wrst_n,
     input wire [4:0] ptr,
     output wire [4:0] y
 );
-    /* verilator lint_off SYNCASYNCNET */
     wire Sync2_4_y;
     wire Sync2_3_y;
     wire Sync2_2_y;

@@ -1,5 +1,6 @@
 `timescale 1ns / 1ns
 module Top (
+    /* verilator lint_off SYNCASYNCNET */
     input wire fclk,
     input wire sclk,
     input wire raw,
@@ -10,7 +11,6 @@ module Top (
     output wire fast_async,
     output wire slow_async
 );
-    /* verilator lint_off SYNCASYNCNET */
     wire frst;
     wire srst_n;
     reg [1:0] phase;

@@ -1,5 +1,6 @@
 `timescale 1ns / 1ns
 module FifoMem__DSIZE_8__ASIZE_4 (
+    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     /* verilator lint_off UNUSEDSIGNAL */
     input wire wrst_n,
@@ -10,7 +11,6 @@ module FifoMem__DSIZE_8__ASIZE_4 (
     input wire [3:0] raddr,
     output wire [7:0] rdata
 );
-    /* verilator lint_off SYNCASYNCNET */
     reg [7:0] words [0:15];
     wire [3:0] raddr_in_wr_y;
     wire [7:0] DomainCast_0_t0 = words[raddr_in_wr_y];

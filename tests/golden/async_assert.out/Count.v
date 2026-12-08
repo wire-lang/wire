@@ -1,10 +1,10 @@
 `timescale 1ns / 1ns
 module Count (
+    /* verilator lint_off SYNCASYNCNET */
     input wire clk_pix,
     input wire rst_n,
     output wire [3:0] y
 );
-    /* verilator lint_off SYNCASYNCNET */
     /* verilator lint_off CMPCONST */
     /* verilator lint_off UNSIGNED */
     reg [3:0] c;

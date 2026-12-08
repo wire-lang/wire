@@ -1,5 +1,6 @@
 `timescale 1ns / 1ns
 module AsyncFifo (
+    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     input wire wrst_n,
     input wire rclk,
@@ -13,7 +14,6 @@ module AsyncFifo (
     output wire rempty,
     output wire arempty
 );
-    /* verilator lint_off SYNCASYNCNET */
     wire w_stop;
     wire w_near;
     wire [3:0] r_addr;

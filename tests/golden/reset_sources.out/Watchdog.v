@@ -1,10 +1,10 @@
 `timescale 1ns / 1ns
 module Watchdog (
+    /* verilator lint_off SYNCASYNCNET */
     input wire sclk,
     input wire kick,
     output wire expired
 );
-    /* verilator lint_off SYNCASYNCNET */
     reg [1:0] idle;
     initial idle = 2'd0;
     always @(posedge sclk) begin

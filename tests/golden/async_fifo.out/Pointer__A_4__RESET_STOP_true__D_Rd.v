@@ -1,5 +1,6 @@
 `timescale 1ns / 1ns
 module Pointer__A_4__RESET_STOP_true__D_Rd (
+    /* verilator lint_off SYNCASYNCNET */
     input wire rclk,
     input wire rrst_n,
     input wire inc,
@@ -11,7 +12,6 @@ module Pointer__A_4__RESET_STOP_true__D_Rd (
     output wire [3:0] addr,
     output wire [4:0] ptr
 );
-    /* verilator lint_off SYNCASYNCNET */
     reg [4:0] count;
     reg [4:0] code;
     reg at_limit;

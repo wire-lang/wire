@@ -1,11 +1,11 @@
 `timescale 1ns / 1ns
 module Sync2__S_Wr__D_Rd (
+    /* verilator lint_off SYNCASYNCNET */
     input wire rclk,
     input wire rrst_n,
     input wire x,
     output wire y
 );
-    /* verilator lint_off SYNCASYNCNET */
     reg first;
     reg second;
     always @(posedge rclk or negedge rrst_n) begin

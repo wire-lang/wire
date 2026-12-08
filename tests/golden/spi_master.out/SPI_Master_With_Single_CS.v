@@ -1,5 +1,6 @@
 `timescale 1ns / 1ns
 module SPI_Master_With_Single_CS (
+    /* verilator lint_off SYNCASYNCNET */
     input wire i_Clk,
     input wire i_Rst_L,
     input wire [1:0] i_TX_Count,
@@ -14,7 +15,6 @@ module SPI_Master_With_Single_CS (
     output wire o_SPI_MOSI,
     output wire o_SPI_CS_n
 );
-    /* verilator lint_off SYNCASYNCNET */
     localparam [1:0] State_Idle = 2'd0;
     localparam [1:0] State_Transfer = 2'd1;
     localparam [1:0] State_Inactive = 2'd2;
