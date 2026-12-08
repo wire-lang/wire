@@ -15,6 +15,6 @@ module rose__D_Sys (
             armed <= 1'b1;
         end
     end
-    delay__N_1__T_bool__D_Sys delay_0 (.clk(clk), .rst(rst), .x(x), .y(delay_0_y));
+    delay__N_1__T_bool__D_Sys delay_0 (.clk(clk), .x(x), .y(delay_0_y));
     assign y = armed & x & ~delay_0_y;
 endmodule

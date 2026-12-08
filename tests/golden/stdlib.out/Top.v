@@ -9,7 +9,7 @@ module Top (
 );
     wire [9:0] WindowSum_0_sum;
     wire rose_0_y;
-    WindowSum__N_4 WindowSum_0 (.clk(clk), .rst(rst), .x(x), .sum(WindowSum_0_sum));
+    WindowSum__N_4 WindowSum_0 (.clk(clk), .x(x), .sum(WindowSum_0_sum));
     rose__D_Sys rose_0 (.clk(clk), .rst(rst), .x(start), .y(rose_0_y));
     assign sum = WindowSum_0_sum;
     assign started = rose_0_y;

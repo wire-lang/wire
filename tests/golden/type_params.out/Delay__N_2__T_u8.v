@@ -1,7 +1,6 @@
 `timescale 1ns / 1ns
 module Delay__N_2__T_u8 (
     input wire clk,
-    input wire rst,
     input wire [7:0] x,
     output wire [7:0] y
 );
@@ -10,6 +9,6 @@ module Delay__N_2__T_u8 (
     always @(posedge clk) begin
         r <= x;
     end
-    Delay__N_1__T_u8 Delay_0 (.clk(clk), .rst(rst), .x(r), .y(Delay_0_y));
+    Delay__N_1__T_u8 Delay_0 (.clk(clk), .x(r), .y(Delay_0_y));
     assign y = Delay_0_y;
 endmodule

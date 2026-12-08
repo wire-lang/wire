@@ -437,3 +437,60 @@ fn a_let_in_a_compile_time_function_has_no_domain() {
         module M(a: in u<4>) -> (y: out u<4>) { y = f(a); }";
     assert_eq!(simulate(hardware, &[3]), [3]);
 }
+
+#[test]
+fn memories_and_registers_without_a_reset_value_need_no_reset() {
+    let design = lower_source(
+        "module M(we: in bool, a: in u<2>, d: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            mem m: [u<8>; 4];
+            comb { if we { m.write(a, d); } }
+            y = m.read(a);
+            reg free: u<8>;
+            free.next = d;
+            z = free;
+        }",
+    )
+    .unwrap();
+    assert_eq!(design.top().clocked_domains(), [SYS]);
+    assert!(design.top().reset_domains().is_empty());
+}
+
+#[test]
+fn registers_with_a_reset_value_and_assertions_need_the_reset() {
+    let register = lower_source(
+        "module M(d: in u<8>) -> (y: out u<8>) { reg kept: u<8> = 0; kept.next = d; y = kept; }",
+    )
+    .unwrap();
+    assert_eq!(register.top().reset_domains(), [SYS]);
+
+    let assertion = lower_source("module M(d: in u<8>) -> () { assert d != 3; }").unwrap();
+    assert_eq!(assertion.top().reset_domains(), [SYS]);
+}
+
+#[test]
+fn an_instance_passes_up_only_the_resets_it_reads() {
+    let hold = "module Hold(d: in u<8>) -> (y: out u<8>) { reg r: u<8>; r.next = d; y = r; }
+        module Count() -> (y: out u<8>) { reg c: u<8> = 0; c.next = c +% 1; y = c; }";
+    let design = lower_source(&format!(
+        "{hold} #[top] module Top(d: in u<8>) -> (y: out u<8>) {{ y = Hold(d); }}"
+    ))
+    .unwrap();
+    assert!(
+        design
+            .modules
+            .iter()
+            .all(|module| module.reset_domains().is_empty())
+    );
+    assert_eq!(design.top().clocked_domains(), [SYS]);
+
+    let design = lower_source(&format!(
+        "{hold} #[top] module Top(d: in u<8>) -> (y: out u<8>) {{ y = Hold(d) +% Count(); }}"
+    ))
+    .unwrap();
+    assert_eq!(design.top().reset_domains(), [SYS]);
+    let hold = design
+        .modules
+        .iter()
+        .find(|module| module.name == Symbol::from("Hold"));
+    assert!(hold.expect("Hold is elaborated").reset_domains().is_empty());
+}

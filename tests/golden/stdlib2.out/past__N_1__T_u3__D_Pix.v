@@ -16,6 +16,6 @@ module past__N_1__T_u3__D_Pix (
             age <= y_t0 ? age : age + 1'b1;
         end
     end
-    delay__N_1__T_u3__D_Pix held (.pclk(pclk), .prst(prst), .x(x), .y(held_y));
+    delay__N_1__T_u3__D_Pix held (.pclk(pclk), .x(x), .y(held_y));
     assign y = y_t0 ? held_y : {3{1'bx}};
 endmodule

@@ -12,7 +12,7 @@ Regenerate it with `cargo xtask synth` after accepting new golden output. It was
 
 | Design | Cells | LUTs | Flops | RAM | DSP |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| async_fifo | 360 | 178 | 170 | 0 | 0 |
+| async_fifo | 356 | 174 | 170 | 0 | 0 |
 | axil_ram | 87 | 35 | 50 | 2 | 0 |
 | cic_decimator | 290 | 112 | 110 | 0 | 0 |
 | dsp_mult | 133 | 4 | 128 | 0 | 1 |

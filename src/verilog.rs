@@ -4481,7 +4481,7 @@ mod tests {
         let out = verilog(
             "module M(d: in u<8>) -> (q: out u<8>) { reg free: u<8>; free.next = d; q = free; }",
         );
-        assert!(waived(&out, "input wire rst,"), "{out}");
+        assert!(!out.contains("rst"), "{out}");
     }
 
     #[test]

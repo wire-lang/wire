@@ -615,6 +615,27 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn submodules_without_a_reset_port_match_verilator() {
+        differential(
+            "module Ram(we: in bool, a: in u<2>, d: in u<8>) -> (q: out u<8>) {
+                mem m: [u<8>; 4];
+                comb { if we { m.write(a, d); } }
+                q = m.read(a);
+            }
+            module Hold(x: in u<8>) -> (y: out u<8>) { reg r: u<8>; r.next = x; y = r; }
+            module Count() -> (y: out u<8>) { reg c: u<8> = 0; c.next = c +% 1; y = c; }
+            #[top]
+            module Top(we: in bool, a: in u<2>, d: in u<8>) -> (q: out u<8>, h: out u<8>, c: out u<8>) {
+                q = Ram(we: we, a: a, d: d);
+                h = Hold(d);
+                c = Count();
+            }",
+            200,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn arithmetic_matches_verilator() {
         differential(
             "module Arith(a: in u<8>, b: in u<8>, c: in s<8>, d: in s<8>) -> (

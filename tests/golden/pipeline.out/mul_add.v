@@ -1,7 +1,6 @@
 `timescale 1ns / 1ns
 module mul_add (
     input wire clk,
-    input wire rst,
     input wire [7:0] a,
     input wire [7:0] b,
     input wire signed [3:0] c,
@@ -28,8 +27,8 @@ module mul_add (
         c_s2 <= c_s1;
         c_s3 <= c_s2;
     end
-    inc__T_u8 inc_0 (.clk(clk), .rst(rst), .x(a), .out(inc_0_out));
-    inc__T_u17 inc_1 (.clk(clk), .rst(rst), .x(s_s2), .out(inc_1_out));
+    inc__T_u8 inc_0 (.clk(clk), .x(a), .out(inc_0_out));
+    inc__T_u17 inc_1 (.clk(clk), .x(s_s2), .out(inc_1_out));
     assign out = {r, $signed(c_s3) < $signed(4'd0)};
     /* verilator lint_on UNSIGNED */
     /* verilator lint_on CMPCONST */

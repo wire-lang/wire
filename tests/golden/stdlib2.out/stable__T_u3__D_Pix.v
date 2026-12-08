@@ -15,6 +15,6 @@ module stable__T_u3__D_Pix (
             armed <= 1'b1;
         end
     end
-    delay__N_1__T_u3__D_Pix delay_0 (.pclk(pclk), .prst(prst), .x(x), .y(delay_0_y));
+    delay__N_1__T_u3__D_Pix delay_0 (.pclk(pclk), .x(x), .y(delay_0_y));
     assign y = ~armed | (x == delay_0_y);
 endmodule

@@ -1,9 +1,6 @@
 `timescale 1ns / 1ns
 module Top (
     input wire clk,
-    /* verilator lint_off UNUSEDSIGNAL */
-    input wire rst,
-    /* verilator lint_on UNUSEDSIGNAL */
     input wire cclk,
     input wire crst,
     input wire [7:0] d,

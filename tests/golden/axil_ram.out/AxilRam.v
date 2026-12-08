@@ -65,8 +65,8 @@ module AxilRam (
             rvalid <= read | (rvalid & ~taken);
         end
     end
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_0 (.clk(clk), .rst(rst), .write(lane_0_t0), .write_addr(lane_0_t1), .write_data(lane_0_t2), .read(read), .read_addr(lane_0_t3), .read_data(lane_0_read_data));
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (.clk(clk), .rst(rst), .write(lane_1_t0), .write_addr(lane_0_t1), .write_data(lane_1_t1), .read(read), .read_addr(lane_0_t3), .read_data(lane_1_read_data));
+    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_0 (.clk(clk), .write(lane_0_t0), .write_addr(lane_0_t1), .write_data(lane_0_t2), .read(read), .read_addr(lane_0_t3), .read_data(lane_0_read_data));
+    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (.clk(clk), .write(lane_1_t0), .write_addr(lane_0_t1), .write_data(lane_1_t1), .read(read), .read_addr(lane_0_t3), .read_data(lane_1_read_data));
     assign s_axil_awready = write_ready;
     assign s_axil_wready = write_ready;
     assign s_axil_bresp = Resp_Okay;

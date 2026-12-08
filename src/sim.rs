@@ -939,7 +939,14 @@ pub(crate) mod tests {
     fn a_register_without_a_reset_value_is_poison_until_written() {
         let design = compile(
             SourceId::new(0),
-            "module M(d: in u<8>) -> (q: out u<8>) { reg r: u<8>; r.next = d; q = r; }",
+            "module M(d: in u<8>) -> (q: out u<8>, k: out bool) {
+                reg r: u<8>;
+                r.next = d;
+                q = r;
+                reg kept: bool = false;
+                kept.next = !kept;
+                k = kept;
+            }",
         )
         .unwrap();
         let mut simulator = Simulator::new(&design);

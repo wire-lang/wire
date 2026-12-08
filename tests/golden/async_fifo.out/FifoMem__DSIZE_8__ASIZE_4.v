@@ -2,9 +2,6 @@
 module FifoMem__DSIZE_8__ASIZE_4 (
     /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
-    /* verilator lint_off UNUSEDSIGNAL */
-    input wire wrst_n,
-    /* verilator lint_on UNUSEDSIGNAL */
     input wire we,
     input wire [3:0] waddr,
     input wire [7:0] wdata,

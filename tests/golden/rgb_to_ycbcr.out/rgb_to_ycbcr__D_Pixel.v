@@ -1,9 +1,6 @@
 `timescale 1ns / 1ns
 module rgb_to_ycbcr__D_Pixel (
     input wire pix_clk,
-    /* verilator lint_off UNUSEDSIGNAL */
-    input wire pix_rst,
-    /* verilator lint_on UNUSEDSIGNAL */
     input wire [23:0] p,
     output wire [23:0] out
 );

@@ -16,6 +16,6 @@ module past__N_1__T_u4__D_Sys (
             age <= y_t0 ? age : age + 1'b1;
         end
     end
-    delay__N_1__T_u4__D_Sys held (.clk(clk), .rst(rst), .x(x), .y(held_y));
+    delay__N_1__T_u4__D_Sys held (.clk(clk), .x(x), .y(held_y));
     assign y = y_t0 ? held_y : {4{1'bx}};
 endmodule

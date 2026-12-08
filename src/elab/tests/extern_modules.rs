@@ -700,6 +700,17 @@ fn a_model_must_match_its_extern_module() {
         }
     );
 
+    // A register without a reset value needs only the clock.
+    let source = modelled(
+        "module Model(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+            reg r: u<8>;
+            r.next = a;
+            y = r;
+        }",
+        "(clk: in clock, a: in u<8>, b: in u<8>) -> (y: out u<8>)",
+    );
+    assert!(lower_source(&source).is_ok());
+
     let source = instantiated("", "#[sim(Ip)]", IP_PORTS);
     assert_eq!(
         lower_error(&source),

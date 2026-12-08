@@ -439,14 +439,20 @@ impl Lowerer<'_, '_> {
 
     /// The first register, clocked memory and assertion in each domain this
     /// module uses, in that order. With `resets`, only the uses that read
-    /// the domain's reset: registers with their own reset don't.
+    /// the domain's reset: registers with a reset value and no own reset,
+    /// and assertions.
     fn domain_uses(&self, resets: bool) -> Vec<(DomainId, Span)> {
         let registers = self.nodes.iter().filter_map(|node| match node.kind {
-            NodeKind::Reg { reset: Some(_), .. } if resets => None,
-            NodeKind::Reg { domain, .. } => Some((domain, node.span)),
+            NodeKind::Reg {
+                init: Some(_),
+                reset: None,
+                domain,
+                ..
+            } => Some((domain, node.span)),
+            NodeKind::Reg { domain, .. } if !resets => Some((domain, node.span)),
             _ => None,
         });
-        let memories = self.clocked_memories().map(|index| {
+        let memories = self.clocked_memories().filter(|_| !resets).map(|index| {
             let memory = &self.memories[index].memory;
             (memory.domain, memory.span)
         });

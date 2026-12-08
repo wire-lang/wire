@@ -1,9 +1,6 @@
 `timescale 1ns / 1ns
 module LaneRam__WIDTH_8__ADDR_WIDTH_9 (
     input wire clk,
-    /* verilator lint_off UNUSEDSIGNAL */
-    input wire rst,
-    /* verilator lint_on UNUSEDSIGNAL */
     input wire write,
     input wire [8:0] write_addr,
     input wire [7:0] write_data,

@@ -31,7 +31,7 @@ module AsyncFifo (
     Pointer__A_4__RESET_STOP_true__D_Rd r (.rclk(rclk), .rrst_n(rrst_n), .inc(rinc), .limit(SyncPtr_1_y), .stop(r_stop), .near(r_near), .addr(r_addr), .ptr(r_ptr));
     SyncPtr__W_5__S_Rd__D_Wr SyncPtr_0 (.wclk(wclk), .wrst_n(wrst_n), .ptr(r_ptr), .y(SyncPtr_0_y));
     SyncPtr__W_5__S_Wr__D_Rd SyncPtr_1 (.rclk(rclk), .rrst_n(rrst_n), .ptr(w_ptr), .y(SyncPtr_1_y));
-    FifoMem__DSIZE_8__ASIZE_4 FifoMem_0 (.wclk(wclk), .wrst_n(wrst_n), .we(FifoMem_0_t0), .waddr(w_addr), .wdata(wdata), .raddr(r_addr), .rdata(FifoMem_0_rdata));
+    FifoMem__DSIZE_8__ASIZE_4 FifoMem_0 (.wclk(wclk), .we(FifoMem_0_t0), .waddr(w_addr), .wdata(wdata), .raddr(r_addr), .rdata(FifoMem_0_rdata));
     assign wfull = w_stop;
     assign awfull = w_near;
     assign rdata = FifoMem_0_rdata;

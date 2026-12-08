@@ -480,9 +480,10 @@ pub struct Module {
     pub instances: Vec<Instance>,
     /// For each output, the inputs it reads combinationally, ascending.
     pub summary: Vec<Vec<usize>>,
-    /// The clocks and resets the module needs: those of the domains its
-    /// registers, clocked memories and assertions use, and those its
-    /// instances have ports for. Ascending.
+    /// The clocks and resets the module needs: the clocks of the domains
+    /// its registers, clocked memories and assertions use, the resets its
+    /// assertions and its registers with a reset value and no own reset
+    /// read, and those its instances have ports for. Ascending.
     pub needs: Vec<Clocking>,
     /// The clocks and resets its extern instances drive.
     pub sources: Vec<Source>,
