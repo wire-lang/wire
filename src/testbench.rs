@@ -437,6 +437,14 @@ pub(crate) mod tests {
             .map(|(name, text)| (format!("{name}.v"), text))
             .collect();
         let result = run(&directory, &files, &testbench(&design, &events));
+        // The Verilog lints clean with `SYNTHESIS` defined too. A module
+        // that only the region instantiates is then a second top.
+        let result = result.and_then(|output| {
+            let top = design.top().name.as_str();
+            let mut lint = vec!["--lint-only", "-Wall", "-DSYNTHESIS", "--top-module", top];
+            lint.extend(files.iter().map(|(file, _)| file.as_str()));
+            verilator(&directory, &lint).map(|()| output)
+        });
 
         match result {
             Ok(output) if output.lines().any(|line| line == "PASS") => {
@@ -1498,6 +1506,52 @@ pub(crate) mod tests {
         assert!(verilog.contains("assign y = x;"), "{verilog}");
         assert!(verilog.contains("posedge r"), "{verilog}");
         assert!(verilog.contains("tag_is_Run"), "{verilog}");
+        differential_design(design, 500);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn hardware_only_assertions_read_matches_verilator() {
+        // Registers, a signed instance, a sync read from a memory outside
+        // and a memory that only assertions read, next to logic they share.
+        let source = "module Neg(a: in s<4>) -> (y: out s<4>) { y = 0 -% a; }
+            #[top]
+            module Top(a: in u<4>, b: in u<4>, c: in s<4>) -> (y: out u<4>, z: out u<4>) {
+                reg r: u<4> = 0;
+                r.next = a;
+                y = r ^ b;
+                reg first: s<4> = 0;
+                first.next = c;
+                let n = Neg(first);
+                assert n +% first == 0, \"negation\";
+                assert r ^ b == y, \"shared\";
+                mem m: [u<4>; 4];
+                m.write(a[1:0], b);
+                z = m.read(a[1:0]);
+                let ahead = m.read(a[1:0] +% 1);
+                mem log: [u<4>; 4];
+                log.write(a[1:0], b);
+                let logged = log.read(a[1:0]);
+                assert ahead == ahead && logged == logged, \"reads\";
+            }";
+        let design = compile(SourceId::new(0), source).expect("source compiles");
+        let verilog: String = emit_verilog(&design)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        let region = verilog
+            .split_once("`ifndef SYNTHESIS\n")
+            .and_then(|(_, rest)| rest.split_once("`endif"))
+            .expect("a region")
+            .0;
+        for moved in [
+            "reg [3:0] first;",
+            "Neg n (",
+            "reg [3:0] log [0:3];",
+            "m_rdata_1 <=",
+        ] {
+            assert!(region.contains(moved), "{moved}: {verilog}");
+        }
         differential_design(design, 500);
     }
 

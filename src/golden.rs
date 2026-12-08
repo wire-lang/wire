@@ -260,15 +260,21 @@ fn golden_verilog_passes_lint() {
             files.push(stubs);
         }
 
-        let output = process::Command::new("verilator")
-            .args(["--lint-only", "-Wall", "--top-module"])
-            .arg(loaded.design.top().name.as_str())
-            .args(&files)
-            .output()
-            .expect("verilator runs");
-        if !output.status.success() {
-            let text = String::from_utf8_lossy(&output.stderr);
-            failures.push(format!("{}:\n{text}", case.name));
+        // With `SYNTHESIS` defined, the assertions and the hardware only
+        // they read are gone.
+        for defines in [&[][..], &["-DSYNTHESIS"]] {
+            let output = process::Command::new("verilator")
+                .args(["--lint-only", "-Wall"])
+                .args(defines)
+                .arg("--top-module")
+                .arg(loaded.design.top().name.as_str())
+                .args(&files)
+                .output()
+                .expect("verilator runs");
+            if !output.status.success() {
+                let text = String::from_utf8_lossy(&output.stderr);
+                failures.push(format!("{} {defines:?}:\n{text}", case.name));
+            }
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));

@@ -75,6 +75,7 @@ fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<S
         .iter()
         .enumerate()
         .any(|(index, module)| emitted[index] && async_block(design, module));
+    let externs = extern_below(design);
     // The names each emitted module declares, which its instances avoid.
     let mut declared: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
     let mut modules = Vec::new();
@@ -88,6 +89,7 @@ fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<S
                 module,
                 &declared,
                 &reserved[index],
+                &externs,
                 asynchronous,
                 contents,
             );
@@ -97,6 +99,38 @@ fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<S
         }
     }
     (modules, signals)
+}
+
+/// Whether each module is an extern module or instantiates one, at any depth.
+fn extern_below(design: &Design) -> Vec<bool> {
+    let mut externs: Vec<Option<bool>> = vec![None; design.modules.len()];
+    for start in 0..design.modules.len() {
+        // Depth first: a module is settled once every module it instantiates is.
+        let mut stack = vec![(start, false)];
+        while let Some((index, expanded)) = stack.pop() {
+            if externs[index].is_some() {
+                continue;
+            }
+            let module = &design.modules[index];
+            let children = module
+                .instances
+                .iter()
+                .map(|instance| instance.module.0 as usize);
+            if module.as_extern().is_some() {
+                externs[index] = Some(true);
+            } else if expanded {
+                let mut below = children;
+                externs[index] = Some(below.any(|child| externs[child] == Some(true)));
+            } else {
+                stack.push((index, true));
+                stack.extend(children.map(|child| (child, false)));
+            }
+        }
+    }
+    externs
+        .into_iter()
+        .map(|extern_| extern_ == Some(true))
+        .collect()
 }
 
 /// The names an extern module declares: its ports, by external name.
@@ -182,6 +216,7 @@ fn emit_module(
     module: &Module,
     declarations: &[HashSet<String>],
     reserved: &HashSet<String>,
+    externs: &[bool],
     asynchronous: bool,
     contents: bool,
 ) -> (String, HashSet<String>, SignalNames) {
@@ -210,6 +245,8 @@ fn emit_module(
     let mut literals = literals(module);
     let printing = Printing::new(design, module, &literals);
     let bases = select_bases(module, &literals, &printing);
+    // What only assertions read goes inside `ifndef SYNTHESIS` with them.
+    let region = region(design, module, &printing, externs);
 
     // Each sync read is named after its memory, and so is the register
     // holding the address of each one with `new`.
@@ -224,11 +261,19 @@ fn emit_module(
         design,
         module,
         &printing,
+        &region,
         &mut literals,
         &mut names,
         &mut taken,
     );
-    let (read, unused) = reads(module, &literals, &printing);
+    let (read, unused) = reads(module, &literals, &printing, None);
+    // A declaration outside the region is waived by what reads it outside,
+    // since `SYNTHESIS` removes the region.
+    let (_, unused_outside) = reads(module, &literals, &printing, Some(&region));
+    let waived = |id: NodeId, inside: bool| match inside {
+        true => unused[id.0 as usize],
+        false => unused_outside[id.0 as usize],
+    };
 
     // The wires at the ports of instances, claimed by instance and then by
     // port, inputs first: the conversion wire of each signed input, keyed by
@@ -293,25 +338,27 @@ fn emit_module(
 
     let flags = cover_flags(module, &mut taken);
 
-    // A signed input is read whole by its conversion wire.
+    // A signed input is read whole by its conversion wire. Only readers
+    // outside the region count.
     let mut unread_inputs = vec![false; module.inputs.len()];
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Input(port) = node.kind {
             unread_inputs[port] = match module.inputs[port].signed {
-                true => !printing.emitted(NodeId(index as u32)),
-                false => unused[index],
+                true => !printing.emitted(NodeId(index as u32)) || region.nodes[index],
+                false => unused_outside[index],
             };
         }
     }
 
-    // A domain's clock is read by its emitted registers, the emitted
-    // memories it writes or reads, its assertions and the instances with a
-    // port for it. Its reset is read by the emitted registers it loads, its
-    // assertions and the instances with a port for it.
+    // Outside the region, a domain's clock is read by its emitted registers,
+    // the emitted memories it writes or reads and the instances with a port
+    // for it. Its reset is read by the emitted registers it loads and the
+    // instances with a port for it.
     let clocking_read = |clocking: Clocking| {
         let id = clocking.domain;
         let registers = module.nodes.iter().enumerate().any(|(index, node)| {
             printing.emitted(NodeId(index as u32))
+                && !region.nodes[index]
                 && match node.kind {
                     NodeKind::Reg {
                         domain,
@@ -335,20 +382,23 @@ fn emit_module(
         });
         let writes = clocking.signal == Signal::Clock
             && module.memories.iter().enumerate().any(|(index, memory)| {
-                printing.memories[index] && memory.domain == id && !memory.writes.is_empty()
+                printing.memories[index]
+                    && !region.memories[index]
+                    && memory.domain == id
+                    && !memory.writes.is_empty()
             });
-        registers
-            || writes
-            || module
-                .assertions
-                .iter()
-                .any(|assertion| assertion.domain == id)
-            || module.instances.iter().any(|instance| {
-                design
-                    .module(instance.module)
-                    .clock_ports()
-                    .any(|port| port == clocking)
-            })
+        let instances = module
+            .instances
+            .iter()
+            .enumerate()
+            .any(|(index, instance)| {
+                !region.instances[index]
+                    && design
+                        .module(instance.module)
+                        .clock_ports()
+                        .any(|port| port == clocking)
+            });
+        registers || writes || instances
     };
     let unread = |clocking: Clocking| !clocking_read(clocking);
 
@@ -447,10 +497,20 @@ fn emit_module(
         }
     }
 
+    // The region starts with its `localparam`s, memories and registers.
+    let mut region_head = String::new();
+    for localparam in &enums.region_localparams {
+        writeln!(region_head, "    {localparam}").unwrap();
+    }
+
     for (index, memory) in module.memories.iter().enumerate() {
         if !printing.memories[index] {
             continue;
         }
+        let out = match region.memories[index] {
+            true => &mut region_head,
+            false => &mut out,
+        };
         let memory_name = memory_names[index].as_str();
         writeln!(
             out,
@@ -471,7 +531,7 @@ fn emit_module(
                     writeln!(out, "        {memory_name}[{address}] = {};", word(address)).unwrap();
                 }
                 Fill::Nest(nest) => {
-                    nest.print(&mut out, memory_name, variables, &word(nest.start));
+                    nest.print(out, memory_name, variables, &word(nest.start));
                 }
             });
             writeln!(out, "    end").unwrap();
@@ -483,9 +543,13 @@ fn emit_module(
         nesting.nested[tag.0 as usize] = false;
     }
 
-    // Everything from the wires on, printed by `printer`.
+    // Everything from the wires on, printed by `printer`: what is outside
+    // the region, what is inside it, the assertions, and the rest.
     let print_body = |printer: &Printer| {
-        let mut out = String::new();
+        let mut outside = String::new();
+        let mut inside = String::new();
+        let mut checks = String::new();
+        let mut tail = String::new();
 
         for &id in &module.order {
             let index = id.0 as usize;
@@ -496,12 +560,17 @@ fn emit_module(
             if !printing.emitted(id) || printer.inside(id) {
                 continue;
             }
+            let in_region = region.nodes[index];
+            let out = match in_region {
+                true => &mut inside,
+                false => &mut outside,
+            };
             if let Some(case) = printing.cases.get(&id) {
                 let declared = printing.shown(id);
                 let target = printer.name(declared);
                 let declaration = format!("reg {}{target};", range(node.width));
-                declare(&mut out, unused[declared.0 as usize], &declaration);
-                print_case(&mut out, printer, case, target.trim_end());
+                declare(out, waived(declared, in_region), &declaration);
+                print_case(out, printer, case, target.trim_end());
                 continue;
             }
             let value = match node.kind {
@@ -529,7 +598,7 @@ fn emit_module(
                     None => {
                         let declaration =
                             format!("wire {}{};", range(node.width), printer.name(id));
-                        declare(&mut out, unused[index], &declaration);
+                        declare(out, waived(id, in_region), &declaration);
                         continue;
                     }
                 },
@@ -544,97 +613,108 @@ fn emit_module(
                 printer.name(declared).trim_end()
             );
             let declaration = printer.fit(4, declaration);
-            declare(&mut out, unused[declared.0 as usize], &declaration);
+            declare(out, waived(declared, in_region), &declaration);
         }
 
         // Per domain, one `always` block for the registers its reset loads,
         // one per own reset for the registers it loads, and one for every
-        // other register of the domain.
-        for id in clocked(module) {
-            let domain = design.domain(id);
-            // The assignments each reset register gets in reset and out of it.
-            let mut resets = Vec::new();
-            let mut updates = Vec::new();
-            // The same for each own reset, in node order.
-            let mut owned: Vec<(NodeId, Vec<String>, Vec<String>)> = Vec::new();
-            // Registers that load `.next` at every edge, or their reset value
-            // if they are always in reset.
-            let mut free = Vec::new();
+        // other register of the domain, outside the region and then inside.
+        for in_region in [false, true] {
+            let out = match in_region {
+                true => &mut inside,
+                false => &mut outside,
+            };
+            for id in clocked(module) {
+                let domain = design.domain(id);
+                // The assignments each reset register gets in reset and out of it.
+                let mut resets = Vec::new();
+                let mut updates = Vec::new();
+                // The same for each own reset, in node order.
+                let mut owned: Vec<(NodeId, Vec<String>, Vec<String>)> = Vec::new();
+                // Registers that load `.next` at every edge, or their reset value
+                // if they are always in reset.
+                let mut free = Vec::new();
 
-            for (index, node) in module.nodes.iter().enumerate() {
-                let NodeKind::Reg {
-                    domain: owner,
-                    init,
-                    next,
-                    reset,
-                } = node.kind
-                else {
-                    continue;
-                };
-                if owner != id || !printing.emitted(NodeId(index as u32)) {
-                    continue;
-                }
-
-                let reg = printer.name(NodeId(index as u32)).trim_end();
-                // The load of `.next`, at `indent` columns.
-                let update = |indent| {
-                    let line = format!("{reg} <= {};", printer.value(next).text);
-                    printer.fit(indent, line)
-                };
-                let Some(init) = init else {
-                    free.push(update(8));
-                    continue;
-                };
-                let load = format!("{reg} <= {};", constant_literal(module.constant(init)));
-                match own_reset(module, reset) {
-                    OwnReset::None if domain.reset.is_some() => {
-                        resets.push(load);
-                        updates.push(update(12));
+                for (index, node) in module.nodes.iter().enumerate() {
+                    let NodeKind::Reg {
+                        domain: owner,
+                        init,
+                        next,
+                        reset,
+                    } = node.kind
+                    else {
+                        continue;
+                    };
+                    if owner != id
+                        || !printing.emitted(NodeId(index as u32))
+                        || region.nodes[index] != in_region
+                    {
+                        continue;
                     }
-                    OwnReset::None | OwnReset::Constant(false) => free.push(update(8)),
-                    OwnReset::Constant(true) => free.push(load),
-                    OwnReset::Node(reset) => {
-                        let update = update(12);
-                        match owned.iter_mut().find(|(other, ..)| *other == reset) {
-                            Some((_, loads, nexts)) => {
-                                loads.push(load);
-                                nexts.push(update);
+
+                    let reg = printer.name(NodeId(index as u32)).trim_end();
+                    // The load of `.next`, at `indent` columns.
+                    let update = |indent| {
+                        let line = format!("{reg} <= {};", printer.value(next).text);
+                        printer.fit(indent, line)
+                    };
+                    let Some(init) = init else {
+                        free.push(update(8));
+                        continue;
+                    };
+                    let load = format!("{reg} <= {};", constant_literal(module.constant(init)));
+                    match own_reset(module, reset) {
+                        OwnReset::None if domain.reset.is_some() => {
+                            resets.push(load);
+                            updates.push(update(12));
+                        }
+                        OwnReset::None | OwnReset::Constant(false) => free.push(update(8)),
+                        OwnReset::Constant(true) => free.push(load),
+                        OwnReset::Node(reset) => {
+                            let update = update(12);
+                            match owned.iter_mut().find(|(other, ..)| *other == reset) {
+                                Some((_, loads, nexts)) => {
+                                    loads.push(load);
+                                    nexts.push(update);
+                                }
+                                None => owned.push((reset, vec![load], vec![update])),
                             }
-                            None => owned.push((reset, vec![load], vec![update])),
                         }
                     }
                 }
-            }
 
-            if let Some(reset) = &domain.reset
-                && !updates.is_empty()
-            {
-                let condition = asserted(reset);
-                reset_block(&mut out, &events(domain), &condition, &resets, &updates);
-            }
-
-            for (reset, loads, nexts) in &owned {
-                let reset = printer.text(*reset);
-                let events = format!("{} or posedge {reset}", clock_event(domain).trim_end());
-                reset_block(&mut out, &events, reset, loads, nexts);
-            }
-
-            if !free.is_empty() {
-                writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
-                for line in &free {
-                    writeln!(out, "        {line}").unwrap();
+                if let Some(reset) = &domain.reset
+                    && !updates.is_empty()
+                {
+                    let condition = asserted(reset);
+                    reset_block(out, &events(domain), &condition, &resets, &updates);
                 }
-                writeln!(out, "    end").unwrap();
+
+                for (reset, loads, nexts) in &owned {
+                    let reset = printer.text(*reset);
+                    let events = format!("{} or posedge {reset}", clock_event(domain).trim_end());
+                    reset_block(out, &events, reset, loads, nexts);
+                }
+
+                if !free.is_empty() {
+                    writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
+                    for line in &free {
+                        writeln!(out, "        {line}").unwrap();
+                    }
+                    writeln!(out, "    end").unwrap();
+                }
             }
         }
 
-        // Per memory, one `always` block for its write ports and sync reads.
+        // Per memory, one `always` block for its write ports and sync reads,
+        // and one in the region for its sync reads there.
         for (index, memory) in module.memories.iter().enumerate() {
             if !printing.memories[index] {
                 continue;
             }
             let memory_name = memory_names[index].as_str();
-            let mut lines = Vec::new();
+            let mut blocks = [Vec::new(), Vec::new()];
+            let lines = &mut blocks[region.memories[index] as usize];
             for port in &memory.writes {
                 let line = format!(
                     "if ({}) {memory_name}[{}] <= {};",
@@ -652,6 +732,7 @@ fn emit_module(
                         address,
                         kind: ReadKind::Sync(policy),
                     } if memory.0 as usize == index && printing.emitted(id) => {
+                        let lines = &mut blocks[region.nodes[id.0 as usize] as usize];
                         let line = match policy {
                             ReadDuringWrite::Old => format!(
                                 "{} <= {memory_name}[{}];",
@@ -667,18 +748,28 @@ fn emit_module(
                     _ => {}
                 }
             }
-            if lines.is_empty() {
-                continue;
-            }
             let domain = design.domain(memory.domain);
-            writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
-            for line in &lines {
-                writeln!(out, "        {line}").unwrap();
+            for (in_region, lines) in blocks.iter().enumerate() {
+                if lines.is_empty() {
+                    continue;
+                }
+                let out = match in_region {
+                    1 => &mut inside,
+                    _ => &mut outside,
+                };
+                writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
+                for line in lines {
+                    writeln!(out, "        {line}").unwrap();
+                }
+                writeln!(out, "    end").unwrap();
             }
-            writeln!(out, "    end").unwrap();
         }
 
         for (index, instance) in module.instances.iter().enumerate() {
+            let out = match region.instances[index] {
+                true => &mut inside,
+                false => &mut outside,
+            };
             let submodule = design.module(instance.module);
             let mut connections = Vec::new();
             let mut unconnected = false;
@@ -774,8 +865,9 @@ fn emit_module(
             }
         }
 
-        emit_assertions(&mut out, design, module, printer, &flags);
+        emit_assertions(&mut checks, design, module, printer, &flags);
 
+        let out = &mut tail;
         for (index, output) in module.outputs.iter().enumerate() {
             let driver = output.node();
             let canon = printing.canon[driver.0 as usize];
@@ -798,7 +890,7 @@ fn emit_module(
             writeln!(out, "    /* verilator lint_on SYNCASYNCNET */").unwrap();
         }
         writeln!(out, "endmodule").unwrap();
-        out
+        (outside, inside, checks, tail)
     };
 
     // A line that is too long puts its widest nested temporary on a wire of
@@ -866,10 +958,15 @@ fn emit_module(
             && declared(module.memory(memory))
             && printing.emitted(id)
         {
+            let in_region = region.nodes[index];
+            let out = match in_region {
+                true => &mut region_head,
+                false => &mut out,
+            };
             match policy {
                 ReadDuringWrite::Old => {
                     let declaration = format!("reg {}{};", range(node.width), name(id));
-                    declare(&mut out, unused[index], &declaration);
+                    declare(out, waived(id, in_region), &declaration);
                 }
                 ReadDuringWrite::New => {
                     let width = module.node(address).width;
@@ -888,10 +985,16 @@ fn emit_module(
         } = node.kind
             && printing.emitted(NodeId(index as u32))
         {
-            let reg = name(NodeId(index as u32));
+            let id = NodeId(index as u32);
+            let in_region = region.nodes[index];
+            let out = match in_region {
+                true => &mut region_head,
+                false => &mut out,
+            };
+            let reg = name(id);
             declare(
-                &mut out,
-                unused[index],
+                out,
+                waived(id, in_region),
                 &format!("reg {}{reg};", range(node.width)),
             );
             // A register always in reset starts in it.
@@ -910,7 +1013,16 @@ fn emit_module(
         }
     }
 
-    out.push_str(&body);
+    let (outside, inside, checks, tail) = body;
+    out.push_str(&outside);
+    if !(region_head.is_empty() && inside.is_empty() && checks.is_empty()) {
+        writeln!(out, "`ifndef SYNTHESIS").unwrap();
+        out.push_str(&region_head);
+        out.push_str(&inside);
+        out.push_str(&checks);
+        writeln!(out, "`endif").unwrap();
+    }
+    out.push_str(&tail);
 
     let signals = SignalNames {
         nodes: names,
@@ -1533,8 +1645,8 @@ fn cover_flags(module: &Module, taken: &mut HashSet<String>) -> HashMap<usize, S
 }
 
 /// Per domain with assertions, an `always` block that checks them where
-/// they run while the domain's reset is deasserted, outside synthesis.
-/// Each cover reports its first hit once, with its flag from `flags`.
+/// they run while the domain's reset is deasserted. Each cover reports its
+/// first hit once, with its flag from `flags`.
 fn emit_assertions(
     out: &mut String,
     design: &Design,
@@ -1542,11 +1654,6 @@ fn emit_assertions(
     printer: &Printer,
     flags: &HashMap<usize, String>,
 ) {
-    if module.assertions.is_empty() {
-        return;
-    }
-    writeln!(out, "`ifndef SYNTHESIS").unwrap();
-
     let covers: Vec<usize> = (0..module.assertions.len())
         .filter(|&index| module.assertions[index].kind == AssertionKind::Cover)
         .collect();
@@ -1623,7 +1730,6 @@ fn emit_assertions(
         }
         writeln!(out, "    end").unwrap();
     }
-    writeln!(out, "`endif").unwrap();
 }
 
 /// `text` as a Verilog string literal that `$display` and `$error` print
@@ -1763,50 +1869,29 @@ fn reset_block(
 /// some bit of each is never read. A reader names what a node prints as.
 /// A slice reads its range of its operand, and every other reader all of
 /// it, except that a reader that prints a literal in place names nothing.
+/// With `region`, only readers outside it count.
 fn reads(
     module: &Module,
     literals: &[Option<String>],
     printing: &Printing,
+    region: Option<&Region>,
 ) -> (Vec<bool>, Vec<bool>) {
     let mut whole = vec![false; module.nodes.len()];
     let mut ranges = vec![Vec::new(); module.nodes.len()];
     let literal = |id: NodeId| literals[printing.canon[id.0 as usize].0 as usize].is_some();
 
-    for (index, node) in module.nodes.iter().enumerate() {
-        if !printing.reads_operands(module, NodeId(index as u32)) {
-            continue;
+    each_read(module, printing, region, |reader, operand| {
+        let node = reader.map(|reader| module.node(reader));
+        let selects = node.is_some_and(|node| selected(module, node) == Some(operand));
+        if literal(operand) && !selects {
+            return;
         }
-        for operand in printing.operands(module, NodeId(index as u32)) {
-            let selects = selected(module, node) == Some(operand);
-            if literal(operand) && !selects {
-                continue;
-            }
-            let shown = printing.shown(operand).0 as usize;
-            match node.kind {
-                NodeKind::Slice { lo, .. } => ranges[shown].push((lo, lo + node.width)),
-                _ => whole[shown] = true,
-            }
+        let shown = printing.shown(operand).0 as usize;
+        match node.map(|node| (node.kind, node.width)) {
+            Some((NodeKind::Slice { lo, .. }, width)) => ranges[shown].push((lo, lo + width)),
+            _ => whole[shown] = true,
         }
-    }
-
-    let outputs = module.outputs.iter().map(|output| output.node());
-    let inputs = module
-        .instances
-        .iter()
-        .flat_map(|instance| &instance.inputs);
-    for operand in edge_operands(
-        module,
-        |id| printing.live[id.0 as usize],
-        |index| printing.memories[index],
-    )
-    .into_iter()
-    .chain(outputs)
-    .chain(inputs.copied())
-    {
-        if !literal(operand) {
-            whole[printing.shown(operand).0 as usize] = true;
-        }
-    }
+    });
 
     let read = (0..module.nodes.len())
         .map(|index| whole[index] || !ranges[index].is_empty())
@@ -2008,6 +2093,8 @@ impl Printing {
 struct EnumNames {
     /// The `localparam` declarations, one per line.
     localparams: Vec<String>,
+    /// Those that only the region and assertions read.
+    region_localparams: Vec<String>,
     /// The tags of named values, each always a `wire` named after its value.
     tags: Vec<NodeId>,
 }
@@ -2021,6 +2108,7 @@ fn enum_names(
     design: &Design,
     module: &Module,
     printing: &Printing,
+    region: &Region,
     literals: &mut [Option<String>],
     names: &mut [Option<String>],
     taken: &mut HashSet<String>,
@@ -2034,6 +2122,13 @@ fn enum_names(
         _ => None,
     };
 
+    // The variants that something outside the region reads.
+    let mut read_outside = vec![false; module.nodes.len()];
+    each_read(module, printing, Some(region), |_, operand| {
+        read_outside[printing.canon[operand.0 as usize].0 as usize] = true;
+    });
+    let mut outside: HashSet<(EnumId, u32)> = HashSet::new();
+
     // The variants read, by enum, in the order of each enum's first read constant.
     let mut read: Vec<(EnumId, BTreeSet<u32>)> = Vec::new();
     for index in 0..module.nodes.len() {
@@ -2044,6 +2139,9 @@ fn enum_names(
         if printing.canon[index] != id || printing.readers[index] == 0 {
             continue;
         }
+        if read_outside[index] {
+            outside.insert((group, variant));
+        }
         match read.iter_mut().find(|(other, _)| *other == group) {
             Some((_, variants)) => {
                 variants.insert(variant);
@@ -2053,6 +2151,7 @@ fn enum_names(
     }
 
     let mut localparams = Vec::new();
+    let mut region_localparams = Vec::new();
     let mut declared: HashMap<(EnumId, u32), String> = HashMap::new();
     for (group, variants) in &read {
         let enumeration = design.enumeration(*group);
@@ -2068,12 +2167,16 @@ fn enum_names(
             let (variant_name, tag) = &enumeration.variants[variant as usize];
             let unique = fresh(taken, format!("{base}_{variant_name}"));
             let name = ident(&Symbol::from(unique.as_str())).into_owned();
-            localparams.push(format!(
+            let localparam = format!(
                 "localparam {}{} = {};",
                 range(tag.width()),
                 name.trim_end(),
                 constant_literal(tag)
-            ));
+            );
+            match outside.contains(&(*group, variant)) {
+                true => localparams.push(localparam),
+                false => region_localparams.push(localparam),
+            }
             declared.insert((*group, variant), name);
         }
     }
@@ -2152,7 +2255,11 @@ fn enum_names(
         names[index] = Some(generated(taken, format!("{value}_is_{variant}")));
     }
 
-    EnumNames { localparams, tags }
+    EnumNames {
+        localparams,
+        region_localparams,
+        tags,
+    }
 }
 
 /// A chain of `Mux` nodes that prints as one `case` statement.
@@ -2390,6 +2497,147 @@ fn live(
         }
     }
     (live, memories)
+}
+
+/// What the Verilog declares inside `` `ifndef SYNTHESIS ``, besides the
+/// assertions: the emitted nodes, memories and instances that no output
+/// reads, directly or through hardware outside the region.
+struct Region {
+    nodes: Vec<bool>,
+    memories: Vec<bool>,
+    instances: Vec<bool>,
+}
+
+/// The region of `module`. An instance reads its inputs and an instance
+/// output its instance. An instance of a module that `externs` marks, which
+/// may do more than drive its outputs, and an instance with a `reset`
+/// output stay outside.
+fn region(design: &Design, module: &Module, printing: &Printing, externs: &[bool]) -> Region {
+    let canon = |id: NodeId| printing.canon[id.0 as usize];
+    let mut outside_instances: Vec<bool> = module
+        .instances
+        .iter()
+        .map(|instance| {
+            let submodule = design.module(instance.module);
+            externs[instance.module.0 as usize] || submodule.outputs.iter().any(|port| port.reset)
+        })
+        .collect();
+    let mut outside = vec![false; module.nodes.len()];
+    let mut memories = vec![false; module.memories.len()];
+
+    let mut stack: Vec<NodeId> = module
+        .outputs
+        .iter()
+        .map(|output| output.node())
+        .chain(
+            module
+                .instances
+                .iter()
+                .zip(&outside_instances)
+                .filter(|(_, outside)| **outside)
+                .flat_map(|(instance, _)| instance.inputs.iter().copied()),
+        )
+        .map(canon)
+        .collect();
+    while let Some(id) = stack.pop() {
+        if std::mem::replace(&mut outside[id.0 as usize], true) {
+            continue;
+        }
+        let node = module.node(id);
+        let operands = printing.operands(module, id).into_iter();
+        stack.extend(operands.chain(edge_operand(module, node)).map(canon));
+        match node.kind {
+            NodeKind::MemRead { memory, .. }
+                if declared(module.memory(memory))
+                    && !std::mem::replace(&mut memories[memory.0 as usize], true) =>
+            {
+                stack.extend(write_operands(module.memory(memory)).map(canon));
+            }
+            NodeKind::InstanceOutput { instance, .. }
+                if !std::mem::replace(&mut outside_instances[instance.0 as usize], true) =>
+            {
+                let inputs = &module.instances[instance.0 as usize].inputs;
+                stack.extend(inputs.iter().copied().map(canon));
+            }
+            _ => {}
+        }
+    }
+
+    // An instance's outputs are declared where it is, which they are wired to.
+    for (instance, &stays) in module.instances.iter().zip(&outside_instances) {
+        if stays {
+            for &output in &instance.outputs {
+                outside[output.0 as usize] = true;
+            }
+        }
+    }
+
+    Region {
+        nodes: (0..module.nodes.len())
+            .map(|index| printing.emitted(NodeId(index as u32)) && !outside[index])
+            .collect(),
+        memories: (0..module.memories.len())
+            .map(|index| printing.memories[index] && !memories[index])
+            .collect(),
+        instances: outside_instances.iter().map(|&outside| !outside).collect(),
+    }
+}
+
+/// Calls `each` with every operand the Verilog reads, and the node that
+/// reads it where a node does. With `region`, only readers outside it
+/// count, so assertions don't.
+fn each_read(
+    module: &Module,
+    printing: &Printing,
+    region: Option<&Region>,
+    mut each: impl FnMut(Option<NodeId>, NodeId),
+) {
+    let outside = |inside: &[bool], index: usize| region.is_none() || !inside[index];
+    let nodes = region.map_or(&[][..], |region| &region.nodes);
+    let memories = region.map_or(&[][..], |region| &region.memories);
+    let instances = region.map_or(&[][..], |region| &region.instances);
+
+    for (index, node) in module.nodes.iter().enumerate() {
+        let id = NodeId(index as u32);
+        if !outside(nodes, index) {
+            continue;
+        }
+        if printing.reads_operands(module, id) {
+            for operand in printing.operands(module, id) {
+                each(Some(id), operand);
+            }
+        }
+        if printing.live[index]
+            && let Some(operand) = edge_operand(module, node)
+        {
+            each(None, operand);
+        }
+    }
+    if region.is_none() {
+        for assertion in &module.assertions {
+            each(None, assertion.condition);
+            for &(node, _) in &assertion.path {
+                each(None, node);
+            }
+        }
+    }
+    for (index, memory) in module.memories.iter().enumerate() {
+        if printing.memories[index] && outside(memories, index) {
+            for operand in write_operands(memory) {
+                each(None, operand);
+            }
+        }
+    }
+    for output in &module.outputs {
+        each(None, output.node());
+    }
+    for (index, instance) in module.instances.iter().enumerate() {
+        if outside(instances, index) {
+            for &input in &instance.inputs {
+                each(None, input);
+            }
+        }
+    }
 }
 
 /// What makes two nodes print as one: the value of a constant, the
@@ -4405,6 +4653,7 @@ mod tests {
             }",
         );
         let block = "`ifndef SYNTHESIS
+    wire _t0 = 4'd2 < a;
     reg _cover0;
     initial _cover0 = 1'b0;
     always @(posedge c) begin
@@ -4422,7 +4671,7 @@ mod tests {
         assert!(out.contains(block), "{out}");
         assert!(
             out.starts_with(&format!(
-                "{TIMESCALE}\nmodule M (\n    input wire c,\n    input wire r_n,"
+                "{TIMESCALE}\nmodule M (\n    /* verilator lint_off UNUSEDSIGNAL */\n    input wire c,"
             )),
             "{out}"
         );
@@ -6261,5 +6510,289 @@ mod tests {
         );
         assert!(out.contains("case (x)"), "{out}");
         assert!(out.lines().all(|line| line.len() <= LINE_LIMIT), "{out}");
+    }
+
+    /// The text of `module` in `out` without its `ifndef SYNTHESIS` region,
+    /// and the region.
+    fn region_split(out: &str, module: &str) -> (String, String) {
+        let start = out.find(&format!("module {module} (")).expect("the module");
+        let text = &out[start..];
+        let text = &text[..text.find("endmodule").expect("its end")];
+        match text.split_once("`ifndef SYNTHESIS\n") {
+            Some((before, rest)) => {
+                let (inside, after) = rest.split_once("`endif\n").expect("the region's end");
+                (format!("{before}{after}"), inside.to_string())
+            }
+            None => (text.to_string(), String::new()),
+        }
+    }
+
+    #[test]
+    fn hardware_that_logic_also_reads_stays_outside_the_region() {
+        let out = verilog(
+            "module M(a: in u<4>) -> (y: out u<4>) {
+                reg r: u<4> = 0;
+                r.next = a +% 1;
+                let s = r ^ a;
+                y = s;
+                assert s != 3, \"not three\";
+                assert r != 9, \"not nine\";
+            }",
+        );
+        let (outside, region) = region_split(&out, "M");
+        assert!(outside.contains("    reg [3:0] r;\n"), "{out}");
+        assert!(outside.contains("r <= a + 4'd1;"), "{out}");
+        assert!(outside.contains("    wire [3:0] s = r ^ a;\n"), "{out}");
+        assert!(!region.contains("reg "), "{out}");
+        assert!(
+            region.contains("if (!(s != 4'd3)) $error(\"not three\");"),
+            "{out}"
+        );
+        assert!(!out.contains("UNUSEDSIGNAL"), "{out}");
+    }
+
+    #[test]
+    fn a_chain_that_only_assertions_read_moves_whole() {
+        let out = verilog(
+            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+                y = a;
+                reg first: u<4> = 0;
+                reg second: u<4> = 0;
+                first.next = b +% 1;
+                second.next = first ^ b;
+                let sum = second +% first;
+                assert sum != 3, \"sum\";
+            }",
+        );
+        let (outside, region) = region_split(&out, "M");
+        for name in ["first", "second", "sum"] {
+            assert!(!outside.contains(name), "{name}: {out}");
+        }
+        let declarations = "    reg [3:0] first;\n    initial first = 4'd0;\n    \
+                            reg [3:0] second;\n    initial second = 4'd0;\n    \
+                            wire [3:0] sum = second + first;\n";
+        assert!(region.starts_with(declarations), "{out}");
+        assert!(region.contains("first <= b + 4'd1;"), "{out}");
+        assert!(region.contains("second <= first ^ b;"), "{out}");
+        // With `SYNTHESIS` defined, only `a` and `y` are read.
+        for port in ["input wire clk,", "input wire rst,", "input wire [3:0] b,"] {
+            assert!(waived(&out, port), "{port}: {out}");
+        }
+        assert!(!waived(&out, "input wire [3:0] a,"), "{out}");
+    }
+
+    #[test]
+    fn an_instance_moves_with_its_connections() {
+        let out = verilog(
+            "module Neg(a: in s<4>) -> (y: out s<5>) { y = -a; }
+            #[top]
+            module Top(a: in s<4>, b: in u<4>) -> (q: out u<4>) {
+                q = b;
+                let n = Neg(a);
+                assert n != 3, \"not three\";
+            }",
+        );
+        let (outside, region) = region_split(&out, "Top");
+        assert!(!outside.contains("Neg"), "{out}");
+        assert!(!outside.contains("a_u"), "{out}");
+        let moved = "    wire [3:0] a_u = $unsigned(a);\n    \
+                     wire signed [4:0] n_y;\n    \
+                     wire [4:0] n_y_u = $unsigned(n_y);\n    \
+                     wire signed [3:0] n_a = $signed(a_u);\n    \
+                     Neg n (.a(n_a), .y(n_y));\n";
+        assert!(region.starts_with(moved), "{out}");
+        assert!(waived(&out, "input wire signed [3:0] a,"), "{out}");
+        assert!(
+            out.contains("module Neg ("),
+            "the module is still emitted: {out}"
+        );
+    }
+
+    #[test]
+    fn an_unread_instance_moves_and_an_extern_one_stays() {
+        let out = verilog(
+            "module Check(a: in u<4>) -> () { assert a != 5, \"five\"; }
+            extern module Probe(a: in u<4>) -> (seen: out bool);
+            #[top]
+            module Top(a: in u<4>) -> (y: out u<4>) {
+                y = a;
+                Check(a);
+                let p = Probe(a);
+                assert p, \"seen\";
+            }",
+        );
+        let (outside, region) = region_split(&out, "Top");
+        assert!(
+            region.contains("    Check Check_0 (.clk(clk), .rst(rst), .a(a));\n"),
+            "{out}"
+        );
+        assert!(!outside.contains("Check"), "{out}");
+        // An extern instance and the wire it drives stay outside.
+        assert!(
+            outside.contains("    Probe p (.a(a), .seen(p_seen));\n"),
+            "{out}"
+        );
+        assert!(waived(&out, "wire p_seen;"), "{out}");
+        assert!(!region.contains("Probe"), "{out}");
+    }
+
+    #[test]
+    fn an_instance_with_an_extern_inside_stays_outside() {
+        let out = verilog(
+            "extern module Ila(clk: in clock, probe: in u<8>) -> ();
+            extern module Counter(clk: in clock, en: in bool) -> (count: out u<8>);
+            module Debug(x: in u<8>) -> () { Ila(x); }
+            module Wrap(en: in bool) -> (count: out u<8>) { count = Counter(en); }
+            module Outer(en: in bool) -> (count: out u<8>) { count = Wrap(en); }
+            module Plain(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }
+            #[top]
+            module Top(a: in u<8>, en: in bool) -> (y: out u<8>) {
+                y = a;
+                Debug(a);
+                let c = Outer(en);
+                let p = Plain(a);
+                assert c != 200 && p != 7, \"in range\";
+            }",
+        );
+        let (outside, region) = region_split(&out, "Top");
+        assert!(
+            outside.contains("    Debug Debug_0 (.clk(clk), .x(a));\n"),
+            "{out}"
+        );
+        assert!(
+            outside.contains("    Outer c (.clk(clk), .en(en), .count(c_count));\n"),
+            "{out}"
+        );
+        assert!(waived(&out, "wire [7:0] c_count;"), "{out}");
+        assert!(region.contains("    Plain p (.x(a), .y(p_y));\n"), "{out}");
+        assert!(!outside.contains("Plain"), "{out}");
+    }
+
+    #[test]
+    fn a_localparam_and_bits_only_the_region_reads() {
+        let out = verilog(
+            "enum Mode { Idle, Run, Stop }
+            module M(m: in Mode, a: in u<8>) -> (y: out u<4>, run: out bool) {
+                reg r: u<8> = 0;
+                r.next = a;
+                y = r[3:0];
+                run = m == Mode::Run;
+                assert r[7:4] != 15, \"high\";
+                assert m != Mode::Stop, \"stopped\";
+            }",
+        );
+        let (outside, region) = region_split(&out, "M");
+        assert!(
+            outside.contains("localparam [1:0] Mode_Run = 2'd1;"),
+            "{out}"
+        );
+        assert!(!outside.contains("Mode_Stop"), "{out}");
+        assert!(
+            region.starts_with("    localparam [1:0] Mode_Stop = 2'd2;\n"),
+            "{out}"
+        );
+        // Outside the region, nothing reads the high bits of `r`.
+        assert!(waived(&out, "reg [7:0] r;"), "{out}");
+        assert!(!waived(&out, "input wire [1:0] m,"), "{out}");
+    }
+
+    #[test]
+    fn reads_only_assertions_read_have_blocks_in_the_region() {
+        let out = verilog(
+            "module M(a: in u<2>, d: in u<8>) -> (y: out u<8>) {
+                mem m: [u<8>; 4];
+                m.write(a, d);
+                y = m.read(a);
+                let seen = m.read(a +% 1);
+                assert seen != 0, \"zero\";
+                mem log: [u<8>; 4];
+                log.write(a, d);
+                assert log.read(a) != 7, \"seven\";
+            }",
+        );
+        let (outside, region) = region_split(&out, "M");
+        assert!(outside.contains("    reg [7:0] m [0:3];\n"), "{out}");
+        assert!(!outside.contains("log"), "{out}");
+        assert!(!outside.contains("seen"), "{out}");
+        assert!(region.starts_with("    reg [7:0] log [0:3];\n"), "{out}");
+        assert!(region.contains("        if (1'b1) log[a] <= d;\n"), "{out}");
+        assert!(!outside.contains("m_rdata_1"), "{out}");
+        assert!(
+            region.contains("    wire [7:0] seen = m_rdata_1;\n"),
+            "{out}"
+        );
+        assert!(
+            region.contains("    always @(posedge clk) begin\n        m_rdata_1 <= m[a + 2'd1];\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_region_holds_every_kind_of_hardware() {
+        let out = verilog(
+            "domain A { clock: aclk, reset: arst_n async low, period_ps: 7_000 }
+            enum Op { Add, Sub, And, Or, Xor }
+            extern module Pll(clk_in: in clock @Sys) -> (clk_out: out clock @A);
+            #[top]
+            module Top(a: in u<4>, d: in u<8>, op: in Op, x: in u<8> @A) -> (y: out u<8>) {
+                let pll = Pll();
+                #[read_during_write(new)] mem m: [u<8>; 4];
+                m.write(a[1:0], d);
+                y = m.read(a[1:0]);
+                let ahead = m.read(a[1:0] +% 1);
+                mem rom: [u<8>; 4] = [3, 1, 4, 1];
+                let entry = rom.read(a[1:0]);
+                #[reset(d[0])]
+                reg own: u<4> = 5;
+                own.next = a;
+                reg slow: u<8> @A = 0;
+                slow.next = x;
+                let result = match op {
+                    Op::Add => d +% 1,
+                    Op::Sub => d -% 1,
+                    Op::And => d & 3,
+                    Op::Or => d | 3,
+                    Op::Xor => d ^ 3,
+                };
+                reg last: Op = Op::Add;
+                last.next = op;
+                assert ahead != 9 && entry != 2 && own != 15, \"sys\";
+                assert result != 7 || last == Op::Or, \"op\";
+                assert slow != 9, \"slow\";
+            }",
+        );
+        let (outside, region) = region_split(&out, "Top");
+        for moved in [
+            "localparam [2:0] Op_Or = 3'd3;",
+            "reg [7:0] rom [0:3];",
+            "rom[2] = 8'd4;",
+            "reg [1:0] m_raddr_1;",
+            "m_raddr_1 <= m_t0 + 2'd1;",
+            "wire own_reset = d[0];",
+            "always @(posedge clk or posedge own_reset) begin",
+            "always @(posedge aclk or negedge arst_n) begin",
+            "case (op)",
+            "last <= op;",
+        ] {
+            assert!(region.contains(moved), "{moved}: {out}");
+            assert!(!outside.contains(moved), "{moved}: {out}");
+        }
+        assert!(
+            outside.contains("    Pll pll (.clk_in(clk), .clk_out(aclk));\n"),
+            "{out}"
+        );
+        assert!(outside.contains("m_raddr <= m_t0;"), "{out}");
+        assert!(!outside.contains("localparam"), "{out}");
+        // Outside the region, only the memory `m` and `y` read anything.
+        for unread in [
+            "input wire rst,",
+            "input wire arst_n,",
+            "input wire [2:0] op,",
+            "wire aclk;",
+        ] {
+            assert!(waived(&out, unread), "{unread}: {out}");
+        }
+        assert!(waived(&out, "input wire [3:0] a,"), "bits 3:2: {out}");
+        assert!(!waived(&out, "input wire [7:0] d,"), "{out}");
     }
 }

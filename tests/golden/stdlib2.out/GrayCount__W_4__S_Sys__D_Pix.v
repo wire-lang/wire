@@ -22,9 +22,6 @@ module GrayCount__W_4__S_Sys__D_Pix (
     /* verilator lint_off UNUSEDSIGNAL */
     wire [3:0] y_t2 = {y_t1[3], {^(second >> 2), y_t1[1:0]}};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [3:0] before_y;
-    wire stable_0_y;
-    wire _t0 = stable_0_y | (x == before_y + 4'd1) | (x == before_y - 4'd1);
     always @(posedge clk) begin
         if (rst) begin
             code <= 4'd0;
@@ -41,9 +38,12 @@ module GrayCount__W_4__S_Sys__D_Pix (
             second <= first;
         end
     end
+`ifndef SYNTHESIS
+    wire [3:0] before_y;
+    wire stable_0_y;
+    wire _t0 = stable_0_y | (x == before_y + 4'd1) | (x == before_y - 4'd1);
     past__N_1__T_u4__D_Sys \before (.clk(clk), .rst(rst), .x(x), .y(before_y));
     stable__T_u4__D_Sys stable_0 (.clk(clk), .rst(rst), .x(x), .y(stable_0_y));
-`ifndef SYNTHESIS
     always @(posedge clk) begin
         if (!(rst)) begin
             if (!_t0) $error("the count changes by more than one between edges");

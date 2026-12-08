@@ -19,7 +19,6 @@ module Pointer__A_4__RESET_STOP_true__D_Rd (
     wire [4:0] next = inc & ~at_limit ? count + 5'd1 : count;
     wire [4:0] code_t0 = next ^ next >> 1;
     wire [4:0] before_limit_t0 = next + 5'd1;
-    wire _t0 = code == (count ^ count >> 1);
     always @(posedge rclk or negedge rrst_n) begin
         if (!rrst_n) begin
             count <= 5'd0;
@@ -34,6 +33,7 @@ module Pointer__A_4__RESET_STOP_true__D_Rd (
         end
     end
 `ifndef SYNTHESIS
+    wire _t0 = code == (count ^ count >> 1);
     always @(posedge rclk) begin
         if (!(!rrst_n)) begin
             if (!_t0) $error("the pointer is not the Gray code of the count");
