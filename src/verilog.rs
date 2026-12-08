@@ -24,7 +24,7 @@ pub const TIMESCALE: &str = "`timescale 1ns / 1ns";
 /// module comes after every module it instantiates. Each text starts with
 /// `TIMESCALE`.
 pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
-    emit(design).0
+    emit(design, true).0
 }
 
 /// The names of a module's nodes and instances in its Verilog, as
@@ -39,11 +39,12 @@ pub struct SignalNames {
 /// The names in the Verilog of each emitted module of `design`, by module
 /// id, or `None` for a module that is not emitted.
 pub fn signal_names(design: &Design) -> Vec<Option<SignalNames>> {
-    emit(design).1
+    emit(design, false).1
 }
 
-/// The emitted modules, and the names in each, by module id.
-fn emit(design: &Design) -> (Vec<(Symbol, String)>, Vec<Option<SignalNames>>) {
+/// The emitted modules, and the names in each, by module id. Without
+/// `contents`, the texts leave out memory contents, which name nothing.
+fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<SignalNames>>) {
     let mut emitted = vec![false; design.modules.len()];
     let mut stack = vec![design.top];
     while let Some(id) = stack.pop() {
@@ -82,8 +83,14 @@ fn emit(design: &Design) -> (Vec<(Symbol, String)>, Vec<Option<SignalNames>>) {
         if let Some(definition) = module.as_extern() {
             declared[index] = extern_names(module, definition);
         } else if emitted[index] {
-            let (text, names, signal) =
-                emit_module(design, module, &declared, &reserved[index], asynchronous);
+            let (text, names, signal) = emit_module(
+                design,
+                module,
+                &declared,
+                &reserved[index],
+                asynchronous,
+                contents,
+            );
             declared[index] = names;
             signals[index] = Some(signal);
             modules.push((module.name.clone(), text));
@@ -176,6 +183,7 @@ fn emit_module(
     declarations: &[HashSet<String>],
     reserved: &HashSet<String>,
     asynchronous: bool,
+    contents: bool,
 ) -> (String, HashSet<String>, SignalNames) {
     let mut out = String::new();
 
@@ -448,7 +456,7 @@ fn emit_module(
             memory.depth - 1
         )
         .unwrap();
-        if !memory.init.is_empty() {
+        if contents && !memory.init.is_empty() {
             writeln!(out, "    initial begin").unwrap();
             for (word, bits) in memory.init.iter().enumerate() {
                 writeln!(
