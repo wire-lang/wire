@@ -687,3 +687,34 @@ fn observed_poison_is_a_counterexample() {
         ]
     );
 }
+
+#[test]
+fn memory_contents_write_only_the_words_that_differ_from_the_first() {
+    let rom = |contents: &str| {
+        format!(
+            "module T(a: in u<4>) -> (q: out u<4>) {{
+                #[read(async)]
+                mem rom: [u<4>; 16] = {contents};
+                reg r: u<4> = 0;
+                r.next = rom.read(a);
+                q = r;
+            }}"
+        )
+    };
+    let varied = "[5, 5, 9, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 7]";
+    for (contents, expected) in [("[5; 16]", 0), (varied, 2)] {
+        let design = design(&rom(contents));
+        let (module, model) = built(&design);
+        let writes = model
+            .system
+            .terms
+            .iter()
+            .filter(|term| matches!(term, Term::Write { .. }))
+            .count();
+        assert_eq!(writes, expected, "{contents}");
+        let domain = design.top().clocked_domains()[0];
+        for seed in 0..4 {
+            compare(&design, &module, domain, seed);
+        }
+    }
+}

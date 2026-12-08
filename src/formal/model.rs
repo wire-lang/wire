@@ -237,16 +237,30 @@ impl<'m> Builder<'m> {
             let (zero, ones) = (self.system.zero(element), self.system.ones(element));
             if memory.init.is_empty() {
                 self.system.set_init(masks, ones);
+            } else if memory.init.len() == memory.depth {
+                // Every word has contents: an array of the first word, with
+                // the words that differ from it written over it. A model
+                // checker's cost grows with the number of writes.
+                let first = memory.init.get(0).expect("a memory has a word");
+                let fill = self.system.constant(first.clone());
+                let mut contents = fill;
+                for (address, word) in memory.init.iter().enumerate() {
+                    if word != first {
+                        if contents == fill {
+                            contents = self.constant_array(sort, fill);
+                        }
+                        let s = &mut self.system;
+                        let address = s.constant(Bits::from_u64(address as u64, index));
+                        let word = s.constant(word);
+                        contents = s.write(contents, address, word);
+                    }
+                }
+                self.system.set_init(words, contents);
+                self.system.set_init(masks, zero);
             } else {
                 // Words without contents start free.
-                let mut contents = match memory.init.len() == memory.depth {
-                    true => self.constant_array(sort, zero),
-                    false => {
-                        let free = self.system.state(sort, None);
-                        self.system.set_next(free, free);
-                        free
-                    }
-                };
+                let mut contents = self.system.state(sort, None);
+                self.system.set_next(contents, contents);
                 let mut defined = self.constant_array(sort, ones);
                 for (address, word) in memory.init.iter().enumerate() {
                     let s = &mut self.system;
