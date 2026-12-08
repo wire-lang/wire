@@ -1,5 +1,6 @@
 use super::*;
 use crate::elab::error::GenericProblem;
+use crate::elab::error::TypeWidth;
 use crate::sim::{Simulator, Value};
 
 #[test]
@@ -190,7 +191,10 @@ fn internal_values_may_be_wider_than_any_type() {
         lower_error(
             "module M(c: in s<65536>, d: in s<65536>) -> (q: out s<65536>) { q = (c / d).trunc::<65536>(); }"
         ),
-        ElabErrorKind::Unsupported("widths outside 1..=65536")
+        ElabErrorKind::InvalidWidth(Box::new(TypeWidth {
+            ty: Symbol::from("s<65537>"),
+            width: BigInt::from(65537),
+        }))
     );
 }
 

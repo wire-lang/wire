@@ -642,7 +642,7 @@ pub struct Memory {
     pub width: u32,
     pub depth: u32,
     /// The contents of the first words. The words after them start as poison.
-    pub init: Vec<Bits>,
+    pub init: Contents,
     pub writes: Vec<WritePort>,
     /// Whether `name` is pinned by `#[name]`, so it is used exactly.
     pub pinned: bool,
@@ -655,6 +655,75 @@ impl Memory {
     /// The width of an address: enough bits for every word, at least 1.
     pub fn address_width(&self) -> u32 {
         address_width(self.depth)
+    }
+}
+
+/// Words of one width, packed into one bit vector with word 0 in the low bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Contents {
+    /// The width of a word, at least 1.
+    width: u32,
+    bits: Bits,
+}
+
+impl Contents {
+    /// `count` words of `width` zero bits.
+    pub fn zeros(width: u32, count: u32) -> Self {
+        Self {
+            width,
+            bits: Bits::zero(width * count),
+        }
+    }
+
+    /// The words of `bits`, each `width` bits.
+    pub fn from_bits(width: u32, bits: Bits) -> Self {
+        assert!(bits.width().is_multiple_of(width), "a partial word");
+        Self { width, bits }
+    }
+
+    /// `words`, each `width` bits.
+    #[cfg(test)]
+    pub fn from_words(width: u32, words: &[Bits]) -> Self {
+        let mut contents = Self::zeros(width, words.len() as u32);
+        for (index, word) in words.iter().enumerate() {
+            contents.set(index as u32, word);
+        }
+        contents
+    }
+
+    pub fn len(&self) -> u32 {
+        self.bits.width() / self.width
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Word `index`, if there is one.
+    pub fn get(&self, index: u32) -> Option<Bits> {
+        (index < self.len()).then(|| self.bits.slice(index * self.width, self.width))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Bits> + '_ {
+        (0..self.len()).map(|index| self.bits.slice(index * self.width, self.width))
+    }
+
+    /// Sets word `index`, which must exist, to `word`.
+    pub fn set(&mut self, index: u32, word: &Bits) {
+        assert_eq!(word.width(), self.width, "word {index}");
+        self.bits.set_slice(index * self.width, word);
+    }
+
+    /// The words as one bit vector, word 0 in the low bits.
+    pub fn into_bits(self) -> Bits {
+        self.bits
+    }
+
+    /// Keeps the first `count` words.
+    pub fn truncate(&mut self, count: u32) {
+        if count < self.len() {
+            self.bits = self.bits.slice(0, count * self.width);
+        }
     }
 }
 

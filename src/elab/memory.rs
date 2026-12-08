@@ -1,22 +1,23 @@
 use std::fs;
 
-use num_bigint::{BigInt, BigUint};
+use num_bigint::{BigInt, BigUint, Sign};
 
-use crate::ast::{self, ExprKind, GenericArg};
+use crate::ast::{self, ExprKind, GenericArg, TypeKind};
 use crate::bits::Bits;
 use crate::ir::{
-    self, MemoryId, NodeId, NodeKind, ObservedKind, ReadDuringWrite, ReadKind, WritePort,
+    self, Contents, MemoryId, NodeId, NodeKind, ObservedKind, ReadDuringWrite, ReadKind, WritePort,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
 
-use super::array::Position;
+use super::array::{Position, length_value};
 use super::comptime::{Comptime, Eval, evaluate};
 use super::error::{
-    ElabError, ElabErrorKind, ElabResult, GenericProblem, InitFileProblem, Valueless, error,
+    ElabError, ElabErrorKind, ElabResult, GenericProblem, InitFileProblem, Limit, MemorySize,
+    Valueless, error,
 };
-use super::literal::constant;
-use super::types::Ty;
+use super::literal::memory_words;
+use super::types::{Ty, lower_type};
 use super::value::{describe, mismatch};
 use super::{
     Binding, Lowerer, Value, attribute_argument, attribute_name, attribute_word, check_attributes,
@@ -33,6 +34,12 @@ pub(super) struct MemorySlot {
     pub(super) element: Ty,
     pub(super) kind: ReadKind,
 }
+
+/// The most words a memory holds.
+pub(super) const MAX_WORDS: u32 = 1 << 24;
+
+/// The most bits a memory holds, its words times their width.
+pub(super) const MAX_BITS: u64 = 1 << 30;
 
 /// The attributes a `mem` statement may have besides `#[name]`.
 const MEMORY_ATTRIBUTES: [&str; 3] = ["read", "read_during_write", "init_file"];
@@ -59,10 +66,8 @@ impl<'a> Lowerer<'a, '_> {
         init: Option<&ast::Expr>,
     ) -> ElabResult<()> {
         let settings = self.memory_settings(&statement.attributes)?;
-        let (array_ty, domain) = self.domain_type(ty)?;
-        let Some(array) = array_ty.as_array() else {
-            return Err(error(ElabErrorKind::InvalidMemoryType(array_ty), ty.span));
-        };
+        let (array_ty, domain) = self.domain_type_with(ty, |ty| self.memory_array(name, ty))?;
+        let array = array_ty.as_array().expect("a memory's type is an array");
         let (element, depth) = (array.element, array.length);
 
         let kind = match (settings.sync, settings.policy) {
@@ -86,14 +91,9 @@ impl<'a> Lowerer<'a, '_> {
                     at,
                 ));
             }
-            (Some(init), None) => {
-                let bits = constant(init, array_ty, self.names())?;
-                (0..depth)
-                    .map(|word| bits.slice(word * width, width))
-                    .collect()
-            }
+            (Some(init), None) => memory_words(init, array_ty, self.names())?,
             (None, Some((path, at))) => self.read_init_file(&path, element, depth, at)?,
-            (None, None) => Vec::new(),
+            (None, None) => Contents::zeros(width, 0),
         };
 
         let index = self.memories.len();
@@ -118,6 +118,38 @@ impl<'a> Lowerer<'a, '_> {
             kind,
         });
         Ok(())
+    }
+
+    /// The array type of memory `name`. Written `[T; N]`, it is bound by
+    /// the memory limits rather than the width limit of a type.
+    fn memory_array(&self, name: &ast::Ident, ty: &ast::Type) -> ElabResult<Ty> {
+        let TypeKind::Array { element, length } = &ty.kind else {
+            let lowered = lower_type(ty, self.names())?;
+            if lowered.as_array().is_none() {
+                return Err(error(ElabErrorKind::InvalidMemoryType(lowered), ty.span));
+            }
+            return Ok(lowered);
+        };
+
+        let element = lower_type(element, self.names())?;
+        let words = length_value(length, self.names())?;
+        if words.sign() == Sign::NoSign {
+            return Err(error(ElabErrorKind::EmptyArray, ty.span));
+        }
+        let bits = &words * element.width();
+        match u32::try_from(&words) {
+            Ok(depth) if depth <= MAX_WORDS && bits <= BigInt::from(MAX_BITS) => {
+                Ok(Ty::array(element, depth))
+            }
+            _ => {
+                let limit = Limit::Memory(Box::new(MemorySize {
+                    memory: name.value.clone(),
+                    words,
+                    width: element.width(),
+                }));
+                Err(error(ElabErrorKind::ElaborationLimit(limit), ty.span))
+            }
+        }
     }
 
     /// Reads `#[read]`, `#[read_during_write]` and `#[init_file]`, and
@@ -193,7 +225,7 @@ impl<'a> Lowerer<'a, '_> {
         element: Ty,
         depth: u32,
         at: Span,
-    ) -> ElabResult<Vec<Bits>> {
+    ) -> ElabResult<Contents> {
         let problem = |problem| error(ElabErrorKind::InvalidInitFile(Box::new(problem)), at);
         let shown = path.to_string();
         let text = fs::read_to_string(
@@ -209,7 +241,8 @@ impl<'a> Lowerer<'a, '_> {
         })?;
 
         let width = element.width();
-        let mut words = Vec::new();
+        let mut words = Contents::zeros(width, depth);
+        let mut count = 0;
         for (index, line) in text.lines().enumerate() {
             let line = line.split("//").next().unwrap_or_default().trim();
             if line.is_empty() {
@@ -225,7 +258,7 @@ impl<'a> Lowerer<'a, '_> {
                         line: index + 1,
                     })
                 })?;
-            if words.len() == depth as usize {
+            if count == depth {
                 return Err(problem(InitFileProblem::TooManyWords {
                     path: shown,
                     depth,
@@ -235,8 +268,10 @@ impl<'a> Lowerer<'a, '_> {
                 return Err(error(ElabErrorKind::ValueOutOfRange { ty: element }, at)
                     .with_label(at, format!("line {} of `{shown}`", index + 1)));
             }
-            words.push(Bits::from_bigint(&BigInt::from(value), width));
+            words.set(count, &Bits::from_bigint(&BigInt::from(value), width));
+            count += 1;
         }
+        words.truncate(count);
         Ok(words)
     }
 

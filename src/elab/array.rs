@@ -1,8 +1,8 @@
-use num_bigint::Sign;
+use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, ExprKind};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, NodeId, NodeKind, ShiftKind};
+use crate::ir::{BinaryOp, Contents, NodeId, NodeKind, ShiftKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -25,6 +25,11 @@ pub(super) enum Position {
 
 /// An array reset value: `[a, b, ...]` or `[v; N]` of constants.
 pub(super) fn array_constant(expr: &ast::Expr, array: Array, names: Names) -> ElabResult<Bits> {
+    Ok(array_words(expr, array, names)?.into_bits())
+}
+
+/// The elements of `[a, b, ...]` or `[v; N]` of constants, as words.
+pub(super) fn array_words(expr: &ast::Expr, array: Array, names: Names) -> ElabResult<Contents> {
     let mismatch = |length: usize| {
         error(
             ElabErrorKind::TypeMismatch {
@@ -35,37 +40,40 @@ pub(super) fn array_constant(expr: &ast::Expr, array: Array, names: Names) -> El
         )
     };
 
-    let elements: Vec<Bits> = match &expr.kind {
+    let mut words = Contents::zeros(array.element.width(), array.length);
+    match &expr.kind {
         ExprKind::Array(elements) => {
             if elements.len() != array.length as usize {
                 return Err(mismatch(elements.len()));
             }
-            elements
-                .iter()
-                .map(|element| constant(element, array.element, names))
-                .collect::<ElabResult<_>>()?
+            for (index, element) in elements.iter().enumerate() {
+                words.set(index as u32, &constant(element, array.element, names)?);
+            }
         }
         ExprKind::ArrayRepeat { value, length } => {
             let count = array_length(length, names)?;
             if count != array.length {
                 return Err(mismatch(count as usize));
             }
-            vec![constant(value, array.element, names)?; count as usize]
+            let word = constant(value, array.element, names)?;
+            for index in 0..count {
+                words.set(index, &word);
+            }
         }
         _ => unreachable!("only an array literal is an array constant here"),
-    };
-
-    Ok(elements
-        .into_iter()
-        .reduce(|low, high| Bits::concat(&high, &low))
-        .expect("an array has at least one element"))
+    }
+    Ok(words)
 }
 
 pub(super) fn array_length(length: &ast::Expr, names: Names) -> ElabResult<u32> {
+    let value = length_value(length, names)?;
+    u32::try_from(&value).map_err(|_| unsupported("this array length", length.span))
+}
+
+/// The value of array length `length`, a compile-time `uint`.
+pub(super) fn length_value(length: &ast::Expr, names: Names) -> ElabResult<BigInt> {
     match require_value(length, names)? {
-        Some(Comptime::Int(value)) if value.sign() != Sign::Minus => {
-            u32::try_from(&value).map_err(|_| unsupported("this array length", length.span))
-        }
+        Some(Comptime::Int(value)) if value.sign() != Sign::Minus => Ok(value),
         _ => Err(wrong_kind(&Symbol::from("length"), "a `uint`", length.span)),
     }
 }

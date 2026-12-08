@@ -528,3 +528,30 @@ fn edges_of_a_bool_are_defined_right_after_a_reset() {
         ]
     );
 }
+
+#[test]
+fn a_fifo_may_hold_more_bits_than_a_type() {
+    let fifo = |depth: u64| {
+        format!(
+            "module T(a: in std::stream::Stream<u<8>>) -> (y: out std::stream::Stream<u<8>>) {{
+                y <> std::stream::Fifo::<_, {depth}>(a);
+            }}"
+        )
+    };
+    lower_source(&fifo(16384)).unwrap();
+
+    let error = lower_source(&fifo(1 << 25)).unwrap_err();
+    assert_eq!(
+        error.message,
+        "memory `words` holds 33554432 words, more than 16777216"
+    );
+    let labels: Vec<&str> = error
+        .labels
+        .iter()
+        .map(|(_, label)| label.as_str())
+        .collect();
+    assert_eq!(
+        labels,
+        ["in `Fifo::<u<8>, 33554432, Sys>`, instantiated here"]
+    );
+}

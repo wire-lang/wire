@@ -239,7 +239,7 @@ impl<'m> Builder<'m> {
                 self.system.set_init(masks, ones);
             } else {
                 // Words without contents start free.
-                let mut contents = match memory.init.len() as u32 == memory.depth {
+                let mut contents = match memory.init.len() == memory.depth {
                     true => self.constant_array(sort, zero),
                     false => {
                         let free = self.system.state(sort, None);
@@ -251,7 +251,7 @@ impl<'m> Builder<'m> {
                 for (address, word) in memory.init.iter().enumerate() {
                     let s = &mut self.system;
                     let address = s.constant(Bits::from_u64(address as u64, index));
-                    let word = s.constant(word.clone());
+                    let word = s.constant(word);
                     contents = s.write(contents, address, word);
                     defined = s.write(defined, address, zero);
                 }

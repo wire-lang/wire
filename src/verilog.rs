@@ -454,7 +454,7 @@ fn emit_module(
                 writeln!(
                     out,
                     "        {memory_name}[{word}] = {};",
-                    constant_literal(bits)
+                    constant_literal(&bits)
                 )
                 .unwrap();
             }

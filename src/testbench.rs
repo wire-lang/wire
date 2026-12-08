@@ -1790,6 +1790,27 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn memories_wider_than_a_type_match_verilator() {
+        differential(
+            "module Deep(we: in bool, wa: in u<14>, wd: in u<8>, sel: in bool)
+                -> (q: out u<8>, r: out u<16>, s: out u<8>)
+            {
+                mem ram: [u<8>; 16384] = [0x5a; 16384];
+                #[read(async)]
+                mem halves: [u<16>; 8192];
+                reg last: u<14> = 0;
+                last.next = wa;
+                comb { if we { ram.write(wa, wd); halves.write(wa[12:0], wd ++ wd); } }
+                q = ram.read(if sel { wa } else { last });
+                r = halves.read(last[12:0]);
+                s = ram.read(wa ^ 0x3fff);
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn memories_in_other_domains_match_verilator() {
         differential(
             "domain Fast { clock: fclk, reset: frst async low, edge: falling, period_ps: 4_000 }

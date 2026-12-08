@@ -9,6 +9,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, FieldName, TypeKind};
 use crate::bits::Bits;
+use crate::ir::Contents;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -460,15 +461,11 @@ pub(super) fn to_bits(value: &Comptime, ty: Ty, span: Span) -> ElabResult<Bits> 
                     span,
                 ));
             }
-            let mut bits: Option<Bits> = None;
-            for element in elements {
-                let piece = to_bits(element, array.element, span)?;
-                bits = Some(match bits {
-                    Some(low) => Bits::concat(&piece, &low),
-                    None => piece,
-                });
+            let mut words = Contents::zeros(array.element.width(), array.length);
+            for (index, element) in elements.iter().enumerate() {
+                words.set(index as u32, &to_bits(element, array.element, span)?);
             }
-            Ok(bits.expect("an array has elements"))
+            Ok(words.into_bits())
         }
         (Comptime::Str(_), _) => Err(error(ElabErrorKind::NotPackable(Symbol::from("str")), span)),
         (Comptime::Function(function), _) => Err(error(

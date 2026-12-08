@@ -1,6 +1,6 @@
 use std::fmt;
 
-use num_bigint::BigInt;
+use num_bigint::{BigInt, Sign};
 
 use crate::lexer::Symbol;
 use crate::source::Span;
@@ -98,6 +98,8 @@ pub enum ElabErrorKind {
     ShiftOutOfRange { amount: BigInt, ty: Option<Ty> },
     #[error("Index<{0}> needs at least two values")]
     InvalidIndexBound(u32),
+    #[error("{0}")]
+    InvalidWidth(Box<TypeWidth>),
     #[error("`{0}` is not assigned on every path through its `comb` block")]
     IncompleteAssignment(Symbol),
     #[error("`{0}` is read before it is assigned on every path")]
@@ -413,6 +415,51 @@ pub enum Limit {
     Nesting,
     #[error("`{0}` contains itself")]
     Type(Symbol),
+    #[error("{0}")]
+    Memory(Box<MemorySize>),
+}
+
+/// A memory with too many words or bits.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[error("{}", memory_limit(.memory, .words, *.width))]
+pub struct MemorySize {
+    pub memory: Symbol,
+    pub words: BigInt,
+    /// The width of a word.
+    pub width: u32,
+}
+
+/// A type whose width is outside 1 to `MAX_WIDTH`.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+#[error("{}", invalid_width(.ty, .width))]
+pub struct TypeWidth {
+    /// The rendered type.
+    pub ty: Symbol,
+    pub width: BigInt,
+}
+
+/// The message for a type of `width` bits, which is outside 1 to `MAX_WIDTH`.
+fn invalid_width(ty: &Symbol, width: &BigInt) -> String {
+    match width.sign() {
+        Sign::NoSign => {
+            format!("`{ty}` has no bits; a hardware type is 1 to {MAX_WIDTH} bits wide")
+        }
+        _ => {
+            format!("`{ty}` is {width} bits wide; a hardware type is at most {MAX_WIDTH} bits wide")
+        }
+    }
+}
+
+/// The message for a memory of `words` words of `width` bits, too many words or bits.
+fn memory_limit(memory: &Symbol, words: &BigInt, width: u32) -> String {
+    use super::memory::{MAX_BITS, MAX_WORDS};
+    match *words > BigInt::from(MAX_WORDS) {
+        true => format!("memory `{memory}` holds {words} words, more than {MAX_WORDS}"),
+        false => format!(
+            "memory `{memory}` holds {} bits, more than {MAX_BITS}",
+            words * width
+        ),
+    }
 }
 
 /// Why generic arguments don't fit a module's parameters.

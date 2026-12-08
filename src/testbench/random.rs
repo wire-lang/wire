@@ -6,9 +6,9 @@ use num_bigint::BigInt;
 use super::tests::{Rng, differential_run};
 use crate::bits::Bits;
 use crate::ir::{
-    BinaryOp, Clocking, ConstId, Design, Domain, DomainId, Edge, Init, Instance, InstanceId,
-    Memory, MemoryId, Module, ModuleId, ModuleKind, Node, NodeId, NodeKind, Output, Port,
-    ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind, Signal,
+    BinaryOp, Clocking, ConstId, Contents, Design, Domain, DomainId, Edge, Init, Instance,
+    InstanceId, Memory, MemoryId, Module, ModuleId, ModuleKind, Node, NodeId, NodeKind, Output,
+    Port, ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind, Signal,
     WritePort, address_width,
 };
 use crate::lexer::Symbol;
@@ -471,9 +471,10 @@ impl Builder<'_> {
             let domain = self.domain();
             let width = self.rng().width().min(40);
             let depth = 1 + self.rng().below(10) as u32;
-            let init = (0..self.rng().below(depth as usize + 1))
+            let words: Vec<Bits> = (0..self.rng().below(depth as usize + 1))
                 .map(|_| self.rng().bits(width))
                 .collect();
+            let init = Contents::from_words(width, &words);
             let (name, iteration) = self.name();
             self.memories.push(Memory {
                 name: name.unwrap(),

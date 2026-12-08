@@ -308,6 +308,24 @@ impl Bits {
         .slice(padded - self.width, self.width)
     }
 
+    /// Sets bits `lo .. lo + value.width()` to `value`. Requires them to be in range.
+    pub fn set_slice(&mut self, lo: u32, value: &Self) {
+        assert!(lo + value.width <= self.width, "a slice past the top");
+        for (index, &word) in value.words.iter().enumerate() {
+            let at = lo + 64 * index as u32;
+            let width = (value.width - 64 * index as u32).min(64);
+            let mask = u64::MAX >> (64 - width);
+            let (target, offset) = ((at / 64) as usize, at % 64);
+            let low = &mut self.words[target];
+            *low = (*low & !(mask << offset)) | (word << offset);
+            if offset + width > 64 {
+                let high = &mut self.words[target + 1];
+                let spill = 64 - offset;
+                *high = (*high & !(mask >> spill)) | (word >> spill);
+            }
+        }
+    }
+
     /// `high` above `low`.
     pub fn concat(high: &Self, low: &Self) -> Self {
         let width = high.width + low.width;
@@ -334,6 +352,32 @@ pub fn fits(value: &BigInt, width: u32, signed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_slice_writes_only_its_range() {
+        for width in [1, 7, 63, 64, 65, 130] {
+            for lo in [0, 1, 37, 63, 64, 100] {
+                let mut bits = Bits::zero(lo + width + 70).not();
+                let value =
+                    Bits::from_bigint(&BigInt::from(0x5a5a_5a5a_5a5a_5a5a_5a5a_u128), width);
+                bits.set_slice(lo, &value);
+                assert_eq!(bits.slice(lo, width), value, "width {width} at {lo}");
+                if lo > 0 {
+                    assert_eq!(
+                        bits.slice(0, lo),
+                        Bits::zero(lo).not(),
+                        "width {width} at {lo}"
+                    );
+                }
+                let above = bits.width() - lo - width;
+                assert_eq!(
+                    bits.slice(lo + width, above),
+                    Bits::zero(above).not(),
+                    "width {width} at {lo}"
+                );
+            }
+        }
+    }
 
     fn power(exponent: u32) -> BigInt {
         BigInt::from(1) << exponent

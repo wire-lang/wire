@@ -1,5 +1,6 @@
 use super::*;
 use crate::elab::error::GenericProblem;
+use crate::elab::error::TypeWidth;
 
 const DELAY: &str = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) {
     reg r: u<W> = 0;
@@ -541,10 +542,13 @@ fn names_in_type_and_argument_positions() {
     let domain_default = "module M<const W: uint = Sys>(a: in u<8>) -> (y: out u<8>) { y = a; }";
     assert_eq!(lower_error(domain_default), wrong_kind("W", "a `uint`"));
 
-    assert!(matches!(
+    assert_eq!(
         lower_error(&port("u<0>")),
-        ElabErrorKind::Unsupported(_)
-    ));
+        ElabErrorKind::InvalidWidth(Box::new(TypeWidth {
+            ty: Symbol::from("u<0>"),
+            width: BigInt::ZERO,
+        }))
+    );
 }
 
 #[test]

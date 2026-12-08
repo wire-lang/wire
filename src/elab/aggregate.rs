@@ -13,12 +13,11 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::comptime::{BODY, Eval, Names, ScopeId, evaluate, integer, require, typed_argument};
-use super::error::{
-    ElabError, ElabErrorKind, ElabResult, Limit, Valueless, error, loop_error, unsupported,
-};
+use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, Valueless, error, loop_error};
 use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::types::{
-    Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, lower_type, named_type, qualified,
+    Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, invalid_width, lower_type,
+    named_type, qualified,
 };
 use super::value::Comptime;
 use super::{Lowerer, Value, attribute_word, check_attributes, check_reserved_word, duplicate};
@@ -382,7 +381,7 @@ fn lower_struct(item: &ast::StructItem, naming: Naming, names: Names) -> ElabRes
     }
     let width: u64 = fields.iter().map(|(_, ty)| u64::from(ty.width())).sum();
     if width > u64::from(MAX_WIDTH) {
-        return Err(unsupported("widths outside 1..=65536", item.name.span));
+        return Err(invalid_width(&naming.name, width, item.name.span));
     }
 
     Ok(Ty::new_struct(Struct {
@@ -454,7 +453,13 @@ fn lower_enum(
             .as_ref()
             .map_or(variant.span, |discriminant| discriminant.span)
     };
-    let too_wide = || unsupported("widths outside 1..=65536", item.name.span);
+    let payload_width: u64 = payloads
+        .iter()
+        .map(|(_, payload)| payload.iter().map(|(_, ty)| u64::from(ty.width())).sum())
+        .max()
+        .unwrap_or(0);
+    let too_wide =
+        |tag_width: u64| invalid_width(&naming.name, tag_width + payload_width, item.name.span);
     let tag_width = match (repr, encoding) {
         (Some(repr), _) => {
             if let Some(index) = tags.iter().position(|tag| !repr.fits(tag)) {
@@ -465,7 +470,9 @@ fn lower_enum(
             }
             repr.width()
         }
-        (None, Some(Encoding::OneHot)) => u32::try_from(tags.len()).map_err(|_| too_wide())?,
+        (None, Some(Encoding::OneHot)) => {
+            u32::try_from(tags.len()).map_err(|_| too_wide(tags.len() as u64))?
+        }
         (None, _) => {
             let bits = tags
                 .iter()
@@ -477,7 +484,7 @@ fn lower_enum(
             let width = u32::try_from(bits)
                 .ok()
                 .filter(|&width| width <= MAX_WIDTH)
-                .ok_or_else(too_wide)?;
+                .ok_or_else(|| too_wide(bits))?;
             if let Some(index) = tags.iter().position(|tag| tag.sign() == Sign::Minus) {
                 return Err(error(
                     ElabErrorKind::ValueOutOfRange { ty: Ty::U(width) },
@@ -504,13 +511,8 @@ fn lower_enum(
         first_with.insert(tag, index);
     }
 
-    let payload_width = payloads
-        .iter()
-        .map(|(_, payload)| payload.iter().map(|(_, ty)| u64::from(ty.width())).sum())
-        .max()
-        .unwrap_or(0);
     if u64::from(tag_width) + payload_width > u64::from(MAX_WIDTH) {
-        return Err(too_wide());
+        return Err(too_wide(u64::from(tag_width)));
     }
 
     let variants = item

@@ -2,13 +2,14 @@ use num_bigint::BigInt;
 
 use crate::ast::{self, ExprKind};
 use crate::bits::Bits;
+use crate::ir::Contents;
 use crate::lexer::IntLiteral;
 use crate::source::Span;
 
 use super::aggregate::{
     Written, settle, struct_inits, struct_named, variant_path, variant_payload,
 };
-use super::array::array_constant;
+use super::array::{array_constant, array_words};
 use super::comptime::{Comptime, Names, require};
 use super::error::{ElabErrorKind, ElabResult, error};
 use super::types::{Part, Ty, integer};
@@ -38,6 +39,23 @@ pub(super) fn constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Bit
             aggregate_constant(expr, ty, &ty.parts().expect("a struct has parts"), names)
         }
         _ => to_bits(&require(expr, names)?, ty, expr.span),
+    }
+}
+
+/// The words of `expr`, the contents of a memory of type `ty`.
+pub(super) fn memory_words(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Contents> {
+    let array = ty.as_array().expect("a memory's type is an array");
+    let width = array.element.width();
+    if let Some(bits) = variant_constant(expr, ty, names)? {
+        return Ok(Contents::from_bits(width, bits));
+    }
+    match &expr.kind {
+        ExprKind::Parenthesized(inner) => memory_words(inner, ty, names),
+        ExprKind::Array(_) | ExprKind::ArrayRepeat { .. } => array_words(expr, array, names),
+        _ => {
+            let bits = to_bits(&require(expr, names)?, ty, expr.span)?;
+            Ok(Contents::from_bits(width, bits))
+        }
     }
 }
 

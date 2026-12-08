@@ -414,16 +414,26 @@ impl Lowerer<'_, '_> {
 
     /// `T @ D` as `T` and `D`, with the module's default domain if there is no `@`.
     pub(super) fn domain_type(&self, ty: &ast::Type) -> ElabResult<(Ty, DomainId)> {
+        self.domain_type_with(ty, |ty| lower_type(ty, self.names()))
+    }
+
+    /// `T @ D` as `T`, lowered by `lower`, and `D`, with the module's default
+    /// domain if there is no `@`.
+    pub(super) fn domain_type_with(
+        &self,
+        ty: &ast::Type,
+        lower: impl FnOnce(&ast::Type) -> ElabResult<Ty>,
+    ) -> ElabResult<(Ty, DomainId)> {
         match &ty.kind {
             ast::TypeKind::Domain { ty, domain } => Ok((
-                lower_type(ty, self.names())?,
+                lower(ty)?,
                 Names {
                     params: &self.params,
                     ..self.names()
                 }
                 .domain(domain)?,
             )),
-            _ => Ok((lower_type(ty, self.names())?, self.domain)),
+            _ => Ok((lower(ty)?, self.domain)),
         }
     }
 

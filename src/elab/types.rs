@@ -11,7 +11,9 @@ use crate::source::Span;
 
 use super::array::array_length;
 use super::comptime::{Comptime, Names, require_argument};
-use super::error::{ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
+use super::error::{
+    ElabError, ElabErrorKind, ElabResult, GenericProblem, TypeWidth, error, unsupported,
+};
 use super::generics::{Params, argument_span, wrong_kind};
 
 pub const MAX_WIDTH: u32 = 1 << 16;
@@ -655,11 +657,13 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             ty.span,
         )),
         ("bool", []) => Ok(Ty::Bool),
-        (prefix @ ("u" | "s"), [argument]) => integer(
-            prefix == "s",
-            width_argument(argument, names, prefix)?,
-            ty.span,
-        ),
+        (prefix @ ("u" | "s"), [argument]) => {
+            let width = uint_argument(argument, names, prefix)?;
+            match u32::try_from(&width) {
+                Ok(width) => integer(prefix == "s", width, ty.span),
+                Err(_) => Err(invalid_width(format!("{prefix}<{width}>"), width, ty.span)),
+            }
+        }
         ("Index", [argument]) => {
             let bound = width_argument(argument, names, "Index")?;
             if bound < 2 {
@@ -713,26 +717,47 @@ pub(super) fn named_type(
     }
 }
 
-/// The width or bound of built-in `parameter` (`u`, `Index`, ...), which must be compile-time.
+/// The value of built-in `parameter` (`u`, `Index`, ...), a compile-time `uint`.
+fn uint_argument(argument: &GenericArg, names: Names, parameter: &str) -> ElabResult<BigInt> {
+    match require_argument(argument, names)? {
+        Some(Comptime::Int(value)) if value.sign() != Sign::Minus => Ok(value),
+        _ => Err(wrong_kind(
+            &Symbol::from(parameter),
+            "a `uint`",
+            argument_span(argument),
+        )),
+    }
+}
+
+/// The width or bound of built-in `parameter` (`Index`, `trunc`, ...), which must be compile-time.
 pub(super) fn width_argument(
     argument: &GenericArg,
     names: Names,
     parameter: &str,
 ) -> ElabResult<u32> {
-    let span = argument_span(argument);
-    match require_argument(argument, names)? {
-        Some(Comptime::Int(value)) if value.sign() != Sign::Minus => {
-            u32::try_from(&value).map_err(|_| unsupported("this width", span))
-        }
-        _ => Err(wrong_kind(&Symbol::from(parameter), "a `uint`", span)),
-    }
+    let value = uint_argument(argument, names, parameter)?;
+    u32::try_from(&value).map_err(|_| unsupported("this width", argument_span(argument)))
+}
+
+/// `InvalidWidth` for type `ty`, written as messages name it, which is `width` bits wide.
+pub(super) fn invalid_width(
+    ty: impl std::fmt::Display,
+    width: impl Into<BigInt>,
+    span: Span,
+) -> ElabError {
+    let kind = ElabErrorKind::InvalidWidth(Box::new(TypeWidth {
+        ty: Symbol::from(ty.to_string().as_str()),
+        width: width.into(),
+    }));
+    error(kind, span)
 }
 
 pub(super) fn integer(signed: bool, width: u32, span: Span) -> ElabResult<Ty> {
+    let ty = if signed { Ty::S(width) } else { Ty::U(width) };
     if !(1..=MAX_WIDTH).contains(&width) {
-        return Err(unsupported("widths outside 1..=65536", span));
+        return Err(invalid_width(ty, width, span));
     }
-    Ok(if signed { Ty::S(width) } else { Ty::U(width) })
+    Ok(ty)
 }
 
 /// `[element; length]`, if it has elements and fits the width limit.
@@ -741,8 +766,9 @@ pub(super) fn array_type(element: Ty, length: u32, span: Span) -> ElabResult<Ty>
         return Err(error(ElabErrorKind::EmptyArray, span));
     }
 
-    if u64::from(element.width()) * u64::from(length) > u64::from(MAX_WIDTH) {
-        return Err(unsupported("widths outside 1..=65536", span));
+    let width = u64::from(element.width()) * u64::from(length);
+    if width > u64::from(MAX_WIDTH) {
+        return Err(invalid_width(format!("[{element}; {length}]"), width, span));
     }
 
     Ok(Ty::array(element, length))
@@ -752,7 +778,15 @@ pub(super) fn array_type(element: Ty, length: u32, span: Span) -> ElabResult<Ty>
 pub(super) fn tuple_type(elements: Vec<Ty>, span: Span) -> ElabResult<Ty> {
     let width: u64 = elements.iter().map(|ty| u64::from(ty.width())).sum();
     if width > u64::from(MAX_WIDTH) {
-        return Err(unsupported("widths outside 1..=65536", span));
+        let mut written = elements
+            .iter()
+            .map(Ty::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if elements.len() == 1 {
+            written.push(',');
+        }
+        return Err(invalid_width(format!("({written})"), width, span));
     }
     Ok(Ty::tuple(elements))
 }

@@ -3,7 +3,8 @@ use std::{env, fs};
 
 use super::*;
 use crate::compile::compile_in;
-use crate::elab::error::{InitFileProblem, Valueless};
+use crate::elab::error::TypeWidth;
+use crate::elab::error::{InitFileProblem, Limit, MemorySize, Valueless};
 use crate::ir::{ReadDuringWrite, ReadKind};
 use crate::sim::{Observation, SimError, Simulator, Value};
 
@@ -791,4 +792,144 @@ fn ports_are_in_the_memorys_domain() {
         [design.top().memories[0].domain]
     );
     assert!(design.top().reset_domains().is_empty());
+}
+
+/// A module whose memory `ram` has type `ty` and contents `init`, written at
+/// `wa` when `we` holds and read at `ra` into `y`.
+fn deep(ty: &str, init: &str) -> String {
+    format!(
+        "module M(we: in bool, wa: in u<14>, wd: in u<8>, ra: in u<14>) -> (y: out u<8>) {{
+            #[read(async)]
+            mem ram: {ty}{init};
+            comb {{ if we {{ ram.write(wa, wd); }} }}
+            y = ram.read(ra);
+        }}"
+    )
+}
+
+/// `y` after a step with each of `steps`, inputs `[we, wa, wd, ra]`.
+fn run_deep(source: &str, steps: &[[u64; 4]]) -> Vec<u64> {
+    let design = lower_source(source).unwrap();
+    let mut simulator = Simulator::new(&design);
+    let domain = design.top().clocked_domains()[0];
+    steps
+        .iter()
+        .map(|&[we, wa, wd, ra]| {
+            simulator.set("we", Bits::from_u64(we, 1)).unwrap();
+            simulator.set("wa", Bits::from_u64(wa, 14)).unwrap();
+            simulator.set("wd", Bits::from_u64(wd, 8)).unwrap();
+            simulator.set("ra", Bits::from_u64(ra, 14)).unwrap();
+            simulator.step(domain).unwrap();
+            simulator.peek("y").unwrap().bits.to_u32().unwrap().into()
+        })
+        .collect()
+}
+
+#[test]
+fn a_memory_may_hold_more_bits_than_a_type() {
+    let source = deep("[u<8>; 16384]", " = [7; 16384]");
+    let steps = [[1, 16383, 0xab, 16383], [0, 0, 0, 100], [0, 0, 0, 16383]];
+    assert_eq!(run_deep(&source, &steps), [0xab, 7, 0xab]);
+
+    // A comptime array gives each word.
+    let words: Vec<String> = (0..16384).map(|word| (word % 251).to_string()).collect();
+    let source = format!(
+        "const WORDS = [{}];\n{}",
+        words.join(", "),
+        deep("[u<8>; 16384]", " = WORDS")
+    );
+    let steps = [[0, 0, 0, 16383], [0, 0, 0, 251], [0, 0, 0, 300]];
+    assert_eq!(run_deep(&source, &steps), [16383 % 251, 0, 49]);
+}
+
+#[test]
+fn the_largest_memories_lower() {
+    for (word, depth, address) in [
+        ("u<64>", 1 << 24, 24),
+        ("u<65536>", 16384, 14),
+        ("bool", 1 << 24, 24),
+    ] {
+        let source = format!(
+            "module M(a: in u<{address}>) -> (y: out {word}) {{
+                mem ram: [{word}; {depth}];
+                y = ram.read(a);
+            }}"
+        );
+        lower_source(&source).unwrap_or_else(|error| panic!("{word}: {}", error.message));
+    }
+    // Contents of a million words lower in linear time.
+    let source = format!(
+        "module M(a: in u<20>) -> (y: out u<8>) {{
+            #[read(async)]
+            mem ram: [u<8>; {n}] = [5; {n}];
+            y = ram.read(a);
+        }}",
+        n = 1 << 20
+    );
+    let design = lower_source(&source).unwrap();
+    assert_eq!(design.top().memories[0].init.len(), 1 << 20);
+}
+
+#[test]
+fn a_memory_holds_at_most_2_to_the_24_words_and_2_to_the_30_bits() {
+    for (ty, words, width, message) in [
+        (
+            "[u<8>; 16777217]",
+            BigInt::from(16_777_217),
+            8,
+            "memory `ram` holds 16777217 words, more than 16777216",
+        ),
+        (
+            "[u<65536>; 16385]",
+            BigInt::from(16385),
+            65536,
+            "memory `ram` holds 1073807360 bits, more than 1073741824",
+        ),
+        (
+            "[u<8>; 1 << 40]",
+            BigInt::from(1u64 << 40),
+            8,
+            "memory `ram` holds 1099511627776 words, more than 16777216",
+        ),
+    ] {
+        let source = deep(ty, "");
+        let error = lower_source(&source).unwrap_err();
+        let limit = Limit::Memory(Box::new(MemorySize {
+            memory: Symbol::from("ram"),
+            words,
+            width,
+        }));
+        assert_eq!(error.kind, ElabErrorKind::ElaborationLimit(limit), "{ty}");
+        assert_eq!(error_text(&source), ty);
+        assert_eq!(error.message, message);
+    }
+
+    let empty = deep("[u<8>; 0]", "");
+    assert_eq!(lower_error(&empty), ElabErrorKind::EmptyArray);
+    assert_eq!(error_text(&empty), "[u<8>; 0]");
+}
+
+#[test]
+fn a_memory_type_through_an_alias_is_a_type() {
+    let source = "type Bytes = [u<8>; 8192];
+        module M(a: in u<13>) -> (y: out u<8>) {
+            mem ram: Bytes;
+            y = ram.read(a);
+        }";
+    lower_source(source).unwrap();
+
+    let source = format!("type Bytes = [u<8>; 16384];\n{}", deep("Bytes", ""));
+    let error = lower_source(&source).unwrap_err();
+    assert_eq!(
+        error.kind,
+        ElabErrorKind::InvalidWidth(Box::new(TypeWidth {
+            ty: Symbol::from("[u<8>; 16384]"),
+            width: BigInt::from(131_072),
+        }))
+    );
+    assert_eq!(error_text(&source), "[u<8>; 16384]");
+    assert_eq!(
+        error.message,
+        "`[u<8>; 16384]` is 131072 bits wide; a hardware type is at most 65536 bits wide"
+    );
 }

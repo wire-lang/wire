@@ -1,0 +1,9 @@
+module Top(we: in bool, wa: in u<25>, wd: in u<8>, ra: in u<25>) -> (q: out u<8>) {
+    mem ram: [u<8>; 1 << 25];
+    comb {
+        if we {
+            ram.write(wa, wd);
+        }
+    }
+    q = ram.read(ra);
+}

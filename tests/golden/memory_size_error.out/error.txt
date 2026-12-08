@@ -1,0 +1,4 @@
+tests/golden/memory_size_error.wire:2:14: error[ElaborationLimit]: memory `ram` holds 33554432 words, more than 16777216
+  |
+2 |     mem ram: [u<8>; 1 << 25];
+  |              ^^^^^^^^^^^^^^^

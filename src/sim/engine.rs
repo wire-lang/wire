@@ -462,16 +462,8 @@ impl Engine {
                 let stride = 2 * words(memory.width);
                 let mut contents = vec![0; memory.depth as usize * stride];
                 for (word, region) in contents.chunks_mut(stride).enumerate() {
-                    let value = match memory.init.get(word) {
-                        Some(bits) => {
-                            assert_eq!(
-                                bits.width(),
-                                memory.width,
-                                "word {word} of `{}`",
-                                memory.name
-                            );
-                            Value::defined(bits.clone())
-                        }
+                    let value = match memory.init.get(word as u32) {
+                        Some(bits) => Value::defined(bits),
                         None => Value::poison(memory.width),
                     };
                     place(region, &value);
@@ -1453,7 +1445,7 @@ mod tests {
     use num_bigint::BigInt;
 
     use super::*;
-    use crate::ir::{Memory, ModuleKind, Node, Port};
+    use crate::ir::{Contents, Memory, ModuleKind, Node, Port};
     use crate::lexer::Symbol;
     use crate::sim::tests::value;
     use crate::source::{SourceId, Span};
@@ -1741,8 +1733,8 @@ mod tests {
                 .first()
                 .map(|memory| {
                     (0..memory.depth as usize)
-                        .map(|word| match memory.init.get(word) {
-                            Some(bits) => Value::defined(bits.clone()),
+                        .map(|word| match memory.init.get(word as u32) {
+                            Some(bits) => Value::defined(bits),
                             None => Value::poison(memory.width),
                         })
                         .collect()
@@ -1950,7 +1942,10 @@ mod tests {
                 domain: DomainId(0),
                 width,
                 depth: 5,
-                init: (0..3).map(|_| rng.bits(width)).collect(),
+                init: Contents::from_words(
+                    width,
+                    &(0..3).map(|_| rng.bits(width)).collect::<Vec<_>>(),
+                ),
                 writes: Vec::new(),
                 pinned: false,
                 span: Span::new(SourceId::new(0), 0, 0),
