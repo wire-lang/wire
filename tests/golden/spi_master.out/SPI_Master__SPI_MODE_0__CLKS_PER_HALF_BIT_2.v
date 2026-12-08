@@ -1,6 +1,5 @@
 `timescale 1ns / 1ns
 module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
-    /* verilator lint_off SYNCASYNCNET */
     input wire i_Clk,
     input wire i_Rst_L,
     input wire [7:0] i_TX_Byte,
@@ -78,5 +77,4 @@ module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
     assign o_RX_Byte = rx_byte;
     assign o_SPI_Clk = spi_clk_out;
     assign o_SPI_MOSI = mosi;
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

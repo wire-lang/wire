@@ -1,6 +1,5 @@
 `timescale 1ns / 1ns
 module Counter (
-    /* verilator lint_off SYNCASYNCNET */
     input wire clk_n,
     input wire rst_n,
     input wire en,
@@ -18,5 +17,4 @@ module Counter (
     end
     assign count = c;
     assign wrap = en ? (c == 4'hf ? 1'b1 : 1'b0) : 1'b0;
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

@@ -2341,6 +2341,161 @@ pub(crate) mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn syncasyncnet_waivers_match_verilator() {
+        // Each design gets the waiver exactly when Verilator reports
+        // `SYNCASYNCNET` without it, with or without `SYNTHESIS`.
+        let sources = [
+            // An own reset stored by a register: here, below, and above.
+            "#[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "module Sub(x: in bool) -> (y: out bool) { reg q: bool = false; q.next = x; y = q; }
+            #[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
+                z = Sub(raw);
+            }",
+            "module Sub(x: in bool, a: in u<4>) -> (y: out u<4>) {
+                #[reset(x)] reg r: u<4> = 0; r.next = a; y = r;
+            }
+            #[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                y = Sub(raw, a);
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            // Through a wire, as a condition, and into a memory.
+            "#[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out u<4>) {
+                #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
+                let t = a +% (raw as u<4>);
+                reg q: u<4> = 0; q.next = t; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out u<4>) {
+                #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: u<4> = 0; q.next = if raw { a } else { q }; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
+                #[read(async)] mem m: [bool; 4];
+                m.write(a[1:0], raw);
+                z = m.read(a[1:0]);
+            }",
+            // Read only by an output.
+            "#[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r; z = raw;
+            }",
+            // Registers that drive own resets.
+            "#[top]
+            module Top(a: in u<4>) -> (y: out u<4>) {
+                reg c: u<2> = 0; c.next = c +% 1;
+                #[reset(c[1])] reg r: u<4> = 0; r.next = a; y = r;
+            }",
+            "#[top]
+            module Top(b: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                reg c: bool = false; c.next = b;
+                #[reset(c)] reg r: u<4> = 0; r.next = a; y = r; z = c;
+            }",
+            "#[top]
+            module Top(a: in u<4>) -> (y: out u<4>) {
+                reg c: bool = false; c.next = !c;
+                #[reset(!c)] reg r: u<4> = 0; r.next = a; y = r;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>) {
+                reg c: u<4> = 0; c.next = c +% 1;
+                #[reset(c[3] || raw)] reg r: u<4> = 0; r.next = a; y = r;
+            }",
+            "#[top]
+            module Top(a: in u<4>, b: in bool) -> (y: out u<4>) {
+                reg c: u<2> = 0; c.next = c +% 1;
+                let w = [c[0], b];
+                #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
+            }",
+            // Assertions in an async domain, and one that reads an own reset.
+            "domain F { clock: fclk, reset: frst_n async low, period_ps: 5_000 }
+            #[top]
+            module Top(a: in u<4> @F) -> (y: out u<4> @F) {
+                reg c: u<4> @F = 0; c.next = a; y = c;
+                assert c != 15, \"never 15\";
+            }",
+            "domain F { clock: fclk, reset: frst_n async low, period_ps: 5_000 }
+            #[top]
+            module Top(a: in u<4> @F) -> (y: out u<4> @F) {
+                reg c: u<4> @F = 0; c.next = a; y = c;
+                assert std::past(c) != 15, \"never 15\";
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>) {
+                #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
+                assert raw || r != 15, \"never 15\";
+            }",
+            // A reset synchronizer, whose stages are one register.
+            "domain F { clock: fclk, reset: frst async high, period_ps: 5_000 }
+            #[top]
+            module Top(raw: in bool) -> (y: out u<4> @F) {
+                let sync = std::reset::Synchronizer::<F>(raw);
+                reg c: u<4> @F = 0; c.next = c +% 1; y = c;
+            }",
+        ];
+        let mut failures = Vec::new();
+        for source in sources {
+            let design = compile(SourceId::new(0), source).expect("source compiles");
+            let files: Vec<(String, String)> = emit_verilog(&design)
+                .into_iter()
+                .map(|(name, text)| (format!("{name}.v"), text))
+                .collect();
+            let waived = files
+                .iter()
+                .any(|(_, text)| text.contains("lint_off SYNCASYNCNET"));
+            let stripped: Vec<(String, String)> = files
+                .iter()
+                .map(|(file, text)| {
+                    let kept = text.lines().filter(|line| !line.contains(" SYNCASYNCNET "));
+                    (file.clone(), kept.map(|line| format!("{line}\n")).collect())
+                })
+                .collect();
+            let mut reported = false;
+            for defines in [&[][..], &["-DSYNTHESIS"]] {
+                for (texts, as_emitted) in [(&files, true), (&stripped, false)] {
+                    let directory = scratch_directory();
+                    for (file, text) in texts {
+                        fs::write(directory.join(file), text).unwrap();
+                    }
+                    let mut arguments = vec!["--lint-only", "-Wall", "--top-module", "Top"];
+                    arguments.extend(defines);
+                    arguments.extend(texts.iter().map(|(file, _)| file.as_str()));
+                    match verilator(&directory, &arguments) {
+                        Ok(()) => {}
+                        Err(error)
+                            if !as_emitted
+                                && error
+                                    .lines()
+                                    .filter(|line| line.starts_with("%Warning-"))
+                                    .all(|line| line.starts_with("%Warning-SYNCASYNCNET")) =>
+                        {
+                            reported = true;
+                        }
+                        Err(error) => failures.push(format!("{source}\n{error}")),
+                    }
+                    let _ = fs::remove_dir_all(&directory);
+                }
+            }
+            if reported != waived {
+                failures.push(format!(
+                    "{source}\nwaived: {waived}, reported without the waiver: {reported}"
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
     /// Runs `verilator --lint-only -Wall` on `files` in a scratch directory.
     fn lint(files: &[(String, String)]) -> Result<(), String> {
         let directory = scratch_directory();

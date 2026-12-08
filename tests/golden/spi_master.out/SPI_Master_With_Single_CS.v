@@ -1,6 +1,5 @@
 `timescale 1ns / 1ns
 module SPI_Master_With_Single_CS (
-    /* verilator lint_off SYNCASYNCNET */
     input wire i_Clk,
     input wire i_Rst_L,
     input wire [1:0] i_TX_Count,
@@ -64,5 +63,4 @@ module SPI_Master_With_Single_CS (
     assign o_SPI_Clk = master_o_SPI_Clk;
     assign o_SPI_MOSI = master_o_SPI_MOSI;
     assign o_SPI_CS_n = cs_n;
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

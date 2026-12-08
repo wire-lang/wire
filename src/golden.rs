@@ -263,14 +263,7 @@ fn golden_verilog_passes_lint() {
         // With `SYNTHESIS` defined, the assertions and the hardware only
         // they read are gone.
         for defines in [&[][..], &["-DSYNTHESIS"]] {
-            let output = process::Command::new("verilator")
-                .args(["--lint-only", "-Wall"])
-                .args(defines)
-                .arg("--top-module")
-                .arg(loaded.design.top().name.as_str())
-                .args(&files)
-                .output()
-                .expect("verilator runs");
+            let output = lint(loaded.design.top().name.as_str(), &files, defines);
             if !output.status.success() {
                 let text = String::from_utf8_lossy(&output.stderr);
                 failures.push(format!("{} {defines:?}:\n{text}", case.name));
@@ -278,4 +271,78 @@ fn golden_verilog_passes_lint() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Runs `verilator --lint-only -Wall` with `defines` on `files`.
+fn lint(top: &str, files: &[PathBuf], defines: &[&str]) -> process::Output {
+    process::Command::new("verilator")
+        .args(["--lint-only", "-Wall"])
+        .args(defines)
+        .arg("--top-module")
+        .arg(top)
+        .args(files)
+        .output()
+        .expect("verilator runs")
+}
+
+#[test]
+#[ignore = "needs Verilator 5"]
+fn golden_syncasyncnet_waivers_are_needed() {
+    // Verilator takes the waiver at a signal's declaration or at a use that
+    // reads it at a clock edge, so one module's waiver can stand in for
+    // another's. Without all of them, a design that has them is reported.
+    let mut failures = Vec::new();
+    for case in cases() {
+        let Command::Sim { target, .. } = sim_command(&case) else {
+            unreachable!("the command is `sim`");
+        };
+        let Ok(loaded) = load(&case.sources, target.as_deref()) else {
+            continue;
+        };
+        let directory = expected_directory(&case);
+        let mut texts: Vec<(PathBuf, String)> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "v"))
+            .map(|path| {
+                let text = fs::read_to_string(&path).unwrap();
+                (path, text)
+            })
+            .collect();
+        if !texts
+            .iter()
+            .any(|(_, text)| text.contains("lint_off SYNCASYNCNET"))
+        {
+            continue;
+        }
+        let stubs = Path::new(CORPUS).join(format!("{}.stubs.v", case.name));
+        if stubs.is_file() {
+            let text = fs::read_to_string(&stubs).unwrap();
+            texts.push((stubs, text));
+        }
+        let scratch = crate::testbench::scratch_directory();
+        let files: Vec<PathBuf> = texts
+            .iter()
+            .map(|(path, text)| {
+                let kept = text.lines().filter(|line| !line.contains(" SYNCASYNCNET "));
+                let text: String = kept.map(|line| format!("{line}\n")).collect();
+                let file = scratch.join(path.file_name().unwrap());
+                fs::write(&file, text).unwrap();
+                file
+            })
+            .collect();
+        let reported = [&[][..], &["-DSYNTHESIS"]].iter().any(|defines| {
+            let output = lint(loaded.design.top().name.as_str(), &files, defines);
+            String::from_utf8_lossy(&output.stderr).contains("Warning-SYNCASYNCNET")
+        });
+        if !reported {
+            failures.push(case.name.clone());
+        }
+        let _ = fs::remove_dir_all(&scratch);
+    }
+    assert!(
+        failures.is_empty(),
+        "waived without need: {}",
+        failures.join(", ")
+    );
 }

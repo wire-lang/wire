@@ -8,8 +8,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use crate::bits::Bits;
 use crate::ir::{
     AssertionKind, BinaryOp, Clocking, Contents, Design, Domain, DomainId, Edge, EnumId, Extern,
-    Init, Label, Memory, Module, Node, NodeId, NodeKind, Param, ReadDuringWrite, ReadKind,
-    ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind, Signal, loop_suffix,
+    Init, Label, Memory, Module, ModuleId, Node, NodeId, NodeKind, Param, ReadDuringWrite,
+    ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind, Signal, loop_suffix,
 };
 use crate::lexer::Symbol;
 
@@ -70,11 +70,7 @@ fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<S
             reserved[instance.module.0 as usize].insert(name.to_string());
         }
     }
-    let asynchronous = design
-        .modules
-        .iter()
-        .enumerate()
-        .any(|(index, module)| emitted[index] && async_block(design, module));
+    let asynchronous = reset_read_as_data(design, &emitted);
     let externs = extern_below(design);
     // The names each emitted module declares, which its instances avoid.
     let mut declared: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
@@ -163,54 +159,183 @@ fn clocked(module: &Module) -> impl Iterator<Item = DomainId> + '_ {
         .map(|clocking| clocking.domain)
 }
 
-/// Whether an `always` block of `module` has an async reset in its
-/// sensitivity list: a domain's or a register's own. An extern instance
-/// with an async reset input counts as one, since its blocks are not visible.
-fn async_block(design: &Design, module: &Module) -> bool {
-    let async_reset = |domain| {
-        design
-            .domain(domain)
-            .reset
-            .as_ref()
-            .is_some_and(|reset| reset.kind == ResetKind::Async)
+/// Whether `design` has a value that both asserts an async reset and is
+/// read at a clock edge, by an emitted register, memory port or assertion,
+/// directly or through combinational logic and instance ports.
+/// `emitted` marks the emitted modules.
+///
+/// The asserting side follows only what passes a value on unchanged, as
+/// Verilator does: wires, slices and ports. An extern
+/// instance's inputs count as read at an edge, since its blocks are not
+/// visible, and its async reset inputs as asserting.
+fn reset_read_as_data(design: &Design, emitted: &[bool]) -> bool {
+    let printings: Vec<Option<Printing>> = design
+        .modules
+        .iter()
+        .zip(emitted)
+        .map(|(module, &emitted)| emitted.then(|| Printing::new(design, module, &literals(module))))
+        .collect();
+    // One value per domain's reset, then each placed module's nodes.
+    let mut graph = ResetGraph {
+        passes: vec![Vec::new(); design.domains.len()],
+        reads: vec![Vec::new(); design.domains.len()],
+        asserting: Vec::new(),
+        sampled: Vec::new(),
     };
-    let literals = literals(module);
-    let printing = Printing::new(design, module, &literals);
-    let registers = module
-        .nodes
-        .iter()
-        .enumerate()
-        .any(|(index, node)| match node.kind {
-            NodeKind::Reg {
-                domain,
-                init: Some(_),
-                reset,
-                ..
-            } if printing.emitted(NodeId(index as u32)) => match own_reset(module, reset) {
-                OwnReset::Node(_) => true,
-                OwnReset::None => async_reset(domain),
-                OwnReset::Constant(_) => false,
-            },
-            _ => false,
-        });
-    let externs = module
-        .instances
-        .iter()
-        .filter_map(|instance| design.module(instance.module).as_extern())
-        .flat_map(|definition| &definition.clocks)
-        .any(|port| {
-            !port.output
-                && port.clocking.signal == Signal::Reset
-                && async_reset(port.clocking.domain)
-        });
-    registers || externs
+    graph.place(design, &printings, design.top, None);
+
+    let reach = |seeds: &[usize], edges: &[Vec<usize>]| {
+        let mut seen = vec![false; edges.len()];
+        let mut stack = seeds.to_vec();
+        while let Some(value) = stack.pop() {
+            if !std::mem::replace(&mut seen[value], true) {
+                stack.extend(&edges[value]);
+            }
+        }
+        seen
+    };
+    let asserting = reach(&graph.asserting, &graph.passes);
+    let sampled = reach(&graph.sampled, &graph.reads);
+    asserting.iter().zip(&sampled).any(|(&a, &s)| a && s)
+}
+
+/// The values of a design with its instances placed, as `reset_read_as_data`
+/// sees them. Value `d` for `d` below the domain count is domain `d`'s reset.
+/// A module placed at `base` has value `base + i` for its node `i`. Edges
+/// lead to the node each operand prints as, so a node that prints as
+/// another is never reached.
+struct ResetGraph {
+    /// What each value passes on unchanged.
+    passes: Vec<Vec<usize>>,
+    /// What each value reads combinationally.
+    reads: Vec<Vec<usize>>,
+    /// The values that assert an async reset.
+    asserting: Vec<usize>,
+    /// The values read at a clock edge.
+    sampled: Vec<usize>,
+}
+
+impl ResetGraph {
+    /// Places the module `id`, whose `Input` nodes take `inputs`, and its
+    /// instances. Returns its base.
+    fn place(
+        &mut self,
+        design: &Design,
+        printings: &[Option<Printing>],
+        id: ModuleId,
+        inputs: Option<&[usize]>,
+    ) -> usize {
+        let async_reset = |domain: DomainId| {
+            design
+                .domain(domain)
+                .reset
+                .as_ref()
+                .is_some_and(|reset| reset.kind == ResetKind::Async)
+        };
+        let module = design.module(id);
+        let printing = printings[id.0 as usize]
+            .as_ref()
+            .expect("an instantiated module is emitted");
+        let base = self.passes.len();
+        self.passes.resize(base + module.nodes.len(), Vec::new());
+        self.reads.resize(base + module.nodes.len(), Vec::new());
+        let at = |node: NodeId| base + printing.canon[node.0 as usize].0 as usize;
+
+        for (index, node) in module.nodes.iter().enumerate() {
+            let value = base + index;
+            match node.kind {
+                NodeKind::Input(port) => {
+                    if let Some(inputs) = inputs {
+                        self.passes[value].push(inputs[port]);
+                        self.reads[value].push(inputs[port]);
+                    }
+                }
+                NodeKind::Reg {
+                    domain,
+                    init,
+                    reset,
+                    ..
+                } => {
+                    if printing.emitted(NodeId(index as u32)) {
+                        match own_reset(module, reset) {
+                            OwnReset::Node(reset) => self.asserting.push(at(reset)),
+                            OwnReset::None if init.is_some() && async_reset(domain) => {
+                                self.asserting.push(domain.0 as usize);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                NodeKind::InstanceOutput { .. } => {}
+                kind => {
+                    let operands: Vec<usize> = printing
+                        .operands(module, NodeId(index as u32))
+                        .into_iter()
+                        .map(at)
+                        .collect();
+                    if matches!(kind, NodeKind::Wire { .. } | NodeKind::Slice { .. }) {
+                        self.passes[value].extend(&operands);
+                    }
+                    self.reads[value].extend(operands);
+                }
+            }
+        }
+
+        let edges = edge_operands(
+            module,
+            |node| printing.emitted(node),
+            |memory| printing.memories[memory],
+        );
+        self.sampled.extend(edges.into_iter().map(at));
+        for assertion in &module.assertions {
+            if async_reset(assertion.domain) {
+                self.sampled.push(assertion.domain.0 as usize);
+            }
+        }
+        for &(domain, node) in &module.driven {
+            self.passes[domain.0 as usize].push(at(node));
+            self.reads[domain.0 as usize].push(at(node));
+        }
+
+        for instance in &module.instances {
+            let submodule = design.module(instance.module);
+            let connected: Vec<usize> = instance.inputs.iter().map(|&input| at(input)).collect();
+            if let Some(definition) = submodule.as_extern() {
+                self.sampled.extend(connected);
+                for port in &definition.clocks {
+                    if !port.output
+                        && port.clocking.signal == Signal::Reset
+                        && async_reset(port.clocking.domain)
+                    {
+                        self.asserting.push(port.clocking.domain.0 as usize);
+                    }
+                }
+                continue;
+            }
+            let child = self.place(design, printings, instance.module, Some(&connected));
+            let child_printing = printings[instance.module.0 as usize]
+                .as_ref()
+                .expect("an instantiated module is emitted");
+            for &output in &instance.outputs {
+                let NodeKind::InstanceOutput { port, .. } = module.node(output).kind else {
+                    unreachable!("an instance output is an `InstanceOutput` node");
+                };
+                let driver = submodule.outputs[port].node();
+                let driver = child + child_printing.canon[driver.0 as usize].0 as usize;
+                self.passes[base + output.0 as usize].push(driver);
+                self.reads[base + output.0 as usize].push(driver);
+            }
+        }
+        base
+    }
 }
 
 /// The text of `module`, every name it declares, and the names of its
 /// nodes and instances. `declarations` holds the names of the modules
 /// before it in the design, and `reserved` the pinned names of the
 /// module's instances, which no name inside it takes. `asynchronous` says
-/// whether the design has an async reset in a sensitivity list.
+/// whether the design reads a value that asserts an async reset at a clock
+/// edge.
 fn emit_module(
     design: &Design,
     module: &Module,
@@ -439,9 +564,9 @@ fn emit_module(
     writeln!(out, "{TIMESCALE}").unwrap();
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
 
-    // Verilator reports a signal that is both an async reset and data
-    // wherever inlining leaves it, and a use through a wire at the signal's
-    // declaration, which for a port is in the port list.
+    // Verilator reports a signal that is both an async reset and data at
+    // its declaration or a use, wherever inlining leaves them, and a use
+    // through a wire at the declaration, which for a port is in the port list.
     if asynchronous {
         writeln!(out, "    /* verilator lint_off SYNCASYNCNET */").unwrap();
     }
@@ -4265,7 +4390,7 @@ mod tests {
         );
         assert!(
             out.contains(
-                "module M (\n    /* verilator lint_off SYNCASYNCNET */\n    input wire fclk,\n    input wire fast_n,\n    input wire [3:0] a,"
+                "module M (\n    input wire fclk,\n    input wire fast_n,\n    input wire [3:0] a,"
             ),
             "{out}"
         );
@@ -4739,6 +4864,185 @@ mod tests {
             );
         }
         assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 2, "{out}");
+    }
+
+    #[test]
+    fn an_async_reset_alone_waives_nothing() {
+        // Registers on an async reset, which nothing else reads.
+        let out = verilog(
+            "domain D { clock: c, reset: r_n async low }
+            module M(a: in u<4> @D) -> (y: out u<4> @D) @D {
+                reg q: u<4> = 0;
+                q.next = q +% a;
+                y = q;
+            }",
+        );
+        assert!(out.contains("always @(posedge c or negedge r_n)"), "{out}");
+        assert!(!out.contains("SYNCASYNCNET"), "{out}");
+
+        // An own reset that only an output reads.
+        let output = verilog(
+            "module M(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                #[reset(raw)]
+                reg q: u<4> = 0;
+                q.next = a;
+                y = q;
+                z = raw;
+            }",
+        );
+        assert!(output.contains("posedge raw"), "{output}");
+        assert!(!output.contains("SYNCASYNCNET"), "{output}");
+
+        // A register read as data whose bit is one term of an own reset:
+        // Verilator follows no `||`.
+        let term = verilog(
+            "module M(raw: in bool, a: in u<4>) -> (y: out u<4>) {
+                reg c: u<4> = 0;
+                c.next = c +% 1;
+                #[reset(c[3] || raw)]
+                reg q: u<4> = 0;
+                q.next = a;
+                y = q;
+            }",
+        );
+        assert!(term.contains("wire q_reset = c[3] | raw;"), "{term}");
+        assert!(!term.contains("SYNCASYNCNET"), "{term}");
+
+        // A bit of a concatenation of such a register: Verilator follows
+        // no concatenation.
+        let concatenated = verilog(
+            "module M(a: in u<4>, b: in bool) -> (y: out u<4>) {
+                reg c: u<2> = 0;
+                c.next = c +% 1;
+                let w = [c[0], b];
+                #[reset(w[1])]
+                reg q: u<4> = 0;
+                q.next = a;
+                y = q;
+            }",
+        );
+        assert!(
+            concatenated.contains("wire [1:0] w = {b, c[0]};"),
+            "{concatenated}"
+        );
+        assert!(!concatenated.contains("SYNCASYNCNET"), "{concatenated}");
+    }
+
+    #[test]
+    fn an_async_reset_read_at_an_edge_waives_syncasyncnet() {
+        let waived = |source: &str| {
+            let out = verilog(source);
+            assert!(out.contains("lint_off SYNCASYNCNET"), "{out}");
+        };
+        // An assertion checks its domain's reset in a clocked block.
+        waived(
+            "domain D { clock: c, reset: r_n async low }
+            module M(a: in u<4> @D) -> (y: out u<4> @D) @D {
+                reg q: u<4> = 0;
+                q.next = a;
+                y = q;
+                assert q != 15;
+            }",
+        );
+        // A bit of a register that reads itself.
+        waived(
+            "module M(a: in u<4>) -> (y: out u<4>) {
+                reg phase: u<2> = 0;
+                phase.next = phase +% 1;
+                #[reset(phase[1])]
+                reg q: u<4> = 0;
+                q.next = a;
+                y = q;
+            }",
+        );
+        // An own reset that is also a register's next value, both
+        // printing as one wire.
+        waived(
+            "module M(a: in u<4>) -> (y: out u<4>) {
+                reg c: bool = false;
+                c.next = !c;
+                #[reset(!c)]
+                reg q: u<4> = 0;
+                q.next = a;
+                y = q;
+            }",
+        );
+        // A port written to a memory.
+        waived(
+            "module M(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                #[reset(raw)]
+                reg q: u<4> = 0;
+                q.next = a;
+                y = q;
+                #[read(async)]
+                mem m: [bool; 4];
+                m.write(a[1:0], raw);
+                z = m.read(a[1:0]);
+            }",
+        );
+        // A port that an extern module reads, whose blocks are not visible.
+        waived(
+            "extern module Ip(x: in bool) -> ();
+            module M(raw: in bool, a: in u<4>) -> (y: out u<4>) {
+                #[reset(raw)]
+                reg q: u<4> = 0;
+                q.next = a;
+                y = q;
+                let ip = Ip(raw);
+            }",
+        );
+    }
+
+    #[test]
+    fn a_reset_read_at_an_edge_in_another_module_waives_every_module() {
+        // The reset is a port of `Top`, and a register in `Sub` stores it.
+        let out = verilog(
+            "module Sub(x: in bool) -> (y: out bool) { reg q: bool = false; q.next = x; y = q; }
+            #[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                #[reset(raw)]
+                reg r: u<4> = 0;
+                r.next = a;
+                y = r;
+                z = Sub(raw);
+            }",
+        );
+        assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 2, "{out}");
+
+        // The reset is in `Sub`, and `Top` stores the port it comes from.
+        let below = verilog(
+            "module Sub(x: in bool, a: in u<4>) -> (y: out u<4>) {
+                #[reset(x)]
+                reg r: u<4> = 0;
+                r.next = a;
+                y = r;
+            }
+            #[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                y = Sub(raw, a);
+                reg q: bool = false;
+                q.next = raw;
+                z = q;
+            }",
+        );
+        assert_eq!(below.matches("lint_off SYNCASYNCNET").count(), 2, "{below}");
+
+        // Two instances that each store only their own data.
+        let apart = verilog(
+            "module Sub(x: in bool, a: in u<4>) -> (y: out u<4>) {
+                #[reset(x)]
+                reg r: u<4> = 0;
+                r.next = a;
+                y = r;
+            }
+            module Store(x: in bool) -> (y: out bool) { reg q: bool = false; q.next = x; y = q; }
+            #[top]
+            module Top(raw: in bool, d: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                y = Sub(raw, a);
+                z = Store(d);
+            }",
+        );
+        assert!(!apart.contains("SYNCASYNCNET"), "{apart}");
     }
 
     #[test]
