@@ -12,8 +12,8 @@ Regenerate it with `cargo xtask synth` after accepting new golden output. It was
 
 | Design | Cells | LUTs | Flops | RAM | DSP |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| async_fifo | 356 | 174 | 170 | 0 | 0 |
-| axil_ram | 87 | 35 | 50 | 2 | 0 |
+| async_fifo | 354 | 172 | 170 | 0 | 0 |
+| axil_ram | 84 | 32 | 50 | 2 | 0 |
 | cic_decimator | 290 | 112 | 110 | 0 | 0 |
 | dsp_mult | 133 | 4 | 128 | 0 | 1 |
 | femtorv32 | 1117 | 826 | 126 | 4 | 0 |
@@ -25,7 +25,7 @@ Regenerate it with `cargo xtask synth` after accepting new golden output. It was
 | Design | Cells | LUTs | Flops | RAM | DSP |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | async_fifo | 115 | 31 | 42 | 2 | 0 |
-| axil_ram | 89 | 6 | 4 | 2 | 0 |
+| axil_ram | 88 | 6 | 4 | 1 | 0 |
 | cic_decimator | 253 | 80 | 110 | 0 | 0 |
 | dsp_mult | 78 | 4 | 0 | 0 | 1 |
 | femtorv32 | 1049 | 622 | 191 | 12 | 0 |

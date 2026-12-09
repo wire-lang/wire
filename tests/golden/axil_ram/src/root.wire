@@ -37,65 +37,12 @@ pub interface AxiLite<const DATA_WIDTH: uint, const ADDR_WIDTH: uint, const STRB
     rready: out bool,
 }
 
-/// The most bits the compiler takes in one `mem`.
-const MEM_BITS: uint = 65536;
+/// A word of the RAM: one lane of `WIDTH` bits per write strobe.
+type Lanes<const WIDTH: uint, const COUNT: uint> = [u<WIDTH>; COUNT];
 
-/// A RAM of `2^ADDR_WIDTH` words of `WIDTH` bits that starts as all zeros.
-///
-/// `write` stores `write_data` at `write_addr`. `read` loads the word at
-/// `read_addr` into the read register, which `read_data` shows from the next
-/// cycle on. A read gets the word as it was before a write in the same cycle.
-/// The read register starts at zero and nothing resets it or the contents.
-///
-/// The words are split over banks of at most `MEM_BITS` bits. Each bank has
-/// its own read register, and `read_data` is that of the bank last read.
-module LaneRam<const WIDTH: uint, const ADDR_WIDTH: uint>(
-    write: in bool,
-    write_addr: in u<ADDR_WIDTH>,
-    write_data: in u<WIDTH>,
-    read: in bool,
-    read_addr: in u<ADDR_WIDTH>,
-) -> (
-    read_data: out u<WIDTH>,
-) {
-    /// The address bits of the largest bank that fits in one `mem`.
-    const BANK_ADDR_WIDTH: uint = min(ADDR_WIDTH, clog2(MEM_BITS / WIDTH + 1) - 1);
-    const BANK_DEPTH: uint = pow2(BANK_ADDR_WIDTH);
-    const BANKS: uint = pow2(ADDR_WIDTH - BANK_ADDR_WIDTH);
-
-    assert BANK_ADDR_WIDTH >= 1, "a bank holds at least two words";
-
-    let words: [u<WIDTH>; BANKS];
-    for b in 0..BANKS {
-        #[read(async)]
-        mem bank: [u<WIDTH>; BANK_DEPTH] = [0; BANK_DEPTH];
-        #[reset(false)]
-        reg word: u<WIDTH> = 0;
-
-        let selected = if BANKS == 1 { true } else { write_addr[ADDR_WIDTH - 1 : BANK_ADDR_WIDTH] == b };
-        comb {
-            if write && selected {
-                bank.write(write_addr[BANK_ADDR_WIDTH - 1 : 0], write_data);
-            }
-            if read {
-                word.next = bank.read(read_addr[BANK_ADDR_WIDTH - 1 : 0]);
-            }
-        }
-        words[b] = word;
-    }
-
-    if BANKS == 1 {
-        read_data = words[0];
-    } else {
-        #[reset(false)]
-        reg read_bank: u<ADDR_WIDTH - BANK_ADDR_WIDTH> = 0;
-        comb {
-            if read {
-                read_bank.next = read_addr[ADDR_WIDTH - 1 : BANK_ADDR_WIDTH];
-            }
-        }
-        read_data = words[read_bank];
-    }
+/// `bits` as a value of `T`, which is `N` bits wide.
+fn cast<T, const N: uint>(bits: u<N>) -> T {
+    T::from_bits(bits)
 }
 
 /// A RAM of `2^ADDR_WIDTH` address units behind an AXI4-Lite slave port. It
@@ -135,12 +82,12 @@ pub module AxilRam<
     s_axil.bresp = Resp::Okay;
     s_axil.bvalid = bvalid;
 
-    // Read channels. `rvalid` says the lanes' read registers hold a word that
+    // Read channels. `rvalid` says the read register `word` holds a word that
     // the R channel has not passed on yet.
     reg arready: bool = false;
     reg rvalid: bool = false;
 
-    // Whether that word leaves the read registers in this cycle.
+    // Whether that word leaves the read register in this cycle.
     let taken: bool;
     let read = s_axil.arvalid && (!s_axil.rvalid || taken) && !arready;
     arready.next = read;
@@ -149,19 +96,28 @@ pub module AxilRam<
     s_axil.arready = arready;
     s_axil.rresp = Resp::Okay;
 
-    // One RAM per write strobe, so each has a plain write enable.
-    let lanes: [u<LANE_WIDTH>; STRB_WIDTH];
-    for i in 0..STRB_WIDTH {
-        let lane = LaneRam::<LANE_WIDTH, WORD_ADDR_WIDTH>(
-            write: write && s_axil.wstrb[i],
-            write_addr: s_axil.awaddr[ADDR_WIDTH - 1 : LANE_ADDR_WIDTH],
-            write_data: s_axil.wdata[LANE_WIDTH * (i + 1) - 1 : LANE_WIDTH * i],
-            read: read,
-            read_addr: s_axil.araddr[ADDR_WIDTH - 1 : LANE_ADDR_WIDTH],
-        );
-        lanes[i] = lane.read_data;
+    // The RAM. A write stores the lanes whose strobes are set. A read loads
+    // the word as it was before a write in the same cycle into `word`, which
+    // starts at zero, and nothing resets it or the RAM.
+    const WORDS: uint = pow2(WORD_ADDR_WIDTH);
+    #[read(async)]
+    mem ram: [Lanes<LANE_WIDTH, STRB_WIDTH>; WORDS] = [[0; STRB_WIDTH]; WORDS];
+    #[reset(false)]
+    reg word: u<DATA_WIDTH> = 0;
+
+    comb {
+        if write {
+            ram.write(
+                s_axil.awaddr[ADDR_WIDTH - 1 : LANE_ADDR_WIDTH],
+                cast::<Lanes<LANE_WIDTH, STRB_WIDTH>>(s_axil.wdata),
+                cast::<[bool; STRB_WIDTH]>(s_axil.wstrb),
+            );
+        }
+        if read {
+            word.next = ram.read(s_axil.araddr[ADDR_WIDTH - 1 : LANE_ADDR_WIDTH]).bits();
+        }
     }
-    let rdata = lanes.bits();
+    let rdata = word;
 
     if PIPELINE_OUTPUT {
         reg pipe_valid: bool = false;

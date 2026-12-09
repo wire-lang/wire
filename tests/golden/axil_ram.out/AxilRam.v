@@ -28,6 +28,13 @@ module AxilRam (
     output wire s_axil_rvalid
 );
     localparam [1:0] Resp_Okay = 2'd0;
+    reg [15:0] ram [0:511];
+    integer ram_i;
+    initial begin
+        for (ram_i = 0; ram_i < 512; ram_i = ram_i + 1) begin
+            ram[ram_i] = 16'd0;
+        end
+    end
     reg write_ready;
     initial write_ready = 1'b0;
     reg bvalid;
@@ -36,37 +43,14 @@ module AxilRam (
     initial arready = 1'b0;
     reg rvalid;
     initial rvalid = 1'b0;
-    wire [7:0] lane_1_read_data;
-    wire [7:0] lane_0_read_data;
-    wire [15:0] lanes = {lane_1_read_data, lane_0_read_data};
-    wire [15:0] rdata = lanes;
+    reg [15:0] word;
+    initial word = 16'd0;
+    wire [15:0] rdata = word;
     wire taken = s_axil_rready;
     wire write = s_axil_awvalid & s_axil_wvalid & (~bvalid | s_axil_bready) & ~write_ready;
-    wire lane_0_t0 = write & s_axil_wstrb[0];
-    wire [8:0] lane_0_t1 = s_axil_awaddr[9:1];
-    wire [7:0] lane_0_t2 = s_axil_wdata[7:0];
     wire read = s_axil_arvalid & (~rvalid | taken) & ~arready;
-    wire [8:0] lane_0_t3 = s_axil_araddr[9:1];
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_0 (
-        .clk(clk),
-        .write(lane_0_t0),
-        .write_addr(lane_0_t1),
-        .write_data(lane_0_t2),
-        .read(read),
-        .read_addr(lane_0_t3),
-        .read_data(lane_0_read_data)
-    );
-    wire lane_1_t0 = write & s_axil_wstrb[1];
-    wire [7:0] lane_1_t1 = s_axil_wdata[15:8];
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (
-        .clk(clk),
-        .write(lane_1_t0),
-        .write_addr(lane_0_t1),
-        .write_data(lane_1_t1),
-        .read(read),
-        .read_addr(lane_0_t3),
-        .read_data(lane_1_read_data)
-    );
+    wire [8:0] ram_t0 = s_axil_awaddr[9:1];
+    wire ram_t1 = write ? 1'b1 : 1'b0;
     always @(posedge clk) begin
         if (rst) begin
             write_ready <= 1'b0;
@@ -79,6 +63,13 @@ module AxilRam (
             arready <= read;
             rvalid <= read | (rvalid & ~taken);
         end
+    end
+    always @(posedge clk) begin
+        word <= read ? ram[s_axil_araddr[9:1]] : word;
+    end
+    always @(posedge clk) begin
+        if (ram_t1 & s_axil_wstrb[0]) ram[ram_t0][7:0] <= s_axil_wdata[7:0];
+        if (ram_t1 & s_axil_wstrb[1]) ram[ram_t0][15:8] <= s_axil_wdata[15:8];
     end
     assign s_axil_awready = write_ready;
     assign s_axil_wready = write_ready;
