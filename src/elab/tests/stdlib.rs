@@ -1,5 +1,6 @@
 use super::*;
 use crate::elab::error::GenericProblem;
+use crate::ir::{ReadDuringWrite, ReadKind};
 
 /// The text `source` holds under the span of `source`'s error.
 fn error_text(source: &str) -> String {
@@ -554,4 +555,34 @@ fn a_fifo_may_hold_more_bits_than_a_type() {
         labels,
         ["in `Fifo::<u<8>, 33554432, Sys>`, instantiated here"]
     );
+}
+
+#[test]
+fn a_fifo_reads_its_words_at_the_edge() {
+    // A sync read port is what lets synthesis put the words in block RAM.
+    let source =
+        "module T(a: in std::stream::Stream<u<32>>) -> (y: out std::stream::Stream<u<32>>) {
+            y <> std::stream::Fifo::<_, 512>(a);
+        }";
+    let design = lower_source(source).unwrap();
+    let fifo = design
+        .modules
+        .iter()
+        .find(|module| module.written.as_str() == "Fifo::<u<32>, 512, Sys>")
+        .expect("the design has the `Fifo`");
+    let sizes: Vec<(u32, u32)> = fifo
+        .memories
+        .iter()
+        .map(|memory| (memory.width, memory.depth))
+        .collect();
+    assert_eq!(sizes, [(32, 512)]);
+    let kinds: Vec<ReadKind> = fifo
+        .nodes
+        .iter()
+        .filter_map(|node| match node.kind {
+            NodeKind::MemRead { kind, .. } => Some(kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kinds, [ReadKind::Sync(ReadDuringWrite::New)]);
 }

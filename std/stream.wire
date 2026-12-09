@@ -28,7 +28,8 @@ pub module Fifo<T, const DEPTH: uint, domain D>(src: in Stream<T>) -> (dst: out 
             }
         }
     } else if DEPTH > 1 {
-        #[read(async)]
+        // A sync read of the next read position, so block RAM can hold the words.
+        #[read_during_write(new)]
         mem words: [T; DEPTH];
         reg head: Index<DEPTH> = 0;
         reg tail: Index<DEPTH> = 0;
@@ -37,7 +38,7 @@ pub module Fifo<T, const DEPTH: uint, domain D>(src: in Stream<T>) -> (dst: out 
         let pop = dst.ready && count != 0;
         src.ready = count != DEPTH;
         dst.valid = count != 0;
-        dst.data = words.read(head);
+        dst.data = words.read(head.next);
         comb {
             if push {
                 words.write(tail, src.data);
