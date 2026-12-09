@@ -1019,15 +1019,20 @@ fn emit_module(
             }
         }
 
-        // Per memory, one `always` block for its write ports and sync reads,
-        // and one in the region for its sync reads there.
+        // Per memory, one `always` block for its write ports and sync reads
+        // in its domain, one in the region for its sync reads there in its
+        // domain, and one for each sync read in another domain.
         for (index, memory) in module.memories.iter().enumerate() {
             if !printing.memories[index] {
                 continue;
             }
             let memory_name = memory_names[index].as_str();
-            let mut blocks = [Vec::new(), Vec::new()];
-            let lines = &mut blocks[region.memories[index] as usize];
+            // Each block: whether it is in the region, its domain and its lines.
+            let mut blocks: Vec<(bool, DomainId, Vec<String>)> = vec![
+                (false, memory.domain, Vec::new()),
+                (true, memory.domain, Vec::new()),
+            ];
+            let lines = &mut blocks[region.memories[index] as usize].2;
             for port in &memory.writes {
                 let part = match module.node(port.data).width {
                     width if width == memory.width => String::new(),
@@ -1050,7 +1055,15 @@ fn emit_module(
                         address,
                         kind: ReadKind::Sync(policy),
                     } if memory.0 as usize == index && printing.emitted(id) => {
-                        let lines = &mut blocks[region.nodes[id.0 as usize] as usize];
+                        let in_region = region.nodes[id.0 as usize];
+                        let domain = node.domain.unwrap_or(module.memory(memory).domain);
+                        let lines = match domain == module.memory(memory).domain {
+                            true => &mut blocks[in_region as usize].2,
+                            false => {
+                                blocks.push((in_region, domain, Vec::new()));
+                                &mut blocks.last_mut().expect("just pushed").2
+                            }
+                        };
                         let line = match policy {
                             ReadDuringWrite::Old => format!(
                                 "{} <= {memory_name}[{}];",
@@ -1066,15 +1079,15 @@ fn emit_module(
                     _ => {}
                 }
             }
-            let domain = design.domain(memory.domain);
-            for (in_region, lines) in blocks.iter().enumerate() {
+            for (in_region, domain, lines) in &blocks {
                 if lines.is_empty() {
                     continue;
                 }
                 let out = match in_region {
-                    1 => &mut inside,
-                    _ => &mut outside,
+                    true => &mut inside,
+                    false => &mut outside,
                 };
+                let domain = design.domain(*domain);
                 writeln!(out, "    always @({}) begin", clock_event(domain)).unwrap();
                 for line in lines {
                     writeln!(out, "        {line}").unwrap();
@@ -7626,6 +7639,34 @@ b
         // Outside the region, nothing reads the high bits of `r`.
         assert!(waived(&out, "reg [7:0] r;"), "{out}");
         assert!(!waived(&out, "input wire [1:0] m,"), "{out}");
+    }
+
+    #[test]
+    fn a_sync_read_in_another_domain_has_a_block_on_its_clock() {
+        let out = verilog(
+            "domain Rd { clock: rclk, period_ps: 15_000 }
+            #[crossing]
+            module M(a: in u<2>, d: in u<8>, ra: in u<2> @Rd) -> (y: out u<8> @Rd, z: out u<8>) {
+                #[read_during_write(new)]
+                mem m: [u<8>; 4];
+                m.write(a, d);
+                y = m.read(ra);
+                z = m.read(a);
+            }",
+        );
+        assert!(
+            out.contains(
+                "    always @(posedge clk) begin
+        if (1'b1) m[a] <= d;
+        m_raddr_1 <= a;
+    end
+    always @(posedge rclk) begin
+        m_rdata <= m[ra];
+    end
+"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

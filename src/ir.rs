@@ -745,6 +745,37 @@ pub fn loop_suffix(iteration: &[BigInt]) -> String {
         .collect()
 }
 
+/// The domains that `memories` use, with the span of a user of each: the
+/// memory's own domain if it has a write port, and the domain of each sync
+/// read of a memory with a write port or contents. `nodes` hold the reads.
+/// A domain can be listed more than once.
+pub fn memory_uses(nodes: &[Node], memories: &[&Memory]) -> Vec<(DomainId, Span)> {
+    let clocked = |memory: &Memory| !memory.writes.is_empty() || !memory.init.is_empty();
+    let writes = memories
+        .iter()
+        .filter(|memory| !memory.writes.is_empty())
+        .map(|memory| (memory.domain, memory.span));
+    let reads = nodes.iter().filter_map(|node| {
+        let NodeKind::MemRead {
+            memory,
+            kind: ReadKind::Sync(_),
+            ..
+        } = node.kind
+        else {
+            return None;
+        };
+        let memory = memories[memory.0 as usize];
+        if !clocked(memory) {
+            return None;
+        }
+        Some(match node.domain {
+            Some(domain) if domain != memory.domain => (domain, node.span),
+            _ => (memory.domain, memory.span),
+        })
+    });
+    writes.chain(reads).collect()
+}
+
 /// The address width of a memory `depth` words deep.
 pub fn address_width(depth: u32) -> u32 {
     (u32::BITS - (depth - 1).leading_zeros()).max(1)

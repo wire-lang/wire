@@ -201,11 +201,13 @@ enum Instr {
         otherwise: u32,
         width: u32,
     },
+    /// `racing` is the domain of a read in another domain than its memory.
     MemRead {
         dst: u32,
         memory: u32,
         address: u32,
         width: u32,
+        racing: Option<DomainId>,
     },
     /// Loads the register at `dst` with its reset value at `init` while
     /// the 1-bit `reset` is `active`, and with poison while it is poison.
@@ -240,12 +242,19 @@ enum WideOp {
     Binary(BinaryOp),
     Reduce(ReduceOp),
     Shift(ShiftKind),
-    Extend { signed: bool },
-    Slice { lo: u32 },
+    Extend {
+        signed: bool,
+    },
+    Slice {
+        lo: u32,
+    },
     Concat,
     Reverse,
     Mux,
-    MemRead { memory: u32 },
+    MemRead {
+        memory: u32,
+        racing: Option<DomainId>,
+    },
 }
 
 /// A memory's words, each laid out as a value in the arena.
@@ -254,6 +263,41 @@ struct Contents {
     depth: u64,
     domain: DomainId,
     words: Vec<u64>,
+    /// The bits the writes of the current edge write, while reads in other
+    /// domains with an edge now read them.
+    race: Option<Race>,
+}
+
+/// The bits a memory's writes write at one edge, which a read in another
+/// domain with an edge at the same time reads as poison.
+struct Race {
+    /// The domains with an edge now.
+    domains: Vec<DomainId>,
+    /// Whether a write with a poisoned address writes every word.
+    everything: bool,
+    /// Each word written and the offset in `masks` of the bits written.
+    words: Vec<(u64, usize)>,
+    masks: Vec<u64>,
+    /// The limbs of a mask.
+    count: usize,
+}
+
+impl Race {
+    /// The bits written to `word`, or `None` if every bit of it is.
+    fn mask(&self, word: u64) -> Option<&[u64]> {
+        if self.everything {
+            return None;
+        }
+        let count = self.count;
+        let &(_, at) = self.words.iter().find(|&&(written, _)| written == word)?;
+        Some(&self.masks[at..at + count])
+    }
+
+    /// Whether a read in `domain` of `word` races a write.
+    fn hits(&self, domain: DomainId, word: u64) -> bool {
+        self.domains.contains(&domain)
+            && (self.everything || self.words.iter().any(|&(written, _)| written == word))
+    }
 }
 
 impl Contents {
@@ -282,6 +326,10 @@ struct Register {
 struct Ports {
     writes: Vec<WritePort>,
     reads: Vec<SyncRead>,
+    /// The domains of its reads in other domains than its own, sync or async.
+    racing: Vec<DomainId>,
+    /// Whether one of those reads is async.
+    racing_async: bool,
 }
 
 struct WritePort {
@@ -296,6 +344,7 @@ struct WritePort {
 
 struct SyncRead {
     slot: u32,
+    domain: DomainId,
     address: u32,
     address_width: u32,
     policy: ReadDuringWrite,
@@ -325,6 +374,7 @@ impl Engine {
         let mut state = Vec::new();
         let mut slots = vec![u32::MAX; module.nodes.len()];
         let mut inputs = vec![None; module.inputs.len()];
+        let mut ports: Vec<Ports> = module.memories.iter().map(|_| Ports::default()).collect();
         let mut program = Vec::new();
         let allocate = |state: &mut Vec<u64>, width: u32| {
             let slot = state.len();
@@ -398,12 +448,25 @@ impl Engine {
                     kind: ReadKind::Sync(_),
                     ..
                 } => {}
-                kind => program.push(instruction(module, &slots, kind, slot, node.width)),
+                kind => {
+                    // A read in another domain than its memory can race its writes.
+                    let racing = match kind {
+                        NodeKind::MemRead { memory, .. } => node
+                            .domain
+                            .filter(|&domain| domain != module.memory(memory).domain),
+                        _ => None,
+                    };
+                    if let (NodeKind::MemRead { memory, .. }, Some(domain)) = (kind, racing) {
+                        let ports = &mut ports[memory.0 as usize];
+                        ports.racing.push(domain);
+                        ports.racing_async = true;
+                    }
+                    program.push(instruction(module, &slots, kind, slot, node.width, racing));
+                }
             }
         }
 
         let mut registers: Vec<Vec<Register>> = domains.iter().map(|_| Vec::new()).collect();
-        let mut ports: Vec<Ports> = module.memories.iter().map(|_| Ports::default()).collect();
         let slot = |id: NodeId| slots[id.0 as usize];
         let width = |id: NodeId| module.node(id).width;
         for (index, node) in module.nodes.iter().enumerate() {
@@ -438,8 +501,13 @@ impl Engine {
                     kind: ReadKind::Sync(policy),
                 } => {
                     store(&mut state, slots[index], &Value::poison(node.width));
+                    let domain = node.domain.unwrap_or(module.memory(memory).domain);
+                    if domain != module.memory(memory).domain {
+                        ports[memory.0 as usize].racing.push(domain);
+                    }
                     ports[memory.0 as usize].reads.push(SyncRead {
                         slot: slots[index],
+                        domain,
                         address: slot(address),
                         address_width: width(address),
                         policy,
@@ -481,6 +549,7 @@ impl Engine {
                     depth: u64::from(memory.depth),
                     domain: memory.domain,
                     words: contents,
+                    race: None,
                 }
             })
             .collect();
@@ -557,10 +626,17 @@ impl Engine {
     pub fn commit(&mut self, domains: &[DomainId], in_reset: impl Fn(DomainId) -> Option<bool>) {
         self.staging.clear();
         self.stores.clear();
+        self.race(domains);
 
         for memory in 0..self.memories.len() {
-            if domains.contains(&self.memories[memory].domain) {
-                self.stage_memory(memory);
+            let ports = &self.ports[memory];
+            if domains.contains(&self.memories[memory].domain)
+                || ports
+                    .reads
+                    .iter()
+                    .any(|read| domains.contains(&read.domain))
+            {
+                self.stage_memory(memory, domains);
             }
         }
 
@@ -619,20 +695,45 @@ impl Engine {
                 }
             }
         }
+        for contents in &mut self.memories {
+            contents.race = None;
+        }
+    }
+
+    /// Records, for each memory with an edge in `domains` and a read in
+    /// another domain with an edge there too, the bits its writes write at
+    /// this edge. Returns whether an async read of one of them races a
+    /// write, so the program must run again for the edge.
+    pub fn race(&mut self, domains: &[DomainId]) -> bool {
+        let mut again = false;
+        for memory in 0..self.memories.len() {
+            let (ports, contents) = (&self.ports[memory], &self.memories[memory]);
+            let race = (domains.contains(&contents.domain)
+                && ports.racing.iter().any(|domain| domains.contains(domain)))
+            .then(|| written(&self.state, contents, &ports.writes, domains));
+            again |= ports.racing_async
+                && race
+                    .as_ref()
+                    .is_some_and(|race| race.everything || !race.words.is_empty());
+            self.memories[memory].race = race;
+        }
+        again
     }
 
     /// Stages what `memory`'s write ports write and its sync reads read at
-    /// this edge. A bit written by two ports, or by one whose enable is
-    /// poison, becomes poison. A poisoned address with an enable that is
-    /// not a defined 0 poisons every word.
-    fn stage_memory(&mut self, memory: usize) {
+    /// this edge of `domains`. A bit written by two ports, or by one whose
+    /// enable is poison, becomes poison. A poisoned address with an enable
+    /// that is not a defined 0 poisons every word. A read in another domain
+    /// reads the bits written now as poison.
+    fn stage_memory(&mut self, memory: usize, domains: &[DomainId]) {
         let contents = &self.memories[memory];
         let (stride, width) = (contents.stride(), contents.width);
         let count = words(width);
         self.written.clear();
         let mut everything = false;
+        let writing = domains.contains(&contents.domain);
 
-        for port in &self.ports[memory].writes {
+        for port in self.ports[memory].writes.iter().filter(|_| writing) {
             let enable = &self.state[port.enable as usize..];
             let (enabled, defined) = (enable[0] != 0, enable[1] == 0);
             if defined && !enabled {
@@ -698,7 +799,8 @@ impl Engine {
             }
         }
 
-        for read in &self.ports[memory].reads {
+        let reads = self.ports[memory].reads.iter();
+        for read in reads.filter(|read| domains.contains(&read.domain)) {
             let word = address(
                 &self.state,
                 read.address,
@@ -707,6 +809,25 @@ impl Engine {
             );
             let from = self.staging.len();
             match (word, read.policy) {
+                (Some(word), _) if read.domain != contents.domain => {
+                    let at = word as usize * stride;
+                    self.staging
+                        .extend_from_slice(&contents.words[at..at + stride]);
+                    let race = contents.race.as_ref();
+                    if let Some(race) = race.filter(|race| race.hits(read.domain, word)) {
+                        let staged = &mut self.staging[from..from + stride];
+                        match race.mask(word) {
+                            Some(written) => {
+                                let (bits, poison) = staged.split_at_mut(count);
+                                for index in 0..count {
+                                    poison[index] |= written[index];
+                                    bits[index] &= !poison[index];
+                                }
+                            }
+                            None => poison(staged, width),
+                        }
+                    }
+                }
                 (Some(word), ReadDuringWrite::Old) => {
                     let at = word as usize * stride;
                     self.staging
@@ -736,6 +857,9 @@ impl Engine {
             });
         }
 
+        if !writing {
+            return;
+        }
         if everything {
             self.stores.push(Store::Poison { memory });
         } else {
@@ -753,7 +877,14 @@ impl Engine {
 }
 
 /// The instruction computing a node of `kind` into `dst`.
-fn instruction(module: &Module, slots: &[u32], kind: NodeKind, dst: u32, width: u32) -> Instr {
+fn instruction(
+    module: &Module,
+    slots: &[u32],
+    kind: NodeKind,
+    dst: u32,
+    width: u32,
+    racing: Option<DomainId>,
+) -> Instr {
     let slot = |id: NodeId| slots[id.0 as usize];
     let width_of = |id: NodeId| module.node(id).width;
     let narrow = width <= 64 && kind.operands().all(|operand| width_of(operand) <= 64);
@@ -926,10 +1057,17 @@ fn instruction(module: &Module, slots: &[u32], kind: NodeKind, dst: u32, width: 
             memory: memory.0,
             address: slot(address),
             width,
+            racing,
         },
         NodeKind::MemRead {
             memory, address, ..
-        } => wide(WideOp::MemRead { memory: memory.0 }, &[address]),
+        } => wide(
+            WideOp::MemRead {
+                memory: memory.0,
+                racing,
+            },
+            &[address],
+        ),
         NodeKind::Input(_)
         | NodeKind::Const(_)
         | NodeKind::Poison
@@ -1216,6 +1354,7 @@ fn execute(s: &mut [u64], memories: &[Contents], instruction: &Instr) {
             memory,
             address,
             width,
+            racing,
         } => {
             let contents = &memories[memory as usize];
             let (word, poisoned) = get(s, address);
@@ -1223,7 +1362,13 @@ fn execute(s: &mut [u64], memories: &[Contents], instruction: &Instr) {
                 put(s, dst, 0, mask(width));
             } else {
                 let at = 2 * word as usize;
-                put(s, dst, contents.words[at], contents.words[at + 1]);
+                let (bits, mut poison) = (contents.words[at], contents.words[at + 1]);
+                if let (Some(domain), Some(race)) = (racing, &contents.race)
+                    && race.hits(domain, word)
+                {
+                    poison |= race.mask(word).map_or(mask(width), |written| written[0]);
+                }
+                put(s, dst, bits & !poison, poison);
             }
         }
         Instr::Wide(ref wide) => execute_wide(s, memories, wide),
@@ -1366,7 +1511,7 @@ fn execute_wide(s: &mut [u64], memories: &[Contents], wide: &Wide) {
             bits.copy_from_slice(x);
             poison.copy_from_slice(p);
         }
-        WideOp::MemRead { memory } => {
+        WideOp::MemRead { memory, racing } => {
             let contents = &memories[memory as usize];
             let (address, poisoned_address) = rest.value(a, a_width);
             let word = limbs::to_u64(address).filter(|&word| word < contents.depth);
@@ -1376,6 +1521,19 @@ fn execute_wide(s: &mut [u64], memories: &[Contents], wide: &Wide) {
                     let (x, p) = contents.words[at..at + 2 * count].split_at(count);
                     bits.copy_from_slice(x);
                     poison.copy_from_slice(p);
+                    if let (Some(domain), Some(race)) = (racing, &contents.race)
+                        && race.hits(domain, word)
+                    {
+                        match race.mask(word) {
+                            Some(written) => {
+                                for index in 0..count {
+                                    poison[index] |= written[index];
+                                    bits[index] &= !poison[index];
+                                }
+                            }
+                            None => poisoned(bits, poison, width),
+                        }
+                    }
                 }
                 _ => poisoned(bits, poison, width),
             }
@@ -1456,6 +1614,44 @@ fn binary(
 
 /// The word an address selects in a memory `depth` words deep, or `None`
 /// if any of its bits is poison or it is `depth` or more.
+/// The bits that `writes`, the write ports of the memory with `contents`,
+/// write at an edge of `domains`.
+fn written(state: &[u64], contents: &Contents, writes: &[WritePort], domains: &[DomainId]) -> Race {
+    let count = words(contents.width);
+    let mut race = Race {
+        domains: domains.to_vec(),
+        everything: false,
+        words: Vec::new(),
+        masks: Vec::new(),
+        count,
+    };
+    let mut range = vec![0; count];
+    for port in writes {
+        let enable = &state[port.enable as usize..];
+        if enable[0] == 0 && enable[1] == 0 {
+            continue;
+        }
+        let Some(word) = address(state, port.address, port.address_width, contents.depth) else {
+            race.everything = true;
+            continue;
+        };
+        set_range(&mut range, port.lo, port.width);
+        let at = match race.words.iter().find(|&&(written, _)| written == word) {
+            Some(&(_, at)) => at,
+            None => {
+                let at = race.masks.len();
+                race.masks.resize(at + count, 0);
+                race.words.push((word, at));
+                at
+            }
+        };
+        for (limb, bits) in race.masks[at..at + count].iter_mut().zip(&range) {
+            *limb |= bits;
+        }
+    }
+    race
+}
+
 fn address(state: &[u64], slot: u32, width: u32, depth: u64) -> Option<u64> {
     let (slot, count) = (slot as usize, words(width));
     if !limbs::is_zero(&state[slot + count..slot + 2 * count]) {

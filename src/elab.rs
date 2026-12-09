@@ -31,8 +31,8 @@ use crate::bits::Bits;
 use crate::elab::generics::{NO_PARAMS, Params, Partial, Unbound, check_no_domains};
 use crate::ir::{
     self, Clocking, ConstId, Design, DomainId, EnumId, Instance, Label, Module, ModuleId,
-    ModuleKind, Node, NodeId, NodeKind, Observed, ObservedKind, Output, Port, ResetKind,
-    ResetPolarity, Signal as ClockSignal,
+    ModuleKind, Node, NodeId, NodeKind, Observed, ObservedKind, Output, Port, ReadDuringWrite,
+    ReadKind, ResetKind, ResetPolarity, Signal as ClockSignal,
 };
 use crate::lexer::Symbol;
 use crate::resolve::{FileId, ItemId, Program, Resolver};
@@ -1730,6 +1730,15 @@ fn lower<'a>(
         lowerer.unify_domains(&inputs, &outputs, &output_names, &assignments, &elements)?;
     for (node, domain) in lowerer.nodes.iter_mut().zip(node_domains) {
         node.domain = domain;
+        // A sync read in another domain than its memory has no
+        // read-during-write relation to the memory's writes.
+        if let NodeKind::MemRead { memory, kind, .. } = &mut node.kind
+            && let ReadKind::Sync(policy) = kind
+            && domain
+                .is_some_and(|domain| domain != lowerer.memories[memory.0 as usize].memory.domain)
+        {
+            *policy = ReadDuringWrite::Old;
+        }
     }
     lowerer.resolve_assertion_domains();
     lowerer.elaborate_pending(&inferred)?;
@@ -3088,6 +3097,7 @@ mod tests {
     mod masked_write;
     mod matching;
     mod memory;
+    mod memory_domains;
     mod methods;
     mod module;
     mod naming;

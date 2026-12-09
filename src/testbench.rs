@@ -2016,6 +2016,35 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn reads_in_another_domain_match_verilator() {
+        differential(
+            "domain Rd { clock: rclk, reset: rrst_n async low, period_ps: 14_000 }
+
+            #[crossing]
+            module M(we: in bool, wa: in u<2>, wd: in [u<4>; 2], mask: in [bool; 2], ra: in u<2> @Rd)
+                -> (q: out [u<4>; 2] @Rd, a: out [u<4>; 2] @Rd, r: out [u<4>; 2] @Rd)
+            {
+                mem m: [[u<4>; 2]; 4] = [[1, 2], [3, 4], [5, 6], [7, 8]];
+                #[read(async)]
+                mem n: [[u<4>; 2]; 4] = [[1, 2], [3, 4], [5, 6], [7, 8]];
+                comb {
+                    if we {
+                        m.write(wa, wd, mask);
+                        n.write(wa, wd, mask);
+                    }
+                }
+                q = m.read(ra);
+                a = n.read(ra);
+                reg held: [u<4>; 2] @Rd = [0, 0];
+                held.next = n.read(ra);
+                r = held;
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn assertions_match_verilator() {
         differential(
             "module Check(x: in u<8>) -> (y: out u<8>) {

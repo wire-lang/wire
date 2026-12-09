@@ -4,8 +4,8 @@ use num_bigint::Sign;
 
 use crate::ast::{self, DomainFieldKind, ExprKind};
 use crate::ir::{
-    Clocking, Domain, DomainId, Edge, Init, Instance, InstanceId, NodeId, NodeKind, Output, Port,
-    ReadKind, Reset, ResetKind, ResetPolarity, ShiftKind, Signal, Source,
+    Clocking, Domain, DomainId, Edge, Init, Instance, InstanceId, Memory, NodeId, NodeKind, Output,
+    Port, Reset, ResetKind, ResetPolarity, ShiftKind, Signal, Source, memory_uses,
 };
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
@@ -452,10 +452,11 @@ impl Lowerer<'_, '_> {
             NodeKind::Reg { domain, .. } if !resets => Some((domain, node.span)),
             _ => None,
         });
-        let memories = self.clocked_memories().filter(|_| !resets).map(|index| {
-            let memory = &self.memories[index].memory;
-            (memory.domain, memory.span)
-        });
+        let memories: Vec<&Memory> = self.memories.iter().map(|slot| &slot.memory).collect();
+        let memories = match resets {
+            true => Vec::new(),
+            false => memory_uses(&self.nodes, &memories),
+        };
         let assertions = self
             .assertions
             .iter()
@@ -468,22 +469,6 @@ impl Lowerer<'_, '_> {
             }
         }
         uses
-    }
-
-    /// The memories with a write port, or with contents and a sync read port.
-    fn clocked_memories(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.memories.len()).filter(|&index| {
-            let memory = &self.memories[index].memory;
-            !memory.writes.is_empty()
-                || !memory.init.is_empty()
-                    && self.nodes.iter().any(|node| {
-                        matches!(
-                            node.kind,
-                            NodeKind::MemRead { memory, kind: ReadKind::Sync(_), .. }
-                                if memory.0 as usize == index
-                        )
-                    })
-        })
     }
 
     /// Returns three lists: the clocks and resets this module needs,
@@ -635,7 +620,18 @@ impl Lowerer<'_, '_> {
         assignments: &[Span],
         elements: &[Vec<(NodeId, Span)>],
     ) -> ElabResult<(Vec<DomainId>, Vec<Option<DomainId>>)> {
-        let mut unifier = Unifier::new(self.variables.len());
+        // In a `#[crossing]` module each read has a variable of its own,
+        // which meets its address's domain once every node is visited. A
+        // read's address can depend on the read.
+        let reads: HashMap<usize, Var> = match self.crossing {
+            true => (self.nodes.iter().enumerate())
+                .filter(|(_, node)| matches!(node.kind, NodeKind::MemRead { .. }))
+                .enumerate()
+                .map(|(read, (index, _))| (index, Var((self.variables.len() + read) as u32)))
+                .collect(),
+            false => HashMap::new(),
+        };
+        let mut unifier = Unifier::new(self.variables.len() + reads.len());
         let mut terms = vec![None; self.nodes.len()];
         let mut visiting = vec![false; self.nodes.len()];
         let choices = match self.crossing {
@@ -645,6 +641,7 @@ impl Lowerer<'_, '_> {
         let visit = Visit {
             inputs,
             choices: &choices,
+            reads: &reads,
         };
 
         // Elements meet their output's domain first, so a mismatch is reported at the element's assignment.
@@ -663,6 +660,46 @@ impl Lowerer<'_, '_> {
             self.visit(root, &visit, &mut terms, &mut visiting, &mut unifier)?;
         }
         let term = |id: NodeId| terms[id.0 as usize].expect("every node is visited");
+
+        // A read in a `#[crossing]` module is in its address's domain, or in
+        // its memory's where the address has none.
+        let mut crossing_reads: Vec<(usize, Var)> = reads.into_iter().collect();
+        crossing_reads.sort_unstable_by_key(|&(index, _)| index);
+        for &(index, var) in &crossing_reads {
+            let NodeKind::MemRead {
+                memory, address, ..
+            } = self.nodes[index].kind
+            else {
+                unreachable!("a read");
+            };
+            let own = Term::Domain(self.memories[memory.0 as usize].memory.domain);
+            let address_term = match term(address) {
+                Term::None => own,
+                address => address,
+            };
+            self.meet_address(&mut unifier, index, var, address, address_term)?;
+        }
+
+        // A memory's write ports are in its domain, and so are its reads
+        // outside a `#[crossing]` module. A mismatch is reported at the call.
+        let reads = self.nodes.iter().filter_map(|node| match node.kind {
+            NodeKind::MemRead {
+                memory, address, ..
+            } if !self.crossing => Some((memory.0 as usize, address, node.span)),
+            _ => None,
+        });
+        let writes = self.memories.iter().enumerate().flat_map(|(memory, slot)| {
+            slot.memory.writes.iter().flat_map(move |port| {
+                [port.address, port.data, port.enable].map(|node| (memory, node, port.span))
+            })
+        });
+        for (memory, operand, at) in reads.chain(writes) {
+            let slot = &self.memories[memory];
+            let memory = &slot.memory;
+            let declared = Term::Domain(memory.domain);
+            let subject = (memory.span, |_: &mut Unifier| format!("`{}`", slot.name));
+            self.drive(&mut unifier, term(operand), declared, at, subject)?;
+        }
 
         for (index, node) in self.nodes.iter().enumerate() {
             if let NodeKind::Reg { domain, next, .. } = node.kind
@@ -697,27 +734,6 @@ impl Lowerer<'_, '_> {
                 let at = self.nodes[reset.0 as usize].span;
                 self.drive(&mut unifier, term(reset), declared, at, subject)?;
             }
-        }
-
-        // A memory's ports are in its domain, even in a `#[crossing]` module.
-        // A mismatch is reported at the call.
-        let reads = self.nodes.iter().filter_map(|node| match node.kind {
-            NodeKind::MemRead {
-                memory, address, ..
-            } => Some((memory.0 as usize, address, node.span)),
-            _ => None,
-        });
-        let writes = self.memories.iter().enumerate().flat_map(|(memory, slot)| {
-            slot.memory.writes.iter().flat_map(move |port| {
-                [port.address, port.data, port.enable].map(|node| (memory, node, port.span))
-            })
-        });
-        for (memory, operand, at) in reads.chain(writes) {
-            let slot = &self.memories[memory];
-            let memory = &slot.memory;
-            let declared = Term::Domain(memory.domain);
-            let subject = (memory.span, |_: &mut Unifier| format!("`{}`", slot.name));
-            self.drive(&mut unifier, term(operand), declared, at, subject)?;
         }
 
         // An assertion's condition and the conditions it runs under share a domain.
@@ -769,6 +785,21 @@ impl Lowerer<'_, '_> {
                 });
                 let at = self.nodes[wire.0 as usize].span;
                 self.drive(&mut unifier, term(wire), port.domain, at, subject)?;
+            }
+        }
+
+        // A read whose address depends only on the read and on constants is
+        // in its memory's domain.
+        for &(index, var) in &crossing_reads {
+            let NodeKind::MemRead {
+                memory, address, ..
+            } = self.nodes[index].kind
+            else {
+                unreachable!("a read");
+            };
+            if unifier.resolve(Term::Var(var)).is_none() {
+                let own = Term::Domain(self.memories[memory.0 as usize].memory.domain);
+                self.meet_address(&mut unifier, index, var, address, own)?;
             }
         }
 
@@ -838,7 +869,10 @@ impl Lowerer<'_, '_> {
             NodeKind::Input(port) => return Ok(Term::Domain(visit.inputs[port].domain)),
             NodeKind::Reg { domain, .. } => return Ok(Term::Domain(domain)),
             NodeKind::MemRead { memory, .. } => {
-                return Ok(Term::Domain(self.memories[memory.0 as usize].memory.domain));
+                return Ok(match visit.reads.get(&index) {
+                    Some(&var) => Term::Var(var),
+                    None => Term::Domain(self.memories[memory.0 as usize].memory.domain),
+                });
             }
             NodeKind::InstanceOutput { instance, port } => {
                 return Ok(self.instances[instance.0 as usize].signature.outputs[port].domain);
@@ -1105,9 +1139,9 @@ impl Lowerer<'_, '_> {
     ) -> ElabError {
         for term in terms {
             if let Term::Var(var) = term
+                && let Some(variable) = self.variables.get(var.0 as usize)
                 && let Some((domain, span)) = unifier.binding(term)
             {
-                let variable = &self.variables[var.0 as usize];
                 failure = failure.with_label(
                     span,
                     format!(
@@ -1132,6 +1166,39 @@ impl Lowerer<'_, '_> {
         error(ElabErrorKind::DomainMismatch(clash), span)
     }
 
+    /// Unifies read `index`'s variable `var` with `domain`, its address's
+    /// domain or its memory's. A conflict is `DomainMismatch` at the read,
+    /// with labels at the address and where the read's domain was bound.
+    fn meet_address(
+        &self,
+        unifier: &mut Unifier,
+        index: usize,
+        var: Var,
+        address: NodeId,
+        domain: Term,
+    ) -> ElabResult<()> {
+        let span = self.nodes[index].span;
+        let bound = unifier.binding(Term::Var(var));
+        let Err((used, addressed)) = unifier.unify(Term::Var(var), domain, span) else {
+            return Ok(());
+        };
+        let clash = DomainClash::Operands(self.domain_name(used), self.domain_name(addressed));
+        let mut mismatch = error(ElabErrorKind::DomainMismatch(clash), span).with_label(
+            self.nodes[address.0 as usize].span,
+            format!("the address is in domain `{}`", self.domain_name(addressed)),
+        );
+        if let Some((_, at)) = bound {
+            mismatch = mismatch.with_label(
+                at,
+                format!(
+                    "the read is used in domain `{}` here",
+                    self.domain_name(used)
+                ),
+            );
+        }
+        Err(mismatch)
+    }
+
     fn domain_name(&self, id: DomainId) -> Symbol {
         self.elaborator.domains.get(id).name.clone()
     }
@@ -1142,6 +1209,8 @@ struct Visit<'v> {
     inputs: &'v [Port],
     /// The choices of a `#[crossing]` module, each with its register's domain.
     choices: &'v HashMap<usize, DomainId>,
+    /// The reads of a `#[crossing]` module, each with its variable.
+    reads: &'v HashMap<usize, Var>,
 }
 
 /// Whether a node of `kind` can be part of a choice in a `#[crossing]` module.

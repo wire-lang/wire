@@ -280,6 +280,31 @@ fn a_design_with_two_domains_is_rejected() {
     assert!(!btor2.exists());
 }
 
+#[test]
+fn a_memory_read_in_another_domain_uses_two_domains() {
+    let source = "domain Rd { clock: rclk, period_ps: 3000 }
+        #[crossing]
+        module T(we: in bool, wd: in bool, ra: in u<1> @Rd) -> (y: out bool @Rd) {
+            mem m: [bool; 2];
+            comb { if we { m.write(0, wd); } }
+            y = m.read(ra);
+        }";
+    let design = compile(SourceId::new(0), source).expect("source compiles");
+    let directory = scratch_directory();
+    let btor2 = directory.join("formal.btor2");
+    let settings = Settings {
+        depth: 4,
+        btor2: &btor2,
+        vcd: None,
+    };
+    let Err(error) = check(&design, &settings) else {
+        panic!("two domains are rejected");
+    };
+    assert_eq!(error.code, "FormalMultipleDomains");
+    let text = |span: Span| &source[span.start as usize..span.end as usize];
+    assert_eq!(text(error.span), "m.read(ra)");
+}
+
 /// A PLL without a model: it takes `Sys`'s clock and sources `Pix`'s.
 const PLL: &str = "domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }
     extern module Pll(clk_in: in clock @Sys) -> (clk_out: out clock @Pix, rst_out: out reset @Pix);";

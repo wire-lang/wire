@@ -469,6 +469,10 @@ impl Simulator {
 
         self.time = time;
         self.settle();
+        // An async read in another domain reads the bits written now as poison.
+        if self.engine.race(&edges) {
+            self.engine.run();
+        }
         self.observe(&edges)?;
         self.commit(&edges);
 

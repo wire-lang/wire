@@ -17,7 +17,8 @@ use std::process::Command;
 use crate::bits::Bits;
 use crate::diagnostics::Diagnostic;
 use crate::ir::{
-    AssertionKind, Design, DomainId, Module, NodeId, NodeKind, Placement, ReadKind, ResetPolarity,
+    AssertionKind, Design, DomainId, Memory, Module, NodeId, NodeKind, Placement, ResetPolarity,
+    memory_uses,
 };
 use crate::sim::vcd::Tracer;
 use crate::sim::{Observation, SimError, Value, reported, shown};
@@ -95,30 +96,15 @@ pub fn check(design: &Design, settings: &Settings) -> Result<Report, Diagnostic>
 
 /// The domains that registers, memories and hardware assertions of `module`
 /// use, ascending, each with the span of one user: a register if it has
-/// one, else a memory, else an assertion. A memory uses its domain if it has
-/// a write port, or contents and a sync read port.
+/// one, else a memory or a sync read, else an assertion. Memories use
+/// domains as `memory_uses` says.
 fn used_domains(module: &Module) -> Vec<(DomainId, Span)> {
     let registers = module.nodes.iter().filter_map(|node| match node.kind {
         NodeKind::Reg { domain, .. } => Some((domain, node.span)),
         _ => None,
     });
-    let synced = |index: usize| {
-        module.nodes.iter().any(|node| {
-            matches!(
-                node.kind,
-                NodeKind::MemRead { memory, kind: ReadKind::Sync(_), .. }
-                    if memory.0 as usize == index
-            )
-        })
-    };
-    let memories = module
-        .memories
-        .iter()
-        .enumerate()
-        .filter(move |&(index, memory)| {
-            !memory.writes.is_empty() || !memory.init.is_empty() && synced(index)
-        })
-        .map(|(_, memory)| (memory.domain, memory.span));
+    let memories: Vec<&Memory> = module.memories.iter().collect();
+    let memories = memory_uses(&module.nodes, &memories);
     let assertions = module
         .assertions
         .iter()
