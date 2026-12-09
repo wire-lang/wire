@@ -1029,8 +1029,13 @@ fn emit_module(
             let mut blocks = [Vec::new(), Vec::new()];
             let lines = &mut blocks[region.memories[index] as usize];
             for port in &memory.writes {
+                let part = match module.node(port.data).width {
+                    width if width == memory.width => String::new(),
+                    1 => format!("[{}]", port.lo),
+                    width => format!("[{}:{}]", port.lo + width - 1, port.lo),
+                };
                 let line = format!(
-                    "if ({}) {memory_name}[{}] <= {};",
+                    "if ({}) {memory_name}[{}]{part} <= {};",
                     printer.value(port.enable).text,
                     printer.value(port.address).text,
                     printer.value(port.data).text
@@ -5244,6 +5249,39 @@ b
             "{out}"
         );
         assert!(out.contains("    wire [7:0] table_i = d + 8'd1;"), "{out}");
+    }
+
+    #[test]
+    fn a_masked_write_writes_each_element_with_a_part_select() {
+        let out = verilog(
+            "type Bytes = [u<8>; 2];
+            type Strobes = [bool; 2];
+            module M(a: in u<2>, d: in u<16>, s: in u<2>, e: in u<2>, t: in u<2>)
+                -> (q: out u<16>, f: out u<2>)
+            {
+                #[read(async)]
+                mem ram: [Bytes; 4];
+                #[read(async)]
+                mem bits: [Strobes; 4];
+                ram.write(a, Bytes::from_bits(d), Strobes::from_bits(s));
+                bits.write(a, Strobes::from_bits(e), Strobes::from_bits(t));
+                q = ram.read(a).bits();
+                f = bits.read(a).bits();
+            }",
+        );
+        assert!(out.contains("    reg [15:0] ram [0:3];\n"), "{out}");
+        assert!(
+            out.contains(
+                "        if (s[0]) ram[a][7:0] <= d[7:0];\n        if (s[1]) ram[a][15:8] <= d[15:8];\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "        if (t[0]) bits[a][0] <= e[0];\n        if (t[1]) bits[a][1] <= e[1];\n"
+            ),
+            "{out}"
+        );
     }
 
     #[test]

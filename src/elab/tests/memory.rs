@@ -671,7 +671,10 @@ fn memory_declarations_are_checked() {
     let scalar = program("mem m: u<8>; y = 0;");
     assert_eq!(
         lower_error(&scalar),
-        ElabErrorKind::InvalidMemoryType(Ty::U(8))
+        ElabErrorKind::InvalidMemoryType {
+            ty: Ty::U(8),
+            masked: false
+        }
     );
     assert_eq!(error_text(&scalar), "u<8>");
 

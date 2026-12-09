@@ -299,7 +299,7 @@ impl Design {
                         address: at(port.address),
                         data: at(port.data),
                         enable: at(port.enable),
-                        span: port.span,
+                        ..*port
                     })
                     .collect(),
                 ..memory.clone()
@@ -754,8 +754,11 @@ pub fn address_width(depth: u32) -> u32 {
 #[derive(Debug, Clone, Copy)]
 pub struct WritePort {
     pub address: NodeId,
+    /// What it writes into bits `lo .. lo + width(data)` of the word.
     pub data: NodeId,
     pub enable: NodeId,
+    /// The lowest bit of the word it writes.
+    pub lo: u32,
     pub span: Span,
 }
 

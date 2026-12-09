@@ -758,7 +758,7 @@ impl<'m> Builder<'m> {
     }
 
     /// The next contents of memory `index`, and of its sync reads. Write
-    /// ports write in order, and a word two of them write takes any value.
+    /// ports write in order, and a bit two of them write takes any value.
     fn memory(&mut self, index: usize) {
         let memory = &self.module.memories[index];
         let MemoryState { words, masks } = self.memories[index];
@@ -769,9 +769,9 @@ impl<'m> Builder<'m> {
         let mut defined = masks;
         // Whether a port poisons every word.
         let mut everything = Vec::new();
-        // Each earlier port's enable, location, and whether the simulator
-        // sees it write the word there.
-        let mut earlier: Vec<(TermId, Location, TermId)> = Vec::new();
+        // Each earlier port's enable, location, whether the simulator sees
+        // it write the word there, and the bits of the word it writes.
+        let mut earlier: Vec<(TermId, Location, TermId, (u32, u32))> = Vec::new();
         for port in &memory.writes {
             self.reader();
             let (enable, address, data) = (
@@ -786,30 +786,45 @@ impl<'m> Builder<'m> {
             );
             let at = self.locate(address, depth, words);
             let s = &mut self.system;
+            let (lo, part) = (port.lo, s.width(data));
 
+            // The bits this port shares with each earlier one, in its data.
             let mut clashes = Vec::new();
             let mut mask_clashes = Vec::new();
-            for &(other, other_at, other_writes) in &earlier {
+            for &(other, other_at, other_writes, (other_lo, other_part)) in &earlier {
+                let from = lo.max(other_lo);
+                let to = (lo + part).min(other_lo + other_part);
+                if from >= to {
+                    continue;
+                }
+                let mut shared = Bits::zero(part);
+                shared.set_slice(from - lo, &Bits::zero(to - from).not());
+                let shared = s.constant(shared);
                 let same = s.eq(other_at.index, at.index);
                 let both = s.and(other_at.inside, same);
-                clashes.push(s.and(other, both));
-                mask_clashes.push(s.and(other_writes, same));
+                clashes.push((s.and(other, both), shared));
+                mask_clashes.push((s.and(other_writes, same), shared));
             }
-            let clash = s.any_of(&clashes);
-            let data = match earlier.is_empty() {
-                true => data,
-                false => {
-                    let chosen = s.input(Sort::Bits(width), None);
-                    s.ite(clash, chosen, data)
+            let mut data = data;
+            if !clashes.is_empty() {
+                let chosen = s.input(Sort::Bits(part), None);
+                for &(clash, shared) in &clashes {
+                    let kept = s.not(shared);
+                    let kept = s.and(data, kept);
+                    let replaced = s.and(chosen, shared);
+                    let mixed = s.or(kept, replaced);
+                    data = s.ite(clash, mixed, data);
                 }
-            };
+            }
+            let old = s.read(contents, at.index);
+            let word = place(s, old, data, lo);
             let writes = s.and(enable, at.inside);
-            let written = s.write(contents, at.index, data);
+            let written = s.write(contents, at.index, word);
             contents = s.ite(writes, written, contents);
 
             // A poisoned or outside address with an enable that is not a
-            // defined 0 poisons every word. A poisoned enable or a clash
-            // poisons the word.
+            // defined 0 poisons every word. A poisoned enable poisons the
+            // bits the port writes, and a clash the bits two ports write.
             let enable_unknown = s.any(enable_mask);
             let may_write = s.or(enable_unknown, enable);
             let address_known = s.none(address_mask);
@@ -817,14 +832,18 @@ impl<'m> Builder<'m> {
             let invalid = s.not(valid);
             everything.push(s.and(may_write, invalid));
             let writes_word = s.and(may_write, valid);
-            let mask_clash = s.any_of(&mask_clashes);
-            let poisoned = s.or(enable_unknown, mask_clash);
-            let ones = s.ones(width);
-            let word_mask = s.ite(poisoned, ones, data_mask);
+            let ones = s.ones(part);
+            let mut part_mask = s.ite(enable_unknown, ones, data_mask);
+            for &(clash, shared) in &mask_clashes {
+                let marked = s.or(part_mask, shared);
+                part_mask = s.ite(clash, marked, part_mask);
+            }
+            let old_mask = s.read(defined, at.index);
+            let word_mask = place(s, old_mask, part_mask, lo);
             let marked = s.write(defined, at.index, word_mask);
             defined = s.ite(writes_word, marked, defined);
 
-            earlier.push((enable, at, writes_word));
+            earlier.push((enable, at, writes_word, (lo, part)));
         }
         let everything = self.system.any_of(&everything);
         let ones = self.system.ones(width);
@@ -1020,4 +1039,23 @@ impl<'m> Builder<'m> {
         let next = s.ite(asserted, asserted_next, zero);
         s.set_next(pending, next);
     }
+}
+
+/// `word` with bits `lo .. lo + width(part)` replaced by `part`.
+fn place(s: &mut System, word: TermId, part: TermId, lo: u32) -> TermId {
+    let (width, part_width) = (s.width(word), s.width(part));
+    if part_width == width {
+        return part;
+    }
+    let mut placed = part;
+    if lo > 0 {
+        let low = s.slice(word, 0, lo);
+        placed = s.concat(placed, low);
+    }
+    let hi = lo + part_width;
+    if hi < width {
+        let high = s.slice(word, hi, width - hi);
+        placed = s.concat(high, placed);
+    }
+    placed
 }

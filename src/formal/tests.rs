@@ -512,6 +512,55 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
     }
 }
 
+#[test]
+fn the_model_computes_what_the_simulator_does_with_masked_writes() {
+    // Two masked writes that may share elements of a word, a write of whole
+    // words, and reads of each kind. Words without contents start as poison.
+    // `w` has 52-bit elements, so its second element spans the first two limbs
+    // and its third the last two.
+    let source = "type W = [u<2>; 3];
+        type K = [bool; 3];
+        type L = [u<52>; 3];
+        module T(
+            we: in bool, a: in u<2>, d: in u<6>, k: in u<3>,
+            b: in u<2>, e: in u<6>, j: in u<3>, ra: in u<2>,
+            f: in u<156>, g: in u<156>,
+        ) -> (x: out u<6>, y: out u<6>, z: out u<6>, v: out u<156>) {
+            #[read(sync), read_during_write(new)]
+            mem n: [W; 4];
+            comb { if we { n.write(a, W::from_bits(d), K::from_bits(k)); } }
+            n.write(b, W::from_bits(e), K::from_bits(j));
+            x = n.read(ra).bits();
+
+            #[read(sync), read_during_write(old)]
+            mem o: [W; 4] = [[0, 1, 2], [3, 0, 1], [2, 3, 0], [1, 2, 3]];
+            comb { if we { o.write(a, W::from_bits(d), K::from_bits(k)); } }
+            o.write(b, W::from_bits(e));
+            y = o.read(ra).bits();
+
+            #[read(async)]
+            mem c: [W; 1];
+            c.write(0, W::from_bits(d), K::from_bits(k));
+            c.write(0, W::from_bits(e), K::from_bits(j));
+            z = c.read(0).bits();
+
+            // Words of three limbs.
+            #[read(async)]
+            mem w: [L; 2];
+            comb { if we { w.write(a[0:0], L::from_bits(f), K::from_bits(k)); } }
+            w.write(b[0:0], L::from_bits(g), K::from_bits(j));
+            v = w.read(ra[0:0]).bits();
+        }";
+    let design = design(source);
+    let (module, _) = design.flatten();
+    let [(domain, _)] = used_domains(&module)[..] else {
+        panic!("the design uses one domain");
+    };
+    for seed in 0..16 {
+        compare(&design, &module, domain, seed);
+    }
+}
+
 const COUNTER: &str = "module T(up: in bool) -> (y: out u<4>) {
         reg n: u<4> = 0;
         n.next = if up { n +% 1 } else { n };

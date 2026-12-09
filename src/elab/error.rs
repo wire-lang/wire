@@ -197,8 +197,16 @@ pub enum ElabErrorKind {
     LatencyMismatch(Box<LatencyProblem>),
     #[error("`{function}` {}", if *.returns { "must return a value here" } else { "returns no value" })]
     ReturnMismatch { function: Symbol, returns: bool },
-    #[error("a memory's type must be an array `[T; N]`, found {0}")]
-    InvalidMemoryType(Ty),
+    #[error("{}", if *.masked {
+        format!("a masked write needs words that are arrays `[T; K]`, found {}", .ty)
+    } else {
+        format!("a memory's type must be an array `[T; N]`, found {}", .ty)
+    })]
+    InvalidMemoryType {
+        /// The memory's type, or for a masked write its element type.
+        ty: Ty,
+        masked: bool,
+    },
     #[error("{0}")]
     InvalidInitFile(Box<InitFileProblem>),
     #[error("`{kind}` failed{}", .message.as_ref().map(|message| format!(": {message}")).unwrap_or_default())]

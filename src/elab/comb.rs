@@ -34,9 +34,10 @@ pub(super) enum Target {
 pub(super) enum WritePart {
     /// Whether the path writes: 0 on paths that don't run the write.
     Enable,
-    /// On paths that don't write, the address and data are those of a path that does.
+    /// On paths that don't write, the address, data and mask are those of a path that does.
     Address,
     Data,
+    Mask,
 }
 
 /// A write port of a `comb` block.
@@ -46,6 +47,8 @@ struct CombWrite {
     span: Span,
     /// The slots of its enable, address and data.
     slots: [usize; 3],
+    /// The slot of its mask, for a masked write.
+    mask: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -481,28 +484,31 @@ impl<'a> Lowerer<'a, '_> {
         }
 
         for write in &comb.writes {
-            let [enable, address, data] = write
-                .slots
-                .map(|slot| comb.env[slot].expect("a write port keeps its values"));
-            self.add_write(write.memory, address, data, enable, write.span);
+            let value = |slot: usize| comb.env[slot].expect("a write port keeps its values");
+            let [enable, address, data] = write.slots.map(value);
+            let mask = write.mask.map(value);
+            self.add_write(write.memory, address, data, enable, mask, write.span);
         }
         Ok(())
     }
 
     /// A write port inside a `comb` block. It writes on the paths that run it.
-    pub(super) fn comb_write(&mut self, memory: usize, address: NodeId, data: NodeId, span: Span) {
+    pub(super) fn comb_write(
+        &mut self,
+        memory: usize,
+        address: NodeId,
+        data: NodeId,
+        mask: Option<NodeId>,
+        span: Span,
+    ) {
         let enable = self.push_const(Bits::from_bool(true), span);
-        let address_ty = Ty::U(self.nodes[address.0 as usize].width);
-        let data_ty = Ty::U(self.nodes[data.0 as usize].width);
+        let width = |node: NodeId| Ty::U(self.nodes[node.0 as usize].width);
+        let (address_ty, data_ty) = (width(address), width(data));
+        let mask_ty = mask.map(width);
 
         let comb = self.comb();
         let port = comb.writes.len();
-        let parts = [
-            (WritePart::Enable, Ty::Bool, enable),
-            (WritePart::Address, address_ty, address),
-            (WritePart::Data, data_ty, data),
-        ];
-        let slots = parts.map(|(part, ty, node)| {
+        let mut add = |part, ty, node| {
             let slot = comb.slots.len();
             comb.slots.push(Slot {
                 target: Target::Write(port, part),
@@ -512,11 +518,20 @@ impl<'a> Lowerer<'a, '_> {
             });
             comb.set(slot, node);
             slot
-        });
+        };
+        let slots = [
+            add(WritePart::Enable, Ty::Bool, enable),
+            add(WritePart::Address, address_ty, address),
+            add(WritePart::Data, data_ty, data),
+        ];
+        let mask = mask
+            .zip(mask_ty)
+            .map(|(mask, ty)| add(WritePart::Mask, ty, mask));
         comb.writes.push(CombWrite {
             memory,
             span,
             slots,
+            mask,
         });
     }
 
@@ -916,7 +931,7 @@ impl<'a> Lowerer<'a, '_> {
                     then = then.or(zero);
                     otherwise = otherwise.or(zero);
                 }
-                Some(WritePart::Address | WritePart::Data) => {
+                Some(WritePart::Address | WritePart::Data | WritePart::Mask) => {
                     then = then.or(otherwise);
                     otherwise = otherwise.or(then);
                 }

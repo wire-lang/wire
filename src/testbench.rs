@@ -1867,6 +1867,70 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn masked_writes_match_verilator() {
+        differential(
+            "type Bytes = [u<8>; 4];
+            type Strobes = [bool; 4];
+            type Flags = [bool; 8];
+            type Nines = [u<9>; 2];
+            type Pair = [bool; 2];
+            type Halves = [u<72>; 2];
+
+            #[top]
+            module Masked(
+                we: in bool, wa: in u<3>, wd: in u<32>, wm: in u<4>, ra: in u<3>, sel: in u<2>,
+                ld: in u<144>,
+            ) -> (
+                bytes: out u<32>, fresh: out u<32>, flags: out u<8>, nines: out u<18>,
+                one: out u<32>, halves: out u<144>,
+            ) {
+                #[read(async)]
+                mem ram: [Bytes; 8] = [[0; 4]; 8];
+                #[read_during_write(new)]
+                mem latest: [Bytes; 8];
+                #[read(async)]
+                mem bits: [Flags; 8] = [[false; 8]; 8];
+                mem wide: [Nines; 8];
+                #[read(async)]
+                mem single: [Bytes; 1];
+                // Words of three limbs: the first element fills a limb, the
+                // second starts inside one.
+                #[read(async)]
+                mem long: [Halves; 8] = [[0; 2]; 8];
+
+                comb {
+                    if we {
+                        ram.write(wa, Bytes::from_bits(wd), Strobes::from_bits(wm));
+                        latest.write(wa, Bytes::from_bits(wd), Strobes::from_bits(wm));
+                    }
+                    // A second port that shares elements with the first on some edges.
+                    if sel == 3 {
+                        ram.write(ra, Bytes::from_bits(!wd), [true, false, false, true]);
+                    }
+                    if we {
+                        long.write(wa, Halves::from_bits(ld), Pair::from_bits(wm[3:2]));
+                    }
+                    if sel == 2 {
+                        long.write(ra, Halves::from_bits(!ld), [false, true]);
+                    }
+                }
+                bits.write(wa, Flags::from_bits(wd[7:0]), Flags::from_bits(wd[15:8]));
+                wide.write(wa, Nines::from_bits(wd[17:0]), Pair::from_bits(wm[1:0]));
+                single.write(0, Bytes::from_bits(wd), Strobes::from_bits(wm));
+
+                bytes = ram.read(ra).bits();
+                fresh = latest.read(ra).bits();
+                flags = bits.read(ra).bits();
+                nines = wide.read(ra).bits();
+                one = single.read(0).bits();
+                halves = long.read(ra).bits();
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn memories_wider_than_a_type_match_verilator() {
         differential(
             "module Deep(we: in bool, wa: in u<14>, wd: in u<8>, sel: in bool)

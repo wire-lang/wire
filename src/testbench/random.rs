@@ -506,12 +506,23 @@ impl Builder<'_> {
                 let memory = &self.memories[index];
                 (memory.domain, memory.width, memory.depth)
             };
+            // Half the ports write part of a word.
             let writes = (0..self.rng().below(3))
-                .map(|_| WritePort {
-                    address: self.clean_operand_of(address_width(depth), domain),
-                    data: self.operand_of(width, domain),
-                    enable: self.clean_operand_of(1, domain),
-                    span: Span::command_line(),
+                .map(|_| {
+                    let (lo, part) = match self.rng().chance(50) {
+                        true => {
+                            let lo = self.rng().below(width as usize) as u32;
+                            (lo, 1 + self.rng().below((width - lo) as usize) as u32)
+                        }
+                        false => (0, width),
+                    };
+                    WritePort {
+                        address: self.clean_operand_of(address_width(depth), domain),
+                        data: self.operand_of(part, domain),
+                        enable: self.clean_operand_of(1, domain),
+                        lo,
+                        span: Span::command_line(),
+                    }
                 })
                 .collect();
             self.memories[index].writes = writes;

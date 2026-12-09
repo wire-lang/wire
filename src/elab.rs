@@ -2182,6 +2182,24 @@ impl<'a> Lowerer<'a, '_> {
         tag
     }
 
+    /// Whether `node` is the constant 1 of one bit.
+    fn is_true(&self, node: NodeId) -> bool {
+        match self.nodes[node.0 as usize].kind {
+            NodeKind::Const(constant) => {
+                self.constants[constant.0 as usize] == Bits::from_bool(true)
+            }
+            _ => false,
+        }
+    }
+
+    /// Bits `lo .. lo + width` of `node`: `node` itself where that is all of it.
+    fn bits_of(&mut self, node: NodeId, lo: u32, width: u32, span: Span) -> NodeId {
+        match lo == 0 && width == self.nodes[node.0 as usize].width {
+            true => node,
+            false => self.push(NodeKind::Slice { value: node, lo }, width, span),
+        }
+    }
+
     fn push_const(&mut self, bits: Bits, span: Span) -> NodeId {
         let width = bits.width();
         let constant = self.add_constant(bits);
@@ -3067,6 +3085,7 @@ mod tests {
     mod instance;
     mod interfaces;
     mod lets;
+    mod masked_write;
     mod matching;
     mod memory;
     mod methods;

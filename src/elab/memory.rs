@@ -5,7 +5,8 @@ use num_bigint::{BigInt, BigUint, Sign};
 use crate::ast::{self, ExprKind, GenericArg, TypeKind};
 use crate::bits::Bits;
 use crate::ir::{
-    self, Contents, MemoryId, NodeId, NodeKind, ObservedKind, ReadDuringWrite, ReadKind, WritePort,
+    self, BinaryOp, Contents, MemoryId, NodeId, NodeKind, ObservedKind, ReadDuringWrite, ReadKind,
+    WritePort,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
@@ -29,8 +30,9 @@ pub(super) struct MemorySlot {
     pub(super) memory: ir::Memory,
     /// Its name as written, which messages use.
     pub(super) name: Symbol,
-    /// Its type, `[element; depth]`.
+    /// Its type, `[element; depth]`, and where that is written.
     pub(super) ty: Ty,
+    pub(super) ty_span: Span,
     pub(super) element: Ty,
     pub(super) kind: ReadKind,
 }
@@ -114,6 +116,7 @@ impl<'a> Lowerer<'a, '_> {
             },
             name: name.value.clone(),
             ty: array_ty,
+            ty_span: ty.span,
             element,
             kind,
         });
@@ -126,7 +129,13 @@ impl<'a> Lowerer<'a, '_> {
         let TypeKind::Array { element, length } = &ty.kind else {
             let lowered = lower_type(ty, self.names())?;
             if lowered.as_array().is_none() {
-                return Err(error(ElabErrorKind::InvalidMemoryType(lowered), ty.span));
+                return Err(error(
+                    ElabErrorKind::InvalidMemoryType {
+                        ty: lowered,
+                        masked: false,
+                    },
+                    ty.span,
+                ));
             }
             return Ok(lowered);
         };
@@ -366,7 +375,11 @@ impl<'a> Lowerer<'a, '_> {
                 span,
             ));
         }
-        let expected = if method.as_str() == "read" { 1 } else { 2 };
+        let expected = match (method.as_str(), arguments.len()) {
+            ("read", _) => 1,
+            (_, found) if found >= 3 => 3,
+            _ => 2,
+        };
         if arguments.len() != expected {
             return Err(error(
                 ElabErrorKind::ArgumentCount {
@@ -397,12 +410,17 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// A `write` statement: a write port that writes every cycle at module
-    /// level, or on the paths that run it in a `comb` block.
+    /// level, or on the paths that run it in a `comb` block. A masked write
+    /// is one port per element of the word.
     pub(super) fn lower_memory_write(&mut self, expr: &ast::Expr) -> ElabResult<()> {
         let (receiver, method, generic_arguments, arguments) =
             memory_call(expr).expect("checked by `is_memory_write`");
         let memory =
             self.check_memory_call(receiver, method, generic_arguments, arguments, expr.span)?;
+        let mask_ty = match arguments.get(2) {
+            Some(mask) => Some(self.mask_type(memory, mask.value.span)?),
+            None => None,
+        };
 
         let address = self.memory_address(memory, &arguments[0].value)?;
         let element = self.memories[memory].element;
@@ -410,31 +428,86 @@ impl<'a> Lowerer<'a, '_> {
         let lowered = self.lower_expr(data, Some(element))?;
         self.expect_type(lowered, element, data.span)?;
 
+        let mask = match mask_ty {
+            Some(ty) => {
+                let mask = &arguments[2].value;
+                let value = self.lower_expr(mask, Some(ty))?;
+                self.expect_type(value, ty, mask.span)?;
+                Some(value.node)
+            }
+            None => None,
+        };
+
         if self.comb.is_some() {
-            self.comb_write(memory, address, lowered.node, expr.span);
+            self.comb_write(memory, address, lowered.node, mask, expr.span);
         } else {
             let enable = self.push_const(Bits::from_bool(true), expr.span);
-            self.add_write(memory, address, lowered.node, enable, expr.span);
+            self.add_write(memory, address, lowered.node, enable, mask, expr.span);
         }
         Ok(())
     }
 
-    /// Adds a write port to `memory`, written at `span`.
+    /// The type of a mask of `memory`, one `bool` per element of its words,
+    /// or `InvalidMemoryType` at `span` if its words are not arrays.
+    fn mask_type(&self, memory: usize, span: Span) -> ElabResult<Ty> {
+        let slot = &self.memories[memory];
+        match slot.element.as_array() {
+            Some(array) => Ok(Ty::array(Ty::Bool, array.length)),
+            None => Err(error(
+                ElabErrorKind::InvalidMemoryType {
+                    ty: slot.element,
+                    masked: true,
+                },
+                span,
+            )
+            .with_label(slot.ty_span, format!("the words of `{}`", slot.name))),
+        }
+    }
+
+    /// Adds the write ports of a write to `memory`, written at `span`: one
+    /// for the whole word, or with `mask` one per element of the word, each
+    /// enabled where `enable` and the element's bit of `mask` are 1.
     pub(super) fn add_write(
         &mut self,
         memory: usize,
         address: NodeId,
         data: NodeId,
         enable: NodeId,
+        mask: Option<NodeId>,
         span: Span,
     ) {
-        let port = WritePort {
-            address,
-            data,
-            enable,
-            span,
+        let Some(mask) = mask else {
+            let port = WritePort {
+                address,
+                data,
+                enable,
+                lo: 0,
+                span,
+            };
+            self.memories[memory].memory.writes.push(port);
+            return;
         };
-        self.memories[memory].memory.writes.push(port);
+
+        let elements = self.nodes[mask.0 as usize].width;
+        let width = self.memories[memory].memory.width / elements;
+        let always = self.is_true(enable);
+        for index in 0..elements {
+            let bit = self.bits_of(mask, index, 1, span);
+            let enable = match always {
+                true => bit,
+                false => self.push(NodeKind::Binary(BinaryOp::And, enable, bit), 1, span),
+            };
+            let lo = index * width;
+            let data = self.bits_of(data, lo, width, span);
+            let port = WritePort {
+                address,
+                data,
+                enable,
+                lo,
+                span,
+            };
+            self.memories[memory].memory.writes.push(port);
+        }
     }
 
     /// The address of memory `memory` that `address` gives, at the memory's address width.

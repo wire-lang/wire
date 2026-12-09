@@ -34,8 +34,11 @@ pub struct Engine {
     staging: Vec<u64>,
     stores: Vec<Store>,
     /// The words written to one memory at one edge: each word and the
-    /// offset of its value in `staging`, or `None` for poison.
-    written: Vec<(u64, Option<usize>)>,
+    /// offset in `staging` of its new value, followed by the mask of the
+    /// bits written to it.
+    written: Vec<(u64, usize)>,
+    /// Room for a write port's data and the bits it writes, in place in a word.
+    placed: Vec<u64>,
 }
 
 /// One step of the program. Narrow instructions have operands and a result
@@ -286,6 +289,9 @@ struct WritePort {
     address_width: u32,
     data: u32,
     enable: u32,
+    /// The bits of the word it writes, from `lo`, as many as `data` has.
+    lo: u32,
+    width: u32,
 }
 
 struct SyncRead {
@@ -299,11 +305,11 @@ struct SyncRead {
 enum Store {
     /// `len` words of `staging` from `from` into the arena at `slot`.
     State { slot: u32, from: usize, len: usize },
-    /// Into word `word` of `memory`, from `staging` at `from`, or poison for `None`.
+    /// Into word `word` of `memory`, from `staging` at `from`.
     Word {
         memory: usize,
         word: u64,
-        from: Option<usize>,
+        from: usize,
     },
     /// Every word of `memory` becomes poison.
     Poison { memory: usize },
@@ -457,6 +463,8 @@ impl Engine {
                         address_width: width(port.address),
                         data: slot(port.data),
                         enable: slot(port.enable),
+                        lo: port.lo,
+                        width: width(port.data),
                     })
                     .collect();
                 let stride = 2 * words(memory.width);
@@ -489,6 +497,7 @@ impl Engine {
             staging: Vec::new(),
             stores: Vec::new(),
             written: Vec::new(),
+            placed: Vec::new(),
         }
     }
 
@@ -598,11 +607,8 @@ impl Engine {
                     let contents = &mut self.memories[memory];
                     let stride = contents.stride();
                     let at = word as usize * stride;
-                    let region = &mut contents.words[at..at + stride];
-                    match from {
-                        Some(from) => region.copy_from_slice(&self.staging[from..from + stride]),
-                        None => poison(region, contents.width),
-                    }
+                    contents.words[at..at + stride]
+                        .copy_from_slice(&self.staging[from..from + stride]);
                 }
                 Store::Poison { memory } => {
                     let contents = &mut self.memories[memory];
@@ -616,12 +622,13 @@ impl Engine {
     }
 
     /// Stages what `memory`'s write ports write and its sync reads read at
-    /// this edge. A word written by two ports, or by one whose enable is
+    /// this edge. A bit written by two ports, or by one whose enable is
     /// poison, becomes poison. A poisoned address with an enable that is
     /// not a defined 0 poisons every word.
     fn stage_memory(&mut self, memory: usize) {
         let contents = &self.memories[memory];
-        let stride = contents.stride();
+        let (stride, width) = (contents.stride(), contents.width);
+        let count = words(width);
         self.written.clear();
         let mut everything = false;
 
@@ -640,20 +647,54 @@ impl Engine {
                 everything = true;
                 continue;
             };
-            let earlier = self
-                .written
-                .iter()
-                .position(|&(written, _)| written == word);
-            let data = (defined && earlier.is_none()).then(|| {
-                let from = self.staging.len();
-                let data = port.data as usize;
-                self.staging
-                    .extend_from_slice(&self.state[data..data + stride]);
-                from
-            });
-            match earlier {
-                Some(earlier) => self.written[earlier].1 = data,
-                None => self.written.push((word, data)),
+            let from = match self.written.iter().find(|&&(written, _)| written == word) {
+                Some(&(_, from)) => from,
+                None => {
+                    let from = self.staging.len();
+                    let at = word as usize * stride;
+                    self.staging
+                        .extend_from_slice(&contents.words[at..at + stride]);
+                    self.staging.resize(from + stride + count, 0);
+                    self.written.push((word, from));
+                    from
+                }
+            };
+
+            // The port's bits, its data's bits and its data's poison, each
+            // in place in a word.
+            self.placed.clear();
+            self.placed.resize(3 * count, 0);
+            let (range, data) = self.placed.split_at_mut(count);
+            let (bits, poison) = data.split_at_mut(count);
+            set_range(range, port.lo, port.width);
+            let source = port.data as usize;
+            let source_count = words(port.width);
+            limbs::concat(
+                bits,
+                &self.state[source..source + source_count],
+                &[],
+                port.lo,
+            );
+            limbs::concat(
+                poison,
+                &self.state[source + source_count..source + 2 * source_count],
+                &[],
+                port.lo,
+            );
+
+            let staged = &mut self.staging[from..from + stride + count];
+            let (value, touched) = staged.split_at_mut(stride);
+            let (value_bits, value_poison) = value.split_at_mut(count);
+            for index in 0..count {
+                let mask = range[index];
+                let clash = touched[index] & mask;
+                let (new_bits, new_poison) = match defined {
+                    true => (bits[index], poison[index] | clash),
+                    false => (0, mask),
+                };
+                value_bits[index] = (value_bits[index] & !mask) | (new_bits & mask & !clash);
+                value_poison[index] = (value_poison[index] & !mask) | (new_poison & mask);
+                touched[index] |= mask;
             }
         }
 
@@ -673,12 +714,8 @@ impl Engine {
                 }
                 (Some(word), ReadDuringWrite::New) if !everything => {
                     match self.written.iter().find(|&&(written, _)| written == word) {
-                        Some(&(_, Some(data))) => {
+                        Some(&(_, data)) => {
                             self.staging.extend_from_within(data..data + stride);
-                        }
-                        Some(&(_, None)) => {
-                            self.staging.resize(from + stride, 0);
-                            poison(&mut self.staging[from..], contents.width);
                         }
                         None => {
                             let at = word as usize * stride;
@@ -1218,6 +1255,21 @@ impl Rest<'_> {
 fn poisoned(bits: &mut [u64], poison: &mut [u64], width: u32) {
     bits.fill(0);
     limbs::fill(poison, width);
+}
+
+/// Sets bits `lo .. lo + width` of `mask` and clears the others.
+fn set_range(mask: &mut [u64], lo: u32, width: u32) {
+    let hi = u64::from(lo) + u64::from(width);
+    for (index, limb) in mask.iter_mut().enumerate() {
+        let base = index as u64 * 64;
+        let from = u64::from(lo).clamp(base, base + 64) - base;
+        let to = hi.clamp(base, base + 64) - base;
+        *limb = match to - from {
+            0 => 0,
+            64 => u64::MAX,
+            span => ((1u64 << span) - 1) << from,
+        };
+    }
 }
 
 /// Writes all poison into a value's `region` of the arena or of a memory.
