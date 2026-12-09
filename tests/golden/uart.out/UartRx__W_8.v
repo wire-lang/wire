@@ -1,3 +1,4 @@
+// UartRx::<8>  (src/root.wire)
 `timescale 1ns / 1ns
 module UartRx__W_8 (
     input wire clk,

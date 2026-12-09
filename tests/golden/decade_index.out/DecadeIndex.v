@@ -1,3 +1,4 @@
+// DecadeIndex  (decade_index.wire)
 `timescale 1ns / 1ns
 module DecadeIndex (
     input wire clk,

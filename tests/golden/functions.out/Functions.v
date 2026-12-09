@@ -1,3 +1,4 @@
+// Functions  (functions.wire)
 `timescale 1ns / 1ns
 module Functions (
     input wire [7:0] a,

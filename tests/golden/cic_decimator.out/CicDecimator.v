@@ -1,3 +1,4 @@
+// CicDecimator::<16, 2, 1, 2, 18>  (src/root.wire)
 `timescale 1ns / 1ns
 module CicDecimator (
     input wire clk,
@@ -33,8 +34,6 @@ module CicDecimator (
     wire [17:0] lines_t0 = lines[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
     wire [35:0] lines_t1 = {lines_t0, sums_t1};
-    /* verilator lint_on UNUSEDSIGNAL */
-    /* verilator lint_off UNUSEDSIGNAL */
     wire [35:0] diffs_t0 = {output_tdata_t0, sums_t1 - lines[17:0]};
     /* verilator lint_on UNUSEDSIGNAL */
     wire [17:0] lines_t2 = diffs[17:0];

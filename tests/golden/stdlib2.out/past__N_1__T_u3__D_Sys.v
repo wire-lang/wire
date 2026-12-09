@@ -1,3 +1,4 @@
+// past::<1, u<3>, Sys>  (<std>/root.wire)
 `timescale 1ns / 1ns
 module past__N_1__T_u3__D_Sys (
     input wire clk,
@@ -7,8 +8,9 @@ module past__N_1__T_u3__D_Sys (
 );
     reg age;
     initial age = 1'b0;
-    wire y_t0 = age == 1'b1;
     wire [2:0] held_y;
+    delay__N_1__T_u3__D_Sys held (.clk(clk), .x(x), .y(held_y));
+    wire y_t0 = age == 1'b1;
     always @(posedge clk) begin
         if (rst) begin
             age <= 1'b0;
@@ -16,6 +18,5 @@ module past__N_1__T_u3__D_Sys (
             age <= y_t0 ? age : age + 1'b1;
         end
     end
-    delay__N_1__T_u3__D_Sys held (.clk(clk), .x(x), .y(held_y));
     assign y = y_t0 ? held_y : {3{1'bx}};
 endmodule

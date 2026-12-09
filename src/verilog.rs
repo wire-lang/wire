@@ -561,6 +561,10 @@ fn emit_module(
         ports.push((declaration, false, &inout.name));
     }
 
+    match module.file.as_str().is_empty() {
+        true => writeln!(out, "// {}", module.written).unwrap(),
+        false => writeln!(out, "// {}  ({})", module.written, module.file).unwrap(),
+    }
     writeln!(out, "{TIMESCALE}").unwrap();
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
 
@@ -670,6 +674,121 @@ fn emit_module(
         nesting.nested[tag.0 as usize] = false;
     }
 
+    // Each instance as it prints, with the conversion wires of its signed
+    // inputs, what its connections name and the instance outputs they read.
+    let print_instances = |printer: &Printer| -> Vec<PrintedInstance> {
+        let mut printed = Vec::new();
+        for (index, instance) in module.instances.iter().enumerate() {
+            let submodule = design.module(instance.module);
+            let mut connections = Vec::new();
+            let mut unconnected = false;
+
+            match submodule.as_extern() {
+                Some(definition) => {
+                    for clock in &definition.clocks {
+                        let net = match clock.output && !module.needs.contains(&clock.clocking) {
+                            true => {
+                                unconnected = true;
+                                String::new()
+                            }
+                            false => ident(clocking_name(design, clock.clocking)).into_owned(),
+                        };
+                        connections.push(format!(".{}({net})", ident(&clock.name)));
+                    }
+                }
+                None => {
+                    for clocking in submodule.clock_ports() {
+                        let name = ident(clocking_name(design, clocking));
+                        connections.push(format!(".{name}({name})"));
+                    }
+                }
+            }
+
+            // A connection is a name or a literal. The conversion at a signed
+            // input is a wire, which takes an expression.
+            let mut conversions = String::new();
+            let mut names = Vec::new();
+            for (port, (input, &value)) in submodule.inputs.iter().zip(&instance.inputs).enumerate()
+            {
+                names_read(module, &literals, &printing, printer, value, &mut names);
+                let net = match signed_inputs.get(&(index, port)) {
+                    Some(signed) => {
+                        let conversion = format!(
+                            "wire signed {}{} = $signed({});",
+                            range(input.width),
+                            signed.trim_end(),
+                            printer.value(value).text
+                        );
+                        writeln!(conversions, "    {}", printer.fit(4, conversion)).unwrap();
+                        signed.as_str()
+                    }
+                    None => printer.text(value),
+                };
+                connections.push(format!(".{}({net})", ident(&input.name)));
+            }
+
+            for (port, &node) in submodule.outputs.iter().zip(&instance.outputs) {
+                let reset = Clocking::new(port.domain, Signal::Reset);
+                let net = if port.reset && module.needs.contains(&reset) {
+                    ident(clocking_name(design, reset))
+                } else if !port.reset && read[node.0 as usize] {
+                    let name = signed_outputs.get(&node).map(String::as_str);
+                    Cow::Borrowed(name.unwrap_or_else(|| printer.name(node)))
+                } else {
+                    unconnected = true;
+                    Cow::Borrowed("")
+                };
+                connections.push(format!(".{}({net})", ident(&port.name)));
+            }
+
+            for (port, &inout) in submodule.inouts.iter().zip(&instance.inouts) {
+                let net = ident(&module.inouts[inout].name);
+                connections.push(format!(".{}({net})", ident(&port.name)));
+            }
+
+            let (instantiated, params) = match submodule.as_extern() {
+                Some(definition) if !definition.params.is_empty() => {
+                    let params: Vec<String> = definition
+                        .params
+                        .iter()
+                        .map(|(name, value)| format!(".{}({})", ident(name), param_literal(value)))
+                        .collect();
+                    (&definition.name, format!(" #({})", params.join(", ")))
+                }
+                Some(definition) => (&definition.name, String::new()),
+                None => (&submodule.name, String::new()),
+            };
+            let head = format!(
+                "    {}{params} {} (",
+                ident(instantiated).trim_end(),
+                instance_names[index].trim_end(),
+            );
+            let mut line = format!("{head}{});", connections.join(", "));
+            // A line too long has one connection per line.
+            if line.len() > LINE_LIMIT {
+                line = format!(
+                    "{head}\n        {}\n    );",
+                    connections.join(",\n        ")
+                );
+            }
+            let mut text = String::new();
+            if unconnected {
+                writeln!(text, "    /* verilator lint_off PINCONNECTEMPTY */").unwrap();
+                writeln!(text, "{line}").unwrap();
+                writeln!(text, "    /* verilator lint_on PINCONNECTEMPTY */").unwrap();
+            } else {
+                writeln!(text, "{line}").unwrap();
+            }
+            printed.push(PrintedInstance {
+                text,
+                conversions,
+                reads: instance_outputs(module, &names),
+                names: names.into_iter().collect(),
+            });
+        }
+        printed
+    };
+
     // Everything from the wires on, printed by `printer`: what is outside
     // the region, what is inside it, the assertions, and the rest.
     let print_body = |printer: &Printer| {
@@ -677,6 +796,12 @@ fn emit_module(
         let mut inside = String::new();
         let mut checks = String::new();
         let mut tail = String::new();
+
+        // The lines of the wires, outside the region and inside it, and the
+        // declarations of the instance outputs, which go above their
+        // instances or their first readers.
+        let mut lines: [Vec<Line>; 2] = [Vec::new(), Vec::new()];
+        let mut pending: HashMap<NodeId, String> = HashMap::new();
 
         for &id in &module.order {
             let index = id.0 as usize;
@@ -688,16 +813,24 @@ fn emit_module(
                 continue;
             }
             let in_region = region.nodes[index];
-            let out = match in_region {
-                true => &mut inside,
-                false => &mut outside,
-            };
+            let mut text = String::new();
+            let out = &mut text;
+            let mut names = Vec::new();
+            for operand in printing.operands(module, id) {
+                names_read(module, &literals, &printing, printer, operand, &mut names);
+            }
+            let reads = instance_outputs(module, &names);
             if let Some(case) = printing.cases.get(&id) {
                 let declared = printing.shown(id);
                 let target = printer.name(declared);
                 let declaration = format!("reg {}{target};", range(node.width));
                 declare(out, waived(declared, in_region), &declaration);
                 print_case(out, printer, case, target.trim_end());
+                lines[in_region as usize].push(Line {
+                    text,
+                    declares: declared,
+                    reads,
+                });
                 continue;
             }
             let value = match node.kind {
@@ -726,6 +859,7 @@ fn emit_module(
                         let declaration =
                             format!("wire {}{};", range(node.width), printer.name(id));
                         declare(out, waived(id, in_region), &declaration);
+                        pending.insert(id, text);
                         continue;
                     }
                 },
@@ -741,7 +875,59 @@ fn emit_module(
             );
             let declaration = printer.fit(4, declaration);
             declare(out, waived(declared, in_region), &declaration);
+            match node.kind {
+                NodeKind::InstanceOutput { .. } => {
+                    pending.insert(id, text);
+                }
+                _ => lines[in_region as usize].push(Line {
+                    text,
+                    declares: declared,
+                    reads,
+                }),
+            }
         }
+
+        let instances = print_instances(printer);
+        // Each instance follows the last line that declares a value it
+        // names and the instances whose outputs it reads, and each instance
+        // output's wire goes directly above the first line that reads it or
+        // above its instance.
+        for in_region in [false, true] {
+            let lines = &lines[in_region as usize];
+            let part: Vec<bool> = region
+                .instances
+                .iter()
+                .map(|&inside| inside == in_region)
+                .collect();
+            let slots = instance_slots(module, &instances, &part, lines);
+            let out = match in_region {
+                true => &mut inside,
+                false => &mut outside,
+            };
+            for (slot, indices) in slots.iter().enumerate() {
+                if let Some(line) = slot.checked_sub(1).map(|at| &lines[at]) {
+                    for id in &line.reads {
+                        flush(out, &mut pending, *id);
+                    }
+                    out.push_str(&line.text);
+                }
+                for &index in indices {
+                    let instance = &instances[index];
+                    for id in &instance.reads {
+                        flush(out, &mut pending, *id);
+                    }
+                    out.push_str(&instance.conversions);
+                    for id in &module.instances[index].outputs {
+                        flush(out, &mut pending, *id);
+                    }
+                    out.push_str(&instance.text);
+                }
+            }
+        }
+        debug_assert!(
+            pending.is_empty(),
+            "an instance output without its instance"
+        );
 
         // Per domain, one `always` block for the registers its reset loads,
         // one per own reset for the registers it loads, and one for every
@@ -889,106 +1075,6 @@ fn emit_module(
                     writeln!(out, "        {line}").unwrap();
                 }
                 writeln!(out, "    end").unwrap();
-            }
-        }
-
-        for (index, instance) in module.instances.iter().enumerate() {
-            let out = match region.instances[index] {
-                true => &mut inside,
-                false => &mut outside,
-            };
-            let submodule = design.module(instance.module);
-            let mut connections = Vec::new();
-            let mut unconnected = false;
-
-            match submodule.as_extern() {
-                Some(definition) => {
-                    for clock in &definition.clocks {
-                        let net = match clock.output && !module.needs.contains(&clock.clocking) {
-                            true => {
-                                unconnected = true;
-                                String::new()
-                            }
-                            false => ident(clocking_name(design, clock.clocking)).into_owned(),
-                        };
-                        connections.push(format!(".{}({net})", ident(&clock.name)));
-                    }
-                }
-                None => {
-                    for clocking in submodule.clock_ports() {
-                        let name = ident(clocking_name(design, clocking));
-                        connections.push(format!(".{name}({name})"));
-                    }
-                }
-            }
-
-            // A connection is a name or a literal. The conversion at a signed
-            // input is a wire, which takes an expression.
-            let mut conversions = Vec::new();
-            for (port, (input, &value)) in submodule.inputs.iter().zip(&instance.inputs).enumerate()
-            {
-                let net = match signed_inputs.get(&(index, port)) {
-                    Some(signed) => {
-                        let conversion = format!(
-                            "wire signed {}{} = $signed({});",
-                            range(input.width),
-                            signed.trim_end(),
-                            printer.value(value).text
-                        );
-                        conversions.push(printer.fit(4, conversion));
-                        signed.as_str()
-                    }
-                    None => printer.text(value),
-                };
-                connections.push(format!(".{}({net})", ident(&input.name)));
-            }
-
-            for (port, &node) in submodule.outputs.iter().zip(&instance.outputs) {
-                let reset = Clocking::new(port.domain, Signal::Reset);
-                let net = if port.reset && module.needs.contains(&reset) {
-                    ident(clocking_name(design, reset))
-                } else if !port.reset && read[node.0 as usize] {
-                    let name = signed_outputs.get(&node).map(String::as_str);
-                    Cow::Borrowed(name.unwrap_or_else(|| printer.name(node)))
-                } else {
-                    unconnected = true;
-                    Cow::Borrowed("")
-                };
-                connections.push(format!(".{}({net})", ident(&port.name)));
-            }
-
-            for (port, &inout) in submodule.inouts.iter().zip(&instance.inouts) {
-                let net = ident(&module.inouts[inout].name);
-                connections.push(format!(".{}({net})", ident(&port.name)));
-            }
-
-            let (instantiated, params) = match submodule.as_extern() {
-                Some(definition) if !definition.params.is_empty() => {
-                    let params: Vec<String> = definition
-                        .params
-                        .iter()
-                        .map(|(name, value)| format!(".{}({})", ident(name), param_literal(value)))
-                        .collect();
-                    (&definition.name, format!(" #({})", params.join(", ")))
-                }
-                Some(definition) => (&definition.name, String::new()),
-                None => (&submodule.name, String::new()),
-            };
-            let line = format!(
-                "    {}{params} {} ({});",
-                ident(instantiated).trim_end(),
-                instance_names[index].trim_end(),
-                connections.join(", ")
-            );
-            for conversion in &conversions {
-                writeln!(out, "    {conversion}").unwrap();
-            }
-            if unconnected {
-                writeln!(out, "    /* verilator lint_off PINCONNECTEMPTY */").unwrap();
-                writeln!(out, "{line}").unwrap();
-                writeln!(out, "    /* verilator lint_on PINCONNECTEMPTY */").unwrap();
-            } else {
-                writeln!(out, "{line}").unwrap();
             }
         }
 
@@ -1150,6 +1236,7 @@ fn emit_module(
         writeln!(out, "`endif").unwrap();
     }
     out.push_str(&tail);
+    let out = merge_waivers(&out);
 
     let signals = SignalNames {
         nodes: names,
@@ -3586,6 +3673,184 @@ fn print_case(out: &mut String, printer: &Printer, case: &Case, target: &str) {
     writeln!(out, "    end").unwrap();
 }
 
+/// A line of the wires (Body item 3), with the node whose name it
+/// declares and the instance outputs it reads.
+struct Line {
+    text: String,
+    declares: NodeId,
+    reads: Vec<NodeId>,
+}
+
+/// An instance as it prints: its line or lines, with their pragmas, the
+/// conversion wires of its signed inputs, the nodes its connections and
+/// conversions name, and the instance outputs among them.
+struct PrintedInstance {
+    text: String,
+    conversions: String,
+    names: HashSet<NodeId>,
+    reads: Vec<NodeId>,
+}
+
+/// The instances of `part` in the order they print after each line of
+/// `lines`, the first entry before them all. Each follows the last line that
+/// declares a value it names, and each instance whose output it reads,
+/// unless that instance reads its outputs too, directly or through others.
+/// Otherwise they keep instance order.
+fn instance_slots(
+    module: &Module,
+    instances: &[PrintedInstance],
+    part: &[bool],
+    lines: &[Line],
+) -> Vec<Vec<usize>> {
+    let count = instances.len();
+    // The instances of the part whose outputs each one reads.
+    let sources: Vec<Vec<usize>> = instances
+        .iter()
+        .enumerate()
+        .map(|(index, instance)| {
+            let mut sources: Vec<usize> = instance
+                .reads
+                .iter()
+                .filter_map(|&id| match module.node(id).kind {
+                    NodeKind::InstanceOutput { instance, .. } => Some(instance.0 as usize),
+                    _ => None,
+                })
+                .filter(|&source| source != index && part[source] && part[index])
+                .collect();
+            sources.sort_unstable();
+            sources.dedup();
+            sources
+        })
+        .collect();
+    // Whether each instance reads, through the outputs it reads, each other.
+    let reaches: Vec<Vec<bool>> = (0..count)
+        .map(|start| {
+            let mut seen = vec![false; count];
+            let mut stack = sources[start].clone();
+            while let Some(index) = stack.pop() {
+                if !std::mem::replace(&mut seen[index], true) {
+                    stack.extend(&sources[index]);
+                }
+            }
+            seen
+        })
+        .collect();
+    // The instances each one waits for: those it reads outside a loop.
+    let waits: Vec<Vec<usize>> = (0..count)
+        .map(|index| {
+            let sources = sources[index].iter().copied();
+            sources.filter(|&source| !reaches[source][index]).collect()
+        })
+        .collect();
+
+    let mut slot: Vec<usize> = instances
+        .iter()
+        .map(|instance| {
+            let last = lines
+                .iter()
+                .rposition(|line| instance.names.contains(&line.declares));
+            last.map_or(0, |at| at + 1)
+        })
+        .collect();
+    // What waits for an instance is at its place or later. The waits have
+    // no loop, so this settles.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for index in 0..count {
+            for &source in &waits[index] {
+                if slot[index] < slot[source] {
+                    slot[index] = slot[source];
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    // At each place, the first instance in instance order whose waits are
+    // written goes next.
+    let mut slots: Vec<Vec<usize>> = vec![Vec::new(); lines.len() + 1];
+    for index in (0..count).filter(|&index| part[index]) {
+        slots[slot[index]].push(index);
+    }
+    let mut written = vec![false; count];
+    for slot_instances in &mut slots {
+        let mut here = std::mem::take(slot_instances);
+        while !here.is_empty() {
+            let next = here
+                .iter()
+                .position(|&index| waits[index].iter().all(|&source| written[source]))
+                .expect("the waits have no loop");
+            let index = here.remove(next);
+            written[index] = true;
+            slot_instances.push(index);
+        }
+    }
+    slots
+}
+
+/// Writes the declaration of instance output `id` if it is still pending.
+fn flush(out: &mut String, pending: &mut HashMap<NodeId, String>, id: NodeId) {
+    if let Some(text) = pending.remove(&id) {
+        out.push_str(&text);
+    }
+}
+
+/// Collects the nodes whose names `operand` prints, through the temporaries
+/// nested in it.
+fn names_read(
+    module: &Module,
+    literals: &[Option<String>],
+    printing: &Printing,
+    printer: &Printer,
+    operand: NodeId,
+    names: &mut Vec<NodeId>,
+) {
+    let canon = printing.canon[operand.0 as usize];
+    if literals[canon.0 as usize].is_some() {
+        return;
+    }
+    if printer.inside(canon) {
+        for operand in printing.operands(module, canon) {
+            names_read(module, literals, printing, printer, operand, names);
+        }
+        return;
+    }
+    names.push(printing.shown(operand));
+}
+
+/// Keeps the instance outputs of `names`.
+fn instance_outputs(module: &Module, names: &[NodeId]) -> Vec<NodeId> {
+    let output = |id: &&NodeId| matches!(module.node(**id).kind, NodeKind::InstanceOutput { .. });
+    names.iter().filter(output).copied().collect()
+}
+
+/// Joins runs of lines under the same waiver: drops each `lint_on` that the
+/// same `lint_off` follows directly.
+fn merge_waivers(text: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let reopens = line
+            .trim()
+            .strip_prefix("/* verilator lint_off ")
+            .zip(
+                lines
+                    .last()
+                    .and_then(|last| last.trim().strip_prefix("/* verilator lint_on ")),
+            )
+            .is_some_and(|(off, on)| off == on);
+        match reopens {
+            true => {
+                lines.pop();
+            }
+            false => lines.push(line),
+        }
+    }
+    let mut merged = lines.join("\n");
+    merged.push('\n');
+    merged
+}
+
 /// Writes `declaration`, between UNUSEDSIGNAL waivers if `unread`.
 fn declare(out: &mut String, unread: bool, declaration: &str) {
     if unread {
@@ -3763,7 +4028,7 @@ mod tests {
     }
 
     #[test]
-    fn every_module_starts_with_the_timescale() {
+    fn every_module_starts_with_its_header_and_the_timescale() {
         let design = compile(
             SourceId::new(0),
             "module Counter(en: in bool) -> (count: out u<4>) {
@@ -3780,6 +4045,7 @@ mod tests {
         assert_eq!(modules.len(), 2);
         for (name, text) in &modules {
             let mut lines = text.lines();
+            assert_eq!(lines.next(), Some(format!("// {name}").as_str()), "{text}");
             assert_eq!(lines.next(), Some("`timescale 1ns / 1ns"), "{text}");
             assert_eq!(
                 lines.next(),
@@ -3846,13 +4112,22 @@ mod tests {
 
     /// Whether a line starting with `declaration` sits between UNUSEDSIGNAL
     /// waivers.
+    /// `out` without the header line of its first module.
+    fn without_header(out: &str) -> &str {
+        out.split_once('\n').expect("a header line").1
+    }
+
     fn waived(out: &str, declaration: &str) -> bool {
-        let lines: Vec<&str> = out.lines().map(str::trim).collect();
-        lines.windows(3).any(|window| {
-            window[0] == "/* verilator lint_off UNUSEDSIGNAL */"
-                && window[1].starts_with(declaration)
-                && window[2] == "/* verilator lint_on UNUSEDSIGNAL */"
-        })
+        let mut open = false;
+        for line in out.lines().map(str::trim) {
+            match line {
+                "/* verilator lint_off UNUSEDSIGNAL */" => open = true,
+                "/* verilator lint_on UNUSEDSIGNAL */" => open = false,
+                _ if open && line.starts_with(declaration) => return true,
+                _ => {}
+            }
+        }
+        false
     }
 
     #[test]
@@ -4064,7 +4339,7 @@ mod tests {
             }",
         );
         assert!(
-            out.starts_with(&format!("{TIMESCALE}\nmodule \\logic (\n")),
+            without_header(&out).starts_with(&format!("{TIMESCALE}\nmodule \\logic (\n")),
             "{out}"
         );
         assert!(out.contains("output wire \\end\n);"), "{out}");
@@ -4234,6 +4509,271 @@ mod tests {
         assert!(out.contains("assign picked = picked_t0[2:0];"), "{out}");
     }
 
+    /// The Verilog of the program whose root package is `root`, in
+    /// `src/root.wire`, and whose package `a` is `a`, in `src/a.wire`.
+    fn spool_verilog(root: &str, a: &str) -> Vec<(Symbol, String)> {
+        let source = |index: u32, package: &str, text, file: &str| crate::compile::Source {
+            package: package
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from)
+                .collect(),
+            id: SourceId::new(index),
+            text,
+            directory: std::path::PathBuf::new(),
+            file: Symbol::from(file),
+        };
+        let sources = [
+            source(0, "", root, "src/root.wire"),
+            source(1, "a", a, "src/a.wire"),
+        ];
+        let design = crate::compile::compile_sources(&sources, None, None).unwrap();
+        emit_verilog(&design)
+    }
+
+    #[test]
+    fn the_header_names_the_module_as_written_and_its_file() {
+        let root = "use a::Delay;
+            #[top]
+            module Top(x: in u<8>) -> (y: out u<8>, z: out u<4>) {
+                y = Delay::<8>(x: x);
+                z = Delay::<4>(x: x[3:0]);
+            }";
+        let a = "pub module Delay<const N: uint>(x: in u<N>) -> (y: out u<N>) {
+                reg r: u<N> = 0;
+                r.next = x;
+                y = r;
+            }";
+        let heads: Vec<&str> = spool_verilog(root, a)
+            .iter()
+            .map(|(_, text)| text.lines().next().unwrap())
+            .map(|line| &*line.to_string().leak())
+            .collect();
+        assert_eq!(
+            heads,
+            [
+                "// Delay::<8>  (src/a.wire)",
+                "// Delay::<4>  (src/a.wire)",
+                "// Top  (src/root.wire)"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_module_of_std_names_its_file_as_diagnostics_do() {
+        let out = verilog(
+            "use std::cdc::Sync2;
+            domain Fast { clock: fast_clk }
+            #[top]
+            #[crossing]
+            module Top(x: in bool @Fast) -> (y: out bool) { y = Sync2::<Fast, Sys>(x: x); }",
+        );
+        assert!(
+            out.contains("// Sync2::<Fast, Sys>  (<std>/cdc.wire)\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn the_header_path_is_relative_to_the_spool() {
+        use crate::spool::Spool;
+        let spool = |directory: Option<&str>| Spool {
+            manifest: None,
+            directory: directory.map(std::path::PathBuf::from),
+            files: Vec::new(),
+        };
+        let name = |spool: &Spool, path| crate::compile::header_name(spool, path);
+        assert_eq!(
+            name(
+                &spool(Some("../designs/uart")),
+                "../designs/uart/src/tx/fifo.wire"
+            )
+            .as_str(),
+            "src/tx/fifo.wire"
+        );
+        assert_eq!(
+            name(&spool(None), "../designs/top.wire").as_str(),
+            "top.wire"
+        );
+        assert_eq!(name(&spool(None), "top.wire").as_str(), "top.wire");
+    }
+
+    #[test]
+    fn an_edit_to_one_module_leaves_the_others_as_they_were() {
+        let root = "use a::Count;
+            module Gate(x: in u<4>) -> (y: out bool) { y = x == 9; }
+            #[top]
+            module Top(en: in bool) -> (y: out bool) { y = Gate(x: Count(en: en)); }";
+        let count = |step: u32| {
+            format!(
+                "\n\n// counts by {step}\npub module Count(en: in bool) -> (y: out u<4>) {{
+                    reg c: u<4> = 0;
+                    c.next = if en {{ c +% {step} }} else {{ c }};
+                    y = c;
+                }}"
+            )
+        };
+        let before = spool_verilog(root, &count(1));
+        let after = spool_verilog(root, &count(3)[2..]);
+        assert_eq!(before.len(), 3);
+        for ((name, old), (_, new)) in before.iter().zip(&after) {
+            match name.as_str() {
+                "Count" => assert_ne!(old, new),
+                _ => assert_eq!(old, new, "{name}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_wide_instance_has_one_connection_per_line() {
+        let out = verilog(
+            "module Wide(first_long_input_name: in u<8>, second_long_input_name: in u<8>)
+                -> (first_long_output_name: out u<8>) {
+                first_long_output_name = first_long_input_name ^ second_long_input_name;
+            }
+            #[top]
+            module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+                y = Wide(first_long_input_name: a, second_long_input_name: b);
+            }",
+        );
+        assert!(
+            out.contains(
+                "    Wide Wide_0 (
+        .first_long_input_name(a),
+        .second_long_input_name(b),
+        .first_long_output_name(Wide_0_first_long_output_name)
+    );
+"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn consecutive_waived_declarations_share_one_pair_of_pragmas() {
+        let out = verilog(
+            "#[top]
+            module Top(a: in u<8>, b: in u<8>) -> (y: out u<4>) {
+                y = a[1:0] ++ b[1:0];
+            }",
+        );
+        assert!(
+            out.contains(
+                "    /* verilator lint_off UNUSEDSIGNAL */
+    input wire [7:0] a,
+    input wire [7:0] b,
+    /* verilator lint_on UNUSEDSIGNAL */
+"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("lint_off UNUSEDSIGNAL").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn merging_waivers_keeps_nested_pairs_balanced() {
+        let text = "a
+    /* verilator lint_off SYMRSVDWORD */
+    /* verilator lint_off UNUSEDSIGNAL */
+    input wire new,
+    /* verilator lint_on UNUSEDSIGNAL */
+    /* verilator lint_on SYMRSVDWORD */
+    /* verilator lint_off SYMRSVDWORD */
+    /* verilator lint_off UNUSEDSIGNAL */
+    input wire class
+    /* verilator lint_on UNUSEDSIGNAL */
+    /* verilator lint_on SYMRSVDWORD */
+    /* verilator lint_off PINCONNECTEMPTY */
+b
+";
+        assert_eq!(
+            merge_waivers(text),
+            "a
+    /* verilator lint_off SYMRSVDWORD */
+    /* verilator lint_off UNUSEDSIGNAL */
+    input wire new,
+    input wire class
+    /* verilator lint_on UNUSEDSIGNAL */
+    /* verilator lint_on SYMRSVDWORD */
+    /* verilator lint_off PINCONNECTEMPTY */
+b
+"
+        );
+    }
+
+    #[test]
+    fn an_instance_follows_its_last_input_with_its_outputs_above_it() {
+        let out = verilog(
+            "module Add(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a +% b; }
+            #[top]
+            module Top(p: in u<8>, q: in u<8>) -> (y: out u<8>) {
+                reg r: u<8> = 0;
+                r.next = p;
+                let early = p ^ q;
+                let late = r +% q;
+                let sum = Add(a: early, b: late);
+                y = sum ^ late;
+            }",
+        );
+        let body = out.split("module Top").nth(1).unwrap();
+        assert!(
+            body.contains(
+                "    wire [7:0] late = r + q;
+    wire [7:0] sum_y;
+    Add sum (.a(early), .b(late), .y(sum_y));
+"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn an_instance_follows_the_instances_it_reads() {
+        let out = verilog(
+            "module Inv(x: in bool) -> (y: out bool) { y = !x; }
+            module Hold(x: in bool) -> (y: out bool) {
+                reg r: bool = false;
+                r.next = x;
+                y = r;
+            }
+            #[top]
+            module Top(go: in bool) -> (y: out bool, z: out bool) {
+                y = Inv(x: Inv(x: go));
+                let a = Hold(x: b);
+                let b = Hold(x: a);
+                z = a;
+            }",
+        );
+        let body = out.split("module Top").nth(1).unwrap();
+        let at = |text: &str| body.find(text).unwrap_or_else(|| panic!("{text}: {out}"));
+        // The inner call feeds the outer one, so it comes first.
+        assert!(at("    Inv Inv_1 (") < at("    Inv Inv_0 ("), "{out}");
+        // Two instances in a loop keep instance order.
+        assert!(at("    Hold a (") < at("    Hold b ("), "{out}");
+    }
+
+    #[test]
+    fn a_registered_output_read_before_the_inputs_is_declared_above_its_reader() {
+        let out = verilog(
+            "module Hold(x: in u<8>) -> (y: out u<8>) {
+                reg r: u<8> = 0;
+                r.next = x;
+                y = r;
+            }
+            #[top]
+            module Top(p: in u<8>) -> (y: out u<8>) {
+                let back = Hold(x: next);
+                let next = back +% p;
+                y = next;
+            }",
+        );
+        let body = out.split("module Top").nth(1).unwrap();
+        let declared = body.find("wire [7:0] back_y;").unwrap();
+        let read = body.find("wire [7:0] next = back_y + p;").unwrap();
+        let instance = body.find("    Hold back (").unwrap();
+        assert!(declared < read && read < instance, "{out}");
+    }
+
     #[test]
     fn instances_become_verilog_instances() {
         let out = verilog(
@@ -4325,6 +4865,8 @@ mod tests {
         assert!(
             out.contains(
                 "    wire signed [3:0] Neg_0_a = $signed(a_u);\n    \
+                 wire signed [4:0] Neg_0_y;\n    \
+                 wire [4:0] Neg_0_y_u = $unsigned(Neg_0_y);\n    \
                  Neg Neg_0 (.a(Neg_0_a), .y(Neg_0_y));\n"
             ),
             "{out}"
@@ -4351,6 +4893,8 @@ mod tests {
             out.contains(
                 "    wire signed [3:0] always_a = $signed(a_u);\n    \
                  wire signed [3:0] \\always_ff = $signed(a_u);\n    \
+                 wire signed [4:0] always_y;\n    \
+                 wire [4:0] always_y_u = $unsigned(always_y);\n    \
                  Neg \\always (.a(always_a), .ff(\\always_ff ), .y(always_y));\n"
             ),
             "{out}"
@@ -4797,7 +5341,7 @@ mod tests {
 ";
         assert!(out.contains(block), "{out}");
         assert!(
-            out.starts_with(&format!(
+            without_header(&out).starts_with(&format!(
                 "{TIMESCALE}\nmodule M (\n    /* verilator lint_off UNUSEDSIGNAL */\n    input wire c,"
             )),
             "{out}"
@@ -5237,7 +5781,7 @@ mod tests {
         assert!(out.contains("    wire drst_n;\n"), "{out}");
         assert!(out.contains(".r(drst_n)"), "{out}");
         assert!(
-            out.starts_with(&format!(
+            without_header(&out).starts_with(&format!(
                 "{TIMESCALE}\nmodule Gen (\n    input wire dclk,\n    input wire drst_n,"
             )),
             "{out}"
@@ -5341,7 +5885,14 @@ mod tests {
         assert!(
             out.contains(
                 r#"    /* verilator lint_off PINCONNECTEMPTY */
-    PLLE2_BASE #(.MULT(10), .BIG(41'd1099511627776), .OFF(-4'sd3), .MODE("x\"y")) pll (.CLKIN1(clk), .CLKFBIN(clk_fb), .CLKOUT0(clk_pix), .CLKOUT1(), .CLKFBOUT(clk_fb), .LOCKED());
+    PLLE2_BASE #(.MULT(10), .BIG(41'd1099511627776), .OFF(-4'sd3), .MODE("x\"y")) pll (
+        .CLKIN1(clk),
+        .CLKFBIN(clk_fb),
+        .CLKOUT0(clk_pix),
+        .CLKOUT1(),
+        .CLKFBOUT(clk_fb),
+        .LOCKED()
+    );
     /* verilator lint_on PINCONNECTEMPTY */"#
             ),
             "{out}"
@@ -6059,7 +6610,10 @@ mod tests {
         let wire = wire.strip_suffix(" = a + b;").unwrap();
         assert!(out.contains(&format!(".x({wire}), .k(4'd5)")), "{out}");
         // The conversion at a signed input is a wire, which takes an expression.
-        assert!(out.contains(" = $signed(c_u + c_u);\n    Neg "), "{out}");
+        assert!(
+            out.contains(" = $signed(c_u + c_u);\n    wire signed [3:0] Neg_0_y;\n"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -6936,9 +7490,9 @@ mod tests {
         assert!(!outside.contains("Neg"), "{out}");
         assert!(!outside.contains("a_u"), "{out}");
         let moved = "    wire [3:0] a_u = $unsigned(a);\n    \
+                     wire signed [3:0] n_a = $signed(a_u);\n    \
                      wire signed [4:0] n_y;\n    \
                      wire [4:0] n_y_u = $unsigned(n_y);\n    \
-                     wire signed [3:0] n_a = $signed(a_u);\n    \
                      Neg n (.a(n_a), .y(n_y));\n";
         assert!(region.starts_with(moved), "{out}");
         assert!(waived(&out, "input wire signed [3:0] a,"), "{out}");

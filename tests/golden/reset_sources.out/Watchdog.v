@@ -1,3 +1,4 @@
+// Watchdog  (reset_sources.wire)
 `timescale 1ns / 1ns
 module Watchdog (
     /* verilator lint_off SYNCASYNCNET */

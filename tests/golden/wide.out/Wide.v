@@ -1,3 +1,4 @@
+// Wide  (wide.wire)
 `timescale 1ns / 1ns
 module Wide (
     input wire [63:0] a,

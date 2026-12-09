@@ -1,3 +1,4 @@
+// Count  (async_assert.wire)
 `timescale 1ns / 1ns
 module Count (
     /* verilator lint_off SYNCASYNCNET */

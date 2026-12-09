@@ -1,3 +1,4 @@
+// Skid::<u<8>, Sys>  (<std>/stream.wire)
 `timescale 1ns / 1ns
 module Skid__T_u8__D_Sys (
     input wire clk,

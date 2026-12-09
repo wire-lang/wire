@@ -1,3 +1,4 @@
+// delay::<2>  (pipeline.wire)
 `timescale 1ns / 1ns
 module delay__N_2 (
     input wire clk,

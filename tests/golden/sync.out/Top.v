@@ -1,3 +1,4 @@
+// Top  (sync.wire)
 `timescale 1ns / 1ns
 module Top (
     input wire clk,
@@ -11,6 +12,7 @@ module Top (
     reg slow;
     initial slow = 1'b0;
     wire Sync2_0_y;
+    Sync2 Sync2_0 (.fclk(fclk), .frst(frst), .a(slow), .y(Sync2_0_y));
     always @(posedge clk) begin
         if (rst) begin
             slow <= 1'b0;
@@ -18,7 +20,6 @@ module Top (
             slow <= a;
         end
     end
-    Sync2 Sync2_0 (.fclk(fclk), .frst(frst), .a(slow), .y(Sync2_0_y));
     assign x = slow;
     assign y = Sync2_0_y;
 endmodule

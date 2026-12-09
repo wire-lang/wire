@@ -1,3 +1,4 @@
+// SPI_Master_With_Single_CS::<0, 2, 2, 1>  (src/root.wire)
 `timescale 1ns / 1ns
 module SPI_Master_With_Single_CS (
     input wire i_Clk,
@@ -20,18 +21,30 @@ module SPI_Master_With_Single_CS (
     reg [3:0] state;
     reg cs_n;
     reg [1:0] rx_count;
-    wire [1:0] state_tag = state[3:2];
-    wire state_is_Idle = state_tag == State_Idle;
-    wire state_is_Transfer = state_tag == State_Transfer;
     wire master_o_TX_Ready;
-    wire [1:0] o_TX_Ready_t0 = state[1:0];
-    wire o_TX_Ready_t1 = o_TX_Ready_t0 != 2'd0;
-    wire o_TX_Ready_t2 = state_is_Transfer ? master_o_TX_Ready & o_TX_Ready_t1 : 1'b0;
-    wire o_TX_Ready_t3 = state_is_Idle ? 1'b1 : o_TX_Ready_t2;
     wire master_o_RX_DV;
     wire [7:0] master_o_RX_Byte;
     wire master_o_SPI_Clk;
     wire master_o_SPI_MOSI;
+    SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 master (
+        .i_Clk(i_Clk),
+        .i_Rst_L(i_Rst_L),
+        .i_TX_Byte(i_TX_Byte),
+        .i_TX_DV(i_TX_DV),
+        .i_SPI_MISO(i_SPI_MISO),
+        .o_TX_Ready(master_o_TX_Ready),
+        .o_RX_DV(master_o_RX_DV),
+        .o_RX_Byte(master_o_RX_Byte),
+        .o_SPI_Clk(master_o_SPI_Clk),
+        .o_SPI_MOSI(master_o_SPI_MOSI)
+    );
+    wire [1:0] state_tag = state[3:2];
+    wire state_is_Idle = state_tag == State_Idle;
+    wire state_is_Transfer = state_tag == State_Transfer;
+    wire [1:0] o_TX_Ready_t0 = state[1:0];
+    wire o_TX_Ready_t1 = o_TX_Ready_t0 != 2'd0;
+    wire o_TX_Ready_t2 = state_is_Transfer ? master_o_TX_Ready & o_TX_Ready_t1 : 1'b0;
+    wire o_TX_Ready_t3 = state_is_Idle ? 1'b1 : o_TX_Ready_t2;
     wire [3:0] state_t0 = i_TX_DV ? {State_Transfer, i_TX_Count - 2'd1} : state;
     wire [1:0] state_t1 = o_TX_Ready_t0 - 2'd1;
     wire [3:0] state_t2 = i_TX_DV ? {State_Transfer, state_t1} : state;
@@ -55,7 +68,6 @@ module SPI_Master_With_Single_CS (
     always @(posedge i_Clk) begin
         rx_count <= cs_n ? 2'd0 : master_o_RX_DV ? rx_count + 2'd1 : rx_count;
     end
-    SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 master (.i_Clk(i_Clk), .i_Rst_L(i_Rst_L), .i_TX_Byte(i_TX_Byte), .i_TX_DV(i_TX_DV), .i_SPI_MISO(i_SPI_MISO), .o_TX_Ready(master_o_TX_Ready), .o_RX_DV(master_o_RX_DV), .o_RX_Byte(master_o_RX_Byte), .o_SPI_Clk(master_o_SPI_Clk), .o_SPI_MOSI(master_o_SPI_MOSI));
     assign o_TX_Ready = ~i_TX_DV & o_TX_Ready_t3;
     assign o_RX_Count = rx_count;
     assign o_RX_DV = master_o_RX_DV;

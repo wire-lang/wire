@@ -1,3 +1,4 @@
+// Delay::<1, bool>  (type_params.wire)
 `timescale 1ns / 1ns
 module Delay__N_1__T_bool (
     input wire clk,

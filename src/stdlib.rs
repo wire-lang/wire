@@ -91,6 +91,7 @@ pub fn sources() -> Vec<Source<'static>> {
             id: SourceId::std_file(index as u32),
             text: file.text,
             directory: PathBuf::new(),
+            file: Symbol::from(self::file(index).name.as_str()),
         })
         .collect()
 }

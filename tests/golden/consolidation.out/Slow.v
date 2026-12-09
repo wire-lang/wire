@@ -1,3 +1,4 @@
+// Slow  (consolidation.wire)
 `timescale 1ns / 1ns
 module Slow (
     input wire clk_half,

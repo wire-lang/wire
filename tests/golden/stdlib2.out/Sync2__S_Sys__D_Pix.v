@@ -1,3 +1,4 @@
+// Sync2::<Sys, Pix>  (<std>/cdc.wire)
 `timescale 1ns / 1ns
 module Sync2__S_Sys__D_Pix (
     input wire pclk,

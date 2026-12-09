@@ -301,9 +301,12 @@ pub(super) fn lower_extern<'a>(
     needs.sort_unstable();
     needs.dedup();
 
+    let file = elaborator.program.files[elaborator.file_of(key).0 as usize]
+        .file
+        .clone();
     let definition = Extern {
         name: external_name,
-        written,
+        written: written.clone(),
         params: overrides,
         clocks,
         model,
@@ -311,6 +314,8 @@ pub(super) fn lower_extern<'a>(
     let module = Module {
         name,
         declared: signature.name.value.clone(),
+        written,
+        file,
         kind: ModuleKind::Extern(Box::new(definition)),
         inputs,
         outputs,

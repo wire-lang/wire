@@ -1,3 +1,4 @@
+// Delay::<1, u<8>>  (generics.wire)
 `timescale 1ns / 1ns
 module Delay__N_1__T_u8 (
     input wire clk,

@@ -1,3 +1,4 @@
+// Pick::<0>  (consolidation.wire)
 `timescale 1ns / 1ns
 module Pick__K_0 (
     /* verilator lint_off UNUSEDSIGNAL */

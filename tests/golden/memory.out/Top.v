@@ -1,3 +1,4 @@
+// Top  (memory.wire)
 `timescale 1ns / 1ns
 module Top (
     input wire clk,

@@ -564,6 +564,7 @@ pub(crate) mod tests {
             id: SourceId::new(index),
             text,
             directory: std::path::PathBuf::new(),
+            file: Symbol::from(""),
         };
         let sources = [source(0, "", root), source(1, "a", a), source(2, "b", b)];
         let design = compile_sources(&sources, None, None).expect("the program compiles");
@@ -592,6 +593,7 @@ pub(crate) mod tests {
             id: SourceId::new(0),
             text: root,
             directory: std::path::PathBuf::new(),
+            file: Symbol::from(""),
         }];
         let top = crate::spool::TopRequest::parse(
             "Acc::<12, Pair<5>, STEP * 2>",
@@ -2640,13 +2642,13 @@ pub(crate) mod tests {
             }
         }
 
-        // Without its first line, the emitted module is the only one
+        // Without its time scale line, the emitted module is the only one
         // without a time scale.
         let (file, text) = &emitted[0];
-        let bare = text
-            .strip_prefix(TIMESCALE)
-            .expect("the text starts with the directive");
-        let error = lint(&[(file.clone(), bare.trim_start().to_string()), wrapper])
+        let line = format!("{TIMESCALE}\n");
+        assert_eq!(text.matches(&line).count(), 1, "{text}");
+        let bare = text.replacen(&line, "", 1);
+        let error = lint(&[(file.clone(), bare), wrapper])
             .expect_err("a module without a time scale next to one with it");
         assert!(error.contains("TIMESCALEMOD"), "{error}");
     }

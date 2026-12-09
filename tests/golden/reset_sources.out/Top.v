@@ -1,3 +1,4 @@
+// Top  (reset_sources.wire)
 `timescale 1ns / 1ns
 module Top (
     /* verilator lint_off SYNCASYNCNET */
@@ -17,11 +18,15 @@ module Top (
     initial phase = 2'd0;
     reg [3:0] h;
     initial h = 4'd0;
+    Synchronizer__D_Fast__S_Sys__STAGES_2 sync (.fclk(fclk), .raw(raw), .rst(frst));
+    Watchdog dog (.sclk(sclk), .kick(kick), .expired(srst_n));
     wire [3:0] f_count;
-    wire [3:0] s_count;
-    wire h_reset = phase[1];
     wire f_async_reset;
+    Count__D_Fast f (.fclk(fclk), .frst(frst), .count(f_count), .async_reset(f_async_reset));
+    wire [3:0] s_count;
     wire s_async_reset;
+    Count__D_Slow s (.sclk(sclk), .srst_n(srst_n), .count(s_count), .async_reset(s_async_reset));
+    wire h_reset = phase[1];
     always @(posedge fclk or posedge frst) begin
         if (frst) begin
             phase <= 2'd0;
@@ -36,10 +41,6 @@ module Top (
             h <= h + 4'd1;
         end
     end
-    Synchronizer__D_Fast__S_Sys__STAGES_2 sync (.fclk(fclk), .raw(raw), .rst(frst));
-    Watchdog dog (.sclk(sclk), .kick(kick), .expired(srst_n));
-    Count__D_Fast f (.fclk(fclk), .frst(frst), .count(f_count), .async_reset(f_async_reset));
-    Count__D_Slow s (.sclk(sclk), .srst_n(srst_n), .count(s_count), .async_reset(s_async_reset));
     assign fast = f_count;
     assign slow = s_count;
     assign held = h;

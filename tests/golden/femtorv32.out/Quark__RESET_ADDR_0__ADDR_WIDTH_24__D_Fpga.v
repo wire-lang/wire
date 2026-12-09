@@ -1,3 +1,4 @@
+// Quark::<0, 24, Fpga>  (src/root.wire)
 `timescale 1ns / 1ns
 module Quark__RESET_ADDR_0__ADDR_WIDTH_24__D_Fpga (
     input wire clk,
@@ -107,6 +108,11 @@ module Quark__RESET_ADDR_0__ADDR_WIDTH_24__D_Fpga (
     wire is_shift = op_is_Sll | (op == AluOp_Shr);
     wire state_1_t0 = class_is_Load | class_is_Store | (is_alu & is_shift);
     wire [4:0] state_1_t1 = {{{{reset, bus_rbusy}, bus_wbusy}, alu_busy}, state_1_t0};
+    Moore__S_5State__I_7Control__O_5State__step_10next_state__out_7current__init_x8__D_Fpga state_1 (
+        .clk(clk),
+        .x(state_1_t1),
+        .y(state_1_y)
+    );
     wire write_back_t0 = (\class != Class_Branch) & (\class != Class_Store);
     wire write_back = write_back_t0 & (bus_wmask_t0 | (state_1_y == State_WaitAluOrMem));
     wire [4:0] write_back_data_t0 = instr[17:13];
@@ -219,7 +225,6 @@ module Quark__RESET_ADDR_0__ADDR_WIDTH_24__D_Fpga (
     always @(posedge clk) begin
         if (register_file_t0) register_file[pc_offset_t11] <= write_back_data;
     end
-    Moore__S_5State__I_7Control__O_5State__step_10next_state__out_7current__init_x8__D_Fpga state_1 (.clk(clk), .x(state_1_t1), .y(state_1_y));
     assign bus_addr = bus_addr_t0 | bus_addr_t1 ? {8'd0, pc} : {8'd0, loadstore_addr};
     assign bus_wdata = lanes[35:4];
     assign bus_wmask = bus_wmask_t0 & class_is_Store ? lanes[3:0] : 4'd0;

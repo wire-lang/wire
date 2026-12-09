@@ -1,3 +1,4 @@
+// Counter  (stream.wire)
 `timescale 1ns / 1ns
 module Counter (
     input wire clk,

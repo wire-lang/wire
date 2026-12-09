@@ -1,3 +1,4 @@
+// Moore::<State, Control, State, next_state, current, State::WaitAluOrMem, Fpga>  (<std>/fsm.wire)
 `timescale 1ns / 1ns
 module Moore__S_5State__I_7Control__O_5State__step_10next_state__out_7current__init_x8__D_Fpga (
     input wire clk,

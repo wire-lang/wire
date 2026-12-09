@@ -1,3 +1,4 @@
+// inc::<u<8>>  (pipeline.wire)
 `timescale 1ns / 1ns
 module inc__T_u8 (
     input wire clk,

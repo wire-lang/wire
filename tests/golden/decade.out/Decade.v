@@ -1,3 +1,4 @@
+// Decade  (decade.wire)
 `timescale 1ns / 1ns
 module Decade (
     input wire clk,

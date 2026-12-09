@@ -1,3 +1,4 @@
+// Spread::<3>  (generate.wire)
 `timescale 1ns / 1ns
 module Spread__N_3 (
     input wire [7:0] a,

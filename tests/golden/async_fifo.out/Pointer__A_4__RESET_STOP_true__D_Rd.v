@@ -1,3 +1,4 @@
+// Pointer::<4, true, Rd>  (src/root.wire)
 `timescale 1ns / 1ns
 module Pointer__A_4__RESET_STOP_true__D_Rd (
     /* verilator lint_off SYNCASYNCNET */

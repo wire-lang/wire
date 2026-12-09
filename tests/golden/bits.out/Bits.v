@@ -1,3 +1,4 @@
+// Bits  (bits.wire)
 `timescale 1ns / 1ns
 module Bits (
     input wire [7:0] word,

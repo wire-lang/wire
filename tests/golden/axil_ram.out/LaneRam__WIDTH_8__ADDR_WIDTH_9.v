@@ -1,3 +1,4 @@
+// LaneRam::<8, 9>  (src/root.wire)
 `timescale 1ns / 1ns
 module LaneRam__WIDTH_8__ADDR_WIDTH_9 (
     input wire clk,

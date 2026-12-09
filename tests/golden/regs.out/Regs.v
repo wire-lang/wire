@@ -1,3 +1,4 @@
+// Regs  (regs.wire)
 `timescale 1ns / 1ns
 module Regs (
     input wire clk,

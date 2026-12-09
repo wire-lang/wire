@@ -1,3 +1,4 @@
+// rgb_to_ycbcr::<Pixel>  (rgb_to_ycbcr.wire)
 `timescale 1ns / 1ns
 module rgb_to_ycbcr__D_Pixel (
     input wire pix_clk,
@@ -15,11 +16,7 @@ module rgb_to_ycbcr__D_Pixel (
     reg [15:0] vb_s1;
     /* verilator lint_off UNUSEDSIGNAL */
     reg [16:0] y_s2;
-    /* verilator lint_on UNUSEDSIGNAL */
-    /* verilator lint_off UNUSEDSIGNAL */
     reg [16:0] cb_s2;
-    /* verilator lint_on UNUSEDSIGNAL */
-    /* verilator lint_off UNUSEDSIGNAL */
     reg [16:0] cr_s2;
     /* verilator lint_on UNUSEDSIGNAL */
     wire [15:0] yr_t0 = {8'd0, p[23:16]};

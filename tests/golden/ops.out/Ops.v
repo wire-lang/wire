@@ -1,3 +1,4 @@
+// Ops  (ops.wire)
 `timescale 1ns / 1ns
 module Ops (
     input wire [7:0] a,
@@ -32,8 +33,6 @@ module Ops (
     wire [8:0] q_t2 = {{1{d_u[7]}}, d_u};
     /* verilator lint_off UNUSEDSIGNAL */
     wire [8:0] q = q_t0 ? 9'd0 : $unsigned($signed(q_t1) / $signed(q_t2));
-    /* verilator lint_on UNUSEDSIGNAL */
-    /* verilator lint_off UNUSEDSIGNAL */
     wire [8:0] r_t0 = $unsigned($signed(q_t1) % $signed(q_t2));
     /* verilator lint_on UNUSEDSIGNAL */
     wire [7:0] r = q_t0 ? 8'd0 : r_t0[7:0];

@@ -1743,6 +1743,8 @@ mod tests {
             let module = Module {
                 name: Symbol::from("M"),
                 declared: Symbol::from("M"),
+                written: Symbol::from("M"),
+                file: Symbol::from(""),
                 kind: ModuleKind::Normal,
                 inputs: widths
                     .iter()

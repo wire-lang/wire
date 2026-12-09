@@ -1,3 +1,4 @@
+// Updown  (updown.wire)
 `timescale 1ns / 1ns
 module Updown (
     input wire clk,

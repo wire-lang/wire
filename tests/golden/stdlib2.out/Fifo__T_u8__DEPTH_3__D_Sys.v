@@ -1,3 +1,4 @@
+// Fifo::<u<8>, 3, Sys>  (<std>/stream.wire)
 `timescale 1ns / 1ns
 module Fifo__T_u8__DEPTH_3__D_Sys (
     input wire clk,

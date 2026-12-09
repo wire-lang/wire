@@ -1,3 +1,4 @@
+// Step::<up, 12>  (comptime.wire)
 `timescale 1ns / 1ns
 module Step__F_2up__LIMIT_12 (
     input wire clk,

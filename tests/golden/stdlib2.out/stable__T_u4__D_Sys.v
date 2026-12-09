@@ -1,3 +1,4 @@
+// stable::<u<4>, Sys>  (<std>/root.wire)
 `timescale 1ns / 1ns
 module stable__T_u4__D_Sys (
     input wire clk,
@@ -8,6 +9,7 @@ module stable__T_u4__D_Sys (
     reg armed;
     initial armed = 1'b0;
     wire [3:0] delay_0_y;
+    delay__N_1__T_u4__D_Sys delay_0 (.clk(clk), .x(x), .y(delay_0_y));
     always @(posedge clk) begin
         if (rst) begin
             armed <= 1'b0;
@@ -15,6 +17,5 @@ module stable__T_u4__D_Sys (
             armed <= 1'b1;
         end
     end
-    delay__N_1__T_u4__D_Sys delay_0 (.clk(clk), .x(x), .y(delay_0_y));
     assign y = ~armed | (x == delay_0_y);
 endmodule

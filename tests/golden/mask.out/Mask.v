@@ -1,3 +1,4 @@
+// Mask  (mask.wire)
 `timescale 1ns / 1ns
 module Mask (
     input wire [3:0] a,

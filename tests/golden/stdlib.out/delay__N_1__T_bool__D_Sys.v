@@ -1,3 +1,4 @@
+// delay::<1, bool, Sys>  (<std>/root.wire)
 `timescale 1ns / 1ns
 module delay__N_1__T_bool__D_Sys (
     input wire clk,

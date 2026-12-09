@@ -1792,6 +1792,10 @@ fn lower<'a>(
     let module = Module {
         name,
         declared: signature.name.value.clone(),
+        written: lowerer.written.clone(),
+        file: lowerer.elaborator.program.files[lowerer.file.0 as usize]
+            .file
+            .clone(),
         kind: ModuleKind::Normal,
         inputs,
         outputs,

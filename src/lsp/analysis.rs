@@ -10,6 +10,7 @@ use crate::compile::{
 use crate::diagnostics::Diagnostic;
 use crate::elab::ElabError;
 use crate::elab::facts::{self, Facts};
+use crate::lexer::Symbol;
 use crate::resolve::{Program, Resolver};
 use crate::source::{SourceId, SourceMap, Span};
 use crate::spool::{self, Spool, SpoolError, SpoolFile};
@@ -100,6 +101,7 @@ impl Analysis {
                 id: file.source,
                 text: &analysis.sources.file(file.source).text,
                 directory: file.directory.clone(),
+                file: Symbol::from(""),
             };
             match parse_file(&source) {
                 Ok(parsed) => files.push(parsed),

@@ -1,3 +1,4 @@
+// Sync2::<Wr, Rd>  (<std>/cdc.wire)
 `timescale 1ns / 1ns
 module Sync2__S_Wr__D_Rd (
     /* verilator lint_off SYNCASYNCNET */

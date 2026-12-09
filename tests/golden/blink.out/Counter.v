@@ -1,3 +1,4 @@
+// Counter  (blink.wire)
 `timescale 1ns / 1ns
 module Counter (
     input wire clk_n,

@@ -17,6 +17,7 @@ fn sources<'s>(files: &[(&str, &'s str)]) -> Vec<Source<'s>> {
             id: SourceId::new(index as u32),
             text,
             directory: std::path::PathBuf::new(),
+            file: Symbol::from(""),
         })
         .collect()
 }

@@ -1,3 +1,4 @@
+// Delay::<1, bool>  (generics.wire)
 `timescale 1ns / 1ns
 module Delay__N_1__T_bool (
     input wire clk,

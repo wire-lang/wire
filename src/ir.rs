@@ -223,6 +223,8 @@ impl Design {
         let mut flat = Module {
             name: top.name.clone(),
             declared: top.declared.clone(),
+            written: top.written.clone(),
+            file: top.file.clone(),
             kind: ModuleKind::Normal,
             inputs: top.inputs.clone(),
             outputs: Vec::new(),
@@ -465,6 +467,10 @@ pub struct Module {
     pub name: Symbol,
     /// Its item's name as declared, without generic arguments: `SyncPtr`.
     pub declared: Symbol,
+    /// As messages name it: `UartTx::<8>`.
+    pub written: Symbol,
+    /// The file that declares it, as the Verilog output names it.
+    pub file: Symbol,
     pub kind: ModuleKind,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Output>,

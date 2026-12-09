@@ -21,6 +21,10 @@ pub struct ProgramFile {
     pub ast: ast::SourceFile,
     /// The directory paths in the file are relative to.
     pub directory: PathBuf,
+    /// The file as the Verilog output names it: its path from the spool's
+    /// directory, `<std>/p.wire`, or its name alone without a spool. Empty
+    /// for a source that is no file.
+    pub file: Symbol,
 }
 
 /// An index into `Program::files`.

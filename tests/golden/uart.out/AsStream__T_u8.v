@@ -1,3 +1,4 @@
+// AsStream::<u<8>>  (src/root.wire)
 `timescale 1ns / 1ns
 module AsStream__T_u8 (
     input wire [7:0] data,

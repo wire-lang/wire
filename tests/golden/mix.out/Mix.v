@@ -1,3 +1,4 @@
+// Mix  (mix.wire)
 `timescale 1ns / 1ns
 module Mix (
     input wire [3:0] a,

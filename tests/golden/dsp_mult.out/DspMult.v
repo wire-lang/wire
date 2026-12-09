@@ -1,3 +1,4 @@
+// DspMult::<16>  (src/root.wire)
 `timescale 1ns / 1ns
 module DspMult (
     input wire clk,

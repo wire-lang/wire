@@ -38,6 +38,8 @@ pub struct Source<'s> {
     pub text: &'s str,
     /// The directory paths in the file are relative to.
     pub directory: PathBuf,
+    /// The file as the Verilog output names it (`ProgramFile::file`).
+    pub file: Symbol,
 }
 
 /// The compiler thread's stack size, with room for `MAX_DEPTH` nested constants in debug builds.
@@ -62,6 +64,7 @@ pub fn compile_in(
         id: source_id,
         text: source,
         directory: directory.to_path_buf(),
+        file: Symbol::from(""),
     };
     compile_sources(&[root], None, None)
 }
@@ -109,6 +112,7 @@ pub fn compile_tests(
         id: source_id,
         text: source,
         directory: directory.to_path_buf(),
+        file: Symbol::from(""),
     };
     source_tests(&[root], filter)
 }
@@ -145,8 +149,24 @@ pub fn spool_sources<'s>(spool: &Spool, sources: &'s SourceMap) -> Vec<Source<'s
             id: file.source,
             text: &sources.file(file.source).text,
             directory: file.directory.clone(),
+            file: header_name(spool, &sources.file(file.source).name),
         })
         .collect()
+}
+
+/// How the Verilog output names the file at `path`: relative to the spool's
+/// directory, or by its name alone for a file without a spool.
+pub fn header_name(spool: &Spool, path: &str) -> Symbol {
+    let path = Path::new(path);
+    let relative = match &spool.directory {
+        Some(directory) => path.strip_prefix(directory).unwrap_or(path),
+        None => path.file_name().map_or(path, Path::new),
+    };
+    let parts: Vec<_> = relative
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    Symbol::from(parts.join("/").as_str())
 }
 
 /// Compiles `spool`, whose top module `top` names, if given, under the
@@ -182,6 +202,7 @@ pub fn parse_file(source: &Source) -> Result<ProgramFile, CompileError> {
         package: source.package.clone(),
         ast,
         directory: source.directory.clone(),
+        file: source.file.clone(),
     })
 }
 
@@ -197,6 +218,7 @@ pub fn program(files: Vec<ProgramFile>) -> Program {
                 span: Span::command_line(),
             },
             directory: PathBuf::new(),
+            file: Symbol::from(""),
         }),
     };
     let std = crate::stdlib::sources()

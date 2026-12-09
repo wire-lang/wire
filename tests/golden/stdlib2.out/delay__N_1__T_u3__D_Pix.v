@@ -1,3 +1,4 @@
+// delay::<1, u<3>, Pix>  (<std>/root.wire)
 `timescale 1ns / 1ns
 module delay__N_1__T_u3__D_Pix (
     input wire pclk,

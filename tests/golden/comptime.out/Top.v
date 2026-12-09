@@ -1,3 +1,4 @@
+// Top  (comptime.wire)
 `timescale 1ns / 1ns
 module Top (
     input wire clk,
@@ -11,15 +12,15 @@ module Top (
     output wire [7:0] d,
     output wire [7:0] w
 );
+    wire [7:0] Step_0_y;
+    Step__F_2up__LIMIT_12 Step_0 (.clk(clk), .rst(rst), .x(a), .y(Step_0_y));
+    wire [7:0] Step_1_y;
+    Step__F_4down__LIMIT_250 Step_1 (.clk(clk), .rst(rst), .x(a), .y(Step_1_y));
+    wire [7:0] Step_2_y;
+    Step__F_5twice_u8__LIMIT_100 Step_2 (.clk(clk), .rst(rst), .x(a), .y(Step_2_y));
     /* verilator lint_off UNUSEDSIGNAL */
     wire [31:0] t_t0 = 32'hc82a1105 >> {i, 3'd0};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] Step_0_y;
-    wire [7:0] Step_1_y;
-    wire [7:0] Step_2_y;
-    Step__F_2up__LIMIT_12 Step_0 (.clk(clk), .rst(rst), .x(a), .y(Step_0_y));
-    Step__F_4down__LIMIT_250 Step_1 (.clk(clk), .rst(rst), .x(a), .y(Step_1_y));
-    Step__F_5twice_u8__LIMIT_100 Step_2 (.clk(clk), .rst(rst), .x(a), .y(Step_2_y));
     assign t = t_t0[7:0];
     assign s = 10'h108;
     assign c = 4'd6;

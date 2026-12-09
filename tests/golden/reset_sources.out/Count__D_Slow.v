@@ -1,3 +1,4 @@
+// Count::<Slow>  (reset_sources.wire)
 `timescale 1ns / 1ns
 module Count__D_Slow (
     /* verilator lint_off SYNCASYNCNET */

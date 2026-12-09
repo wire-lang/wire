@@ -1,3 +1,4 @@
+// Counter::<3>  (src/count.wire)
 `timescale 1ns / 1ns
 module Counter__S_3 (
     input wire clk,

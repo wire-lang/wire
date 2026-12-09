@@ -1,11 +1,10 @@
+// AxilRam::<16, 10, 2, false>  (src/root.wire)
 `timescale 1ns / 1ns
 module AxilRam (
     input wire clk,
     input wire rst,
     /* verilator lint_off UNUSEDSIGNAL */
     input wire [9:0] s_axil_awaddr,
-    /* verilator lint_on UNUSEDSIGNAL */
-    /* verilator lint_off UNUSEDSIGNAL */
     input wire [2:0] s_axil_awprot,
     /* verilator lint_on UNUSEDSIGNAL */
     input wire s_axil_awvalid,
@@ -15,8 +14,6 @@ module AxilRam (
     input wire s_axil_bready,
     /* verilator lint_off UNUSEDSIGNAL */
     input wire [9:0] s_axil_araddr,
-    /* verilator lint_on UNUSEDSIGNAL */
-    /* verilator lint_off UNUSEDSIGNAL */
     input wire [2:0] s_axil_arprot,
     /* verilator lint_on UNUSEDSIGNAL */
     input wire s_axil_arvalid,
@@ -50,8 +47,26 @@ module AxilRam (
     wire [7:0] lane_0_t2 = s_axil_wdata[7:0];
     wire read = s_axil_arvalid & (~rvalid | taken) & ~arready;
     wire [8:0] lane_0_t3 = s_axil_araddr[9:1];
+    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_0 (
+        .clk(clk),
+        .write(lane_0_t0),
+        .write_addr(lane_0_t1),
+        .write_data(lane_0_t2),
+        .read(read),
+        .read_addr(lane_0_t3),
+        .read_data(lane_0_read_data)
+    );
     wire lane_1_t0 = write & s_axil_wstrb[1];
     wire [7:0] lane_1_t1 = s_axil_wdata[15:8];
+    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (
+        .clk(clk),
+        .write(lane_1_t0),
+        .write_addr(lane_0_t1),
+        .write_data(lane_1_t1),
+        .read(read),
+        .read_addr(lane_0_t3),
+        .read_data(lane_1_read_data)
+    );
     always @(posedge clk) begin
         if (rst) begin
             write_ready <= 1'b0;
@@ -65,8 +80,6 @@ module AxilRam (
             rvalid <= read | (rvalid & ~taken);
         end
     end
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_0 (.clk(clk), .write(lane_0_t0), .write_addr(lane_0_t1), .write_data(lane_0_t2), .read(read), .read_addr(lane_0_t3), .read_data(lane_0_read_data));
-    LaneRam__WIDTH_8__ADDR_WIDTH_9 lane_1 (.clk(clk), .write(lane_1_t0), .write_addr(lane_0_t1), .write_data(lane_1_t1), .read(read), .read_addr(lane_0_t3), .read_data(lane_1_read_data));
     assign s_axil_awready = write_ready;
     assign s_axil_wready = write_ready;
     assign s_axil_bresp = Resp_Okay;

@@ -1,3 +1,4 @@
+// Adder  (adder.wire)
 `timescale 1ns / 1ns
 module Adder (
     input wire [7:0] a,

@@ -1,3 +1,4 @@
+// Counter  (stdlib2.wire)
 `timescale 1ns / 1ns
 module Counter (
     input wire clk,
