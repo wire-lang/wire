@@ -10,14 +10,9 @@ module FifoMem__DSIZE_8__ASIZE_4 (
     output wire [7:0] rdata
 );
     reg [7:0] words [0:15];
-    wire [3:0] raddr_in_wr_y;
-    domain_cast #(.W(4)) raddr_in_wr (.x(raddr), .y(raddr_in_wr_y));
-    wire [7:0] DomainCast_0_t0 = words[raddr_in_wr_y];
-    wire [7:0] DomainCast_0_y;
-    domain_cast #(.W(8)) DomainCast_0 (.x(DomainCast_0_t0), .y(DomainCast_0_y));
     always @(posedge wclk) begin
         if (we ? 1'b1 : 1'b0) words[waddr] <= wdata;
     end
-    assign rdata = DomainCast_0_y;
+    assign rdata = words[raddr];
     /* verilator lint_on SYNCASYNCNET */
 endmodule

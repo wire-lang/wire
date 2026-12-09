@@ -1,4 +1,4 @@
-// sim: --cycles 6
+// sim: --cycles 6 --set wrst_n=0 --set rrst_n=0 --set winc=1 --set wdata=5
 // From https://github.com/dpretet/async_fifo at commit 606b27e, under the license in LICENSE.
 //
 // A dual-clock FIFO after Cummings, "Simulation and Synthesis Techniques
@@ -104,10 +104,10 @@ module SyncPtr<const W: uint, domain S, domain D>(ptr: in u<W> @S) -> (y: out u<
 }
 
 /// The words: a memory written in `Wr` and read combinationally at `raddr`,
-/// an address of `Rd`. A memory belongs to one domain, so `DomainCast`
-/// takes the address into `Wr` and the word read back into `Rd`. That word
-/// is stable while `rempty` is false, since the write side never writes a
-/// word the read side has yet to take.
+/// an address of `Rd`, so the word read is a value of `Rd`. That word is
+/// stable while `rempty` is false, since the write side never writes a word
+/// the read side has yet to take.
+#[crossing]
 module FifoMem<const DSIZE: uint, const ASIZE: uint>(
     we: in bool @Wr,
     waddr: in u<ASIZE> @Wr,
@@ -122,11 +122,5 @@ module FifoMem<const DSIZE: uint, const ASIZE: uint>(
         }
     }
 
-    let raddr_in_wr = DomainCast::<ASIZE, Rd, Wr>(raddr);
-    rdata = DomainCast::<DSIZE, Wr, Rd>(words.read(raddr_in_wr));
+    rdata = words.read(raddr);
 }
-
-/// `x`, unchanged, as a value of `D`: the Verilog module `domain_cast`,
-/// which is one `assign`. Nothing checks this crossing.
-#[name("domain_cast"), params(W = W)]
-extern module DomainCast<const W: uint, domain S, domain D>(x: in u<W> @S) -> (y: out u<W> @D);
