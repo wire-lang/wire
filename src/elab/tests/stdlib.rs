@@ -1,6 +1,6 @@
 use super::*;
 use crate::elab::error::GenericProblem;
-use crate::ir::{ReadDuringWrite, ReadKind};
+use crate::ir::{DomainId, ReadDuringWrite, ReadKind};
 
 /// The text `source` holds under the span of `source`'s error.
 fn error_text(source: &str) -> String {
@@ -585,4 +585,36 @@ fn a_fifo_reads_its_words_at_the_edge() {
         })
         .collect();
     assert_eq!(kinds, [ReadKind::Sync(ReadDuringWrite::New)]);
+}
+
+#[test]
+fn an_async_fifo_reads_its_words_at_the_edge_of_the_read_domain() {
+    // A sync read port in `R` is what lets synthesis put the words in block
+    // RAM with two clocks.
+    let source = "domain F { clock: fclk }
+        module T(a: in std::stream::Stream<u<32>>) -> (y: out std::stream::Stream<u<32>> @F) {
+            y <> std::cdc::AsyncFifo::<_, 512, Sys, F>(a);
+        }";
+    let design = lower_source(source).unwrap();
+    let fifo = design
+        .modules
+        .iter()
+        .find(|module| module.written.as_str() == "AsyncFifo::<u<32>, 512, Sys, F>")
+        .expect("the design has the `AsyncFifo`");
+    let name = |domain: DomainId| design.domains[domain.0 as usize].name.as_str();
+    let sizes: Vec<(u32, u32, &str)> = fifo
+        .memories
+        .iter()
+        .map(|memory| (memory.width, memory.depth, name(memory.domain)))
+        .collect();
+    assert_eq!(sizes, [(32, 512, "Sys")]);
+    let reads: Vec<(ReadKind, &str)> = fifo
+        .nodes
+        .iter()
+        .filter_map(|node| match node.kind {
+            NodeKind::MemRead { kind, .. } => Some((kind, name(node.domain?))),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reads, [(ReadKind::Sync(ReadDuringWrite::Old), "F")]);
 }

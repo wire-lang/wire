@@ -67,13 +67,17 @@ pub module AsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: in Stream<T>
         const A: uint = clog2(DEPTH);
 
         reg written: u<A + 1> @W = 0;
-        reg words: [T; DEPTH] @W;
+        // Read in `R` at the next read position, so block RAM with two
+        // clocks can hold the words. The word offered while `dst.valid` was
+        // written before the write count crossed into `R`, and is not
+        // written again before the read count crosses back into `W`.
+        mem words: [T; DEPTH] @W;
         let read_in_w = GrayCount::<A + 1, R, W>(read);
         let full = written -% read_in_w == DEPTH;
         src.ready = !full;
         comb {
             if src.valid && !full {
-                words.next[written.trunc::<A>()] = src.data;
+                words.write(written.trunc::<A>(), src.data);
                 written.next = written +% 1;
             }
         }
@@ -83,9 +87,6 @@ pub module AsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: in Stream<T>
         dst.valid = read != written_in_r;
         let next_read = if dst.valid && dst.ready { read +% 1 } else { read };
         read.next = next_read;
-        // The word at the next read position, chosen in `R` among words in `W`.
-        reg head: T @R;
-        head.next = words[next_read.trunc::<A>()];
-        dst.data = head;
+        dst.data = words.read(next_read.trunc::<A>());
     }
 }

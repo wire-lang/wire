@@ -113,3 +113,162 @@ module async_fifo_carries_any_type() {
     let sink = Sink::<Sys>(Unpairs(AsyncFifo::<_, 8, Fast, Sys>(pairs)), true);
     cover sink.got == 20;
 }
+
+/// The `AsyncFifo` of a register array, read through a choice into a
+/// register in `R`: the model `AsyncFifo` is held to.
+#[crossing]
+module RefAsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: in Stream<T> @W) -> (
+    dst: out Stream<T> @R,
+) {
+    const A: uint = clog2(DEPTH);
+    reg written: u<A + 1> @W = 0;
+    reg words: [T; DEPTH] @W;
+    let read_in_w = GrayCount::<A + 1, R, W>(read);
+    let full = written -% read_in_w == DEPTH;
+    src.ready = !full;
+    comb {
+        if src.valid && !full {
+            words.next[written.trunc::<A>()] = src.data;
+            written.next = written +% 1;
+        }
+    }
+    reg read: u<A + 1> @R = 0;
+    let written_in_r = GrayCount::<A + 1, W, R>(written);
+    dst.valid = read != written_in_r;
+    let next_read = if dst.valid && dst.ready { read +% 1 } else { read };
+    read.next = next_read;
+    reg head: T @R;
+    head.next = words[next_read.trunc::<A>()];
+    dst.data = head;
+}
+
+/// Pseudo-random bits from a 16-bit LFSR started at `seed`, each true with
+/// a chance of `(16 - below) / 16`.
+module Coin<const SEED: u<16>, domain D>(below: in u<4>) -> (y: out bool) @D {
+    reg s: u<16> = SEED | 1;
+    s.next = if s[0] { (s >> 1) ^ 0xB400 } else { s >> 1 };
+    y = s.trunc::<4>() >= below;
+}
+
+/// Offers 0, 1, 2, ... while `en`. `ready` is whether its stream is ready.
+module Feed<domain D>(en: in bool) -> (out: out Stream<u<8>>, ready: out bool) @D {
+    reg n: u<8> = 0;
+    out.valid = en;
+    out.data = n;
+    n.next = if en && out.ready { n +% 1 } else { n };
+    ready = out.ready;
+}
+
+/// Feeds `AsyncFifo` and `RefAsyncFifo` the same words at random edges of
+/// `W`, takes words from both at random edges of `R`, and asserts that their
+/// ports agree, `dst.data` while `dst.valid`. A word is offered unless the
+/// coin of `W` falls below `offer_below`, and taken unless that of `R` falls
+/// below `take_below`. `full` is whether the `AsyncFifo` is full, and `got`
+/// counts the words it passed on.
+module Agree<const DEPTH: uint, domain W, domain R>(offer_below: in u<4> @W, take_below: in u<4> @R) -> (
+    full: out bool @W,
+    got: out u<8> @R,
+) {
+    let offer = Coin::<0x1234, W>(offer_below);
+    let take = Coin::<0x8765, R>(take_below);
+    let a = Feed::<W>(offer);
+    let b = Feed::<W>(offer);
+    let fifo = AsyncFifo::<_, DEPTH, W, R>(a.out);
+    let model = RefAsyncFifo::<_, DEPTH, W, R>(b.out);
+    let sink = Sink::<R>(fifo, take);
+    model.dst.ready = take;
+    assert a.ready == b.ready, "`src.ready` agrees";
+    assert fifo.dst.valid == model.dst.valid, "`dst.valid` agrees";
+    // An `if` condition is observed, so poison in `dst.data` while `dst.valid`
+    // fails the test instead of skipping the assertion.
+    let same = if !model.dst.valid || fifo.dst.data == model.dst.data { true } else { false };
+    assert same, "`dst.data` agrees";
+    full = !a.ready;
+    got = sink.got;
+}
+
+domain Twin {
+    clock: tclk,
+    reset: trst sync high,
+    period_ps: 10_000,
+}
+
+domain Seven {
+    clock: sclk,
+    reset: srst sync high,
+    period_ps: 7_000,
+}
+
+domain Slow {
+    clock: lclk,
+    reset: lrst sync high,
+    period_ps: 23_000,
+}
+
+// Each test runs 2000 edges of its faster clock, fills the `AsyncFifo` and
+// wraps its positions several times. `Twin` ticks with `Sys` at every edge.
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_from_slow_to_fast() {
+    let agree = Agree::<2, Sys, Fast>(2, 12);
+    cover agree.full;
+    cover agree.got > 100;
+}
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_from_fast_to_slow() {
+    let agree = Agree::<16, Fast, Sys>(6, 4);
+    cover agree.full;
+    cover agree.got > 100;
+}
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_at_one_rate() {
+    let agree = Agree::<16, Sys, Twin>(4, 6);
+    cover agree.full;
+    cover agree.got > 100;
+}
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_at_one_rate_back() {
+    let agree = Agree::<2, Twin, Sys>(6, 6);
+    cover agree.full;
+    cover agree.got > 100;
+}
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_at_seven_to_ten() {
+    let agree = Agree::<2, Sys, Seven>(6, 6);
+    cover agree.full;
+    cover agree.got > 100;
+}
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_at_ten_to_seven() {
+    let agree = Agree::<16, Seven, Sys>(4, 8);
+    cover agree.full;
+    cover agree.got > 100;
+}
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_into_a_slow_domain() {
+    let agree = Agree::<16, Sys, Slow>(8, 4);
+    cover agree.full;
+    cover agree.got > 100;
+}
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_within_one_domain() {
+    // The read is in the memory's own domain. A write and a read of one
+    // position at one edge happen only while it is empty.
+    let agree = Agree::<4, Sys, Sys>(4, 6);
+    cover agree.full;
+    cover agree.got > 100;
+}
+
+#[test(cycles = 2000)]
+module async_fifo_agrees_out_of_a_slow_domain() {
+    let agree = Agree::<2, Slow, Sys>(4, 10);
+    cover agree.full;
+    cover agree.got > 100;
+}
