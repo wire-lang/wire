@@ -3081,6 +3081,7 @@ mod tests {
     mod arrays;
     mod assertions;
     mod bits;
+    mod branches;
     mod comb;
     mod comptime;
     mod comptime_values;

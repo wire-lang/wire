@@ -1423,6 +1423,26 @@ fn value_of<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eva
     })
 }
 
+/// The value of `block` if it is a comptime value, its statements run in `mode`.
+/// `None` if it reads hardware or has no value.
+pub(super) fn block_value(
+    block: &ast::Block,
+    names: Names,
+    mode: Mode,
+) -> ElabResult<Option<Comptime>> {
+    let mut runner = Runner {
+        names,
+        mode,
+        in_function: false,
+        may_return: false,
+        locals: names.locals.to_vec(),
+    };
+    Ok(match runner.nested(block)? {
+        Ran::End(Some((value, _))) => Some(value),
+        _ => None,
+    })
+}
+
 /// `NotPackable` for the value of the expression at `span`, which has none.
 pub(super) fn no_value(span: Span) -> ElabError {
     error(ElabErrorKind::NotPackable(Symbol::from("()")), span)

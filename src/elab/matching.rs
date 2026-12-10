@@ -7,7 +7,7 @@ use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::ast::{self, PatternKind};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, NodeId, NodeKind, ObservedKind};
+use crate::ir::{BinaryOp, NodeId, NodeKind, Observed, ObservedKind};
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
@@ -76,6 +76,25 @@ pub(super) enum MatchKind<'e> {
     },
     /// Hardware control: the scrutinee reads a hardware value.
     Hardware,
+}
+
+/// An arm of a `match` expression whose value is lowered once a later arm gives its type.
+struct DeferredArm<'e> {
+    index: usize,
+    body: &'e ast::Expr,
+    bindings: Vec<(Symbol, Local)>,
+    /// The path its value runs on.
+    path: Vec<(NodeId, bool)>,
+}
+
+/// Removes the observations whose indices are in `ranges`.
+fn drop_observed(observed: &mut Vec<Observed>, ranges: &[std::ops::Range<usize>]) {
+    let mut index = 0;
+    observed.retain(|_| {
+        let keep = !ranges.iter().any(|range| range.contains(&index));
+        index += 1;
+        keep
+    });
 }
 
 /// An arm of a generate `match`'s chain, and the name its pattern binds with its value.
@@ -706,43 +725,91 @@ impl<'a> Lowerer<'a, '_> {
 
         let (value, checked) = self.check_match(scrutinee, arms, span)?;
         let mut ty: Option<Ty> = None;
-        let mut lowered = Vec::new();
+        let mut lowered: Vec<(Option<NodeId>, Option<Value>)> = Vec::new();
+        // The arms before the first with a type of its own take its type,
+        // so their values are lowered after it.
+        let typed = match expected {
+            Some(_) => 0,
+            None => self.first_typed_arm(arms.iter().map(|arm| &arm.body)),
+        };
+        let mut deferred = Vec::new();
         // Each arm runs where no earlier arm matched. Those after one that
         // takes every value never run, so nothing in them is observed.
         let depth = self.path.len();
         let mut reached = None;
+        let mut observed = Vec::new();
         for (index, (arm, checked)) in arms.iter().zip(&checked).enumerate() {
+            let start = self.observed.len();
             let bindings = self.arm_values(checked, value)?;
             let mark = self.open_locals();
-            for (name, value) in bindings {
-                self.bind_local(name, Local::Value(value));
+            for (name, value) in &bindings {
+                self.bind_local(name.clone(), Local::Value(*value));
             }
-            let arm_value = self.lower_arm(
-                arm,
-                checked,
-                value,
-                index + 1 == arms.len(),
-                ty.or(expected),
-            );
+            let last = index + 1 == arms.len();
+            let arm_value = match index < typed {
+                true => self
+                    .arm_test(arm, checked, value, last)
+                    .map(|test| (test, None)),
+                false => self
+                    .lower_arm(arm, checked, value, last, ty.or(expected))
+                    .map(|(test, body)| (test, Some(body))),
+            };
             self.close_locals(mark);
 
             let (test, body) = arm_value.inspect_err(|_| self.path.truncate(depth))?;
+            if body.is_none() {
+                let mut path = self.path.clone();
+                path.extend(test.map(|test| (test, true)));
+                deferred.push(DeferredArm {
+                    index,
+                    body: &arm.body,
+                    bindings: bindings
+                        .into_iter()
+                        .map(|(name, value)| (name, Local::Value(value)))
+                        .collect(),
+                    path,
+                });
+            }
             match test {
                 Some(test) => self.path.push((test, false)),
                 None => {
-                    reached.get_or_insert(self.observed.len());
+                    reached.get_or_insert(index);
                 }
             }
-            if let Some(ty) = ty {
-                self.expect_type(body, ty, arm.body.span)?;
+            if let Some(body) = body {
+                if let Some(ty) = ty {
+                    self.expect_type(body, ty, arm.body.span)?;
+                }
+                ty.get_or_insert(body.ty);
             }
-            ty.get_or_insert(body.ty);
             lowered.push((test, body));
+            observed.push((index, start..self.observed.len()));
+
+            if index == typed {
+                let ty = ty.expect("the arm has a type of its own");
+                for arm in std::mem::take(&mut deferred) {
+                    let start = self.observed.len();
+                    let body = self
+                        .lower_deferred_arm(&arm, ty)
+                        .inspect_err(|_| self.path.truncate(depth))?;
+                    lowered[arm.index].1 = Some(body);
+                    observed.push((arm.index, start..self.observed.len()));
+                }
+            }
         }
         self.path.truncate(depth);
         if let Some(reached) = reached {
-            self.observed.truncate(reached);
+            let unreached: Vec<_> = observed
+                .into_iter()
+                .filter(|(index, _)| *index > reached)
+                .map(|(_, range)| range)
+                .collect();
+            drop_observed(&mut self.observed, &unreached);
         }
+        let lowered: Vec<(Option<NodeId>, Value)> = lowered
+            .into_iter()
+            .map(|(test, body)| (test, body.expect("every arm is lowered")))
+            .collect();
 
         // An arm that takes every value reaching it ends the chain.
         let ty = ty.expect("an exhaustive `match` has arms");
@@ -784,9 +851,17 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> ElabResult<Value> {
         let mut ty: Option<Ty> = None;
-        let mut lowered = Vec::new();
+        let mut lowered: Vec<(Option<NodeId>, Option<Value>)> = Vec::new();
+        let chain: Vec<&ChainArm> = alternatives.iter().chain([last]).collect();
+        // The arms before the first with a type of its own take its type,
+        // so their values are lowered after it.
+        let typed = match expected {
+            Some(_) => 0,
+            None => self.first_typed_chain_arm(&chain),
+        };
+        let mut deferred = Vec::new();
         let depth = self.path.len();
-        for (index, chained) in alternatives.iter().chain([last]).enumerate() {
+        for (index, chained) in chain.into_iter().enumerate() {
             // The last arm's guard, if it has one, was true at elaboration.
             let guard = chained
                 .arm
@@ -800,21 +875,59 @@ impl<'a> Lowerer<'a, '_> {
             for (name, value) in &chained.bindings {
                 self.bind_local(name.value.clone(), Local::Variable(value.clone()));
             }
-            let arm_value = self.lower_chain_arm(guard, &chained.arm.body, ty.or(expected));
+            let arm_value = match index < typed {
+                true => guard
+                    .map(|guard| self.lower_guard(guard))
+                    .transpose()
+                    .map(|guard| (guard, None)),
+                false => self
+                    .lower_chain_arm(guard, &chained.arm.body, ty.or(expected))
+                    .map(|(guard, body)| (guard, Some(body))),
+            };
             self.close_locals(mark);
 
             let (guard, body) = arm_value.inspect_err(|_| self.path.truncate(depth))?;
+            if body.is_none() {
+                let mut path = self.path.clone();
+                path.extend(guard.map(|guard| (guard, true)));
+                deferred.push(DeferredArm {
+                    index,
+                    body: &chained.arm.body,
+                    bindings: chained
+                        .bindings
+                        .iter()
+                        .map(|(name, value)| (name.value.clone(), Local::Variable(value.clone())))
+                        .collect(),
+                    path,
+                });
+            }
             if let Some(guard) = guard {
                 self.path.push((guard, false));
             }
-            if let Some(ty) = ty {
-                self.expect_type(body, ty, chained.arm.body.span)?;
+            if let Some(body) = body {
+                if let Some(ty) = ty {
+                    self.expect_type(body, ty, chained.arm.body.span)?;
+                }
+                ty.get_or_insert(body.ty);
             }
-            ty.get_or_insert(body.ty);
             lowered.push((guard, body));
+
+            if index == typed {
+                let ty = ty.expect("the arm has a type of its own");
+                for arm in std::mem::take(&mut deferred) {
+                    let body = self
+                        .lower_deferred_arm(&arm, ty)
+                        .inspect_err(|_| self.path.truncate(depth))?;
+                    lowered[arm.index].1 = Some(body);
+                }
+            }
         }
 
         self.path.truncate(depth);
+        let mut lowered: Vec<(Option<NodeId>, Value)> = lowered
+            .into_iter()
+            .map(|(guard, body)| (guard, body.expect("every arm is lowered")))
+            .collect();
         let (_, last_value) = lowered.pop().expect("the chain ends at an arm");
         let mut result = last_value.node;
         for (guard, body) in lowered.into_iter().rev() {
@@ -830,6 +943,46 @@ impl<'a> Lowerer<'a, '_> {
             node: result,
             ty: last_value.ty,
         })
+    }
+
+    /// The index of the first of `bodies` with a type of its own, or 0 if none has one.
+    fn first_typed_arm<'b>(&self, bodies: impl Iterator<Item = &'b ast::Expr>) -> usize {
+        let mut bodies = bodies;
+        bodies
+            .position(|body| !self.takes_context_type(body))
+            .unwrap_or(0)
+    }
+
+    /// The index of the first of `chain`'s arms with a type of its own, each
+    /// seen with its bindings, or 0 if none has one.
+    fn first_typed_chain_arm(&mut self, chain: &[&ChainArm]) -> usize {
+        chain
+            .iter()
+            .position(|chained| {
+                let mark = self.open_locals();
+                for (name, value) in &chained.bindings {
+                    self.bind_local(name.value.clone(), Local::Variable(value.clone()));
+                }
+                let typed = !self.takes_context_type(&chained.arm.body);
+                self.close_locals(mark);
+                typed
+            })
+            .unwrap_or(0)
+    }
+
+    /// Lowers the value of `arm` as `ty`, on the path and with the bindings it had.
+    fn lower_deferred_arm(&mut self, arm: &DeferredArm, ty: Ty) -> ElabResult<Value> {
+        let path = std::mem::replace(&mut self.path, arm.path.clone());
+        let mark = self.open_locals();
+        for (name, local) in &arm.bindings {
+            self.bind_local(name.clone(), local.clone());
+        }
+        let body = self.lower_expr(arm.body, Some(ty));
+        self.close_locals(mark);
+        self.path = path;
+        let body = body?;
+        self.expect_type(body, ty, arm.body.span)?;
+        Ok(body)
     }
 
     /// The lowered guard, if any, and value of one arm of a generate `match` expression.

@@ -10,7 +10,9 @@ use super::aggregate::{
     Named, Written, enum_path, needs_check, not_a_value_path, struct_inits, struct_named,
     variant_path,
 };
-use super::comptime::{Comptime, Eval, Names, comptime_condition, evaluate, no_value, require};
+use super::comptime::{
+    Comptime, Eval, Mode, Names, block_value, comptime_condition, evaluate, no_value, require,
+};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
 use super::generics::{argument_span, uninferred};
 use super::types::{
@@ -259,13 +261,28 @@ impl<'a> Lowerer<'a, '_> {
                 self.expect_type(select, Ty::Bool, condition.span)?;
                 self.observe(select.node, ObservedKind::Condition, condition.span);
 
-                let then = self.on_path(select.node, true, |this| {
-                    this.lower_value_block(then_branch, expected)
-                })?;
-                let otherwise = self.on_path(select.node, false, |this| {
-                    this.lower_expr(otherwise, Some(then.ty))
-                })?;
-                self.expect_type(otherwise, then.ty, expr.span)?;
+                // A `then` branch without a type of its own takes the `else` branch's.
+                let swapped = expected.is_none()
+                    && self.block_takes_context_type(then_branch)
+                    && !self.takes_context_type(otherwise);
+                let (then, otherwise) = if swapped {
+                    let otherwise =
+                        self.on_path(select.node, false, |this| this.lower_expr(otherwise, None))?;
+                    let then = self.on_path(select.node, true, |this| {
+                        this.lower_value_block(then_branch, Some(otherwise.ty))
+                    })?;
+                    self.expect_type(then, otherwise.ty, expr.span)?;
+                    (then, otherwise)
+                } else {
+                    let then = self.on_path(select.node, true, |this| {
+                        this.lower_value_block(then_branch, expected)
+                    })?;
+                    let otherwise = self.on_path(select.node, false, |this| {
+                        this.lower_expr(otherwise, Some(then.ty))
+                    })?;
+                    self.expect_type(otherwise, then.ty, expr.span)?;
+                    (then, otherwise)
+                };
 
                 Ok(self.push_value(
                     NodeKind::Mux {
@@ -315,6 +332,56 @@ impl<'a> Lowerer<'a, '_> {
             ExprKind::Bool(_) | ExprKind::String(_) => {
                 unreachable!("compile-time values are lowered above")
             }
+        }
+    }
+
+    /// Whether `expr` has no type of its own, so that it takes one from its
+    /// context: a comptime integer, `dontcare`, or a block, `if` or `match`
+    /// whose values all are.
+    pub(super) fn takes_context_type(&self, expr: &ast::Expr) -> bool {
+        match &expr.kind {
+            ExprKind::Dontcare => return true,
+            ExprKind::Parenthesized(inner) => return self.takes_context_type(inner),
+            _ => {}
+        }
+        // Lowering spends the steps again, so the attempt gives them back.
+        let names = self.names();
+        let steps = names.budget.steps();
+        let evaluated = evaluate(expr, names);
+        names.budget.restore(steps);
+        if let Ok(Eval::Value(value)) = evaluated {
+            return matches!(value, Comptime::Int(_));
+        }
+        match &expr.kind {
+            ExprKind::Block(block) => self.block_takes_context_type(block),
+            ExprKind::If {
+                then_branch,
+                else_branch: Some(otherwise),
+                ..
+            } => self.block_takes_context_type(then_branch) && self.takes_context_type(otherwise),
+            ExprKind::Match { arms, .. } => {
+                arms.iter().all(|arm| self.takes_context_type(&arm.body))
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the value of `block`, its tail, has no type of its own.
+    pub(super) fn block_takes_context_type(&self, block: &ast::Block) -> bool {
+        let Some(tail) = &block.tail else {
+            return false;
+        };
+        if block.statements.is_empty() {
+            return self.takes_context_type(tail);
+        }
+        // The tail may read the block's own names, so the whole block runs.
+        let names = self.names();
+        let steps = names.budget.steps();
+        let value = block_value(block, names, Mode::Hardware);
+        names.budget.restore(steps);
+        match value {
+            Ok(Some(value)) => matches!(value, Comptime::Int(_)),
+            _ => self.takes_context_type(tail),
         }
     }
 
