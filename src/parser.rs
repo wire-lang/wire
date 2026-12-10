@@ -91,7 +91,8 @@ const CAST_POWER: u8 = 11;
 struct Restrictions {
     /// `if c {`, `match x {`, `for i in xs {`: `c {` is not a struct literal.
     no_struct_literal: bool,
-    /// Inside `<...>`: arithmetic only, so `>` closes the list.
+    /// Inside `<...>`: arithmetic only, so `>` closes the list. A struct
+    /// literal is allowed, since `{` cannot follow a const argument.
     const_argument: bool,
 }
 
@@ -105,7 +106,7 @@ impl Restrictions {
         const_argument: false,
     };
     const CONST_ARGUMENT: Self = Self {
-        no_struct_literal: true,
+        no_struct_literal: false,
         const_argument: true,
     };
 }
@@ -2266,6 +2267,47 @@ mod tests {
         assert!(matches!(both[0], GenericArg::Infer(_)));
         assert!(matches!(both[1], GenericArg::Const(_)));
         assert!(matches!(generic_arguments(1)[..], [GenericArg::Infer(_)]));
+    }
+
+    #[test]
+    fn const_arguments_may_be_struct_literals() {
+        let file = parse(
+            "const X = Hold::<P { a: 3, b: true }, 2>(x);
+            module M<const C: P = P { a: 1 }>() {}",
+        );
+        let ExprKind::Call { callee, .. } = &const_value(&file, 0).kind else {
+            panic!("expected call")
+        };
+        let ExprKind::Generic { arguments, .. } = &callee.kind else {
+            panic!("expected generic arguments")
+        };
+        assert!(matches!(
+            &arguments[..],
+            [
+                GenericArg::Const(Expr {
+                    kind: ExprKind::Struct { .. },
+                    ..
+                }),
+                GenericArg::Const(_)
+            ]
+        ));
+
+        let ItemKind::Module(module) = &file.items[1].kind else {
+            panic!("expected a module");
+        };
+        let GenericParamKind::Const {
+            default: Some(default),
+            ..
+        } = &module.signature.generics[0].kind
+        else {
+            panic!("expected a const parameter with a default")
+        };
+        assert!(matches!(default.kind, ExprKind::Struct { .. }));
+
+        // The condition of an `if` still ends before `{`, inside `<...>` too.
+        let condition = parse("fn f() -> u<8> { if x == u::<W> { a } else { b } }");
+        let tail = function_body(&condition, 0).tail.as_deref().unwrap();
+        assert!(matches!(tail.kind, ExprKind::If { .. }));
     }
 
     #[test]

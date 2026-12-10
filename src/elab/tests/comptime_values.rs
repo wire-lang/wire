@@ -321,6 +321,21 @@ fn hardware_typed_const_parameters() {
     assert_eq!(simulate(point, &[5]), [20]);
     assert_eq!(module_names(point)[0], "Pt__K_x1f");
 
+    // Without braces, as an argument and as a default, it is the same instance.
+    let bare = point.replace("Pt::<{P { a: 1, b: 15 }}>", "Pt::<P { a: 1, b: 15 }>");
+    assert_eq!(simulate(&bare, &[5]), [20]);
+    assert_eq!(module_names(&bare)[0], "Pt__K_x1f");
+    let default = point
+        .replace("const K: P>", "const K: P = P { a: 1, b: 15 }>")
+        .replace("Pt::<{P { a: 1, b: 15 }}>", "Pt");
+    assert_eq!(simulate(&default, &[5]), [20]);
+    let unknown = point.replace("Pt::<{P { a: 1, b: 15 }}>", "Pt::<P { a: 1, c: 15 }>");
+    assert_eq!(
+        lower_error(&unknown),
+        ElabErrorKind::UnknownName(Symbol::from("c"))
+    );
+    assert_eq!(error_text(&unknown), "c");
+
     // A typed constant binds a type parameter.
     let infer = "const K: u<6> = 9;
         fn same<T>(const k: T) -> T { k }
