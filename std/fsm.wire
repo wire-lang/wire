@@ -1,8 +1,8 @@
 /// A Mealy machine: the state starts at `init` and loads `step(state, x).0`
 /// at each edge. `y` is `step(state, x).1`, so it follows `x` within the cycle.
-pub module Mealy<S, I, O, const step: fn(S, I) -> (S, O), const init: S, domain D>(
-    x: in I,
-) -> (y: out O) @D {
+pub module Mealy<S, I, O, const step: fn(S, I) -> (S, O), const init: S, domain D>(x: in I) -> (
+    y: out O,
+) @D {
     reg state: S = init;
     let (next, output) = step(state, x);
     state.next = next;
@@ -11,9 +11,15 @@ pub module Mealy<S, I, O, const step: fn(S, I) -> (S, O), const init: S, domain 
 
 /// A Moore machine: the state starts at `init` and loads `step(state, x)` at
 /// each edge. `y` is `out(state)`, so it depends on `x` only through the state.
-pub module Moore<S, I, O, const step: fn(S, I) -> S, const out: fn(S) -> O, const init: S, domain D>(
-    x: in I,
-) -> (y: out O) @D {
+pub module Moore<
+    S,
+    I,
+    O,
+    const step: fn(S, I) -> S,
+    const out: fn(S) -> O,
+    const init: S,
+    domain D,
+>(x: in I) -> (y: out O) @D {
     reg state: S = init;
     state.next = step(state, x);
     y = out(state);

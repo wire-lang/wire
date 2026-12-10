@@ -3,7 +3,11 @@ use std::test::{expect, stimuli};
 
 /// Offers 0, 1, 2, ... while `en`. `sent` counts the words taken, and
 /// `stalled` is whether a word is offered but not taken.
-pub module Source<domain D>(en: in bool) -> (out: out Stream<u<8>>, sent: out u<8>, stalled: out bool) @D {
+pub module Source<domain D>(en: in bool) -> (
+    out: out Stream<u<8>>,
+    sent: out u<8>,
+    stalled: out bool,
+) @D {
     reg n: u<8> = 0;
     out.valid = en;
     out.data = n;
@@ -82,7 +86,11 @@ module Offer(en: in bool) -> (out: out Stream<u<8>>, ready: out bool) {
 /// both while `take`, and asserts that their ports agree, `dst.data` while
 /// `dst.valid`. `got` counts the words `Fifo` passed on, and `full` and
 /// `empty` are its state.
-module Agree<const DEPTH: uint>(offer: in bool, take: in bool) -> (got: out u<8>, full: out bool, empty: out bool) {
+module Agree<const DEPTH: uint>(offer: in bool, take: in bool) -> (
+    got: out u<8>,
+    full: out bool,
+    empty: out bool,
+) {
     let a = Offer(offer);
     let b = Offer(offer);
     let fifo = Fifo::<_, DEPTH>(a.out);
@@ -126,7 +134,18 @@ module fifo_pushes_and_pops_at_one_word() {
 module a_full_fifo_takes_nothing_while_it_passes_a_word_on() {
     // Three words fill it by edge 3. At edge 4 it passes one on and takes
     // none, at edge 5 it takes one.
-    let take: bool @Sys = stimuli([false, false, false, false, true, false, false, true, true, true]);
+    let take: bool @Sys = stimuli([
+        false,
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        true,
+        true,
+        true,
+    ]);
     let agree = Agree::<3>(true, take);
     expect(agree.full, [false, false, false, true, true, false, true, true, false, false]);
     expect(agree.got, [0, 0, 0, 0, 0, 1, 1, 1, 2, 3]);
@@ -135,14 +154,68 @@ module a_full_fifo_takes_nothing_while_it_passes_a_word_on() {
 #[test(cycles = 60)]
 module fifos_of_any_depth_agree_with_the_model() {
     let offer: bool @Sys = stimuli([
-        true, true, false, true, true, true, false, false, true, true,
-        true, false, true, true, true, true, false, true, true, true,
-        true, true, true, true, true, true, true, true, false, true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
     ]);
     let take: bool @Sys = stimuli([
-        false, true, true, false, false, true, true, true, false, true,
-        true, true, false, true, false, true, true, true, true, true,
-        false, false, false, false, false, false, false, false, false, true,
+        false,
+        true,
+        true,
+        false,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        true,
     ]);
     let two = Agree::<2>(offer, take);
     let three = Agree::<3>(offer, take);
@@ -176,12 +249,48 @@ module skid_passes_a_word_per_edge() {
 #[test(cycles = 40)]
 module chained_stages_keep_the_order() {
     let valid: bool @Sys = stimuli([
-        true, true, false, true, true, true, false, false, true, true,
-        true, false, true, true, true, true, false, true, true, true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
     ]);
     let ready: bool @Sys = stimuli([
-        false, true, true, false, false, true, true, true, false, true,
-        true, true, false, true, false, true, true, true, true, true,
+        false,
+        true,
+        true,
+        false,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true,
+        true,
+        true,
     ]);
     let source = Source::<Sys>(valid);
     let sink = Sink(Skid(Fifo::<_, 3>(Skid(Fifo::<_, 1>(source.out)))), ready);

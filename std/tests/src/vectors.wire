@@ -30,7 +30,11 @@ module edges_count_from_reset() {
     expect(x, [9, 8, 7, 6]);
 }
 
-enum Light { Red, Green, Blue }
+enum Light {
+    Red,
+    Green,
+    Blue,
+}
 
 #[test(cycles = 3)]
 module stimuli_of_an_enum() {

@@ -18,8 +18,7 @@ pub module Sync2<domain S, domain D>(x: in bool @S) -> (y: out bool) @D {
 #[crossing]
 pub module SyncBits<const W: uint, domain S, domain D>(x: in u<W> @S) -> (y: out u<W>) @D {
     let changed = x ^ past(x);
-    assert stable(x) || (changed & (changed -% 1)) == 0,
-        "more than one bit changes between edges";
+    assert stable(x) || (changed & (changed -% 1)) == 0, "more than one bit changes between edges";
     reg sent: u<W> @S = 0;
     reg first: u<W> = 0;
     reg second: u<W> = 0;

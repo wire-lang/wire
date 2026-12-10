@@ -96,7 +96,18 @@ module gray_count_lags_three_edges() {
 module async_fifo_from_slow_to_fast() {
     let valid: bool @Sys = stimuli([true, true, false, true, true, true, false, true]);
     let ready: bool @Fast = stimuli([
-        false, true, true, false, true, false, true, true, true, false, false, true,
+        false,
+        true,
+        true,
+        false,
+        true,
+        false,
+        true,
+        true,
+        true,
+        false,
+        false,
+        true,
     ]);
     let source = Source::<Sys>(valid);
     let sink = Sink::<Fast>(AsyncFifo::<_, 4, Sys, Fast>(source.out), ready);
@@ -186,10 +197,10 @@ module Feed<domain D>(en: in bool) -> (out: out Stream<u<8>>, ready: out bool) @
 /// coin of `W` falls below `offer_below`, and taken unless that of `R` falls
 /// below `take_below`. `full` is whether the `AsyncFifo` is full, and `got`
 /// counts the words it passed on.
-module Agree<const DEPTH: uint, domain W, domain R>(offer_below: in u<4> @W, take_below: in u<4> @R) -> (
-    full: out bool @W,
-    got: out u<8> @R,
-) {
+module Agree<const DEPTH: uint, domain W, domain R>(
+    offer_below: in u<4> @W,
+    take_below: in u<4> @R,
+) -> (full: out bool @W, got: out u<8> @R) {
     let offer = Coin::<0x1234, W>(offer_below);
     let take = Coin::<0x8765, R>(take_below);
     let a = Feed::<W>(offer);

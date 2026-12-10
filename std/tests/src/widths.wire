@@ -42,7 +42,7 @@ module helpers_size_types() {
     reg at: u<clog2(DEPTH)> = 0;
     at.next = at +% 1;
     let wide: u<9> = at;
-    let full: u<{max(4, 9)}> = pow2(9) - 1;
+    let full: u<{ max(4, 9) }> = pow2(9) - 1;
     assert wide == at;
     assert full == 511;
 }

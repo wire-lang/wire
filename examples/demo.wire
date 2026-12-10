@@ -1,24 +1,40 @@
-use std::stream::{Stream, Valid};
 use std::cdc::*;
 use std::math::clog2 as log2;
+use std::stream::{Stream, Valid};
 
-pub domain Sys { clock: clk, reset: rst sync high }
-domain Pix { clock: pclk, reset: prst async low, period: 40 }
+pub domain Sys {
+    clock: clk,
+    reset: rst sync high,
+}
+
+domain Pix {
+    clock: pclk,
+    reset: prst async low,
+    period: 40,
+}
 
 const WIDTH: uint = 32;
 type Word = u<WIDTH>;
 type Wide = u<WIDTH + 1>;
-type Shifted = u<{WIDTH << 1}>;
+type Shifted = u<{ WIDTH << 1 }>;
 
-struct Pixel { r: u<8>, g: u<8>, b: u<8> }
+struct Pixel {
+    r: u<8>,
+    g: u<8>,
+    b: u<8>,
+}
 
 struct Pair<T> {
-    #[packed]
-    first: T,
+    #[packed] first: T,
     second: T,
 }
 
-enum Op: u<2> { Add, Sub, And = 3, Or }
+enum Op: u<2> {
+    Add,
+    Sub,
+    And = 3,
+    Or,
+}
 
 enum Instr {
     Alu { op: Op, rd: u<5>, rs1: u<5>, rs2: u<5> },
@@ -66,12 +82,11 @@ module Decoder(raw: in u<32>) -> (instr: out Instr) {
     };
 }
 
-module Fifo<T, const DEPTH: uint, domain D>(
-    input: in flip Stream<T> @D,
-) -> (
+module Fifo<T, const DEPTH: uint, domain D>(input: in flip Stream<T> @D) -> (
     output: out Stream<T> @D,
 ) @D {
-    #[read(sync), rdw(old)]
+    #[read(sync)]
+    #[rdw(old)]
     mem ram: [T; DEPTH];
     reg head: u<log2(DEPTH)> = 0;
     reg tail: u<log2(DEPTH)> = 0;
@@ -86,8 +101,12 @@ module Fifo<T, const DEPTH: uint, domain D>(
     comb {
         let next: u<log2(DEPTH)>;
         match (output.valid, output.ready) {
-            (true, true) => { next = tail +% 1; }
-            _ => { next = tail; }
+            (true, true) => {
+                next = tail +% 1;
+            }
+            _ => {
+                next = tail;
+            }
         }
         tail.next = next;
     }
@@ -108,14 +127,16 @@ module Top(btn: in bool @Sys, rgb: in Pixel) -> (leds: out u<8>) @Sys {
 
 pipeline mul_add(a: u<16>, b: u<16>, c: u<32>) -> u<33> latency 2 @Sys {
     let p = a * b;
-  stage;
+    stage;
     let s = p + c;
-  stage;
+    stage;
     s
 }
 
 fn clog2(n: uint) -> uint {
-    if n <= 1 { return 0; }
+    if n <= 1 {
+        return 0;
+    }
     1 + clog2((n + 1) / 2)
 }
 

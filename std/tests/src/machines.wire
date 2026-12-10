@@ -1,14 +1,18 @@
 use std::fsm::{Mealy, Moore};
 use std::test::{expect, stimuli};
 
-enum Light { Red, Green, Yellow }
+enum Light {
+    Red,
+    Green,
+    Yellow,
+}
 
 /// Moves to the next light on `go`, and reports leaving yellow.
 fn light_step(light: Light, go: bool) -> (Light, bool) {
     match light {
-        Light::Red => if go { (Light::Green, false) } else { (Light::Red, false) },
-        Light::Green => if go { (Light::Yellow, false) } else { (Light::Green, false) },
-        Light::Yellow => if go { (Light::Red, true) } else { (Light::Yellow, false) },
+        Light::Red => if go { (Light::Green, false) } else { (Light::Red, false) }
+        Light::Green => if go { (Light::Yellow, false) } else { (Light::Green, false) }
+        Light::Yellow => if go { (Light::Red, true) } else { (Light::Yellow, false) }
     }
 }
 
@@ -16,7 +20,15 @@ fn light_step(light: Light, go: bool) -> (Light, bool) {
 module mealy_steps_from_init() {
     let go: bool @Sys = stimuli([true, false, true, true, true, true, false]);
     // Lights: red, green, green, yellow, red, green, yellow.
-    expect(Mealy::<_, _, _, light_step, Light::Red>(go), [false, false, false, true, false, false, false]);
+    expect(Mealy::<_, _, _, light_step, Light::Red>(go), [
+        false,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false,
+    ]);
 }
 
 #[test(cycles = 4)]
@@ -42,7 +54,14 @@ fn same(n: u<2>) -> u<2> {
 module moore_output_follows_its_state() {
     let go: bool @Sys = stimuli([true, true, true, false, true, true]);
     expect(Moore::<_, _, _, count, same, 0>(go), [0, 1, 2, 3, 3, 0]);
-    expect(Moore::<u<2>, bool, bool, count, at_top, 0>(go), [false, false, false, true, true, false]);
+    expect(Moore::<u<2>, bool, bool, count, at_top, 0>(go), [
+        false,
+        false,
+        false,
+        true,
+        true,
+        false,
+    ]);
 }
 
 domain Fast {

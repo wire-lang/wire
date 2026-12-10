@@ -1,4 +1,4 @@
 // The names every file sees without importing them.
 
-pub use std::{Sys, delay, past, rose, fell, stable};
 pub use std::math::{clog2, max, min, pow, pow2};
+pub use std::{Sys, delay, fell, past, rose, stable};

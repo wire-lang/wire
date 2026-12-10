@@ -5,7 +5,12 @@ pub fn tree<T, const N: uint>(xs: [T; N], const f: fn(T, T) -> T) -> T {
 }
 
 /// `xs[lo..hi]` reduced as `tree` reduces `xs`.
-fn tree_part<T, const N: uint>(xs: [T; N], const f: fn(T, T) -> T, const lo: uint, const hi: uint) -> T {
+fn tree_part<T, const N: uint>(
+    xs: [T; N],
+    const f: fn(T, T) -> T,
+    const lo: uint,
+    const hi: uint,
+) -> T {
     if hi - lo == 1 {
         return xs[lo];
     }
