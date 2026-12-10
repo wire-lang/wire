@@ -18,7 +18,7 @@ use crate::parser::parse_source_file;
 use crate::source::SourceId;
 
 /// The directories of the corpus, relative to the crate.
-const CORPUS: [&str; 3] = ["tests/golden", "std", "examples"];
+pub const CORPUS: [&str; 3] = ["tests/golden", "std", "examples"];
 
 /// Writes `text`, a source that parsed, to `WIRE_SNIPPETS` if it is set.
 pub fn record(text: &str) {
@@ -34,7 +34,7 @@ pub fn record(text: &str) {
 }
 
 /// Every `.wire` file under `directory`, recursively.
-fn wire_files(directory: &Path, files: &mut Vec<PathBuf>) {
+pub fn wire_files(directory: &Path, files: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
     };

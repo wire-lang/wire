@@ -238,6 +238,18 @@ pub fn load_with(
     })
 }
 
+/// The paths of the sources of the spool in `directory`: the root package
+/// first, then by package.
+pub fn source_paths(directory: &Path) -> Result<Vec<PathBuf>, SpoolError> {
+    let mut found = Vec::new();
+    let root = directory.join("src");
+    if root.is_dir() {
+        collect(&root, &mut Vec::new(), &mut HashMap::new(), &mut found)?;
+    }
+    found.sort_by(|(a, _), (b, _)| (!a.is_empty(), a).cmp(&(!b.is_empty(), b)));
+    Ok(found.into_iter().map(|(_, path)| path).collect())
+}
+
 /// Reads the `wire.toml` in `directory`.
 pub fn read_manifest(directory: &Path) -> Result<Manifest, SpoolError> {
     let mut sources = SourceMap::default();

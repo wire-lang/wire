@@ -4,6 +4,7 @@ mod compile;
 mod diagnostics;
 mod elab;
 mod formal;
+mod format;
 #[cfg(test)]
 mod golden;
 #[cfg(test)]
@@ -88,6 +89,17 @@ enum Command {
         /// The target to check, instead of the spool's default
         #[bpaf(long, argument("NAME"), complete(complete_target))]
         target: Option<String>,
+    },
+
+    /// Rewrite the sources in the canonical layout
+    #[bpaf(command)]
+    Fmt {
+        /// Write nothing: list the files that would change, and fail if there are any
+        #[bpaf(long)]
+        check: bool,
+
+        #[bpaf(external(sources))]
+        sources: Sources,
     },
 
     /// Emit Verilog for the top module and everything it instantiates
@@ -218,10 +230,11 @@ enum Command {
 }
 
 /// The commands, as `wire help COMMAND` takes them.
-const COMMANDS: [&str; 11] = [
+const COMMANDS: [&str; 12] = [
     "new",
     "init",
     "check",
+    "fmt",
     "verilog",
     "sim",
     "formal",
@@ -342,6 +355,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Check { sources, target } => check(&sources, target.as_deref()),
+        Command::Fmt { check, sources } => fmt(&sources, check),
         Command::Help { command } => Ok(help(command.as_deref())),
         Command::Version | Command::VersionFlag => {
             println!("wire {}", env!("CARGO_PKG_VERSION"));
@@ -599,31 +613,85 @@ fn listed_paths(
 /// Reads the sources `from` names into a source map.
 fn read(from: &Sources) -> Result<(Spool, SourceMap), Box<dyn Error>> {
     let mut sources = SourceMap::default();
-    let spool = match (&from.spool, &from.file) {
-        (Some(_), Some(_)) => return Err("`--spool` and `--file` cannot be combined".into()),
-        (None, Some(file)) => spool::load_file(file, &mut sources),
+    let spool = match spool_directory(from)? {
+        None => spool::load_file(from.file.as_deref().unwrap_or(Path::new("")), &mut sources),
+        Some(directory) => spool::load(&directory, &mut sources),
+    };
+    let spool = spool.map_err(|error| rendered(error.into(), &sources))?;
+    Ok((spool, sources))
+}
+
+/// The directory of the spool `from` names, or `None` for `--file`.
+fn spool_directory(from: &Sources) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    match (&from.spool, &from.file) {
+        (Some(_), Some(_)) => Err("`--spool` and `--file` cannot be combined".into()),
+        (None, Some(_)) => Ok(None),
         (Some(directory), None) => {
             if !directory.join(spool::MANIFEST).is_file() {
                 let shown = directory.display();
                 return Err(format!("`{shown}` has no `{}`", spool::MANIFEST).into());
             }
-            spool::load(directory, &mut sources)
+            Ok(Some(directory.clone()))
         }
         (None, None) => {
             let current = std::env::current_dir()
                 .map_err(|error| format!("cannot read the current directory: {error}"))?;
-            let Some(directory) = spool::find(&current) else {
-                return Err(format!(
+            match spool::find(&current) {
+                Some(directory) => Ok(Some(directory)),
+                None => Err(format!(
                     "no `{}` in the current directory or above it; use `--spool DIR` or `--file FILE`",
                     spool::MANIFEST
                 )
-                .into());
-            };
-            spool::load(&directory, &mut sources)
+                .into()),
+            }
         }
+    }
+}
+
+/// Formats the sources `from` names, or with `check` prints the paths of
+/// those that would change. Fails if a source cannot be read, written or
+/// parsed, or with `check` if one would change.
+fn fmt(from: &Sources, check: bool) -> Result<ExitCode, Box<dyn Error>> {
+    let paths = match spool_directory(from)? {
+        None => from.file.iter().cloned().collect(),
+        Some(directory) => spool::source_paths(&directory)?,
     };
-    let spool = spool.map_err(|error| rendered(error.into(), &sources))?;
-    Ok((spool, sources))
+
+    let mut sources = SourceMap::default();
+    let mut failed = false;
+    for path in paths {
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                eprintln!("error: cannot read `{}`: {error}", path.display());
+                failed = true;
+                continue;
+            }
+        };
+        let id = sources.add(path.display().to_string(), text);
+        let text = &sources.file(id).text;
+        match format::format_source(id, text) {
+            Err(error) => {
+                eprint!("{}", Diagnostic::from(error).render(&sources));
+                failed = true;
+            }
+            Ok(formatted) if formatted == *text => {}
+            Ok(_) if check => {
+                println!("{}", path.display());
+                failed = true;
+            }
+            Ok(formatted) => {
+                if let Err(error) = fs::write(&path, formatted) {
+                    eprintln!("error: cannot write `{}`: {error}", path.display());
+                    failed = true;
+                }
+            }
+        }
+    }
+    match failed {
+        true => Ok(ExitCode::FAILURE),
+        false => Ok(ExitCode::SUCCESS),
+    }
 }
 
 /// A compiled design, with its sources.
@@ -1358,6 +1426,55 @@ module Core<const W: uint>(x: in u<W>) -> (y: out u<W>, z: out bool) {
             error.starts_with("error[DuplicateName]: `Inv` is defined more than once"),
             "{error}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fmt_rewrites_the_spool_and_check_changes_nothing() {
+        let root = scratch("fmt");
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::write(root.join("wire.toml"), "[spool]\nname = \"chip\"\n").unwrap();
+        let messy = "const  A: uint=1;";
+        let tidy = "const A: uint = 1;\n";
+        let broken = "const B: uint = ;\n";
+        fs::write(root.join("src/root.wire"), messy).unwrap();
+        fs::write(root.join("src/sub.wire"), tidy).unwrap();
+        fs::write(root.join("src/sub/deep.wire"), messy).unwrap();
+        fs::write(root.join("notes.wire"), messy).unwrap();
+        let sources = Sources {
+            spool: Some(root.clone()),
+            file: None,
+        };
+        let read = |path: &str| fs::read_to_string(root.join(path)).unwrap();
+
+        assert_eq!(fmt(&sources, true).unwrap(), ExitCode::FAILURE);
+        assert_eq!(read("src/root.wire"), messy);
+        assert_eq!(fmt(&sources, false).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(read("src/root.wire"), tidy);
+        assert_eq!(read("src/sub/deep.wire"), tidy);
+        assert_eq!(read("notes.wire"), messy, "only the spool's sources");
+        assert_eq!(fmt(&sources, true).unwrap(), ExitCode::SUCCESS);
+
+        // A file that does not parse stays as it is, and the others are
+        // still formatted.
+        fs::write(root.join("src/sub.wire"), broken).unwrap();
+        fs::write(root.join("src/root.wire"), messy).unwrap();
+        assert_eq!(fmt(&sources, false).unwrap(), ExitCode::FAILURE);
+        assert_eq!(read("src/sub.wire"), broken);
+        assert_eq!(read("src/root.wire"), tidy);
+
+        // So does a file that cannot be read.
+        fs::write(root.join("src/sub.wire"), [0xff, 0xfe]).unwrap();
+        fs::write(root.join("src/sub/deep.wire"), messy).unwrap();
+        assert_eq!(fmt(&sources, false).unwrap(), ExitCode::FAILURE);
+        assert_eq!(read("src/sub/deep.wire"), tidy);
+
+        let file = Sources {
+            spool: None,
+            file: Some(root.join("notes.wire")),
+        };
+        assert_eq!(fmt(&file, false).unwrap(), ExitCode::SUCCESS);
+        assert_eq!(read("notes.wire"), tidy);
         let _ = fs::remove_dir_all(&root);
     }
 

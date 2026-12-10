@@ -97,8 +97,6 @@ pub struct BitPattern {
 #[strum_discriminants(name(TokenKind), derive(Hash))]
 #[logos(error = LexErrorKind)]
 #[logos(skip r"[ \t\r\n\x0B\x0C]+")]
-#[logos(skip(r"//[^\r\n]*", allow_greedy = true))]
-#[logos(skip(r"/\*", skip_block_comment))]
 pub enum Token {
     #[regex(r"[A-Za-z_][A-Za-z0-9_]*", |lexer| Symbol::from(lexer.slice()))]
     Ident(Symbol),
@@ -126,6 +124,14 @@ pub enum Token {
         allow_greedy = true
     )]
     DocComment(Box<str>),
+
+    /// `// text`, or `////` and longer runs of slashes. [`lex`] drops it.
+    #[regex(r"//[^\r\n]*", allow_greedy = true)]
+    LineComment,
+
+    /// `/* text */`, nested. [`lex`] drops it.
+    #[token("/*", lex_block_comment)]
+    BlockComment,
 
     #[token("use")]
     Use,
@@ -284,6 +290,7 @@ impl TokenKind {
             TokenKind::Int => "integer",
             TokenKind::BitPattern => "bit pattern",
             TokenKind::DocComment => "doc comment",
+            TokenKind::LineComment | TokenKind::BlockComment => "comment",
             TokenKind::String => "string",
             TokenKind::Use => "`use`",
             TokenKind::Pub => "`pub`",
@@ -370,6 +377,7 @@ impl std::fmt::Display for TokenKind {
             Self::BitPattern => "a bit pattern",
             Self::String => "a string",
             Self::DocComment => "a doc comment",
+            Self::LineComment | Self::BlockComment => "a comment",
             Self::Use => "`use`",
             Self::Pub => "`pub`",
             Self::Const => "`const`",
@@ -473,7 +481,15 @@ pub enum LexErrorKind {
 
 pub type LexResult<T> = Result<T, LexError>;
 
+/// The tokens of `source`, without line and block comments.
 pub fn lex(source_id: SourceId, source: &str) -> LexResult<Vec<Spanned<Token>>> {
+    let mut tokens = lex_with_comments(source_id, source)?;
+    tokens.retain(|token| !matches!(token.value, Token::LineComment | Token::BlockComment));
+    Ok(tokens)
+}
+
+/// The tokens of `source`, line and block comments included.
+pub fn lex_with_comments(source_id: SourceId, source: &str) -> LexResult<Vec<Spanned<Token>>> {
     let source_len = u32::try_from(source.len()).map_err(|_| LexError {
         kind: LexErrorKind::SourceTooLarge,
         span: Span::new(source_id, 0, 0),
@@ -681,7 +697,7 @@ fn decode_unicode_escape(source: &str) -> (usize, Option<char>) {
     (2 + end + 1, decoded)
 }
 
-fn skip_block_comment(lexer: &mut LogosLexer<'_, Token>) -> Result<(), LexErrorKind> {
+fn lex_block_comment(lexer: &mut LogosLexer<'_, Token>) -> Result<(), LexErrorKind> {
     let bytes = lexer.remainder().as_bytes();
     let mut depth = 1_usize;
     let mut index = 0;
