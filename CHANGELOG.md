@@ -6,6 +6,13 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.5.0](https://github.com/wire-lang/wire/compare/v0.4.0...v0.5.0) (2026-12-10)
+
+### Features
+
+* cli: wire fmt rewrites sources in the canonical layout
+* lsp: answer textDocument/formatting
+
 ## [v0.4.0](https://github.com/wire-lang/wire/compare/v0.3.0...v0.4.0) (2026-12-10)
 
 ### Breaking Changes
