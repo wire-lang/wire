@@ -135,3 +135,29 @@ fn an_inout_port_without_an_argument_is_named_as_one() {
     assert_eq!(<&str>::from(lower_error(source)), "UndrivenSignal");
     assert_eq!(error_text(source), "Pad(a: a)");
 }
+
+const DOMAINS: &str = "module M<domain D>(x: in bool @D) -> (y: out bool @D) { y = x; }
+    module N<domain D, const W: uint>(x: in u<W> @D) -> (y: out u<W> @D) { y = x; }";
+
+#[test]
+fn instances_before_inference_are_named_as_calls() {
+    let top = |body: &str| {
+        format!("{DOMAINS} #[top] module Top(x: in bool, w: in u<4>) -> (y: out bool) {{ {body} }}")
+    };
+    let cases = [
+        ("let m = M(x); y = m.a;", "`M` has no output `a`", "a"),
+        ("y = M(z: x);", "`M` has no input `z`", "z"),
+        ("y = M(x, x);", "`M` takes 1 argument, found 2", "x"),
+        ("y = M();", "input `x` of `M` has no argument", "M()"),
+        (
+            "let n = N::<_, 4>(w); y = n.a;",
+            "`N::<_, 4>` has no output `a`",
+            "a",
+        ),
+    ];
+    for (body, message, text) in cases {
+        let source = top(body);
+        assert_eq!(lower_error(&source).to_string(), message, "{body}");
+        assert_eq!(error_text(&source), text, "{body}");
+    }
+}

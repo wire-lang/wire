@@ -154,12 +154,17 @@ impl Params {
         }
     }
 
+    /// Domain arguments still to infer are left out at the end and `_` elsewhere.
     fn listed(&self, name: &Symbol, open: &str, domains: &Domains) -> Symbol {
-        if self.0.is_empty() {
+        let known = self
+            .0
+            .iter()
+            .rposition(|(_, bound)| *bound != Bound::Inferred)
+            .map_or(0, |last| last + 1);
+        if known == 0 {
             return name.clone();
         }
-        let arguments: Vec<String> = self
-            .0
+        let arguments: Vec<String> = self.0[..known]
             .iter()
             .map(|(_, bound)| bound.written(domains))
             .collect();

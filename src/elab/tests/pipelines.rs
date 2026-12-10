@@ -667,7 +667,7 @@ fn latencies_are_bounded() {
     let source = program(items, "y = p(a);");
     assert_eq!(
         lower_error(&source),
-        ElabErrorKind::ElaborationLimit(Limit::Steps(Symbol::from("d::<100000000, _>")))
+        ElabErrorKind::ElaborationLimit(Limit::Steps(Symbol::from("d::<100000000>")))
     );
     assert_eq!(error_text(&source), "d::<100000000>(a)");
 }

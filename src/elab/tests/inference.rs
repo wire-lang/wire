@@ -249,7 +249,7 @@ fn pending_instances_name_what_is_known() {
         #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay::<8>(x: a); }";
     assert_eq!(
         lower_error(source).to_string(),
-        "`Delay::<8, _>` has no input `x`"
+        "`Delay::<8>` has no input `x`"
     );
 }
 
