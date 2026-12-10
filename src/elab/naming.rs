@@ -81,6 +81,23 @@ impl Lowerer<'_, '_> {
         Some(name)
     }
 
+    /// The pin of bundle `declared` in the current scope, if any, which
+    /// gives the prefix of its signals' names. Each signal is given its
+    /// own name by `give_pin`.
+    pub(super) fn take_bundle_pin(&mut self, declared: &Symbol) -> Option<Pinned> {
+        let key = (self.current, declared.clone());
+        self.pins.requested.remove(&key)
+    }
+
+    /// Records `name`, made from `pinned`, as a pinned name of a signal.
+    pub(super) fn give_pin(&mut self, pinned: &Pinned, name: Symbol) {
+        let given = Pinned {
+            name,
+            ..pinned.clone()
+        };
+        self.pins.given.push((given, None));
+    }
+
     /// `DuplicateName` for a pinned name equal to another, to a flattened
     /// port in `ports`, to a clock or reset in `clockings`, or, for an
     /// instance, to a name declared inside its module.

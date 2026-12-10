@@ -4,15 +4,17 @@
 use std::collections::HashMap;
 
 use crate::ast::{self, Direction, ExprKind, GenericParamKind, TypeKind};
+use crate::ir::DomainId;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::aggregate::Naming;
 use super::comb::Target;
 use super::comptime::Names;
-use super::domain::Term;
+use super::domain::{Pin, Term};
 use super::error::{DirectionProblem, ElabErrorKind, ElabResult, GenericProblem, error};
 use super::generics::{argument_name, argument_span, wrong_kind};
+use super::naming::Pinned;
 use super::types::{DomainRef, Interface, InterfaceField, Ty, lower_port_type};
 use super::value::Comptime;
 use super::{Lowerer, SignaturePort, Value, check_reserved_word, duplicate};
@@ -63,6 +65,21 @@ pub(super) struct InterfaceValue {
     /// As messages name it: `s`, `fifo.pop`, `s.req`.
     pub(super) name: Symbol,
     pub(super) fields: Vec<(Symbol, Member)>,
+    /// Whether it is a bundle: a value of the body with no side, whose
+    /// fields are all `Driven` and all read.
+    pub(super) bundle: bool,
+}
+
+impl InterfaceValue {
+    /// Whether this value connects to one of type `other`. Each must be
+    /// the flip of the other, unless either is a bundle, which connects to
+    /// its type and to its flip.
+    pub(super) fn connects_to(&self, other: Ty, other_bundle: bool) -> bool {
+        match self.bundle || other_bundle {
+            true => self.ty == other || self.ty == other.flip(),
+            false => self.ty == other.flip(),
+        }
+    }
 }
 
 /// A field of an interface value.
@@ -464,6 +481,118 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
+    /// `let name: ty;` where `ty` is an interface type: declares a bundle
+    /// and returns `true`. Returns `false` for any other type.
+    pub(super) fn declare_bundle(&mut self, name: &ast::Ident, ty: &ast::Type) -> ElabResult<bool> {
+        let (written, domain) = match &ty.kind {
+            TypeKind::Domain { ty, domain } => (ty.as_ref(), Some(domain)),
+            _ => (ty, None),
+        };
+        let mut unflipped = written;
+        while let TypeKind::Flip(inner) = &unflipped.kind {
+            unflipped = inner;
+        }
+        let interface = match &unflipped.kind {
+            TypeKind::Path { path, .. } => self.names().interface_generics(path).is_some(),
+            _ => false,
+        };
+        if !interface {
+            return Ok(false);
+        }
+
+        let names = Names {
+            params: &self.params,
+            ..self.names()
+        };
+        let (lowered, domains) = port_type(written, names, &|domain| names.domain(domain))?;
+        let domain = domain.map(|domain| names.domain(domain)).transpose()?;
+        let pinned = self.take_bundle_pin(&name.value);
+        let prefix = pinned
+            .as_ref()
+            .map_or(&name.value, |pinned| &pinned.name)
+            .clone();
+        let value = self.bundle(
+            lowered,
+            prefix.as_str(),
+            name.value.as_str(),
+            domain,
+            &domains,
+            pinned.as_ref(),
+            name.span,
+        );
+        self.interfaces.push(value);
+        let index = self.interfaces.len() - 1;
+        self.define(name, super::Binding::Interface(index))?;
+        Ok(true)
+    }
+
+    /// A bundle of interface type `ty`, its signals named `prefix_field`
+    /// and written `written.field`, declared at `span`. A field without a
+    /// domain of its own is in `domain`, if given. `domains` stand for the
+    /// interface's domain parameters.
+    #[allow(clippy::too_many_arguments)]
+    fn bundle(
+        &mut self,
+        ty: Ty,
+        prefix: &str,
+        written: &str,
+        domain: Option<DomainId>,
+        domains: &[DomainId],
+        pinned: Option<&Pinned>,
+        span: Span,
+    ) -> InterfaceValue {
+        let (definition, _) = ty.as_interface().expect("a bundle has an interface type");
+        let resolve = |domain: DomainRef| match domain {
+            DomainRef::Domain(id) => id,
+            DomainRef::Param(index) => domains[index],
+        };
+        let mut fields = Vec::new();
+        for field in &definition.fields {
+            let name = format!("{prefix}_{}", field.name);
+            let field_written = format!("{written}.{}", field.name);
+            let field_domain = field.domain.map(resolve).or(domain);
+            let member = match field.ty.is_interface() {
+                true => {
+                    let nested: Vec<DomainId> = field.domains.iter().map(|&d| resolve(d)).collect();
+                    Member::Interface(self.bundle(
+                        field.ty,
+                        &name,
+                        &field_written,
+                        field_domain,
+                        &nested,
+                        pinned,
+                        span,
+                    ))
+                }
+                false => {
+                    let target = self.bundle_signal(field.ty, &name, &field_written, span);
+                    if let Some(pinned) = pinned {
+                        self.give_pin(pinned, Symbol::from(name.as_str()));
+                        let wire = self.signal(target).wire;
+                        self.nodes[wire.node.0 as usize].pinned = true;
+                    }
+                    if let Some(field_domain) = field_domain {
+                        let wire = self.signal(target).wire;
+                        let ident = ast::Ident {
+                            value: Symbol::from(field_written.as_str()),
+                            span,
+                        };
+                        self.domain_pins
+                            .insert(wire.node, Pin::new(field_domain, &ident, None));
+                    }
+                    Member::Driven(target)
+                }
+            };
+            fields.push((field.name.clone(), member));
+        }
+        InterfaceValue {
+            ty,
+            name: Symbol::from(written),
+            fields,
+            bundle: true,
+        }
+    }
+
     /// Whether `name` is a local, which hides the module's names.
     fn shadowed(&self, name: &ast::Ident) -> bool {
         if self.isolated() {
@@ -579,7 +708,14 @@ impl<'a> Lowerer<'a, '_> {
     ) -> ElabResult<()> {
         let left = self.interface_operand(left)?;
         let right_value = self.interface_operand(right)?;
-        if right_value.ty != left.ty.flip() {
+        if left.bundle && right_value.bundle {
+            let problem = DirectionProblem::Bundles {
+                left: left.name.clone(),
+                right: right_value.name.clone(),
+            };
+            return Err(error(ElabErrorKind::InvalidDirection(problem), span));
+        }
+        if !left.connects_to(right_value.ty, right_value.bundle) {
             return Err(error(
                 ElabErrorKind::TypeMismatch {
                     expected: left.ty.flip(),
@@ -631,6 +767,16 @@ impl<'a> Lowerer<'a, '_> {
                 (Member::Read(value), Member::Driven(target)) => {
                     let written = Symbol::from(format!("{}.{name}", b.name).as_str());
                     self.drive_member(*target, written, *value, span)?;
+                }
+                // A bundle's field drives the field the other side's module drives.
+                (Member::Driven(left), Member::Driven(right)) if a.bundle != b.bundle => {
+                    let (field, other, side) = match a.bundle {
+                        true => (*left, *right, b),
+                        false => (*right, *left, a),
+                    };
+                    let value = self.signal(field).wire;
+                    let written = Symbol::from(format!("{}.{name}", side.name).as_str());
+                    self.drive_member(other, written, value, span)?;
                 }
                 _ => {
                     unreachable!("an interface and its flip pair each driven field with a read one")
@@ -687,6 +833,7 @@ impl<'a> Lowerer<'a, '_> {
             ty: if flip { ty.flip() } else { *ty },
             name: Symbol::from(name),
             fields,
+            bundle: false,
         }
     }
 }

@@ -503,7 +503,7 @@ fn interfaces_are_not_values() {
         ElabErrorKind::NotPackable("Stream<u<8>>".into())
     );
     assert_eq!(
-        not_packable("let r: flip Stream<u<8>>;"),
+        not_packable("let r: flip Stream<u<8>> = src;"),
         ElabErrorKind::NotPackable("flip Stream<u<8>>".into())
     );
 

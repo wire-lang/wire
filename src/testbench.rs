@@ -2211,6 +2211,58 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn renamed_ports_and_bundles_match_verilator() {
+        differential(
+            r#"interface Stream<T> { valid: out bool, ready: in bool, data: out T }
+            interface Bus { addr: out u<4>, rdata: in u<8> }
+
+            module Skid<T>(
+                #[name(valid = "tvalid", ready = "tready", data = "tdata")] src: Stream<T>,
+            ) -> (#[name("m_axis")] dst: Stream<T>) {
+                reg full: bool = false;
+                reg held: T;
+                src.ready = !full;
+                dst.valid = full || src.valid;
+                dst.data = if full { held } else { src.data };
+                comb {
+                    if full {
+                        if dst.ready { full.next = false; }
+                    } else if src.valid && !dst.ready {
+                        full.next = true;
+                        held.next = src.data;
+                    }
+                }
+            }
+
+            #[top]
+            module M(
+                #[name("mem")] bus: out Bus,
+                #[name("s_axis", data = "tdata")] src: Stream<u<8>>,
+                go: in bool,
+            ) -> (
+                #[name(valid = "tvalid", ready = "tready", data = "tdata")] dst: Stream<u<8>>,
+                #[name("count")] n: out u<4>,
+            ) {
+                reg c: u<4> = 0;
+                #[name("mid")] let a: Stream<u<8>>;
+                a <> Skid(src);
+                let b: flip Stream<u<8>>;
+                comb {
+                    b.valid = a.valid && go;
+                    b.data = a.data ^ bus.rdata;
+                }
+                a.ready = b.ready && go;
+                dst <> Skid(b);
+                c.next = if a.valid && a.ready { c +% 1 } else { c };
+                bus.addr = c;
+                n = c;
+            }"#,
+            128,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn pipelines_match_verilator() {
         differential(
             "struct Pair { lo: u<8>, hi: s<5> }

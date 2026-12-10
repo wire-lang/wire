@@ -256,6 +256,9 @@ pub enum DirectionProblem {
     /// The extern module's port, as messages name it.
     #[error("the argument of `inout` port `{0}` must be an `inout` port of this module")]
     Argument(Symbol),
+    /// The two bundles, as messages name them.
+    #[error("`{left}` and `{right}` are both bundles, so neither side of `<>` drives")]
+    Bundles { left: Symbol, right: Symbol },
 }
 
 /// How a clock or reset gets a second source.

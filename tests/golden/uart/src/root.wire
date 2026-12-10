@@ -176,43 +176,29 @@ pub module UartRx<const W: uint>(rxd: in bool, prescale: in u<16>) -> (
     }
 }
 
-/// Plain `data`, `valid` and `ready` signals as a `Stream`.
-module AsStream<T>(data: in T, valid: in bool) -> (ready: out bool, dst: Stream<T>) {
-    dst.valid = valid;
-    dst.data = data;
-    ready = dst.ready;
-}
-
 /// The transmitter and the receiver, with the AXI4-Stream port names of the
 /// original.
 #[top]
 module uart<const DATA_WIDTH: uint = 8>(
-    s_axis_tdata: in u<DATA_WIDTH>,
-    s_axis_tvalid: in bool,
-    m_axis_tready: in bool,
+    #[name(valid = "tvalid", ready = "tready", data = "tdata")]
+    s_axis: in Stream<u<DATA_WIDTH>>,
     rxd: in bool,
     prescale: in u<16>,
 ) -> (
-    s_axis_tready: out bool,
-    m_axis_tdata: out u<DATA_WIDTH>,
-    m_axis_tvalid: out bool,
+    #[name(valid = "tvalid", ready = "tready", data = "tdata")]
+    m_axis: out Stream<u<DATA_WIDTH>>,
     txd: out bool,
     tx_busy: out bool,
     rx_busy: out bool,
     rx_overrun_error: out bool,
     rx_frame_error: out bool,
 ) {
-    let s_axis = AsStream(s_axis_tdata, s_axis_tvalid);
-    s_axis_tready = s_axis.ready;
-
-    let tx = UartTx(s_axis.dst, prescale);
+    let tx = UartTx(s_axis, prescale);
     txd = tx.txd;
     tx_busy = tx.busy;
 
     let rx = UartRx::<DATA_WIDTH>(rxd, prescale);
-    m_axis_tdata = rx.dst.data;
-    m_axis_tvalid = rx.dst.valid;
-    rx.dst.ready = m_axis_tready;
+    m_axis <> rx.dst;
     rx_busy = rx.busy;
     rx_overrun_error = rx.overrun_error;
     rx_frame_error = rx.frame_error;
@@ -224,10 +210,12 @@ module uart<const DATA_WIDTH: uint = 8>(
 module loopback_delivers_words() {
     // Offers 0x00, 0x35, 0x6a, ... and steps at each transfer.
     reg word: u<8> = 0;
-    let words = AsStream(word, true);
+    let words: Stream<u<8>>;
+    words.valid = true;
+    words.data = word;
     word.next = if words.ready { word +% 0x35 } else { word };
 
-    let tx = UartTx(words.dst, 1);
+    let tx = UartTx(words, 1);
     let rx = UartRx::<8>(tx.txd, 1);
     rx.dst.ready = true;
 

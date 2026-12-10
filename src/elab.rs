@@ -2541,6 +2541,9 @@ impl<'a> Lowerer<'a, '_> {
         let Some(ty) = ty else {
             unreachable!("the parser requires a type or a value");
         };
+        if self.declare_bundle(name, ty)? {
+            return Ok(());
+        }
         let index = self.let_slots.len();
         self.define(name, Binding::Slot(index))?;
 
@@ -2560,6 +2563,23 @@ impl<'a> Lowerer<'a, '_> {
         });
         self.split_elements(Target::Let(index));
         Ok(())
+    }
+
+    /// A field of a bundle: a value-less `let` of type `ty`, named `name`
+    /// in Verilog and `written` in messages, driven whole.
+    fn bundle_signal(&mut self, ty: Ty, name: &str, written: &str, span: Span) -> Target {
+        let wire = self.push_placeholder_wire(ty, span);
+        let iteration = self.module.iteration(self.current);
+        let node = &mut self.nodes[wire.node.0 as usize];
+        node.name = Some(Symbol::from(name));
+        node.iteration = iteration;
+        self.let_slots.push(Signal {
+            name: Symbol::from(written),
+            wire,
+            drivers: Drivers::default(),
+            span,
+        });
+        Target::Let(self.let_slots.len() - 1)
     }
 
     fn declare_register(
@@ -3109,6 +3129,7 @@ mod tests {
     mod assertions;
     mod bits;
     mod branches;
+    mod bundles;
     mod comb;
     mod comptime;
     mod comptime_values;

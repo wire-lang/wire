@@ -30,4 +30,4 @@ Regenerate it with `cargo xtask synth` after accepting new golden output. It was
 | dsp_mult | 78 | 4 | 0 | 0 | 1 |
 | femtorv32 | 1006 | 578 | 191 | 12 | 0 |
 | spi_master | 135 | 46 | 44 | 0 | 0 |
-| uart | 272 | 76 | 80 | 0 | 0 |
+| uart | 273 | 77 | 80 | 0 | 0 |

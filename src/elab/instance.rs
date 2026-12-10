@@ -427,7 +427,7 @@ impl<'a> Lowerer<'a, '_> {
                 Shape::Leaf { index: leaf, .. } => leaf,
                 Shape::Interface { ty, .. } => {
                     let value = self.interface_operand(&argument.value)?;
-                    if value.ty != ty {
+                    if value.ty != ty && !(value.bundle && value.ty == ty.flip()) {
                         return Err(error(
                             ElabErrorKind::TypeMismatch {
                                 expected: ty,
