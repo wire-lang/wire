@@ -1,9 +1,11 @@
 name: Release
 
-# A v* tag builds the archives for every platform, signs them with packslip,
-# and publishes them as a GitHub release, with the install script and the
-# packslip bundle. For stable tags it then rewrites the Homebrew formula in
-# wire-lang/homebrew-tap and runs install.yml on what the release published.
+# A v* tag builds the archives for every platform and wire.wasm for the
+# website's playground, signs the archives with packslip, and publishes them
+# as a GitHub release, with the install script and the packslip bundle. For
+# stable tags it then rewrites the Homebrew formula in wire-lang/homebrew-tap,
+# runs install.yml on what the release published, and sends wire-lang.org a
+# wire-release event, which moves the site to the new version.
 # Tags with a "-" (v0.2.0-rc.1) become prereleases. Running it by hand is a
 # dry run that only uploads the archives as an artifact.
 #
@@ -75,6 +77,15 @@ jobs:
             echo "::error::The secret HOMEBREW_TAP_KEY is not set"
             exit 1
           fi
+      - name: Check the site's dispatch token is set
+        if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+        env:
+          SITE_DISPATCH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+        run: |
+          if [[ -z "$SITE_DISPATCH_TOKEN" ]]; then
+            echo "::error::The secret SITE_DISPATCH_TOKEN is not set"
+            exit 1
+          fi
       - if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -123,7 +134,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-unknown-linux-musl,x86_64-unknown-linux-musl
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-unknown-linux-musl,x86_64-unknown-linux-musl,wasm32-wasip1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Tag caches are only visible to the same tag, so only dry runs on
@@ -163,6 +174,10 @@ jobs:
             echo "::warning::MACOS_CERT_P12 is not set, so the macOS executables are not signed"
           fi
           packaging/package.sh target/dist
+      - name: Build wire.wasm
+        run: |
+          cargo build --locked --target wasm32-wasip1 --profile dist
+          cp target/wasm32-wasip1/dist/wire.wasm target/dist/
       - name: Smoke test
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -184,6 +199,15 @@ jobs:
           }
           check wire-x86_64-unknown-linux-musl/wire
           check qemu-aarch64-static wire-aarch64-unknown-linux-musl/wire
+          cat > wasi.mjs <<'JS'
+          import { readFileSync } from 'node:fs';
+          import { WASI } from 'node:wasi';
+          const [wasm, ...args] = process.argv.slice(2);
+          const wasi = new WASI({ version: 'preview1', args: ['wire', ...args], returnOnExit: true });
+          const module = await WebAssembly.compile(readFileSync(wasm));
+          process.exitCode = wasi.start(await WebAssembly.instantiate(module, wasi.getImportObject()));
+          JS
+          check node --no-warnings wasi.mjs "$GITHUB_WORKSPACE/target/dist/wire.wasm"
           if [[ "$SIGNED" == true ]]; then
             rcodesign verify wire-aarch64-apple-darwin/wire
             rcodesign verify wire-x86_64-apple-darwin/wire
@@ -191,7 +215,9 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wire-archives
-          path: target/dist/wire-*.tar.gz
+          path: |
+            target/dist/wire-*.tar.gz
+            target/dist/wire.wasm
           if-no-files-found: error
 
   # The packslip bundle is the release's signed manifest: each archive's
@@ -263,7 +289,7 @@ jobs:
           cd dist
           sha256sum -- * > SHA256SUMS
           cat SHA256SUMS
-          # SHA256SUMS lists the archives only.
+          # SHA256SUMS lists the archives and wire.wasm.
           cp ../src/packaging/install.sh ../packslip/packslip.sigstore.json .
           flags=()
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
@@ -321,3 +347,19 @@ jobs:
     with:
       published: true
       version: ${{ needs.version.outputs.version }}
+
+  # The site pins the wire version it documents. This event makes it build
+  # against the new release, and either commit the new version and deploy, or
+  # open a pull request when a page no longer matches what wire prints.
+  site:
+    if: github.ref_type == 'tag' && !contains(github.ref_name, '-')
+    needs: [version, release]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Send wire-lang.org a wire-release event
+        env:
+          GH_TOKEN: ${{ secrets.SITE_DISPATCH_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          gh api repos/wire-lang/wire-lang.org/dispatches \
+            -f event_type=wire-release -f "client_payload[version]=$VERSION"
