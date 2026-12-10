@@ -43,6 +43,7 @@ pub struct Source<'s> {
 }
 
 /// The compiler thread's stack size, with room for `MAX_DEPTH` nested constants in debug builds.
+#[cfg_attr(target_family = "wasm", allow(dead_code))]
 const STACK_SIZE: usize = 64 << 20;
 
 /// Lexes, parses and elaborates `source`'s top module and its instances.
@@ -230,6 +231,7 @@ pub fn program(files: Vec<ProgramFile>) -> Program {
 }
 
 /// Runs `compile` on a thread with a large stack.
+#[cfg(not(target_family = "wasm"))]
 pub fn on_compiler_thread<T: Send>(compile: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|scope| {
         let compiling = std::thread::Builder::new()
@@ -240,4 +242,11 @@ pub fn on_compiler_thread<T: Send>(compile: impl FnOnce() -> T + Send) -> T {
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })
+}
+
+/// Runs `compile` on the current thread. WebAssembly has no threads, so the
+/// linker gives the main stack `STACK_SIZE` instead.
+#[cfg(target_family = "wasm")]
+pub fn on_compiler_thread<T: Send>(compile: impl FnOnce() -> T + Send) -> T {
+    compile()
 }

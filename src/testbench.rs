@@ -2,6 +2,7 @@
 //! fixed sequence of edges and compares every output with expected values.
 
 use std::fmt::Write;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -220,11 +221,22 @@ pub fn scratch_directory() -> PathBuf {
 fn on_path(name: &str) -> bool {
     env::var_os("PATH").is_some_and(|path| {
         env::split_paths(&path).any(|directory| {
-            fs::metadata(directory.join(name)).is_ok_and(|metadata| {
-                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
-            })
+            fs::metadata(directory.join(name))
+                .is_ok_and(|metadata| metadata.is_file() && executable(&metadata))
         })
     })
+}
+
+/// Whether `metadata`'s permissions let anyone run the file.
+#[cfg(unix)]
+fn executable(metadata: &fs::Metadata) -> bool {
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+/// Outside Unix, every file counts as executable.
+#[cfg(not(unix))]
+fn executable(_: &fs::Metadata) -> bool {
+    true
 }
 
 fn verilator(directory: &Path, arguments: &[&str]) -> Result<(), String> {

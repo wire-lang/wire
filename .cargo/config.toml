@@ -1,2 +1,6 @@
 [alias]
 xtask = "run --package xtask --"
+
+# WebAssembly has no threads, so the compiler runs on the main stack. Its size is `STACK_SIZE`.
+[target.wasm32-wasip1]
+rustflags = ["-C", "link-arg=-zstack-size=67108864"]
