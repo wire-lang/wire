@@ -260,18 +260,12 @@ fn invalid_name_and_params_attributes() {
         extern module Ip(#[name(\"x\")] s: in I) -> ();
         #[top]
         module Top(s: in I) -> () { Ip(s); }";
-    assert!(expected(lower_error(source), "name"));
+    let design = lower_source(source).unwrap();
+    assert_eq!(design.modules[0].inputs[0].name.as_str(), "x_v");
 }
 
 #[test]
 fn attributes_are_checked_where_they_are_written() {
-    let source = "#[top]
-        module Top(#[name(\"x\")] a: in bool) -> (y: out bool) { y = a; }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::UnknownName("name".into())
-    );
-
     let source = "interface I { #[name(\"x\")] v: out bool }
         #[top]
         module Top(a: in bool) -> (y: out bool) { y = a; }";

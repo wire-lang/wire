@@ -6,30 +6,27 @@
 // A port of rtl/dsp_mult.v from alexforencich/verilog-dsp
 // (Copyright (c) 2015 Alex Forencich, MIT license).
 
-/// An AXI-stream style bus. A word transfers at each edge where `tvalid`
-/// and `tready` are both true.
-interface Axis<T> {
-    tdata: out T,
-    tvalid: out bool,
-    tready: in bool,
-}
+use std::stream::Stream;
 
 /// Multiplies the words of `input_a` and `input_b` pair by pair.
 ///
 /// The handshake has no register: a pair is taken at each edge where both
 /// inputs offer a word and `output` takes one. Every register loads at
-/// those edges only, so `output.tdata` is the product of the pair taken
+/// those edges only, so `output.data` is the product of the pair taken
 /// four transfers earlier, and 0 for the first four after reset.
 module DspMult<const WIDTH: uint = 16>(
-    input_a: in Axis<s<WIDTH>>,
-    input_b: in Axis<s<WIDTH>>,
+    #[name(valid = "tvalid", ready = "tready", data = "tdata")]
+    input_a: in Stream<s<WIDTH>>,
+    #[name(valid = "tvalid", ready = "tready", data = "tdata")]
+    input_b: in Stream<s<WIDTH>>,
 ) -> (
-    output: out Axis<s<{2 * WIDTH}>>,
+    #[name(valid = "tvalid", ready = "tready", data = "tdata")]
+    output: out Stream<s<{2 * WIDTH}>>,
 ) {
-    let transfer = input_a.tvalid && input_b.tvalid && output.tready;
-    input_a.tready = input_b.tvalid && output.tready;
-    input_b.tready = input_a.tvalid && output.tready;
-    output.tvalid = input_a.tvalid && input_b.tvalid;
+    let transfer = input_a.valid && input_b.valid && output.ready;
+    input_a.ready = input_b.valid && output.ready;
+    input_b.ready = input_a.valid && output.ready;
+    output.valid = input_a.valid && input_b.valid;
 
     // Two registers per operand, one for the product and one for the
     // output: the A, B, M and P registers of a DSP block.
@@ -41,13 +38,13 @@ module DspMult<const WIDTH: uint = 16>(
     reg result: s<{2 * WIDTH}> = 0;
     comb {
         if transfer {
-            a0.next = input_a.tdata;
+            a0.next = input_a.data;
             a1.next = a0;
-            b0.next = input_b.tdata;
+            b0.next = input_b.data;
             b1.next = b0;
             product.next = a1 * b1;
             result.next = product;
         }
     }
-    output.tdata = result;
+    output.data = result;
 }

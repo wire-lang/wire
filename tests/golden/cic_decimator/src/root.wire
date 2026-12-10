@@ -17,13 +17,7 @@
 //
 //         Integrate    Decimate     Comb
 
-/// An AXI-stream style bus. A word transfers at each edge where `tvalid`
-/// and `tready` are both true.
-interface Axis<T> {
-    tdata: out T,
-    tvalid: out bool,
-    tready: in bool,
-}
+use std::stream::Stream;
 
 /// A decimator of `N` integrators and `N` comb stages, each comb with a
 /// delay of `M` output samples. `rate` input samples give one output
@@ -38,22 +32,24 @@ module CicDecimator<
     const N: uint = 2,
     const REG_WIDTH: uint = WIDTH + clog2(pow(RMAX * M, N)),
 >(
-    input: in Axis<s<WIDTH>>,
+    #[name(valid = "tvalid", ready = "tready", data = "tdata")]
+    input: in Stream<s<WIDTH>>,
     rate: in u<clog2(RMAX + 1)>,
 ) -> (
-    output: out Axis<s<REG_WIDTH>>,
+    #[name(valid = "tvalid", ready = "tready", data = "tdata")]
+    output: out Stream<s<REG_WIDTH>>,
 ) {
     assert REG_WIDTH >= WIDTH, "the registers hold at least an input sample";
 
     // The place of the next input sample in its output period. The sample
     // at place 0 is taken at the edge where an output word leaves, so it
-    // waits for `output.tready`.
+    // waits for `output.ready`.
     reg cycle: u<clog2(RMAX + 1)> = 0;
-    input.tready = output.tready || cycle != 0;
-    output.tvalid = input.tvalid && cycle == 0;
+    input.ready = output.ready || cycle != 0;
+    output.valid = input.valid && cycle == 0;
 
-    let take = input.tvalid && input.tready;
-    let give = output.tvalid && output.tready;
+    let take = input.valid && input.ready;
+    let give = output.valid && output.ready;
 
     // A period has `rate` samples, or `RMAX` if `rate` is 0 or larger.
     let more = cycle < RMAX - 1 && (rate == 0 || cycle + 1 < rate);
@@ -68,7 +64,7 @@ module CicDecimator<
     reg sums: [s<REG_WIDTH>; N] = [0; N];
     comb {
         if take {
-            sums.next[0] = sums[0] +% (input.tdata as s<REG_WIDTH>);
+            sums.next[0] = sums[0] +% (input.data as s<REG_WIDTH>);
             for k in 1..N {
                 sums.next[k] = sums[k] +% sums[k - 1];
             }
@@ -91,5 +87,5 @@ module CicDecimator<
             }
         }
     }
-    output.tdata = diffs[N - 1];
+    output.data = diffs[N - 1];
 }

@@ -1,7 +1,7 @@
 warning: `input_b_tdata=65533` does not fit in s<16>, using -3
-        0 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tdata=0 output_tvalid=1
-    10000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tdata=0 output_tvalid=1
-    20000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tdata=0 output_tvalid=1
-    30000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tdata=0 output_tvalid=1
-    40000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tdata=-21 output_tvalid=1
-    50000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tdata=-21 output_tvalid=1
+        0 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=0
+    10000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=0
+    20000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=0
+    30000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=0
+    40000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=-21
+    50000 ps [Sys]: input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=-21

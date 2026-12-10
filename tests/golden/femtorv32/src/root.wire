@@ -247,9 +247,11 @@ fn current(state: State) -> State {
 /// The core. `RESET_ADDR` is where it starts, cut to `ADDR_WIDTH` bits, and
 /// `ADDR_WIDTH` is the width of the program counter and of every address it
 /// computes. `reset` is active low and is sampled at the clock edge.
-module Quark<const RESET_ADDR: u<32>, const ADDR_WIDTH: uint, domain D>(
+pub module FemtoRV32<const RESET_ADDR: u<32> = 0, const ADDR_WIDTH: uint = 24, domain D>(
     reset: in bool,
 ) -> (
+    /// Flattens to the original's ports: `mem_addr`, `mem_rdata`, ...
+    #[name("mem")]
     bus: out MemBus,
 ) @D {
     assert ADDR_WIDTH >= 2 && ADDR_WIDTH <= 32, "ADDR_WIDTH is from 2 to 32";
@@ -404,27 +406,4 @@ module Quark<const RESET_ADDR: u<32>, const ADDR_WIDTH: uint, domain D>(
 
     reg cycles: u<32> = 0;
     cycles.next = cycles +% 1;
-}
-
-/// The core with the original's ports. `mem` is a keyword, so no interface
-/// port can flatten to these names.
-pub module FemtoRV32<const RESET_ADDR: u<32> = 0, const ADDR_WIDTH: uint = 24, domain D>(
-    mem_rdata: in u<32>,
-    mem_rbusy: in bool,
-    mem_wbusy: in bool,
-    reset: in bool,
-) -> (
-    mem_addr: out u<32>,
-    mem_wdata: out u<32>,
-    mem_wmask: out u<4>,
-    mem_rstrb: out bool,
-) @D {
-    let core = Quark::<RESET_ADDR, ADDR_WIDTH, D>(reset: reset);
-    core.bus.rdata = mem_rdata;
-    core.bus.rbusy = mem_rbusy;
-    core.bus.wbusy = mem_wbusy;
-    mem_addr = core.bus.addr;
-    mem_wdata = core.bus.wdata;
-    mem_wmask = core.bus.wmask;
-    mem_rstrb = core.bus.rstrb;
 }

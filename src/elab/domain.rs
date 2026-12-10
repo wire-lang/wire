@@ -645,12 +645,12 @@ impl Lowerer<'_, '_> {
         };
 
         // Elements meet their output's domain first, so a mismatch is reported at the element's assignment.
-        for (output, elements) in outputs.iter().zip(elements) {
+        for ((output, name), elements) in outputs.iter().zip(output_names).zip(elements) {
             let port = self.nodes[output.node().0 as usize].span;
             for &(wire, at) in elements {
                 let value = self.visit(wire, &visit, &mut terms, &mut visiting, &mut unifier)?;
                 let declared = Term::Domain(output.domain);
-                let subject = (port, |_: &mut Unifier| format!("`{}`", output.name));
+                let subject = (port, |_: &mut Unifier| format!("`{name}`"));
                 self.drive(&mut unifier, value, declared, at, subject)?;
             }
         }

@@ -14,6 +14,7 @@ use super::domain::Term;
 use super::error::{DirectionProblem, ElabErrorKind, ElabResult, GenericProblem, error};
 use super::generics::{argument_name, argument_span, wrong_kind};
 use super::types::{DomainRef, Interface, InterfaceField, Ty, lower_port_type};
+use super::value::Comptime;
 use super::{Lowerer, SignaturePort, Value, check_reserved_word, duplicate};
 
 /// How a declared port maps to the flattened ports of its module.
@@ -201,6 +202,79 @@ pub(super) fn port_type<D>(
     Ok((lowered, domains))
 }
 
+/// What `#[name]` takes on a port.
+pub(super) const PORT_NAME_ARGUMENTS: &str =
+    "a name, a `str`, then `field = name` for fields of an interface port";
+
+/// The names `#[name]` gives a port: its own, and its fields'.
+#[derive(Default)]
+pub(super) struct PortNames {
+    /// The name that replaces the port's own, and where it is given.
+    pub(super) own: Option<(Symbol, Span)>,
+    /// For each renamed field of an interface port, its name.
+    pub(super) fields: HashMap<Symbol, Symbol>,
+}
+
+impl PortNames {
+    /// The names `#[name]` among `attributes` gives a port of type `ty`,
+    /// interface or not.
+    pub(super) fn read(attributes: &[ast::Attribute], ty: Ty, names: Names) -> ElabResult<Self> {
+        let Some(attribute) = super::extern_module::find(attributes, "name") else {
+            return Ok(Self::default());
+        };
+        let invalid = || super::invalid_attribute_arguments(attribute, PORT_NAME_ARGUMENTS);
+        let arguments = match attribute.arguments.as_deref() {
+            Some(arguments) if !arguments.is_empty() => arguments,
+            _ => return Err(invalid()),
+        };
+        let identifier = |expr: &ast::Expr| match super::comptime::require(expr, names)? {
+            Comptime::Str(name) if crate::verilog::is_identifier(name.as_str()) => Ok(name),
+            _ => Err(invalid()),
+        };
+
+        let mut renamed = Self::default();
+        let mut seen: HashMap<&Symbol, Span> = HashMap::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            let Some(field) = &argument.name else {
+                if index > 0 {
+                    return Err(invalid());
+                }
+                renamed.own = Some((identifier(&argument.value)?, argument.value.span));
+                continue;
+            };
+            let Some((definition, _)) = ty.as_interface() else {
+                return Err(invalid());
+            };
+            if !definition
+                .fields
+                .iter()
+                .any(|known| known.name == field.value)
+            {
+                return Err(error(
+                    ElabErrorKind::UnknownName(field.value.clone()),
+                    field.span,
+                ));
+            }
+            if let Some(first) = seen.insert(&field.value, field.span) {
+                return Err(duplicate(&field.value, first, field.span));
+            }
+            let name = identifier(&argument.value)?;
+            renamed.fields.insert(field.value.clone(), name);
+        }
+        Ok(renamed)
+    }
+}
+
+/// Where `port`'s flattened names are given: its `#[name]`'s first
+/// argument if that is a name, else its own name.
+pub(super) fn port_name_span(port: &ast::Port) -> Span {
+    let argument = super::extern_module::find(&port.attributes, "name")
+        .and_then(|attribute| attribute.arguments.as_deref())
+        .and_then(|arguments| arguments.first())
+        .filter(|argument| argument.name.is_none());
+    argument.map_or(port.name.span, |argument| argument.value.span)
+}
+
 /// The ports one port flattens to.
 pub(super) struct Flattened<'p> {
     pub(super) inputs: &'p mut Vec<SignaturePort>,
@@ -210,7 +284,8 @@ pub(super) struct Flattened<'p> {
 impl Flattened<'_> {
     /// Flattens interface `view`, the type the module sees, of port
     /// `name` (`written` in messages) in domain `domain`, whose domain
-    /// parameters stand for `domains`.
+    /// parameters stand for `domains`. A field in `renamed` takes its name
+    /// there in the flattened names.
     pub(super) fn interface(
         &mut self,
         view: Ty,
@@ -218,6 +293,7 @@ impl Flattened<'_> {
         written: &str,
         domain: Term,
         domains: &[Term],
+        renamed: &HashMap<Symbol, Symbol>,
     ) -> Shape {
         let (definition, flipped) = view.as_interface().expect("an interface type");
         let resolve = |domain: DomainRef| match domain {
@@ -227,7 +303,8 @@ impl Flattened<'_> {
 
         let mut fields = Vec::new();
         for field in &definition.fields {
-            let name = format!("{name}_{}", field.name);
+            let part = renamed.get(&field.name).unwrap_or(&field.name);
+            let name = format!("{name}_{part}");
             let written = format!("{written}.{}", field.name);
             let domain = field.domain.map(resolve).unwrap_or(domain);
             // The module drives a field whose direction, after every flip, is `out`.
@@ -239,7 +316,7 @@ impl Flattened<'_> {
                         false => field.ty,
                     };
                     let domains: Vec<Term> = field.domains.iter().map(|&d| resolve(d)).collect();
-                    self.interface(nested, &name, &written, domain, &domains)
+                    self.interface(nested, &name, &written, domain, &domains, &HashMap::new())
                 }
                 false => self.leaf(!reversed, &name, &written, field.ty, domain),
             };

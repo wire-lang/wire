@@ -52,7 +52,10 @@ use extern_module::check_names;
 use function::{Called, Functions, check_parameters};
 use generate::{Projection, Statement, part_name};
 use instance::{DeferredInstance, DeferredState};
-use interface::{DeclaredPort, Flattened, InterfaceValue, Shape, not_a_value, port_type};
+use interface::{
+    DeclaredPort, Flattened, InterfaceValue, PortNames, Shape, not_a_value, port_name_span,
+    port_type,
+};
 use literal::constant;
 use memory::MemorySlot;
 use pipeline::{Pipeline, pipeline_module};
@@ -638,7 +641,7 @@ fn elaborate(
         }
         check_unique(&item.attributes)?;
         for (port, _) in declared_ports(&module.signature) {
-            check_attributes(&port.attributes, &[], &[])?;
+            extern_module::check_names(&port.attributes, &["name"])?;
         }
         let name = &module.signature.name;
         if is_test(item) {
@@ -1535,7 +1538,9 @@ fn lower<'a>(
         && let Some(inout) = ports.inouts.first()
     {
         let (port, _) = declared_ports(signature)
-            .find(|(port, _)| port.name.value == inout.name)
+            .zip(&ports.ports)
+            .find(|(_, declared)| matches!(declared.shape, Shape::Inout { index: 0 }))
+            .map(|(port, _)| port)
             .expect("an `inout` port is declared");
         let span = port.direction.as_ref().map_or(port.span, |at| at.span);
         let problem = DirectionProblem::Instantiated {
@@ -1552,8 +1557,8 @@ fn lower<'a>(
     );
     let mut flattened_names = Vec::new();
     for ((port, _), declared) in declared_ports(signature).zip(&ports.ports) {
-        if let Shape::Inout { .. } = declared.shape {
-            flattened_names.push((declared.name.clone(), port.name.span));
+        if let Shape::Inout { index } = declared.shape {
+            flattened_names.push((ports.inouts[index].name.clone(), port_name_span(port)));
         }
         let mut leaves = Vec::new();
         declared.shape.leaves(&mut leaves);
@@ -1563,7 +1568,7 @@ fn lower<'a>(
                 false => (&mut spans.1, &ports.outputs),
             };
             list[index] = port.span;
-            flattened_names.push((names[index].name.clone(), port.name.span));
+            flattened_names.push((names[index].name.clone(), port_name_span(port)));
         }
     }
 
@@ -1586,7 +1591,15 @@ fn lower<'a>(
         let domains = &lowerer.elaborator.domains;
         if output.reset && domains.get(output.domain.known()).reset.is_none() {
             let (port, _) = declared_ports(signature)
-                .find(|(port, _)| port.name.value == output.name)
+                .zip(&ports.ports)
+                .find(|(_, declared)| {
+                    declared.shape
+                        == Shape::Leaf {
+                            input: false,
+                            index,
+                        }
+                })
+                .map(|(port, _)| port)
                 .expect("a reset output is declared");
             let domain = output.domain.known();
             return Err(reset::missing_reset(domains, domain, port.ty.span));
@@ -1911,8 +1924,12 @@ fn module_ports(
         let direction = port_direction(port, listed);
         let clock = extern_module::clock_type(&port.ty).filter(|_| external);
         if clock.is_some() || direction == ast::Direction::Inout {
-            if let Some(first) = seen.insert(port.name.value.clone(), port.name.span) {
-                return Err(duplicate(&port.name.value, first, port.name.span));
+            let renamed = PortNames::read(&port.attributes, Ty::Bool, names)?;
+            let (own, at) = renamed
+                .own
+                .unwrap_or((port.name.value.clone(), port.name.span));
+            if let Some(first) = seen.insert(own.clone(), at) {
+                return Err(duplicate(&own, first, at));
             }
             let shape = match clock {
                 Some((signal, written)) => {
@@ -1947,10 +1964,7 @@ fn module_ports(
                     if !matches!(ty, Ty::Bool | Ty::U(_)) {
                         return Err(inout_type(port, Symbol::from(ty.to_string().as_str())));
                     }
-                    inouts.push(SignatureInout {
-                        name: port.name.value.clone(),
-                        ty,
-                    });
+                    inouts.push(SignatureInout { name: own, ty });
                     Shape::Inout {
                         index: inouts.len() - 1,
                     }
@@ -1974,16 +1988,20 @@ fn module_ports(
                 Some(written) => domain(written)?,
                 None => default,
             };
-            let name = port.name.value.as_str();
+            let renamed = PortNames::read(&port.attributes, Ty::Bool, names)?;
+            let (name, at) = renamed
+                .own
+                .unwrap_or((port.name.value.clone(), port.name.span));
             let mut flattened = Flattened {
                 inputs: &mut inputs,
                 outputs: &mut outputs,
             };
-            let shape = flattened.leaf(true, name, name, Ty::Bool, port_domain);
+            let written = port.name.value.as_str();
+            let shape = flattened.leaf(true, name.as_str(), written, Ty::Bool, port_domain);
             let reset = outputs.last_mut().expect("the output just added");
             reset.reset = true;
-            if let Some(first) = seen.insert(reset.name.clone(), port.name.span) {
-                return Err(duplicate(&reset.name, first, port.name.span));
+            if let Some(first) = seen.insert(reset.name.clone(), at) {
+                return Err(duplicate(&reset.name, first, at));
             }
             ports.push(DeclaredPort {
                 name: port.name.value.clone(),
@@ -2001,24 +2019,29 @@ fn module_ports(
             return Err(not_a_value(ty, port.ty.span));
         }
 
+        let renamed = PortNames::read(&port.attributes, ty, names)?;
+        let (name, at) = renamed
+            .own
+            .unwrap_or((port.name.value.clone(), port.name.span));
         let (first_input, first_output) = (inputs.len(), outputs.len());
         let mut flattened = Flattened {
             inputs: &mut inputs,
             outputs: &mut outputs,
         };
-        let name = port.name.value.as_str();
+        let written = port.name.value.as_str();
         let shape = match ty.is_interface() {
             true => {
                 let view = if input { ty.flip() } else { ty };
-                flattened.interface(view, name, name, port_domain, &domains)
+                let fields = &renamed.fields;
+                flattened.interface(view, name.as_str(), written, port_domain, &domains, fields)
             }
-            false => flattened.leaf(!input, name, name, ty, port_domain),
+            false => flattened.leaf(!input, name.as_str(), written, ty, port_domain),
         };
 
         let added = inputs[first_input..].iter().chain(&outputs[first_output..]);
         for flattened in added {
-            if let Some(first) = seen.insert(flattened.name.clone(), port.name.span) {
-                return Err(duplicate(&flattened.name, first, port.name.span));
+            if let Some(first) = seen.insert(flattened.name.clone(), at) {
+                return Err(duplicate(&flattened.name, first, at));
             }
         }
         ports.push(DeclaredPort {
@@ -3111,6 +3134,7 @@ mod tests {
     mod packages;
     mod pipelines;
     mod poison;
+    mod port_names;
     mod reset;
     mod signed;
     mod statements;

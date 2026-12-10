@@ -153,38 +153,36 @@ pub(super) fn lower_extern<'a>(
         seen: HashMap::new(),
     };
     for ((port, _), declared) in declared_ports(signature).zip(&ports.ports) {
-        let renamed = match find(&port.attributes, "name") {
-            Some(attribute) => {
-                if let Shape::Interface { .. } = declared.shape {
-                    return Err(invalid_attribute_arguments(attribute, NAME_ARGUMENTS));
-                }
-                Some(lowerer.external_name(attribute)?)
-            }
-            None => None,
-        };
+        // The flattened names already carry the port's `#[name]`.
+        let span = super::interface::port_name_span(port);
         let mut leaves = Vec::new();
         declared.shape.leaves(&mut leaves);
         for (input, index) in leaves {
-            let port_name = match input {
-                true => &ports.inputs[index].name,
-                false => &ports.outputs[index].name,
+            let external = match input {
+                true => ports.inputs[index].name.clone(),
+                false => ports.outputs[index].name.clone(),
             };
-            let (external, span) = renamed
-                .clone()
-                .unwrap_or((port_name.clone(), port.name.span));
             names.add(external.clone(), span)?;
             match input {
                 true => names.inputs.push(external),
                 false => names.outputs.push(external),
             }
         }
-        if let Shape::Clock { .. } | Shape::Inout { .. } = declared.shape {
-            let (external, span) = renamed.unwrap_or((declared.name.clone(), port.name.span));
-            names.add(external.clone(), span)?;
-            match declared.shape {
-                Shape::Clock { .. } => names.clocks.push(external),
-                _ => names.inouts.push(external),
+        match declared.shape {
+            Shape::Clock { .. } => {
+                let external = match find(&port.attributes, "name") {
+                    Some(attribute) => lowerer.external_name(attribute)?.0,
+                    None => declared.name.clone(),
+                };
+                names.add(external.clone(), span)?;
+                names.clocks.push(external);
             }
+            Shape::Inout { index } => {
+                let external = ports.inouts[index].name.clone();
+                names.add(external.clone(), span)?;
+                names.inouts.push(external);
+            }
+            _ => {}
         }
     }
 

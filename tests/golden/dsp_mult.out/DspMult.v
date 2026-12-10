@@ -3,15 +3,15 @@
 module DspMult (
     input wire clk,
     input wire rst,
-    input wire signed [15:0] input_a_tdata,
     input wire input_a_tvalid,
-    input wire signed [15:0] input_b_tdata,
+    input wire signed [15:0] input_a_tdata,
     input wire input_b_tvalid,
+    input wire signed [15:0] input_b_tdata,
     input wire output_tready,
     output wire input_a_tready,
     output wire input_b_tready,
-    output wire signed [31:0] output_tdata,
-    output wire output_tvalid
+    output wire output_tvalid,
+    output wire signed [31:0] output_tdata
 );
     reg [15:0] a0;
     initial a0 = 16'd0;
@@ -47,6 +47,6 @@ module DspMult (
     end
     assign input_a_tready = input_b_tvalid & output_tready;
     assign input_b_tready = input_a_tvalid & output_tready;
-    assign output_tdata = $signed(result);
     assign output_tvalid = input_a_tvalid & input_b_tvalid;
+    assign output_tdata = $signed(result);
 endmodule
