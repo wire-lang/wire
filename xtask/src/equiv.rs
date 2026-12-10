@@ -28,7 +28,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::parallel;
+use crate::{parallel, top_module};
 
 const GOLDEN: &str = "tests/golden";
 
@@ -284,10 +284,14 @@ fn side(
         writeln!(script, "rename {temporary} {}", rename.new).unwrap();
         writeln!(script, "cd ..").unwrap();
     }
+    let top = match top_module(files.iter().map(PathBuf::as_path).chain(stubs)) {
+        Some(top) => format!("-top {top}"),
+        None => "-auto-top".to_string(),
+    };
     // Hiding comes before async2sync, which moves the name of a register
     // with an async reset off its flop.
     script.push_str(&format!(
-        "hierarchy -auto-top
+        "hierarchy {top}
 rename -top {name}
 proc
 flatten

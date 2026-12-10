@@ -9,7 +9,7 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::parallel;
+use crate::{parallel, top_module};
 
 const FLOWS: [&str; 2] = ["synth_ice40 -dsp", "synth_xilinx -flatten"];
 
@@ -156,7 +156,11 @@ fn run(root: &Path, work: &Path, flow: &str, design: &str) -> Result<Counts> {
     for file in &files {
         writeln!(script, "read_verilog \"{file}\"")?;
     }
-    writeln!(script, "hierarchy -auto-top")?;
+    let paths: Vec<_> = files.iter().map(|file| directory.join(file)).collect();
+    match top_module(paths.iter().map(|path| path.as_path())) {
+        Some(top) => writeln!(script, "hierarchy -top {top}")?,
+        None => writeln!(script, "hierarchy -auto-top")?,
+    }
     writeln!(script, "{flow}")?;
     writeln!(script, "tee -o \"{}\" stat", stat.display())?;
     let script_path = work.join(format!("{name}.ys"));

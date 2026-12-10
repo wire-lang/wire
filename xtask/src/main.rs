@@ -112,6 +112,35 @@ fn parallel<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R>
     results.into_iter().map(|(_, result)| result).collect()
 }
 
+/// The one module of `files` that no other module instantiates, if there
+/// is exactly one. Under `SYNTHESIS` the modules that only assertions use
+/// are not instantiated, so `hierarchy -auto-top` may pick one of them.
+pub(crate) fn top_module<'a>(files: impl Iterator<Item = &'a Path>) -> Option<String> {
+    let texts: Vec<String> = files
+        .filter_map(|file| fs::read_to_string(file).ok())
+        .collect();
+    let mut modules = Vec::new();
+    for line in texts.iter().flat_map(|text| text.lines()) {
+        if let Some(rest) = line.strip_prefix("module ") {
+            let name = rest.split([' ', '(', ';', '#']).next().unwrap_or_default();
+            modules.push(name.to_string());
+        }
+    }
+    let instantiated = |module: &String| {
+        texts.iter().flat_map(|text| text.lines()).any(|line| {
+            !line.starts_with("module ") && line.split_whitespace().next() == Some(module.as_str())
+        })
+    };
+    let roots: Vec<&String> = modules
+        .iter()
+        .filter(|module| !instantiated(module))
+        .collect();
+    match roots.as_slice() {
+        [top] => Some((*top).clone()),
+        _ => None,
+    }
+}
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
