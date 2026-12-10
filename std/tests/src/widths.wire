@@ -25,6 +25,17 @@ module pow2_max_and_min() {
     assert std::math::max(2, 2) == 2;
 }
 
+#[test(cycles = 1)]
+module pow_raises_to_a_power() {
+    assert pow(0, 0) == 1;
+    assert pow(0, 3) == 0;
+    assert pow(1, 1000) == 1;
+    assert pow(3, 1) == 3;
+    assert pow(3, 4) == 81;
+    assert pow(10, 30) == 1_000_000_000_000_000_000_000_000_000_000;
+    assert pow(2, 100) == pow2(100);
+}
+
 #[test(cycles = 2)]
 module helpers_size_types() {
     const DEPTH: uint = 300;

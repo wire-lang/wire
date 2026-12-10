@@ -25,11 +25,6 @@ interface Axis<T> {
     tready: in bool,
 }
 
-/// `base` to the power `exp`.
-fn pow(const base: uint, const exp: uint) -> uint {
-    if exp == 0 { 1 } else { base * pow(base, exp - 1) }
-}
-
 /// A decimator of `N` integrators and `N` comb stages, each comb with a
 /// delay of `M` output samples. `rate` input samples give one output
 /// sample, at most `RMAX`. A `rate` of 0, or above `RMAX`, selects `RMAX`.

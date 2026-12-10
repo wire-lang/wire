@@ -8,6 +8,17 @@ pub fn pow2(const n: uint) -> uint {
     1 << n
 }
 
+/// `base` to the power `exponent`, with `pow(0, 0) == 1`.
+pub fn pow(const base: uint, const exponent: uint) -> uint {
+    if exponent == 0 { 1 } else { pow_part(base, exponent) }
+}
+
+/// `base` to the power `n`, for `n` of at least 1. Splitting `n` keeps the
+/// call depth logarithmic.
+fn pow_part(const base: uint, const n: uint) -> uint {
+    if n == 1 { base } else { pow_part(base, n / 2) * pow_part(base, n - n / 2) }
+}
+
 /// The larger of `a` and `b`.
 pub fn max(const a: int, const b: int) -> int {
     if a > b { a } else { b }
