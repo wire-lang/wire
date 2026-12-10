@@ -15,6 +15,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The OSS CAD Suite release that provides Verilator, as YYYYMMDD.
+  OSS_CAD_SUITE: "20261201"
 
 jobs:
   fmt:
@@ -31,12 +33,27 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Ubuntu 24.04 packages Verilator 5.020. The runner already has make and g++.
-      - name: Install Verilator
+      # Verilator comes from a pinned OSS CAD Suite release, the one the
+      # tests are written against: older releases report fewer
+      # SYNCASYNCNET warnings. The runner already has make and g++.
+      - name: Restore the OSS CAD Suite
+        id: oss-cad-suite
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/oss-cad-suite.tgz
+          key: oss-cad-suite-linux-x64-${{ env.OSS_CAD_SUITE }}
+      - name: Download the OSS CAD Suite
+        if: steps.oss-cad-suite.outputs.cache-hit != 'true'
         run: |
+          curl --fail --location --silent --show-error --output ~/oss-cad-suite.tgz \
+            "https://github.com/YosysHQ/oss-cad-suite-build/releases/download/${OSS_CAD_SUITE:0:4}-${OSS_CAD_SUITE:4:2}-${OSS_CAD_SUITE:6:2}/oss-cad-suite-linux-x64-${OSS_CAD_SUITE}.tgz"
+      - name: Install Verilator and ccache
+        run: |
+          tar -xzf ~/oss-cad-suite.tgz -C ~
+          echo ~/oss-cad-suite/bin >> "$GITHUB_PATH"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends verilator
-          verilator --version
+          sudo apt-get install -y --no-install-recommends ccache
+          ~/oss-cad-suite/bin/verilator --version
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: stable
@@ -50,6 +67,23 @@ jobs:
       # The ignored tests need Verilator, Pono or a tree-sitter-wire checkout.
       # This runs the Verilator ones: the formal tests need Pono, and
       # tree-sitter-wire's own CI runs the grammar test.
+      # ccache keeps the objects of testbenches whose Verilog is unchanged.
+      # As with the Rust cache, only main saves it.
+      - name: Restore the ccache directory
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ env.OSS_CAD_SUITE }}-${{ github.run_id }}
+          restore-keys: ccache-${{ env.OSS_CAD_SUITE }}-
       - name: Run the Verilator tests
         run: |
+          ccache --max-size 2G
+          ccache --zero-stats
           cargo test --locked -- --ignored --skip formal::tests:: --skip tree_sitter_parses_the_corpus
+          ccache --show-stats
+      - name: Save the ccache directory
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ env.OSS_CAD_SUITE }}-${{ github.run_id }}
