@@ -151,6 +151,11 @@ impl<'a> GenericItem<'a> {
 }
 
 impl<'a> TypeItems<'a> {
+    /// Whether the item `key` is a type alias.
+    pub(super) fn is_alias(&self, key: &Symbol) -> bool {
+        matches!(self.items.get(key), Some((_, TypeItem::Alias(_))))
+    }
+
     pub(super) fn insert_struct(&mut self, key: &'a Symbol, item: &'a ast::StructItem) {
         self.items
             .insert(key.clone(), (key, TypeItem::Struct(item)));
@@ -1168,7 +1173,7 @@ impl<'a> Lowerer<'a, '_> {
         expr: &'e ast::Expr,
         sorted: &mut Sorted<'t, 'e>,
     ) -> ElabResult<()> {
-        if !partial.binds(declared) {
+        if !partial.binds(declared, self.elaborator.resolver, &self.elaborator.types) {
             return Ok(());
         }
         if self.is_comptime_value(expr)? {
@@ -1225,7 +1230,7 @@ impl<'a> Lowerer<'a, '_> {
         expr: &ast::Expr,
         ports: bool,
     ) -> ElabResult<()> {
-        if !partial.binds(declared) {
+        if !partial.binds(declared, self.elaborator.resolver, &self.elaborator.types) {
             return Ok(());
         }
         // An interface argument has the type the port's module sees, the
@@ -1352,7 +1357,7 @@ impl<'a> Lowerer<'a, '_> {
             names,
         )?;
         for (declared, part) in parts {
-            if partial.binds(declared)
+            if partial.binds(declared, self.elaborator.resolver, &self.elaborator.types)
                 && !self.is_comptime_value(part)?
                 && !self.needs_context(part)?
             {

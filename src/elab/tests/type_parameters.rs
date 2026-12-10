@@ -191,6 +191,30 @@ fn arguments_that_take_their_type_from_context() {
 }
 
 #[test]
+fn values_whose_parts_are_typed_by_an_alias_take_their_type_from_context() {
+    let items = "enum Tagged<const W: uint> { Idle, Data(Word<W>) }
+        struct Slot<const W: uint> { at: Tagged<W>, ok: bool }";
+    let source = program(
+        items,
+        "y: out u<8>",
+        "let s: Slot<8> = Slot { at: Tagged::Data(a), ok: en };
+        y = match s.at { Tagged::Data(v) => v, Tagged::Idle => 0 };",
+    );
+    assert_eq!(simulate(&source, &[5, 9, 1]), vec![5]);
+
+    // Without a context, nothing binds `W`.
+    let alone = program(items, "y: out u<8>", "let t = Tagged::Data(a); y = a;");
+    assert_eq!(
+        lower_error(&alone),
+        invalid(GenericProblem::UninferredType {
+            parameter: Symbol::from("W"),
+            item: Symbol::from("Tagged")
+        })
+    );
+    assert_eq!(error_text(&alone), "Tagged::Data(a)");
+}
+
+#[test]
 fn comptime_arguments_spend_their_steps_once() {
     // Each evaluation of `spin(1)` takes more than half the budget.
     let source = program(

@@ -115,9 +115,10 @@ impl<'a> Lowerer<'a, '_> {
         let item = self.elaborator.items[callee.key];
         let external = self.elaborator.externs.contains_key(callee.key);
         partial.is_open()
-            && item_inputs(item, external)
-                .iter()
-                .any(|port| !is_inout(port) && partial.binds(&port.ty))
+            && item_inputs(item, external).iter().any(|port| {
+                !is_inout(port)
+                    && partial.binds(&port.ty, self.elaborator.resolver, &self.elaborator.types)
+            })
     }
 
     /// Creates an instance of `callee` connected to `arguments`, whose

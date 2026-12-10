@@ -10,6 +10,7 @@ use crate::ir::DomainId;
 use crate::lexer::Symbol;
 use crate::source::Span;
 
+use super::aggregate::TypeItems;
 use super::comptime::{BODY, Comptime, Names, require_argument, require_value};
 use super::domain::Domains;
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error};
@@ -474,24 +475,50 @@ impl<'g> Partial<'g> {
     }
 
     /// Whether an unbound parameter stands alone somewhere in `declared`,
-    /// so that the type of a value of `declared` can bind it.
-    pub(super) fn binds(&self, declared: &ast::Type) -> bool {
+    /// so that the type of a value of `declared` can bind it. The arguments
+    /// of a type alias bind nothing. `resolver` and `types` say which paths
+    /// in `declared` name an alias.
+    pub(super) fn binds(
+        &self,
+        declared: &ast::Type,
+        resolver: &Resolver,
+        types: &TypeItems,
+    ) -> bool {
         match &declared.kind {
-            TypeKind::Domain { ty, .. } | TypeKind::Flip(ty) => self.binds(ty),
+            TypeKind::Domain { ty, .. } | TypeKind::Flip(ty) => self.binds(ty, resolver, types),
             TypeKind::Array { element, length } => {
-                self.binds(element)
+                self.binds(element, resolver, types)
                     || expr_name(length).is_some_and(|name| self.is_open_const(name))
             }
-            TypeKind::Tuple(elements) => elements.iter().any(|element| self.binds(element)),
+            TypeKind::Tuple(elements) => elements
+                .iter()
+                .any(|element| self.binds(element, resolver, types)),
             TypeKind::Path { path, arguments } => {
                 if arguments.is_empty() {
                     return path.as_single().is_some_and(|name| self.is_open_type(name));
                 }
+                if self.names_alias(path, resolver, types) {
+                    return false;
+                }
                 arguments.iter().any(|argument| {
                     bare_name(argument).is_some_and(|name| self.is_open_const(name))
-                        || matches!(argument, GenericArg::Type(ty) if self.binds(ty))
+                        || matches!(argument, GenericArg::Type(ty) if self.binds(ty, resolver, types))
                 })
             }
+            _ => false,
+        }
+    }
+
+    /// Whether `path`, written in the item's file, names a type alias.
+    fn names_alias(&self, path: &ast::Path, resolver: &Resolver, types: &TypeItems) -> bool {
+        let Some(file) = resolver.file_of_key(&self.key) else {
+            return false;
+        };
+        match resolver.resolve(file, &path.segments) {
+            Ok(Some(Resolved {
+                target: Target::Item(item),
+                rest: [],
+            })) => types.is_alias(&resolver.item(item).key),
             _ => false,
         }
     }
