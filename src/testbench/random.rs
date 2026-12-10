@@ -3,7 +3,7 @@
 
 use num_bigint::BigInt;
 
-use super::tests::{Rng, differential_run};
+use super::tests::{Rng, differential_run, parallel_map};
 use crate::bits::Bits;
 use crate::ir::{
     BinaryOp, Clocking, ConstId, Contents, Design, Domain, DomainId, Edge, Init, Instance,
@@ -747,8 +747,12 @@ fn random_designs_are_well_formed() {
 fn random_designs_match_verilator() {
     let cases = setting("WIRE_DIFF_CASES", 20);
     let first = setting("WIRE_DIFF_SEED", 0);
-    for seed in first..first + cases {
-        if let Err(failure) = differential_run(random_design(seed), 40, seed) {
+    let seeds: Vec<u64> = (first..first + cases).collect();
+    let runs = parallel_map(seeds.clone(), |seed| {
+        differential_run(random_design(seed), 40, seed)
+    });
+    for (seed, run) in seeds.into_iter().zip(runs) {
+        if let Err(failure) = run {
             panic!("seed {seed} (WIRE_DIFF_SEED={seed} WIRE_DIFF_CASES=1):\n{failure}");
         }
     }

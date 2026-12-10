@@ -104,6 +104,7 @@ mod tests {
     use crate::diagnostics::Diagnostic;
     use crate::source::SourceMap;
     use crate::spool;
+    use crate::testbench::tests::parallel_map;
     use crate::testing::{Failure, run_test};
 
     /// Runs the standard library's behaviour tests in the simulator, and
@@ -115,18 +116,22 @@ mod tests {
         let tests = source_tests(&spool_sources(&spool, &sources), "").expect("the tests parse");
         assert!(tests.len() >= 37, "found {} tests", tests.len());
 
-        let mut failed = Vec::new();
-        for test in tests {
+        let runs = parallel_map(tests, |test| {
             let failures = match test.result {
                 Ok((design, settings)) => run_test(&design, settings, verilator),
                 Err(error) => vec![Failure::Diagnostic(Diagnostic::from(error))],
             };
+            (test.name, failures)
+        });
+
+        let mut failed = Vec::new();
+        for (name, failures) in runs {
             for failure in failures {
                 let text = match failure {
                     Failure::Diagnostic(diagnostic) => diagnostic.render(&sources),
                     Failure::Verilator(output) => output,
                 };
-                failed.push(format!("{}:\n{text}", test.name));
+                failed.push(format!("{name}:\n{text}"));
             }
         }
         assert!(failed.is_empty(), "{}", failed.join("\n"));

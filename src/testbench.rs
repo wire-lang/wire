@@ -324,7 +324,9 @@ pub(crate) mod random;
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::fs;
+    use std::num::NonZero;
+    use std::sync::Mutex;
+    use std::{fs, thread};
 
     use num_bigint::{BigInt, BigUint};
 
@@ -335,6 +337,39 @@ pub(crate) mod tests {
     use crate::sim::Simulator;
     use crate::source::SourceId;
     use crate::verilog::emit_verilog;
+
+    /// `f` of each of `items`, in order, computed on one thread per core.
+    pub(crate) fn parallel_map<T: Send, R: Send>(
+        items: Vec<T>,
+        f: impl Fn(T) -> R + Sync,
+    ) -> Vec<R> {
+        let items: Vec<Mutex<Option<T>>> = items
+            .into_iter()
+            .map(|item| Mutex::new(Some(item)))
+            .collect();
+        let results: Vec<Mutex<Option<R>>> = items.iter().map(|_| Mutex::new(None)).collect();
+        let next = AtomicUsize::new(0);
+        let threads = thread::available_parallelism().map_or(1, NonZero::get);
+
+        thread::scope(|scope| {
+            for _ in 0..threads.min(items.len()) {
+                scope.spawn(|| {
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(index) else {
+                            break;
+                        };
+                        let item = item.lock().unwrap().take().unwrap();
+                        *results[index].lock().unwrap() = Some(f(item));
+                    }
+                });
+            }
+        });
+        results
+            .into_iter()
+            .map(|result| result.into_inner().unwrap().unwrap())
+            .collect()
+    }
 
     pub(crate) struct Rng(pub(crate) u64);
 
