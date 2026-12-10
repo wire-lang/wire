@@ -459,13 +459,30 @@ impl<'a> Lowerer<'a, '_> {
             self.nodes[wire.0 as usize].kind = NodeKind::Wire { driver: value.node };
         }
 
-        match driven.iter().position(Option::is_none) {
-            Some(port) => Err(error(
-                ElabErrorKind::UndrivenSignal(self.input_name(index, &ports[port].1.name)),
-                span,
-            )),
-            None => Ok(()),
-        }
+        let Some(port) = driven.iter().position(Option::is_none) else {
+            return Ok(());
+        };
+        let inout = matches!(ports[port].1.shape, Shape::Inout { .. });
+        let port = ports[port].1.name.clone();
+        let missing = error(
+            ElabErrorKind::MissingArgument {
+                instance: self.instance_name(index),
+                port: port.clone(),
+                inout,
+            },
+            span,
+        );
+        let assigned = self.instances[index]
+            .name
+            .as_ref()
+            .and_then(|instance| first_assignment(self.module.body, span, instance, &port));
+        Err(match assigned {
+            Some(at) => missing.with_label(
+                at,
+                "an instance's inputs are connected in its call, not assigned",
+            ),
+            None => missing,
+        })
     }
 
     /// Connects `inout` port `inout` of instance `index`, `written` in
@@ -858,4 +875,97 @@ pub(super) enum DeferredState<'a> {
     Pending(Partial<'a>),
     InProgress,
     Done(usize),
+}
+
+/// The target of the first assignment to input `port` of instance
+/// `instance`, or to a part of it, in the block of `body` whose `let`
+/// creates the instance at `call` and the blocks inside it.
+fn first_assignment(
+    body: &ast::Block,
+    call: Span,
+    instance: &Symbol,
+    port: &Symbol,
+) -> Option<Span> {
+    let mut declaring = None;
+    blocks(body, &mut |block| {
+        let declares = block
+            .statements
+            .iter()
+            .any(|statement| match &statement.kind {
+                ast::StmtKind::Let {
+                    value: Some(value), ..
+                } => value.span.start <= call.start && call.end <= value.span.end,
+                _ => false,
+            });
+        if declares && declaring.is_none() {
+            declaring = Some(block);
+        }
+    });
+
+    let mut first: Option<Span> = None;
+    blocks(declaring?, &mut |block| {
+        for statement in &block.statements {
+            if let ast::StmtKind::Assign { target, .. } = &statement.kind
+                && assigns_input(target, instance, port)
+                && first.is_none_or(|first| target.span.start < first.start)
+            {
+                first = Some(target.span);
+            }
+        }
+    });
+    first
+}
+
+/// Calls `visit` on `block` and on every block of statements inside it.
+fn blocks<'b>(block: &'b ast::Block, visit: &mut impl FnMut(&'b ast::Block)) {
+    visit(block);
+    for statement in &block.statements {
+        match &statement.kind {
+            ast::StmtKind::For { body, .. } => blocks(body, visit),
+            ast::StmtKind::Expr(expr) => expr_blocks(expr, visit),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        expr_blocks(tail, visit);
+    }
+}
+
+/// `blocks` for the blocks of a block-like expression.
+fn expr_blocks<'b>(expr: &'b ast::Expr, visit: &mut impl FnMut(&'b ast::Block)) {
+    match &expr.kind {
+        ast::ExprKind::Block(block) | ast::ExprKind::Comb(block) => blocks(block, visit),
+        ast::ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            blocks(then_branch, visit);
+            if let Some(branch) = else_branch {
+                expr_blocks(branch, visit);
+            }
+        }
+        ast::ExprKind::Match { arms, .. } => {
+            for arm in arms {
+                expr_blocks(&arm.body, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `target` is `instance.port`, or a field, element or slice of it.
+fn assigns_input(target: &ast::Expr, instance: &Symbol, port: &Symbol) -> bool {
+    match &target.kind {
+        ast::ExprKind::Field { value, field } => match (&value.kind, &field.value) {
+            (ast::ExprKind::Path(path), ast::FieldName::Named(name)) => {
+                name == port && path.as_single().is_some_and(|base| base.value == *instance)
+            }
+            _ => assigns_input(value, instance, port),
+        },
+        ast::ExprKind::Index { value, .. } | ast::ExprKind::Slice { value, .. } => {
+            assigns_input(value, instance, port)
+        }
+        _ => false,
+    }
 }

@@ -348,11 +348,16 @@ struct Scope<'a> {
 /// A module's `const` items, loop variables and signal names, per scope.
 pub(super) struct ModuleNames<'a> {
     scopes: Vec<Scope<'a>>,
+    /// The module's body.
+    pub(super) body: &'a ast::Block,
 }
 
 impl<'a> ModuleNames<'a> {
     pub(super) fn new(item: &'a ast::ModuleItem) -> Self {
-        let mut names = Self { scopes: Vec::new() };
+        let mut names = Self {
+            scopes: Vec::new(),
+            body: &item.body,
+        };
         names.open(None, None, &item.body.statements);
 
         let ports = item.signature.inputs.iter().chain(&item.signature.outputs);

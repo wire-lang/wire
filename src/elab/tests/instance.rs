@@ -92,7 +92,11 @@ fn rejects_bad_connections_and_reads() {
     let cases = [
         (
             "y = Add(a: p);",
-            ElabErrorKind::UndrivenSignal(Symbol::from("Add.b")),
+            ElabErrorKind::MissingArgument {
+                instance: Symbol::from("Add"),
+                port: Symbol::from("b"),
+                inout: false,
+            },
         ),
         (
             "y = Add(a: p, a: q, b: p);",
@@ -282,7 +286,7 @@ fn unnamed_instances_read_as_their_module() {
     let undriven = format!("{COUNTER} #[top] module Top() -> (y: out u<4>) {{ y = Counter(); }}");
     assert_eq!(
         lower_error(&undriven).to_string(),
-        "`Counter.en` is never driven"
+        "input `en` of `Counter` has no argument"
     );
 
     let other = format!(

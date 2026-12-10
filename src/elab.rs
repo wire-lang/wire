@@ -3086,6 +3086,7 @@ mod tests {
     mod comb;
     mod comptime;
     mod comptime_values;
+    mod diagnostics;
     mod domain;
     mod extern_modules;
     mod functions;

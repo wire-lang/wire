@@ -127,6 +127,14 @@ pub enum ElabErrorKind {
     },
     #[error("`{0}` is never driven")]
     UndrivenSignal(Symbol),
+    /// An input or `inout` port of an instance that its call gives no argument.
+    #[error("{} `{port}` of `{instance}` has no argument", if *.inout { "`inout` port" } else { "input" })]
+    #[strum(serialize = "UndrivenSignal")]
+    MissingArgument {
+        instance: Symbol,
+        port: Symbol,
+        inout: bool,
+    },
     #[error("`{module}` has no input `{port}`")]
     UnknownInput { module: Symbol, port: Symbol },
     #[error("`{module}` has no output `{port}`")]
