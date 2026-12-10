@@ -12,7 +12,7 @@ use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
 use super::aggregate::{TypeItems, enum_path, pattern_names};
-use super::assertion::static_failure;
+use super::assertion::{check_static_assertions, static_failure};
 use super::check_reserved_word;
 use super::comb::{Comb, Local};
 use super::domain::Domains;
@@ -311,12 +311,17 @@ impl<'a> BlockConstants<'a> {
         &self.constants.items
     }
 
-    /// The value of constant `name` of the block.
-    pub(super) fn value(&self, name: &ast::Ident) -> ElabResult<Constant> {
-        let names = Names {
+    /// The names visible in the block's constants: those at its start, and the constants.
+    pub(super) fn names(&self) -> Names<'_> {
+        Names {
             block: Some(self),
             ..self.names
-        };
+        }
+    }
+
+    /// The value of constant `name` of the block.
+    pub(super) fn value(&self, name: &ast::Ident) -> ElabResult<Constant> {
+        let names = self.names();
         let constant = self.constants.force(name, names)?;
         Ok(constant.expect("the block has the constant"))
     }
@@ -1540,6 +1545,7 @@ impl Runner<'_> {
             let Some(constants) = BlockConstants::new(block, self.names())? else {
                 return Ok(None);
             };
+            check_static_assertions(&block.statements, constants.names(), self.mode, true)?;
             for item in constants.items() {
                 self.check_name(&item.name)?;
                 let constant = constants.value(&item.name)?;

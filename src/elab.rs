@@ -43,7 +43,7 @@ use crate::spool::{TopName, TopRequest};
 use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
 pub use assertion::TestSettings;
 use comb::{Comb, Local, Target};
-use comptime::{BODY, Budget, Constants, ModuleNames, Names, ScopeId};
+use comptime::{BODY, Budget, Constants, Mode, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
 use error::{DirectionProblem, ElabResult, GenericProblem, Limit, TestProblem, loop_error};
@@ -1883,6 +1883,7 @@ fn module_ports(
     external: bool,
 ) -> ElabResult<Signature> {
     let module = names.module.expect("ports see the module's constants");
+    assertion::check_static_assertions(&item.body.statements, names, Mode::Hardware, false)?;
     module.constants(BODY).evaluate_all(names)?;
 
     let domain = |name: &ast::Ident| {

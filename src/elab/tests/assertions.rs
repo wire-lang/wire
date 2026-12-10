@@ -51,6 +51,104 @@ fn a_false_comptime_assert_is_a_static_failure() {
     );
 }
 
+fn failed(message: &str) -> ElabErrorKind {
+    ElabErrorKind::StaticAssertFailed {
+        kind: "assert",
+        message: Some(message.into()),
+    }
+}
+
+#[test]
+fn a_static_assert_is_checked_before_the_rest_of_its_block() {
+    let module = |a: u32| {
+        format!(
+            "module Top<const A: uint = {a}>() -> (y: out u<8>) {{
+                reg early: u<A - 1> = 0;
+                early.next = early;
+                assert A >= 1, \"A is at least 1\";
+                const HIGH: u<8> = 1 << (A - 1);
+                y = HIGH;
+            }}"
+        )
+    };
+    assert_eq!(simulate(&module(3), &[]), vec![4]);
+    // The constant after it and the register before it would fail too.
+    let source = module(1);
+    assert!(matches!(
+        lower_error(&source),
+        ElabErrorKind::InvalidWidth(_)
+    ));
+    let source = module(0);
+    assert_eq!(lower_error(&source), failed("A is at least 1"));
+    assert_eq!(error_text(&source), "A >= 1");
+
+    // Before the ports' types.
+    let ports = "module Top<const W: uint = 0>(x: in u<W>) -> (y: out u<W>) {
+        assert W >= 1, \"W is at least 1\";
+        y = x;
+    }";
+    assert_eq!(lower_error(ports), failed("W is at least 1"));
+
+    // In a generate branch.
+    let branch = "module Top<const A: uint = 0>() -> (y: out u<8>) {
+        if A < 8 {
+            assert A >= 1, \"in range\";
+            const HIGH: u<8> = 1 << (A - 1);
+            y = HIGH;
+        } else {
+            y = 0;
+        }
+    }";
+    assert_eq!(lower_error(branch), failed("in range"));
+}
+
+#[test]
+fn a_static_assert_in_a_function_is_checked_before_its_constants() {
+    let hardware = "fn high(const A: uint) -> u<8> {
+            assert A >= 1, \"A is at least 1\";
+            const HIGH: u<8> = 1 << (A - 1);
+            HIGH
+        }
+        module Top() -> (y: out u<8>) { y = high(0); }";
+    assert_eq!(lower_error(hardware), failed("A is at least 1"));
+
+    let comptime = "fn high(const A: uint) -> uint {
+            assert A >= 1, \"A is at least 1\";
+            const HIGH: uint = 1 << (A - 1);
+            HIGH
+        }
+        const X: uint = high(0);
+        module Top() -> (y: out u<8>) { y = X; }";
+    assert_eq!(lower_error(comptime), failed("A is at least 1"));
+
+    // One after a `let` is checked where it stands, after the constants.
+    let late = "fn high(const A: uint) -> u<8> {
+            let one = 1;
+            assert A >= one, \"A is at least 1\";
+            const HIGH: u<8> = 1 << (A - 1);
+            HIGH
+        }
+        module Top() -> (y: out u<8>) { y = high(0); }";
+    assert!(matches!(
+        lower_error(late),
+        ElabErrorKind::ShiftOutOfRange { .. }
+    ));
+}
+
+#[test]
+fn a_static_assert_that_fails_to_evaluate_is_checked_where_it_stands() {
+    let source = "module Top() -> (y: out u<8>) {
+        assert 1 / Z == 0, \"divides\";
+        const Z: uint = 0;
+        const HIGH: u<8> = 1 << (Z - 1);
+        y = HIGH;
+    }";
+    assert!(matches!(
+        lower_error(source),
+        ElabErrorKind::ShiftOutOfRange { .. }
+    ));
+}
+
 #[test]
 fn a_comptime_assume_is_checked_like_assert() {
     let source = "module M<const W: uint = 4>() -> (y: out u<W>) { y = 0; assume W > 8; }";

@@ -9,9 +9,10 @@ use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
 use super::array::Position;
+use super::assertion::check_static_assertions;
 use super::comb::Target;
 use super::comptime::{
-    BODY, Comptime, Eval, Names, ScopeId, comptime_condition, evaluate, integer, require,
+    BODY, Comptime, Eval, Mode, Names, ScopeId, comptime_condition, evaluate, integer, require,
     typed_constant_label,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error, unsupported};
@@ -270,6 +271,7 @@ impl<'a> Lowerer<'a, '_> {
             self.module.bind(self.current, name.value.clone(), value);
         }
         self.declare_constants(statements)?;
+        check_static_assertions(statements, self.names(), Mode::Hardware, false)?;
         self.module
             .constants(self.current)
             .evaluate_all(self.names())?;

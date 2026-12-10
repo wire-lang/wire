@@ -4,7 +4,7 @@ use crate::ast;
 use crate::ir::{self, AssertionKind};
 use crate::source::{Span, Spanned};
 
-use super::comptime::{Names, comptime_condition, integer, require};
+use super::comptime::{Mode, Names, comptime_condition, condition, integer, require};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::types::Ty;
 use super::{Lowerer, invalid_attribute_arguments};
@@ -91,6 +91,40 @@ pub(super) fn static_failure(
         message: message.map(|message| message.value.clone()),
     };
     error(kind, span)
+}
+
+/// Checks the static `assert`s and `assume`s among a block's `statements`
+/// on entering it, with `names` and in `mode`: a false one is
+/// `StaticAssertFailed`. With `before_let`, only those before the block's
+/// first `let` are checked. The others, and those whose conditions read
+/// hardware or fail to evaluate, are checked where they stand. The steps
+/// are given back, since that check spends them again.
+pub(super) fn check_static_assertions(
+    statements: &[ast::Stmt],
+    names: Names,
+    mode: Mode,
+    before_let: bool,
+) -> ElabResult<()> {
+    for statement in statements {
+        match &statement.kind {
+            ast::StmtKind::Let { .. } if before_let => break,
+            ast::StmtKind::Assertion {
+                kind,
+                condition: expr,
+                message,
+            } if *kind != ast::AssertionKind::Cover => {
+                let steps = names.budget.steps();
+                let holds = condition(expr, names, mode);
+                // Checking it where it stands spends the steps again.
+                names.budget.restore(steps);
+                if let Ok(Some(false)) = holds {
+                    return Err(static_failure(*kind, message.as_ref(), expr.span));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 impl Lowerer<'_, '_> {

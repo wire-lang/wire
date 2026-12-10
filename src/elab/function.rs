@@ -10,10 +10,11 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::aggregate::pattern_names;
+use super::assertion::check_static_assertions;
 use super::comb::Local;
 use super::comptime::{
-    self, BODY, BlockConstants, Comptime, Eval, Names, call_function, comptime_condition, evaluate,
-    is_compile_time, no_value, typed_argument,
+    self, BODY, BlockConstants, Comptime, Eval, Mode, Names, call_function, comptime_condition,
+    evaluate, is_compile_time, no_value, typed_argument,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error};
 use super::generate::loop_range;
@@ -743,6 +744,7 @@ impl<'a> Lowerer<'a, '_> {
             let Some(constants) = BlockConstants::new(block, self.names())? else {
                 return Ok(());
             };
+            check_static_assertions(&block.statements, constants.names(), Mode::Hardware, true)?;
             let mut evaluated = Vec::new();
             for item in constants.items() {
                 self.check_local_name(&item.name)?;
