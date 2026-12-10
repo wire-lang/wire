@@ -2,6 +2,7 @@
 //! fixed sequence of edges and compares every output with expected values.
 
 use std::fmt::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -215,6 +216,17 @@ pub fn scratch_directory() -> PathBuf {
     directory
 }
 
+/// Whether an executable file `name` is in a directory of `PATH`.
+fn on_path(name: &str) -> bool {
+    env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path).any(|directory| {
+            fs::metadata(directory.join(name)).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        })
+    })
+}
+
 fn verilator(directory: &Path, arguments: &[&str]) -> Result<(), String> {
     let output = Command::new("verilator")
         .args(arguments)
@@ -252,6 +264,10 @@ pub fn run(
 
     // Registers without an initial value start at 0 in every run.
     //
+    // The C++ is compiled at -O0, which the short runs here gain from. It is
+    // compiled without precompiled headers, which hold the absolute path of
+    // their directory, so ccache can reuse every object across directories.
+    //
     // Only the C++ build runs in parallel. `-j` would also verilate with a
     // thread pool, and before Verilator 5.026 that pool can abort at exit
     // with "attempted to destroy locked Thread Pool" (verilator#5040).
@@ -263,12 +279,29 @@ pub fn run(
         "-Wno-fatal",
         "--build-jobs",
         "0",
+        "-MAKEFLAGS",
+        "OPT_FAST=-O0",
+        "-MAKEFLAGS",
+        "OPT_SLOW=-O0",
+        "-MAKEFLAGS",
+        "OPT_GLOBAL=-O0",
+        "-MAKEFLAGS",
+        "VK_PCH_FAST=",
+        "-MAKEFLAGS",
+        "VK_PCH_SLOW=",
+        "-MAKEFLAGS",
+        "VK_PCH_I_FAST=",
+        "-MAKEFLAGS",
+        "VK_PCH_I_SLOW=",
         "--top-module",
         "wire_testbench",
         "-o",
         "testbench",
         "testbench.v",
     ];
+    if on_path("ccache") {
+        build.extend(["-MAKEFLAGS", "OBJCACHE=ccache"]);
+    }
     build.extend(&names);
     verilator(directory, &build)?;
 
