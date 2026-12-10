@@ -105,6 +105,7 @@ impl<'a> Lowerer<'a, '_> {
             unreachable!("a register's node");
         };
         *reset = Some(value.node);
+        self.reset_arguments.insert(register.node, expr.span);
         Ok(())
     }
 }

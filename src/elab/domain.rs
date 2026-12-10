@@ -718,7 +718,7 @@ impl Lowerer<'_, '_> {
         }
 
         // A register's own reset is in its domain, except in a `#[crossing]` module.
-        for node in self.nodes.iter().filter(|_| !self.crossing) {
+        for (index, node) in self.nodes.iter().enumerate().filter(|_| !self.crossing) {
             if let NodeKind::Reg {
                 domain,
                 reset: Some(reset),
@@ -731,7 +731,10 @@ impl Lowerer<'_, '_> {
                 };
                 let declared = Term::Domain(domain);
                 let subject = (node.span, |_: &mut Unifier| name);
-                let at = self.nodes[reset.0 as usize].span;
+                let at = match self.reset_arguments.get(&NodeId(index as u32)) {
+                    Some(&argument) => argument,
+                    None => self.nodes[reset.0 as usize].span,
+                };
                 self.drive(&mut unifier, term(reset), declared, at, subject)?;
             }
         }

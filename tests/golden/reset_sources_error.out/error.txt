@@ -2,7 +2,7 @@ tests/golden/reset_sources_error.wire:41:13: error[ResetGlitch]: this value asse
    |
 41 |     #[reset(phase == 3)]
    |             ^^^^^^^^^^
-tests/golden/reset_sources_error.wire:41:5: note: the own reset of this register
+tests/golden/reset_sources_error.wire:42:5: note: the own reset of this register
    |
-41 |     #[reset(phase == 3)]
-   |     ^^^^^^^^^^^^^^^^^^^^
+42 |     reg h: u<4> @Fast = 0;
+   |     ^^^^^^^^^^^^^^^^^^^^^^

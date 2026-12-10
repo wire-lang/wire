@@ -990,8 +990,8 @@ impl Parser {
             }
 
             let docs = self.take_docs();
-            let statement_start = self.span();
             let attributes = self.parse_attributes()?;
+            let statement_start = self.span();
             let declaration = matches!(
                 self.kind(),
                 Some(TokenKind::Let | TokenKind::Reg | TokenKind::Mem | TokenKind::Const)

@@ -383,6 +383,8 @@ struct Lowerer<'a, 'd> {
     /// Each name assigned element by element, with every scope enclosing such an assignment.
     element_targets: HashSet<(Symbol, ScopeId)>,
     assigned_next: HashMap<NodeId, Span>,
+    /// The argument of each register's `#[reset]`, by the register's node.
+    reset_arguments: HashMap<NodeId, Span>,
     lets: Vec<PendingLet<'a>>,
     let_stack: Vec<usize>,
     /// The module's destructuring `let`s.
@@ -462,6 +464,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             inouts: Vec::new(),
             element_targets: HashSet::new(),
             assigned_next: HashMap::new(),
+            reset_arguments: HashMap::new(),
             lets: Vec::new(),
             let_stack: Vec::new(),
             destructured: Vec::new(),

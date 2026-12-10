@@ -161,3 +161,51 @@ fn instances_before_inference_are_named_as_calls() {
         assert_eq!(error_text(&source), text, "{body}");
     }
 }
+
+#[test]
+fn declaration_labels_leave_out_attributes() {
+    let domains = "domain Wr { clock: wclk, reset: wrst sync high }
+        domain Rd { clock: rclk, reset: rrst sync high }";
+    let memory = format!(
+        "{domains}
+        #[top]
+        module Top(a: in u<2> @Rd, d: in u<8> @Wr) -> (q: out u<8> @Wr) {{
+            #[read(async)]
+            mem ram: [u<8>; 4] @Wr;
+            ram.write(a, d);
+            q = ram.read(0);
+        }}"
+    );
+    assert!(matches!(
+        lower_error(&memory),
+        ElabErrorKind::DomainMismatch(_)
+    ));
+    assert_eq!(error_text(&memory), "ram.write(a, d)");
+    assert_eq!(
+        labels(&memory),
+        [(
+            "mem ram: [u<8>; 4] @Wr;",
+            "`ram` is in domain `Wr`".to_string()
+        )]
+    );
+
+    let register = format!(
+        "{domains}
+        #[top]
+        module Top(a: in u<8> @Wr, z: in bool @Rd) -> (q: out u<8> @Wr) {{
+            #[reset(z)]
+            reg r: u<8> @Wr = 0;
+            r.next = a;
+            q = r;
+        }}"
+    );
+    assert!(matches!(
+        lower_error(&register),
+        ElabErrorKind::DomainMismatch(_)
+    ));
+    assert_eq!(error_text(&register), "z");
+    assert_eq!(
+        labels(&register),
+        [("reg r: u<8> @Wr = 0;", "`r` is in domain `Wr`".to_string())]
+    );
+}

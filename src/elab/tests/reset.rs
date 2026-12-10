@@ -395,7 +395,7 @@ fn an_async_reset_is_an_or_of_terms() {
         assert_eq!(
             labels(&source),
             [(
-                format!("{reset}\n                reg r: bool = false;").as_str(),
+                "reg r: bool = false;",
                 "the own reset of this register".to_string()
             )]
         );
@@ -450,7 +450,7 @@ fn an_async_reset_is_traced_through_lets_ports_and_instances() {
     assert_eq!(
         labels(source),
         [(
-            "#[reset(go[1])]\n            reg r: bool = false;",
+            "reg r: bool = false;",
             "the own reset of this register".to_string()
         )]
     );
