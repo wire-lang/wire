@@ -936,3 +936,66 @@ fn a_memory_type_through_an_alias_is_a_type() {
         "`[u<8>; 16384]` is 131072 bits wide; a hardware type is at most 65536 bits wide"
     );
 }
+
+#[test]
+fn memories_of_at_most_32_words_are_traced_unless_trace_says_otherwise() {
+    let traced = |declaration: &str| {
+        let body = format!("{declaration} y = 0;");
+        let source = format!("const DEEP: uint = 64; {}", program(&body));
+        let design = lower_source(&source).unwrap();
+        design.top().memories[0].traced
+    };
+    assert!(traced("mem m: [u<8>; 32];"));
+    assert!(!traced("mem m: [u<8>; 33];"));
+    assert!(traced("#[trace] mem m: [u<8>; 33];"));
+    assert!(traced("#[trace(true)] mem m: [u<8>; 33];"));
+    assert!(!traced("#[trace(false)] mem m: [u<8>; 4];"));
+    assert!(traced("#[trace(DEEP <= 64)] mem m: [u<8>; DEEP];"));
+}
+
+#[test]
+fn trace_takes_one_comptime_bool() {
+    let invalid = ElabErrorKind::InvalidAttributeArguments {
+        name: Symbol::from("trace"),
+        expected: "one `bool`",
+    };
+    for (attribute, text) in [
+        ("#[trace(true, false)]", "trace(true, false)"),
+        ("#[trace(on = true)]", "trace(on = true)"),
+    ] {
+        let source = program(&format!("{attribute} mem m: [u<8>; 4]; y = 0;"));
+        assert_eq!(lower_error(&source), invalid, "{attribute}");
+        assert_eq!(error_text(&source), text);
+    }
+
+    let integer = program("#[trace(1)] mem m: [u<8>; 4]; y = 0;");
+    assert_eq!(lower_error(&integer), ElabErrorKind::IntegerAsBool);
+    assert_eq!(error_text(&integer), "1");
+
+    let string = program("#[trace(\"yes\")] mem m: [u<8>; 4]; y = 0;");
+    assert!(matches!(
+        lower_error(&string),
+        ElabErrorKind::ComptimeTypeMismatch(_)
+    ));
+    assert_eq!(error_text(&string), "\"yes\"");
+
+    let hardware = program("#[trace(we)] mem m: [u<8>; 4]; y = 0;");
+    assert_eq!(
+        lower_error(&hardware),
+        ElabErrorKind::NotComptime(Symbol::from("`we`"))
+    );
+    assert_eq!(error_text(&hardware), "we");
+
+    let twice = program("#[trace, trace(false)] mem m: [u<8>; 4]; y = 0;");
+    assert_eq!(
+        lower_error(&twice),
+        ElabErrorKind::DuplicateName(Symbol::from("trace"))
+    );
+    assert_eq!(error_text(&twice), "trace(false)");
+
+    let elsewhere = program("#[trace] reg r: u<8>; r.next = r; y = r;");
+    assert_eq!(
+        lower_error(&elsewhere),
+        ElabErrorKind::UnknownName(Symbol::from("trace"))
+    );
+}

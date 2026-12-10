@@ -27,11 +27,12 @@ pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
     emit(design, true).0
 }
 
-/// The names of a module's nodes and instances in its Verilog, as
-/// identifiers: an escaped one is `\name ` with its terminating space.
+/// The names of a module's nodes, instances and memories in its Verilog,
+/// as identifiers: an escaped one is `\name ` with its terminating space.
 pub struct SignalNames {
     pub nodes: Vec<String>,
     pub instances: Vec<String>,
+    pub memories: Vec<String>,
     /// The tags of named values, which are named after their values.
     pub tags: Vec<NodeId>,
 }
@@ -1259,6 +1260,7 @@ fn emit_module(
     let signals = SignalNames {
         nodes: names,
         instances: instance_names,
+        memories: memory_names,
         tags: enums.tags,
     };
     (out, taken, signals)

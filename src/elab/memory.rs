@@ -12,7 +12,7 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::array::{Position, length_value};
-use super::comptime::{Comptime, Eval, evaluate};
+use super::comptime::{Comptime, Eval, boolean, evaluate, require};
 use super::error::{
     ElabError, ElabErrorKind, ElabResult, GenericProblem, InitFileProblem, Limit, MemorySize,
     Valueless, error,
@@ -44,7 +44,10 @@ pub(super) const MAX_WORDS: u32 = 1 << 24;
 pub(super) const MAX_BITS: u64 = 1 << 30;
 
 /// The attributes a `mem` statement may have besides `#[name]`.
-const MEMORY_ATTRIBUTES: [&str; 3] = ["read", "read_during_write", "init_file"];
+const MEMORY_ATTRIBUTES: [&str; 4] = ["read", "read_during_write", "init_file", "trace"];
+
+/// The most words of a memory that traces hold without `#[trace]`.
+const TRACED_WORDS: u32 = 32;
 
 /// A memory's attributes.
 #[derive(Default)]
@@ -55,6 +58,8 @@ struct Settings<'s> {
     policy: Option<(ReadDuringWrite, &'s ast::Ident)>,
     /// The `#[init_file]` attribute and its path.
     file: Option<(Symbol, Span)>,
+    /// Whether `#[trace]` traces the memory, and where it is.
+    trace: Option<(bool, Span)>,
     /// Where `#[name]` is.
     name: Option<Span>,
 }
@@ -105,6 +110,9 @@ impl<'a> Lowerer<'a, '_> {
         self.memories.push(MemorySlot {
             memory: ir::Memory {
                 pinned: pinned.is_some(),
+                traced: settings
+                    .trace
+                    .map_or(depth <= TRACED_WORDS, |(traced, _)| traced),
                 name: pinned.unwrap_or_else(|| name.value.clone()),
                 domain,
                 width,
@@ -161,7 +169,7 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// Reads `#[read]`, `#[read_during_write]` and `#[init_file]`, and
+    /// Reads `#[read]`, `#[read_during_write]`, `#[init_file]` and `#[trace]`, and
     /// checks the other attributes. `#[name]` is read when the memory is declared.
     fn memory_settings<'s>(&self, attributes: &'s [ast::Attribute]) -> ElabResult<Settings<'s>> {
         let mut settings = Settings::default();
@@ -182,6 +190,7 @@ impl<'a> Lowerer<'a, '_> {
             let first = match name.value.as_str() {
                 "read" => settings.sync.map(|(_, at)| at),
                 "read_during_write" => settings.policy.map(|(_, policy)| policy.span),
+                "trace" => settings.trace.map(|(_, at)| at),
                 _ => settings.file.as_ref().map(|&(_, at)| at),
             };
             if let Some(first) = first {
@@ -206,6 +215,16 @@ impl<'a> Lowerer<'a, '_> {
                         _ => return Err(unknown(policy)),
                     };
                     settings.policy = Some((policy_kind, name));
+                }
+                "trace" => {
+                    let traced = match attribute.arguments {
+                        None => true,
+                        Some(_) => {
+                            let expr = attribute_argument(attribute, "one `bool`")?;
+                            boolean(require(expr, self.names())?, expr)?
+                        }
+                    };
+                    settings.trace = Some((traced, attribute.span));
                 }
                 _ => {
                     let path = self.init_file_path(attribute)?;

@@ -484,6 +484,7 @@ impl Builder<'_> {
                 init,
                 writes: Vec::new(),
                 pinned: false,
+                traced: false,
                 span: Span::command_line(),
                 iteration,
             });

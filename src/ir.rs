@@ -246,6 +246,7 @@ impl Design {
         let at = Placement {
             module: self.top,
             base: 0,
+            memories: 0,
             parent: None,
         };
         let base = self.inline(&mut flat, &mut placements, at, None, &[]);
@@ -284,10 +285,14 @@ impl Design {
         let module = self.module(placement.module);
         let base = flat.nodes.len() as u32;
         let placed = placements.len();
-        placements.push(Placement { base, ..placement });
+        let memories = flat.memories.len() as u32;
+        placements.push(Placement {
+            base,
+            memories,
+            ..placement
+        });
         let constants = flat.constants.len() as u32;
         flat.constants.extend(module.constants.iter().cloned());
-        let memories = flat.memories.len() as u32;
         let at = |id: NodeId| NodeId(base + id.0);
 
         flat.memories.extend(module.memories.iter().map(|memory| {
@@ -383,6 +388,7 @@ impl Design {
                 let child = Placement {
                     module: instance.module,
                     base: 0,
+                    memories: 0,
                     parent: Some((placed, InstanceId(index as u32))),
                 };
                 self.inline(flat, placements, child, Some(&inputs), &nested)
@@ -421,6 +427,8 @@ pub struct Placement {
     pub module: ModuleId,
     /// The flattened index of its first node.
     pub base: u32,
+    /// The flattened index of its first memory.
+    pub memories: u32,
     /// The placement of the instantiating module, and the instance there,
     /// or `None` for the top module.
     pub parent: Option<(usize, InstanceId)>,
@@ -653,6 +661,8 @@ pub struct Memory {
     pub writes: Vec<WritePort>,
     /// Whether `name` is pinned by `#[name]`, so it is used exactly.
     pub pinned: bool,
+    /// Whether traces hold its words.
+    pub traced: bool,
     pub span: Span,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,

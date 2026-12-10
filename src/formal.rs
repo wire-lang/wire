@@ -20,7 +20,7 @@ use crate::ir::{
     AssertionKind, Design, DomainId, Memory, Module, NodeId, NodeKind, Placement, ResetPolarity,
     memory_uses,
 };
-use crate::sim::vcd::Tracer;
+use crate::sim::vcd::{Probe, Tracer};
 use crate::sim::{Observation, SimError, Value, reported, shown};
 use crate::source::Span;
 use crate::testing::{missing_model, never_hit, sim_diagnostic};
@@ -257,7 +257,13 @@ impl Check<'_> {
                 let levels = self.reset_levels(&replay, &values);
                 trace.sample(
                     time,
-                    |node| values[node.0 as usize].clone(),
+                    |probe| match probe {
+                        Probe::Node(node) => values[node.0 as usize].clone(),
+                        Probe::Word(memory, index) => {
+                            let words = self.model.words[memory.0 as usize];
+                            Value::defined(replay.word(words, u64::from(index)).clone())
+                        }
+                    },
                     |domain| levels[domain.0 as usize],
                 );
             }

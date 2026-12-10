@@ -10,8 +10,8 @@ use super::Value;
 use super::limbs::{self, words};
 use crate::bits::Bits;
 use crate::ir::{
-    BinaryOp, ConstId, Domain, DomainId, Init, Module, NodeId, NodeKind, ReadDuringWrite, ReadKind,
-    ReduceOp, ResetKind, ResetPolarity, ShiftKind,
+    BinaryOp, ConstId, Domain, DomainId, Init, MemoryId, Module, NodeId, NodeKind, ReadDuringWrite,
+    ReadKind, ReduceOp, ResetKind, ResetPolarity, ShiftKind,
 };
 
 pub struct Engine {
@@ -581,6 +581,17 @@ impl Engine {
     pub fn value(&self, node: NodeId) -> Value {
         let index = node.0 as usize;
         read(&self.state, self.slots[index], self.widths[index])
+    }
+
+    /// Word `index` of `memory`.
+    pub fn word(&self, memory: MemoryId, index: u32) -> Value {
+        let contents = &self.memories[memory.0 as usize];
+        let (width, count) = (contents.width, words(contents.width));
+        let at = index as usize * contents.stride();
+        Value {
+            bits: Bits::from_words(width, &contents.words[at..at + count]),
+            poison: Bits::from_words(width, &contents.words[at + count..at + 2 * count]),
+        }
     }
 
     /// Whether no bit of `node` is poison.
@@ -2198,6 +2209,7 @@ mod tests {
                 ),
                 writes: Vec::new(),
                 pinned: false,
+                traced: false,
                 span: Span::new(SourceId::new(0), 0, 0),
                 iteration: Vec::new(),
             };

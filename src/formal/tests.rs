@@ -617,6 +617,34 @@ fn a_failing_assert_gives_a_shortest_counterexample() {
 
 #[test]
 #[ignore = "needs Pono"]
+fn a_counterexample_trace_holds_memory_words() {
+    let source = "module T(we: in bool, wa: in u<1>, wd: in u<4>) -> (y: out u<4>) {
+            #[read(async)] mem m: [u<4>; 2] = [0, 0];
+            comb { if we { m.write(wa, wd); } }
+            y = m.read(0);
+            assert m.read(1) != 9;
+        }";
+    let (lines, passed, trace) = formal(source, 4, true);
+    assert!(!passed, "{lines:#?}");
+    let trace = fs::read_to_string(trace).expect("the trace is written");
+    let code = |name: &str| {
+        let line = trace
+            .lines()
+            .find(|line| line.contains(&format!(" {name} [3:0] $end")))
+            .unwrap_or_else(|| panic!("{name} is declared: {trace}"));
+        assert!(line.starts_with("$var reg 4 "), "{line}");
+        line.split(' ').nth(3).unwrap().to_string()
+    };
+    let (first, second) = (code("m[0]"), code("m[1]"));
+    // The edge at 0 writes word 1, and the initial dump holds its commit.
+    let changes = trace.split_once("$enddefinitions $end\n").unwrap().1;
+    let dump = changes.split_once("$end\n").unwrap().0;
+    assert!(dump.contains(&format!("\nb0000 {first}\n")), "{trace}");
+    assert!(dump.contains(&format!("\nb1001 {second}\n")), "{trace}");
+}
+
+#[test]
+#[ignore = "needs Pono"]
 fn reset_cycles_delay_the_counterexample() {
     let source = format!("#[formal(reset_cycles = 3)] {COUNTER} assert n < 3; }}");
     let (lines, passed, _) = formal(&source, 10, false);

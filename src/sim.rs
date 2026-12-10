@@ -13,7 +13,7 @@ use crate::ir::{
 use crate::lexer::Symbol;
 use crate::source::Span;
 use engine::Engine;
-use vcd::Tracer;
+use vcd::{Probe, Tracer};
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SimError {
@@ -291,7 +291,10 @@ impl Simulator {
         if let Some(trace) = &mut self.trace {
             trace.sample(
                 self.time,
-                |node| engine.value(node),
+                |probe| match probe {
+                    Probe::Node(node) => engine.value(node),
+                    Probe::Word(memory, index) => engine.word(memory, index),
+                },
                 |domain| levels[domain.0 as usize],
             );
         }

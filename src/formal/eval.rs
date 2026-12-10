@@ -149,6 +149,12 @@ impl<'s> Replay<'s> {
         self.values[term.0 as usize].bits()
     }
 
+    /// Word `index` of the array `term` at this step.
+    pub fn word(&self, term: TermId, index: u64) -> &Bits {
+        let array = self.values[term.0 as usize].array();
+        array.words.get(&index).unwrap_or(&array.default)
+    }
+
     /// Whether the one-bit `term` holds at this step.
     pub fn holds(&self, term: TermId) -> bool {
         self.bits(term).bit(0)

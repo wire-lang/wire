@@ -38,6 +38,8 @@ pub struct Model {
     /// Each node's poison mask, by flattened node id.
     #[cfg_attr(not(test), allow(dead_code))]
     pub masks: Vec<TermId>,
+    /// The array state of each memory's words, by flattened memory id.
+    pub words: Vec<TermId>,
     /// Each failure, in the order the simulator checks them, with the term
     /// that holds when it happens.
     pub failures: Vec<(Failure, TermId)>,
@@ -76,6 +78,7 @@ pub fn build(design: &Design, module: &Module, domain: DomainId) -> Model {
         reset: builder.reset,
         values: builder.values,
         masks: builder.masks,
+        words: builder.memories.iter().map(|memory| memory.words).collect(),
         failures: builder.failures,
         covers: builder.covers,
     }

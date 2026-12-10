@@ -1,12 +1,14 @@
 //! VCD traces of a simulation.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use crate::ir::{Clocking, Design, Domain, DomainId, Edge, NodeId, NodeKind, Placement, Signal};
+use crate::ir::{
+    Clocking, Design, Domain, DomainId, Edge, MemoryId, NodeId, NodeKind, Placement, Signal,
+};
 use crate::verilog::{SignalNames, signal_names};
 
 use super::Value;
@@ -25,9 +27,17 @@ pub(crate) struct Tracer {
     error: Option<io::Error>,
 }
 
-/// A node of the flattened module and its identifier code.
+/// A value the trace holds: a node of the flattened module, or a word of
+/// one of its memories.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Probe {
+    Node(NodeId),
+    Word(MemoryId, u32),
+}
+
+/// A traced value and its identifier code.
 struct Traced {
-    node: NodeId,
+    probe: Probe,
     code: String,
     last: Option<Value>,
 }
@@ -56,7 +66,8 @@ struct Scope {
     children: Vec<usize>,
 }
 
-/// A declared variable: what it traces, its name, width and whether it is a register.
+/// A declared variable: what it traces, its name, width and whether it
+/// holds state, as a register or a memory word does.
 struct Var {
     traced: Source,
     name: String,
@@ -66,7 +77,7 @@ struct Var {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Source {
-    Node(NodeId),
+    Value(Probe),
     Clock(DomainId),
     Reset(DomainId),
 }
@@ -103,7 +114,7 @@ impl Tracer {
         let mut header = String::new();
         writeln!(header, "$version wire $end").unwrap();
         writeln!(header, "$timescale 1ps $end").unwrap();
-        let mut codes: Vec<(Source, String)> = Vec::new();
+        let mut codes: HashMap<Source, String> = HashMap::new();
         tracer.declare(&scopes, 0, &mut codes, &mut header, design);
         writeln!(header, "$enddefinitions $end").unwrap();
         tracer.out.write_all(header.as_bytes())?;
@@ -116,18 +127,18 @@ impl Tracer {
         &mut self,
         scopes: &[Scope],
         index: usize,
-        codes: &mut Vec<(Source, String)>,
+        codes: &mut HashMap<Source, String>,
         out: &mut String,
         design: &Design,
     ) {
         let scope = &scopes[index];
         writeln!(out, "$scope module {} $end", scope.name).unwrap();
         for var in &scope.vars {
-            let code = match codes.iter().find(|(source, _)| *source == var.traced) {
-                Some((_, code)) => code.clone(),
+            let code = match codes.get(&var.traced) {
+                Some(code) => code.clone(),
                 None => {
                     let code = identifier_code(codes.len());
-                    codes.push((var.traced, code.clone()));
+                    codes.insert(var.traced, code.clone());
                     self.trace(var.traced, code.clone(), design);
                     code
                 }
@@ -149,8 +160,8 @@ impl Tracer {
     /// Starts tracing `source` under `code`.
     fn trace(&mut self, source: Source, code: String, design: &Design) {
         match source {
-            Source::Node(node) => self.signals.push(Traced {
-                node,
+            Source::Value(probe) => self.signals.push(Traced {
+                probe,
                 code,
                 last: None,
             }),
@@ -174,13 +185,13 @@ impl Tracer {
     }
 
     /// Writes every value that changed since the last sample, at `time`.
-    /// `value` gives a node's value now and `reset` the level of a domain's
+    /// `value` gives a traced value now and `reset` the level of a domain's
     /// reset, `None` where it is poison. The first sample starts the trace,
     /// whose initial dump is written once time moves on.
     pub(crate) fn sample(
         &mut self,
         time: u64,
-        value: impl Fn(NodeId) -> Value,
+        value: impl Fn(Probe) -> Value,
         reset: impl Fn(DomainId) -> Option<bool>,
     ) {
         if self.written.is_none() && self.start.is_none() {
@@ -194,7 +205,7 @@ impl Tracer {
 
         let mut lines = Vec::new();
         for signal in &mut self.signals {
-            let now = value(signal.node);
+            let now = value(signal.probe);
             if signal.last.as_ref() != Some(&now) {
                 lines.push(vector(&now, &signal.code));
                 signal.last = Some(now);
@@ -356,7 +367,7 @@ fn scope(
         }
     };
 
-    let at = |node: NodeId| NodeId(placement.base + node.0);
+    let at = |node: NodeId| Source::Value(Probe::Node(NodeId(placement.base + node.0)));
     let mut vars = Vec::new();
     let mut seen = HashSet::new();
     let mut add = |vars: &mut Vec<Var>, traced, name: &str, width, register| {
@@ -377,19 +388,19 @@ fn scope(
     for (index, node) in module.nodes.iter().enumerate() {
         if let NodeKind::Input(port) = node.kind {
             let input = &module.inputs[port];
-            let traced = Source::Node(at(NodeId(index as u32)));
+            let traced = at(NodeId(index as u32));
             add(&mut vars, traced, input.name.as_str(), input.width, false);
         }
     }
     for output in &module.outputs {
-        let traced = Source::Node(at(output.node()));
+        let traced = at(output.node());
         add(&mut vars, traced, output.name.as_str(), output.width, false);
     }
     for (index, node) in module.nodes.iter().enumerate() {
         if node.name.is_none() {
             continue;
         }
-        let traced = Source::Node(at(NodeId(index as u32)));
+        let traced = at(NodeId(index as u32));
         let register = matches!(node.kind, NodeKind::Reg { .. });
         add(
             &mut vars,
@@ -400,7 +411,7 @@ fn scope(
         );
     }
     for &tag in &signals.tags {
-        let traced = Source::Node(at(tag));
+        let traced = at(tag);
         let width = module.node(tag).width;
         add(
             &mut vars,
@@ -409,6 +420,23 @@ fn scope(
             width,
             false,
         );
+    }
+    for (index, memory) in module.memories.iter().enumerate() {
+        if !memory.traced {
+            continue;
+        }
+        let id = MemoryId(placement.memories + index as u32);
+        let name = plain(&signals.memories[index]);
+        for word in 0..memory.depth {
+            let traced = Source::Value(Probe::Word(id, word));
+            add(
+                &mut vars,
+                traced,
+                &format!("{name}[{word}]"),
+                memory.width,
+                true,
+            );
+        }
     }
 
     Scope {
@@ -723,6 +751,145 @@ b10 %
             changes(&text),
             "#0\n$dumpvars\n0!\n0#\n0$\n0\"\n$end\n#2\n1!\n#4\n0!\n1\"\n"
         );
+    }
+
+    #[test]
+    fn memory_words_are_registers_that_change_when_written() {
+        let text = trace(
+            "domain Fast { clock: clk, period_ps: 10 }
+            module Top(we: in bool, wa: in u<1>, wd: in u<4>) -> (q: out u<4>) @Fast {
+                #[read(async)] mem ram: [u<4>; 2];
+                comb { if we { ram.write(wa, wd); } }
+                q = ram.read(wa);
+            }",
+            |simulator| {
+                simulator.set("we", Bits::from_bool(true)).unwrap();
+                simulator.set("wa", Bits::from_u64(1, 1)).unwrap();
+                simulator.set("wd", Bits::from_u64(5, 4)).unwrap();
+                let domain = simulator.next_edge().unwrap().1[0];
+                simulator.step(domain).unwrap();
+                simulator.set("wd", Bits::from_u64(6, 4)).unwrap();
+                simulator.step(domain).unwrap();
+            },
+        );
+        // Word 0 is never written, so it stays poison.
+        assert_eq!(
+            text,
+            "$version wire $end
+$timescale 1ps $end
+$scope module Top $end
+$var wire 1 ! clk $end
+$var wire 1 \" we $end
+$var wire 1 # wa $end
+$var wire 4 $ wd [3:0] $end
+$var wire 4 % q [3:0] $end
+$var reg 4 & ram[0] [3:0] $end
+$var reg 4 ' ram[1] [3:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+$dumpvars
+1!
+1\"
+1#
+b0110 $
+b0101 %
+bxxxx &
+b0101 '
+$end
+#5
+0!
+#10
+1!
+b0110 %
+b0110 '
+"
+        );
+    }
+
+    #[test]
+    fn memories_are_traced_per_instance_after_the_other_signals() {
+        let text = trace(
+            "struct Pair { a: u<2>, b: bool }
+            module Leaf(x: in u<2>) -> (y: out u<2>) {
+                #[read(async)] mem store: [u<2>; 2];
+                store.write(0, x);
+                y = store.read(0);
+            }
+            #[top]
+            module Top(a: in u<2>) -> (b: out u<2>, c: out u<2>, busy: out bool) {
+                reg r: bool = false;
+                r.next = !r;
+                busy = r;
+                b = Leaf(a);
+                c = Leaf(a +% 1);
+                #[name(\"pairs\")] mem p: [Pair; 2] = [Pair { a: 1, b: true }, Pair { a: 2, b: false }];
+                mem unread: [u<3>; 1];
+                unread.write(0, 1);
+                mem deep: [bool; 33];
+                #[trace] mem deeper: [bool; 33];
+                #[trace(false)] mem hidden: [bool; 1];
+            }",
+            |simulator| {
+                let domain = simulator.next_edge().unwrap().1[0];
+                simulator.set("a", Bits::from_u64(2, 2)).unwrap();
+                simulator.step(domain).unwrap();
+            },
+        );
+        let vars: Vec<&str> = text
+            .lines()
+            .filter(|line| {
+                line.starts_with("$scope") || line.contains("[0]") || line.contains(" r $end")
+            })
+            .collect();
+        assert_eq!(
+            vars,
+            [
+                "$scope module Top $end",
+                "$var reg 1 ' r $end",
+                "$var reg 3 ( pairs[0] [2:0] $end",
+                "$var reg 3 * unread[0] [2:0] $end",
+                "$var reg 1 + deeper[0] $end",
+                "$scope module Leaf_0 $end",
+                "$var reg 2 N store[0] [1:0] $end",
+                "$scope module Leaf_1 $end",
+                "$var reg 2 R store[0] [1:0] $end",
+            ],
+            "{text}"
+        );
+        assert!(text.contains(" deeper[32] $end"), "{text}");
+        assert!(
+            !text.contains(" deep[") && !text.contains("hidden"),
+            "{text}"
+        );
+        // Each instance's word holds what that instance writes.
+        assert!(
+            text.contains("\nb10 N\n") && text.contains("\nb11 R\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\nb011 (\n") && text.contains("\nb001 *\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn memories_keep_their_verilog_names_without_the_escape() {
+        let text = trace(
+            "module Top(d: in u<8>) -> (q: out u<8>) {
+                #[read(async)] mem table: [u<8>; 1];
+                table.write(0, d);
+                q = table.read(0);
+                for i in 0..2 {
+                    mem m: [u<8>; 1];
+                    m.write(0, d);
+                }
+            }",
+            |_| {},
+        );
+        for name in ["table[0]", "m_0[0]", "m_1[0]"] {
+            assert!(text.contains(&format!(" {name} [7:0] $end")), "{text}");
+        }
     }
 
     #[test]
