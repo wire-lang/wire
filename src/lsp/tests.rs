@@ -7,7 +7,7 @@ use crate::source::{SourceId, Span};
 use super::Server;
 use super::analysis::{Analysis, Model, Root};
 use super::features;
-use super::text::{Edit, Encoding};
+use super::text::{Edit, Encoding, difference};
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use lsp_types::{NumberOrString, Position, PublishDiagnosticsParams, Url};
@@ -1155,4 +1155,61 @@ module Top(a: in u<8> @Sys) -> (b: out u<8> @Sys) @Sys {
         let library = &crate::stdlib::file(index).text;
         assert_eq!(&library[span.start as usize..span.end as usize], needle);
     }
+}
+
+#[test]
+fn differences_fall_on_characters() {
+    assert_eq!(difference("abc", "abc"), (3, 3, 3));
+    assert_eq!(difference("a  b", "a b"), (2, 3, 2));
+    assert_eq!(difference("x\u{e9}y", "x\u{e8}y"), (1, 3, 3));
+    assert_eq!(difference("ab", "aXb"), (1, 1, 2));
+}
+
+#[test]
+fn formatting_replaces_only_what_changes() {
+    let root = scratch("formatting");
+    let uri = Url::from_file_path(root.join("main.wire")).unwrap();
+    let text = "// \u{e9}\u{1f600}\nconst A: uint = 1;\nconst  B: uint =2;\n";
+    let (client, serving) = serve();
+    open(&client, &uri, text);
+
+    let (edits, _) = request(
+        &client,
+        1,
+        "textDocument/formatting",
+        serde_json::json!({
+            "textDocument": { "uri": uri },
+            "options": { "tabSize": 2, "insertSpaces": false },
+        }),
+    );
+    assert_eq!(
+        edits,
+        serde_json::json!([{
+            "range": {
+                "start": { "line": 2, "character": 6 },
+                "end": { "line": 2, "character": 16 },
+            },
+            "newText": "B: uint = ",
+        }])
+    );
+
+    change(&client, &uri, 2, "const A: uint = 1;\n");
+    let (edits, _) = request(
+        &client,
+        2,
+        "textDocument/formatting",
+        serde_json::json!({ "textDocument": { "uri": uri }, "options": { "tabSize": 4, "insertSpaces": true } }),
+    );
+    assert_eq!(edits, serde_json::json!([]));
+
+    change(&client, &uri, 3, "const A: uint = ;\n");
+    let (edits, _) = request(
+        &client,
+        3,
+        "textDocument/formatting",
+        serde_json::json!({ "textDocument": { "uri": uri }, "options": { "tabSize": 4, "insertSpaces": true } }),
+    );
+    assert_eq!(edits, serde_json::Value::Null);
+
+    stop(&client, 4, serving);
 }

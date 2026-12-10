@@ -20,15 +20,17 @@ use lsp_types::notification::{
     DidChangeTextDocument, DidCloseTextDocument, DidOpenTextDocument, Notification as _,
     PublishDiagnostics,
 };
-use lsp_types::request::{Completion, GotoDefinition, HoverRequest, References, Request as _};
+use lsp_types::request::{
+    Completion, Formatting, GotoDefinition, HoverRequest, References, Request as _,
+};
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
     Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
-    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
-    HoverProviderCapability, InitializeParams, InsertTextFormat, InsertTextMode, Location,
-    MarkupContent, MarkupKind, NumberOrString, OneOf, Position, PositionEncodingKind,
+    DocumentFormattingParams, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
+    HoverParams, HoverProviderCapability, InitializeParams, InsertTextFormat, InsertTextMode,
+    Location, MarkupContent, MarkupKind, NumberOrString, OneOf, Position, PositionEncodingKind,
     PublishDiagnosticsParams, Range, ReferenceParams, ServerCapabilities,
-    TextDocumentSyncCapability, TextDocumentSyncKind, Url,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
 };
 
 use crate::source::{SourceId, Span};
@@ -36,7 +38,7 @@ use crate::source::{SourceId, Span};
 use analysis::{Analysis, Model, Root};
 use features::Completed;
 use index::Kind;
-use text::{Edit, Encoding, Lines};
+use text::{Edit, Encoding, Lines, difference};
 
 /// How long the server waits after a change for another before it analyzes.
 const DEBOUNCE: Duration = Duration::from_millis(150);
@@ -71,6 +73,7 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
+        document_formatting_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![".".to_owned(), ":".to_owned(), "(".to_owned()]),
             ..CompletionOptions::default()
@@ -359,6 +362,7 @@ impl<'c> Server<'c> {
             GotoDefinition::METHOD => self.reply::<GotoDefinition>(request, Self::definition),
             References::METHOD => self.reply::<References>(request, Self::references),
             Completion::METHOD => self.reply::<Completion>(request, Self::complete),
+            Formatting::METHOD => self.reply::<Formatting>(request, Self::format),
             method => Response::new_err(
                 id,
                 lsp_server::ErrorCode::MethodNotFound as i32,
@@ -381,6 +385,25 @@ impl<'c> Server<'c> {
                 error.to_string(),
             ),
         }
+    }
+
+    /// The edit that gives the document the canonical layout: one
+    /// replacement of the text that changes, none if nothing does or the
+    /// document does not parse.
+    fn format(&self, params: DocumentFormattingParams) -> Option<Vec<TextEdit>> {
+        let path = file_path(&params.text_document.uri)?;
+        let old = self.documents.get(&path)?;
+        let new = crate::format::format_source(SourceId::new(0), old).ok()?;
+        if new == *old {
+            return Some(Vec::new());
+        }
+        let (start, old_end, new_end) = difference(old, &new);
+        let lines = Lines::new(old);
+        let range = Range::new(
+            lines.position(start as u32, self.encoding),
+            lines.position(old_end as u32, self.encoding),
+        );
+        Some(vec![TextEdit::new(range, new[start..new_end].to_owned())])
     }
 
     fn hover(&self, params: HoverParams) -> Option<Hover> {

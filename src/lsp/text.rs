@@ -118,6 +118,31 @@ impl Edit {
     }
 }
 
+/// Where `new` differs from `old`: the start of the difference, and its end
+/// in `old` and in `new`. All three fall on character boundaries.
+pub fn difference(old: &str, new: &str) -> (usize, usize, usize) {
+    let start = old
+        .char_indices()
+        .zip(new.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or(old.len().min(new.len()), |((index, _), _)| index);
+    let room = old.len().min(new.len()) - start;
+    let suffix: usize = old[start..]
+        .chars()
+        .rev()
+        .zip(new[start..].chars().rev())
+        .take_while(|(a, b)| a == b)
+        .map(|(a, _)| a.len_utf8())
+        .scan(0, |total, length| {
+            *total += length;
+            Some(*total)
+        })
+        .take_while(|&total| total <= room)
+        .last()
+        .unwrap_or(0);
+    (start, old.len() - suffix, new.len() - suffix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
