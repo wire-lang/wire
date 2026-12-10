@@ -15,8 +15,8 @@ module AsyncFifo (
     output wire rempty,
     output wire arempty
 );
-    wire [4:0] SyncPtr_0_y;
-    wire [4:0] w_t0 = SyncPtr_0_y ^ 5'h18;
+    wire [4:0] SyncBits_0_y;
+    wire [4:0] w_t0 = SyncBits_0_y ^ 5'h18;
     wire w_stop;
     wire w_near;
     wire [3:0] w_addr;
@@ -31,8 +31,15 @@ module AsyncFifo (
         .addr(w_addr),
         .ptr(w_ptr)
     );
-    wire [4:0] SyncPtr_1_y;
-    SyncPtr__W_5__S_Wr__D_Rd SyncPtr_1 (.rclk(rclk), .rrst_n(rrst_n), .ptr(w_ptr), .y(SyncPtr_1_y));
+    wire [4:0] SyncBits_1_y;
+    SyncBits__W_5__S_Wr__D_Rd SyncBits_1 (
+        .wclk(wclk),
+        .wrst_n(wrst_n),
+        .rclk(rclk),
+        .rrst_n(rrst_n),
+        .x(w_ptr),
+        .y(SyncBits_1_y)
+    );
     wire r_stop;
     wire r_near;
     wire [3:0] r_addr;
@@ -41,13 +48,20 @@ module AsyncFifo (
         .rclk(rclk),
         .rrst_n(rrst_n),
         .inc(rinc),
-        .limit(SyncPtr_1_y),
+        .limit(SyncBits_1_y),
         .stop(r_stop),
         .near(r_near),
         .addr(r_addr),
         .ptr(r_ptr)
     );
-    SyncPtr__W_5__S_Rd__D_Wr SyncPtr_0 (.wclk(wclk), .wrst_n(wrst_n), .ptr(r_ptr), .y(SyncPtr_0_y));
+    SyncBits__W_5__S_Rd__D_Wr SyncBits_0 (
+        .wclk(wclk),
+        .wrst_n(wrst_n),
+        .rclk(rclk),
+        .rrst_n(rrst_n),
+        .x(r_ptr),
+        .y(SyncBits_0_y)
+    );
     wire FifoMem_0_t0 = winc & ~w_stop;
     wire [7:0] FifoMem_0_rdata;
     FifoMem__DSIZE_8__ASIZE_4 FifoMem_0 (

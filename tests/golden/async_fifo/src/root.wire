@@ -6,7 +6,7 @@
 // Each side counts in binary, registers its flags and passes its count to
 // the other side in Gray code.
 
-use std::cdc::Sync2;
+use std::cdc::SyncBits;
 
 /// The write side.
 domain Wr { clock: wclk, reset: wrst_n async low, init: unknown }
@@ -38,8 +38,8 @@ module AsyncFifo<const DSIZE: uint = 8, const ASIZE: uint = 4>(
         // in the top two bits of the Gray code, and only there.
         const LAP: u<ASIZE + 1> = 0b11 << (ASIZE - 1);
 
-        let w = Pointer::<ASIZE, false, Wr>(inc: winc, limit: SyncPtr::<_, Rd, Wr>(r.ptr) ^ LAP);
-        let r = Pointer::<ASIZE, true, Rd>(inc: rinc, limit: SyncPtr::<_, Wr, Rd>(w.ptr));
+        let w = Pointer::<ASIZE, false, Wr>(inc: winc, limit: SyncBits::<_, Rd, Wr>(r.ptr) ^ LAP);
+        let r = Pointer::<ASIZE, true, Rd>(inc: rinc, limit: SyncBits::<_, Wr, Rd>(w.ptr));
 
         wfull = w.stop;
         awfull = w.near;
@@ -92,15 +92,6 @@ module Pointer<const A: uint, const RESET_STOP: bool, domain D>(
 /// The Gray code of `x`: consecutive values differ in one bit.
 fn gray<const W: uint>(x: u<W>) -> u<W> {
     x ^ (x >> 1)
-}
-
-/// A Gray pointer of `S` brought into `D`, each bit through a `Sync2`.
-module SyncPtr<const W: uint, domain S, domain D>(ptr: in u<W> @S) -> (y: out u<W> @D) {
-    let bits: [bool; W] @D;
-    for i in 0..W {
-        bits[i] = Sync2::<S, D>(ptr[i]);
-    }
-    y = bits.bits();
 }
 
 /// The words: a memory written in `Wr` and read combinationally at `raddr`,

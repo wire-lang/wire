@@ -1,4 +1,4 @@
-use std::cdc::{AsyncFifo, GrayCount, PulseSync, Sync2};
+use std::cdc::{AsyncFifo, GrayCount, PulseSync, Sync2, SyncBits};
 use std::stream::Stream;
 use std::test::{expect, stimuli};
 use streams::{Sink, Source};
@@ -18,6 +18,27 @@ module sync2_lags_two_edges() {
     let x: bool @Sys = stimuli([false, true, false]);
     let y: bool @Fast = Sync2(x);
     expect(y, [false, false, false, false, true, true, false]);
+}
+
+#[test(cycles = 12)]
+module sync_bits_lags_an_edge_of_s_and_two_of_d() {
+    // One bit changes at each edge of `Sys`. The register in `Sys` holds each
+    // value from the edge after it, and `Fast` samples it as
+    // `sync2_lags_two_edges` samples `x`.
+    let x: u<2> @Sys = stimuli([0, 1, 3, 2]);
+    let y: u<2> @Fast = SyncBits(x);
+    expect(y, [0, 0, 0, 0, 0, 0, 1, 1, 3, 3, 2, 2]);
+}
+
+#[test(cycles = 40)]
+module sync_bits_carries_a_gray_code() {
+    reg n: u<3> = 0;
+    n.next = n +% 1;
+    // The Gray code is logic on `n`, which `SyncBits` registers before it crosses.
+    let code: u<3> @Fast = SyncBits(n ^ (n >> 1));
+    let changed = code ^ past(code);
+    assert stable(code) || (changed & (changed -% 1)) == 0, "one bit changes at a time";
+    cover code == 4;
 }
 
 #[test(cycles = 30)]

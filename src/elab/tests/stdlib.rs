@@ -318,7 +318,7 @@ fn a_reset_synchronizer_has_at_least_two_stages() {
 /// 14 ns, and a top module with `body`.
 fn two_domains(ports: &str, body: &str) -> crate::sim::Simulator {
     let source = format!(
-        "use std::cdc::GrayCount;
+        "use std::cdc::{{GrayCount, SyncBits}};
         domain A {{ clock: aclk, reset: arst_n async low }}
         domain B {{ clock: bclk, reset: brst_n async low, period_ps: 14_000 }}
         #[top]
@@ -385,6 +385,39 @@ fn gray_count_catches_a_jump_right_after_a_reset() {
     );
     // Edges 0 to 4, the edge after the pulse, then this one.
     assert_eq!(cycle, 6);
+}
+
+/// Steps `A` once with each of `values` on `v`, then runs `B` until `y`
+/// has passed on the last one.
+fn sync_bits(values: &[u64]) -> Result<u32, crate::sim::SimError> {
+    let mut simulator = two_domains("v: in u<4> @A", "y = SyncBits::<4, A, B>(v);");
+    for &value in values {
+        simulator.set("v", Bits::from_u64(value, 4))?;
+        simulator.step(A)?;
+    }
+    simulator.run_for(40_000)?;
+    let y = simulator.peek("y")?;
+    assert!(y.is_defined());
+    Ok(y.bits.to_u32().unwrap())
+}
+
+#[test]
+fn sync_bits_passes_one_bit_at_a_time() {
+    // Held still, then one bit per edge, held again, and down by one bit.
+    assert_eq!(sync_bits(&[5, 5, 5, 4, 6, 14, 14, 10]).unwrap(), 10);
+}
+
+#[test]
+fn sync_bits_catches_two_bits_changing() {
+    let error = sync_bits(&[0, 1, 3, 0]).unwrap_err();
+    let crate::sim::SimError::AssertionFailed { message, cycle, .. } = error else {
+        panic!("expected a failed assertion, found {error:?}");
+    };
+    assert_eq!(
+        message.as_deref(),
+        Some("more than one bit changes between edges")
+    );
+    assert_eq!(cycle, 3);
 }
 
 /// A counter in `Sys` that asserts it steps by one, with `Sys`'s reset

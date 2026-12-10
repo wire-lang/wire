@@ -182,6 +182,27 @@ mod tests {
     }
 
     #[test]
+    fn sync_bits_with_two_bits_changing_fails() {
+        let source = "domain F { clock: fclk, period_ps: 5_000 }
+            #[test(cycles = 6)]
+            module t() {
+                reg n: u<4> = 0;
+                n.next = n +% 1;
+                let y: u<4> @F = std::cdc::SyncBits(n);
+            }";
+        let failures = failures(source);
+        let [(code, rendered)] = failures.as_slice() else {
+            panic!("one failure: {failures:?}");
+        };
+        assert_eq!(code, "AssertionFailed");
+        assert!(rendered.starts_with("<std>/cdc.wire:"), "{rendered}");
+        assert!(
+            rendered.contains("more than one bit changes between edges"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn a_failed_expectation_points_into_the_standard_library() {
         let source = "#[test(cycles = 3)]
             module t() {
