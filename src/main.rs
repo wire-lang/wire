@@ -36,8 +36,8 @@ use bpaf::{Args, Bpaf, ShellComp};
 use num_bigint::BigInt;
 
 use crate::bits::Bits;
-use crate::compile::{CompileError, compile_spool, source_tests, spool_sources};
-use crate::diagnostics::{Diagnostic, located};
+use crate::compile::{CompileError, check_sources, compile_spool, source_tests, spool_sources};
+use crate::diagnostics::{Diagnostic, located, sorted};
 use crate::ir::{Design, Port};
 use crate::sim::{SimError, Value, shown};
 use crate::source::{SourceMap, Span};
@@ -617,7 +617,7 @@ fn read(from: &Sources) -> Result<(Spool, SourceMap), Box<dyn Error>> {
         None => spool::load_file(from.file.as_deref().unwrap_or(Path::new("")), &mut sources),
         Some(directory) => spool::load(&directory, &mut sources),
     };
-    let spool = spool.map_err(|error| rendered(error.into(), &sources))?;
+    let spool = spool.map_err(|error| rendered(vec![error.into()], &sources))?;
     Ok((spool, sources))
 }
 
@@ -765,7 +765,7 @@ fn load_named(
     let Selection { top, name, build } = select(&spool, target, top_name)?;
 
     let design = compile_spool(&spool, &sources, top, name.as_ref())
-        .map_err(|error| rendered(error, &sources))?;
+        .map_err(|errors| rendered(errors, &sources))?;
     Ok(Loaded {
         design,
         sources,
@@ -773,9 +773,13 @@ fn load_named(
     })
 }
 
-/// `error`, rendered with its source location.
-fn rendered(error: CompileError, sources: &SourceMap) -> Box<dyn Error> {
-    Box::new(Rendered(Diagnostic::from(error).render(sources)))
+/// The diagnostics of `errors`, sorted and rendered with their source locations.
+fn rendered(errors: Vec<CompileError>, sources: &SourceMap) -> Box<dyn Error> {
+    let diagnostics = sorted(errors, sources);
+    let text = diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.render(sources));
+    Box::new(Rendered(text.collect()))
 }
 
 /// Elaborates the top module of `from` that `target` selects and every
@@ -792,31 +796,17 @@ fn check(from: &Sources, target: Option<&str>) -> Result<ExitCode, Box<dyn Error
     }
 }
 
-/// Each distinct rendered diagnostic of `check`, in the order found: the
-/// top module's first, then the test modules' in order.
+/// Each distinct rendered diagnostic of `check`, sorted by file and position.
 fn check_diagnostics(from: &Sources, target: Option<&str>) -> Result<Vec<String>, Box<dyn Error>> {
     let (spool, sources) = read(from)?;
     let Selection { top, name, .. } = select(&spool, target, None)?;
 
-    let mut errors = Vec::new();
-    if let Err(error) = compile_spool(&spool, &sources, top, name.as_ref()) {
-        errors.push(error);
-    }
-    match source_tests(&spool_sources(&spool, &sources), "") {
-        Ok(tests) => errors.extend(tests.into_iter().filter_map(|test| test.result.err())),
-        Err(error) => errors.push(error),
-    }
-
-    // An error in a module that a test instantiates is found again there,
-    // with other instantiation notes.
-    let mut seen = HashSet::new();
-    let diagnostics = errors
-        .into_iter()
-        .map(Diagnostic::from)
-        .filter(|diagnostic| seen.insert((diagnostic.span, diagnostic.message.clone())))
+    let errors = check_sources(&spool_sources(&spool, &sources), top, name.as_ref());
+    let diagnostics = sorted(errors, &sources);
+    Ok(diagnostics
+        .iter()
         .map(|diagnostic| diagnostic.render(&sources))
-        .collect();
-    Ok(diagnostics)
+        .collect())
 }
 
 /// Runs the test modules `from` names whose paths contain `filter`, and
@@ -824,14 +814,17 @@ fn check_diagnostics(from: &Sources, target: Option<&str>) -> Result<Vec<String>
 fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<dyn Error>> {
     let (spool, sources) = read(from)?;
     let tests = source_tests(&spool_sources(&spool, &sources), filter)
-        .map_err(|error| rendered(error, &sources))?;
+        .map_err(|errors| rendered(errors, &sources))?;
 
     let mut passed = 0;
     let mut failed = 0;
     for test in tests {
         let failures = match test.result {
             Ok((design, settings)) => run_test(&design, settings, verilator),
-            Err(error) => vec![TestFailure::Diagnostic(Diagnostic::from(error))],
+            Err(errors) => {
+                let diagnostics = sorted(errors, &sources).into_iter();
+                diagnostics.map(TestFailure::Diagnostic).collect()
+            }
         };
         if failures.is_empty() {
             println!("test {} ... ok", test.name);
@@ -1535,6 +1528,40 @@ module uses_top() { let t = Top(x: 1); }
             !diagnostics[0].contains("instantiated here"),
             "{}",
             diagnostics[0]
+        );
+
+        // Every error is reported, sorted by position: here a module that
+        // nothing instantiates comes before the top module, whose error is
+        // found first.
+        let several = "module Unused(x: in u<4>) -> (y: out u<4>) { y = missing; }
+#[top]
+module Top(x: in u<4>) -> (y: out u<4>) { let z: u<4> = 300; y = x ^ z; }
+#[test(cycles = 2)]
+module bad() { let t: u<4> = 400; }
+";
+        fs::write(&file, several).unwrap();
+        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        let kinds: Vec<&str> = diagnostics
+            .iter()
+            .map(|text| {
+                let start = text.find("error[").expect("an error kind") + "error[".len();
+                &text[start..start + text[start..].find(']').expect("a closed kind")]
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["UnknownName", "ValueOutOfRange", "ValueOutOfRange"],
+            "{diagnostics:?}"
+        );
+        assert!(
+            diagnostics[0].contains("check.wire:1:"),
+            "{}",
+            diagnostics[0]
+        );
+        assert!(
+            diagnostics[2].contains("check.wire:5:"),
+            "{}",
+            diagnostics[2]
         );
         let _ = fs::remove_dir_all(&root);
     }

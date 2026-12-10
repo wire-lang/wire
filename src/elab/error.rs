@@ -27,10 +27,23 @@ impl ElabError {
         self.message = self.kind.to_string();
         self
     }
+
+    /// Whether this error stops the elaboration of its module instance, or
+    /// of the file's constants: one that exceeds a budget or a nesting limit.
+    pub(crate) fn stops(&self) -> bool {
+        matches!(
+            self.kind,
+            ElabErrorKind::ElaborationLimit(Limit::Steps(_) | Limit::Depth | Limit::Nesting)
+        )
+    }
 }
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq, strum::IntoStaticStr)]
 pub enum ElabErrorKind {
+    /// What follows from an error already reported, such as a read of a
+    /// name whose declaration failed. It is never reported itself.
+    #[error("an earlier error")]
+    Reported,
     #[error("not supported yet: {0}")]
     Unsupported(&'static str),
     #[error("unknown name `{0}`")]
@@ -512,6 +525,11 @@ pub(crate) fn error(kind: ElabErrorKind, span: Span) -> ElabError {
         labels: Vec::new(),
         message: String::new(),
     }
+}
+
+/// `Reported` at `span`.
+pub(crate) fn reported(span: Span) -> ElabError {
+    error(ElabErrorKind::Reported, span)
 }
 
 pub(super) fn loop_error(path: Vec<Span>) -> ElabError {

@@ -103,8 +103,8 @@ struct Glob {
 struct Pass {
     progress: bool,
     pending: bool,
-    /// The first import that failed.
-    failure: Option<ElabError>,
+    /// The imports that failed.
+    failures: Vec<ElabError>,
 }
 
 /// What looking up a name finds.
@@ -138,9 +138,19 @@ pub struct Resolver {
     settled: Cell<bool>,
 }
 
+/// `Err` with `errors`, which it empties, if there are any.
+fn failed(errors: &mut Vec<ElabError>) -> Result<(), Vec<ElabError>> {
+    match errors.is_empty() {
+        true => Ok(()),
+        false => Err(std::mem::take(errors)),
+    }
+}
+
 impl Resolver {
-    /// Builds the package tree and resolves every `use`.
-    pub fn new(program: &Program) -> Result<Self, ElabError> {
+    /// Builds the package tree and resolves every `use`. Fails with every
+    /// error of the first step that finds one: declaring items, declaring
+    /// imports, resolving them, then checking their names.
+    pub fn new(program: &Program) -> Result<Self, Vec<ElabError>> {
         let mut resolver = Self {
             packages: Vec::new(),
             items: Vec::new(),
@@ -148,6 +158,7 @@ impl Resolver {
             keys: HashMap::new(),
             settled: Cell::new(false),
         };
+        let mut errors = Vec::new();
         resolver.add_package(Vec::new());
         resolver.add_package(vec![Symbol::from("std")]);
 
@@ -156,21 +167,27 @@ impl Resolver {
             let package = resolver.package_at(&file.package);
             resolver.packages[package.0 as usize].file = Some(id);
             resolver.files.push(package);
-            resolver.declare_items(id, package, &file.ast)?;
+            resolver.declare_items(id, package, &file.ast, &mut errors);
         }
-        resolver.check_packages_against_items(program)?;
+        resolver.check_packages_against_items(program, &mut errors);
+        failed(&mut errors)?;
+
         for (index, file) in program.files.iter().enumerate() {
             let package = resolver.files[index];
             for item in &file.ast.items {
                 if let ItemKind::Use(tree) = &item.kind {
                     let public = matches!(item.visibility, Visibility::Public(_));
-                    resolver.declare_imports(package, tree, &mut Vec::new(), public)?;
+                    let prefix = &mut Vec::new();
+                    resolver.declare_imports(package, tree, prefix, public, &mut errors);
                 }
             }
         }
+        failed(&mut errors)?;
+
         resolver.resolve_imports()?;
-        resolver.check_imports_against_packages(program)?;
-        resolver.check_sys_imports()?;
+        resolver.check_imports_against_packages(program, &mut errors);
+        resolver.check_sys_imports(&mut errors);
+        failed(&mut errors)?;
         Ok(resolver)
     }
 
@@ -400,20 +417,26 @@ impl Resolver {
         file: FileId,
         package: PackageId,
         ast: &ast::SourceFile,
-    ) -> Result<(), ElabError> {
+        errors: &mut Vec<ElabError>,
+    ) {
         let path = self.packages[package.0 as usize].path.clone();
         let std = self.in_std(package);
         for (index, item) in ast.items.iter().enumerate() {
             let Some(name) = item_name(&item.kind) else {
                 continue;
             };
-            check_built_in(name)?;
+            if let Err(failure) = check_built_in(name) {
+                errors.push(failure);
+                continue;
+            }
             if name.value.as_str() == DEFAULT_DOMAIN && package != STD {
-                return Err(named_sys(name));
+                errors.push(named_sys(name));
+                continue;
             }
             let declared = &self.packages[package.0 as usize].items;
             if let Some(&first) = declared.get(&name.value) {
-                return Err(duplicate(&name.value, self.span(first), name.span));
+                errors.push(duplicate(&name.value, self.span(first), name.span));
+                continue;
             }
             let key = path
                 .iter()
@@ -434,11 +457,10 @@ impl Resolver {
                 .insert(name.value.clone(), id);
             self.keys.insert(self.items[id.0 as usize].key.clone(), id);
         }
-        Ok(())
     }
 
     /// `DuplicateName` for an item with the path of a package.
-    fn check_packages_against_items(&self, program: &Program) -> Result<(), ElabError> {
+    fn check_packages_against_items(&self, program: &Program, errors: &mut Vec<ElabError>) {
         for package in &self.packages {
             for (name, &child) in &package.children {
                 let Some(&item) = package.items.get(name) else {
@@ -452,15 +474,14 @@ impl Resolver {
                     let label = format!("the package `{}` is this file", child.path_text());
                     duplicate = duplicate.with_label(Span::new(source.source, 0, 0), label);
                 }
-                return Err(duplicate);
+                errors.push(duplicate);
             }
         }
-        Ok(())
     }
 
     /// `DuplicateName` for an import with the path of a package, unless it
     /// names that package.
-    fn check_imports_against_packages(&self, program: &Program) -> Result<(), ElabError> {
+    fn check_imports_against_packages(&self, program: &Program, errors: &mut Vec<ElabError>) {
         for package in &self.packages {
             let mut imports: Vec<&Import> = package.imports.values().collect();
             imports.sort_by_key(|import| import.name.span.start);
@@ -479,24 +500,22 @@ impl Resolver {
                     let label = format!("the package `{}` is this file", child.path_text());
                     duplicate = duplicate.with_label(Span::new(source.source, 0, 0), label);
                 }
-                return Err(duplicate);
+                errors.push(duplicate);
             }
         }
-        Ok(())
     }
 
     /// `DuplicateName` for an import named `Sys` of anything but `std::Sys`.
-    fn check_sys_imports(&self) -> Result<(), ElabError> {
+    fn check_sys_imports(&self, errors: &mut Vec<ElabError>) {
         let sys = self.keys.get(&Symbol::from("std::Sys")).copied();
         for package in &self.packages {
             let Some(import) = package.imports.get(&Symbol::from(DEFAULT_DOMAIN)) else {
                 continue;
             };
             if import.target != sys.map(Target::Item) {
-                return Err(named_sys(&import.name));
+                errors.push(named_sys(&import.name));
             }
         }
-        Ok(())
     }
 
     /// Records the imports of `tree`, whose path continues `prefix`.
@@ -506,7 +525,8 @@ impl Resolver {
         tree: &UseTree,
         prefix: &mut Vec<Ident>,
         public: bool,
-    ) -> Result<(), ElabError> {
+        errors: &mut Vec<ElabError>,
+    ) {
         match &tree.kind {
             UseTreeKind::Path { path, alias } => {
                 let mut full = prefix.clone();
@@ -514,7 +534,10 @@ impl Resolver {
                 let name = alias
                     .clone()
                     .unwrap_or_else(|| full.last().expect("a path has a segment").clone());
-                check_built_in(&name)?;
+                if let Err(failure) = check_built_in(&name) {
+                    errors.push(failure);
+                    return;
+                }
                 let scope = &self.packages[package.0 as usize];
                 let first = match (scope.items.get(&name.value), scope.imports.get(&name.value)) {
                     (Some(&item), _) => Some(self.span(item)),
@@ -522,7 +545,8 @@ impl Resolver {
                     (None, None) => None,
                 };
                 if let Some(first) = first {
-                    return Err(duplicate(&name.value, first, name.span));
+                    errors.push(duplicate(&name.value, first, name.span));
+                    return;
                 }
                 let import = Import {
                     path: full,
@@ -551,24 +575,23 @@ impl Resolver {
                 let depth = prefix.len();
                 prefix.extend(path.segments.iter().cloned());
                 for item in items {
-                    self.declare_imports(package, item, prefix, public)?;
+                    self.declare_imports(package, item, prefix, public, errors);
                 }
                 prefix.truncate(depth);
             }
         }
-        Ok(())
     }
 
     /// Resolves every import, those that depend on others after them. When
     /// the pending imports block each other, they are resolved as if the
     /// pending glob imports provided nothing, and checked again once every
     /// import is resolved.
-    fn resolve_imports(&mut self) -> Result<(), ElabError> {
+    fn resolve_imports(&mut self) -> Result<(), Vec<ElabError>> {
         let mut assumed = false;
         loop {
             let pass = self.pass();
-            if let Some(failure) = pass.failure {
-                return Err(failure);
+            if !pass.failures.is_empty() {
+                return Err(pass.failures);
             }
             if !pass.pending {
                 break;
@@ -584,10 +607,13 @@ impl Resolver {
             if pass.progress {
                 continue;
             }
-            return Err(pass.failure.unwrap_or_else(|| self.cycle()));
+            return match pass.failures.is_empty() {
+                true => Err(vec![self.cycle()]),
+                false => Err(pass.failures),
+            };
         }
         match assumed {
-            true => self.check_imports(),
+            true => self.check_imports().map_err(|failure| vec![failure]),
             false => Ok(()),
         }
     }
@@ -597,7 +623,7 @@ impl Resolver {
         let mut pass = Pass {
             progress: false,
             pending: false,
-            failure: None,
+            failures: Vec::new(),
         };
         for package in 0..self.packages.len() {
             let id = PackageId(package as u32);
@@ -622,7 +648,7 @@ impl Resolver {
                     Ok(None) => pass.pending = true,
                     Err(failure) => {
                         pass.pending = true;
-                        pass.failure.get_or_insert(failure);
+                        pass.failures.push(failure);
                     }
                 }
             }
@@ -639,7 +665,7 @@ impl Resolver {
                     Ok(None) => pass.pending = true,
                     Err(failure) => {
                         pass.pending = true;
-                        pass.failure.get_or_insert(failure);
+                        pass.failures.push(failure);
                     }
                 }
             }

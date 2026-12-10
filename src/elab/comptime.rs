@@ -17,7 +17,7 @@ use super::check_reserved_word;
 use super::comb::{Comb, Local};
 use super::domain::Domains;
 use super::error::{
-    ElabError, ElabErrorKind, ElabResult, GenericProblem, Limit, error, unsupported,
+    ElabError, ElabErrorKind, ElabResult, GenericProblem, Limit, error, reported, unsupported,
 };
 use super::function::{
     Functions, body_end, call_label, check_expression_statement, not_assignable, order_arguments,
@@ -91,6 +91,16 @@ impl Budget {
         self.depth.set(self.depth.get() - 1);
     }
 
+    /// How deep calls and constants nest now.
+    pub(super) fn depth(&self) -> usize {
+        self.depth.get()
+    }
+
+    /// Sets how deep calls and constants nest, as after leaving those an error cut short.
+    pub(super) fn set_depth(&self, depth: usize) {
+        self.depth.set(depth);
+    }
+
     pub(super) fn remaining(&self) -> u64 {
         MAX_STEPS.saturating_sub(self.steps.get())
     }
@@ -143,6 +153,8 @@ impl Constant {
 enum State {
     Evaluating,
     Done(Constant),
+    /// Its definition has an error.
+    Failed,
 }
 
 /// The `const` items of one scope, each evaluated on first use.
@@ -179,12 +191,22 @@ impl<'a> Constants<'a> {
         self.indices.contains_key(name)
     }
 
-    /// Evaluates every item, so an unused one is still checked.
-    pub(super) fn evaluate_all(&self, names: Names) -> ElabResult<()> {
+    /// Evaluates every item, so an unused one is still checked, and adds
+    /// each error to `errors`. One that stops evaluation ends it.
+    pub(super) fn evaluate_all(&self, names: Names, errors: &mut Vec<ElabError>) {
         for (key, item) in self.keys.iter().zip(&self.items) {
-            self.force_key(key, &item.name, names.in_file_of(key))?;
+            match self.force_key(key, &item.name, names.in_file_of(key)) {
+                Ok(_) => {}
+                Err(failure) if failure.kind == ElabErrorKind::Reported => {}
+                Err(failure) => {
+                    let stops = failure.stops();
+                    errors.push(failure);
+                    if stops {
+                        return;
+                    }
+                }
+            }
         }
-        Ok(())
     }
 
     /// The item `name` refers to, evaluated with this scope's `names`.
@@ -209,6 +231,7 @@ impl<'a> Constants<'a> {
                 let limit = Limit::Constant(name.value.clone());
                 return Err(error(ElabErrorKind::ElaborationLimit(limit), name.span));
             }
+            Some(State::Failed) => return Err(reported(name.span)),
             None => {}
         }
 
@@ -219,7 +242,10 @@ impl<'a> Constants<'a> {
         let constant = evaluate_constant(item, names);
         names.budget.leave();
 
-        let constant = constant?;
+        let Ok(constant) = constant else {
+            self.states.borrow_mut().insert(key.clone(), State::Failed);
+            return constant.map(Some);
+        };
         if super::facts::recording() {
             super::facts::record(item.name.span, constant_fact(&constant, names));
         }

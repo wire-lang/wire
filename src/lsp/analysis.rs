@@ -4,11 +4,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::compile::{
-    CompileError, Source, elaborate, elaborate_tests, parse_file, program as program_of,
-};
+use crate::compile::{CompileError, Source, check_program, parse_file, program as program_of};
 use crate::diagnostics::Diagnostic;
-use crate::elab::ElabError;
 use crate::elab::facts::{self, Facts};
 use crate::lexer::Symbol;
 use crate::resolve::{Program, Resolver};
@@ -114,10 +111,10 @@ impl Analysis {
         }
 
         let program = program_of(files);
-        let resolver = match Resolver::new(&program) {
+        let resolver = match crate::compile::resolve(&program) {
             Ok(resolver) => resolver,
-            Err(error) => {
-                analysis.report(vec![CompileError::Elab(ElabError::rendered(error))]);
+            Err(errors) => {
+                analysis.report(errors);
                 return analysis;
             }
         };
@@ -213,26 +210,21 @@ fn facts_item(facts: &Facts, at: Span) -> Option<Span> {
 }
 
 /// Elaborates each target's top module, or the top module of a spool
-/// without targets, and each test module, and returns their errors.
+/// without targets, each test module, and the modules none of them
+/// reaches, and returns their errors.
 fn elaborate_all(spool: &Spool, program: &Program, resolver: &Resolver) -> Vec<CompileError> {
-    let mut errors = Vec::new();
     let targets = spool
         .manifest
         .as_ref()
         .map_or(&[][..], |manifest| &manifest.targets[..]);
-    match targets {
-        [] => errors.extend(elaborate(program, resolver, None, None).err()),
-        targets => {
-            for target in targets {
-                let name = target.top_name.as_ref();
-                errors.extend(elaborate(program, resolver, Some(&target.top), name).err());
-            }
-        }
-    }
-    for test in elaborate_tests(program, resolver, "") {
-        errors.extend(test.result.err());
-    }
-    errors
+    let tops: Vec<_> = match targets {
+        [] => vec![(None, None)],
+        targets => targets
+            .iter()
+            .map(|target| (Some(&target.top), target.top_name.as_ref()))
+            .collect(),
+    };
+    check_program(program, resolver, &tops)
 }
 
 /// The program of the single file `path`, compiled as `--file` compiles it.

@@ -541,13 +541,39 @@ module Top(a: in bool) -> (b: out bool) {
     b = x.b;
 }
 
-#[test]
+#[test(cycles = 1)]
 module Checks() -> () {
     let x = Broken(a: true);
 }
 ",
     );
     assert_eq!(fixture.analysis.diagnostics.len(), 1);
+    assert!(fixture.analysis.model.is_some());
+}
+
+#[test]
+fn every_error_is_reported_including_modules_nothing_instantiates() {
+    let fixture = Fixture::new(
+        "\
+module Unused(a: in bool) -> (b: out bool) {
+    b = missing;
+}
+
+#[top]
+module Top(a: in bool) -> (b: out bool, c: out u<4>) {
+    b = a + 1;
+    c = 300;
+}
+",
+    );
+    let messages: Vec<&str> = fixture
+        .analysis
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .collect();
+    assert_eq!(messages.len(), 3, "{messages:?}");
+    assert!(messages.contains(&"unknown name `missing`"), "{messages:?}");
     assert!(fixture.analysis.model.is_some());
 }
 

@@ -119,7 +119,10 @@ mod tests {
         let runs = parallel_map(tests, |test| {
             let failures = match test.result {
                 Ok((design, settings)) => run_test(&design, settings, verilator),
-                Err(error) => vec![Failure::Diagnostic(Diagnostic::from(error))],
+                Err(errors) => errors
+                    .into_iter()
+                    .map(|error| Failure::Diagnostic(Diagnostic::from(error)))
+                    .collect(),
             };
             (test.name, failures)
         });

@@ -22,6 +22,7 @@ mod reset;
 mod types;
 mod value;
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
 use num_bigint::BigInt;
@@ -46,7 +47,9 @@ use comb::{Comb, Local, Target};
 use comptime::{BODY, Budget, Constants, Mode, ModuleNames, Names, ScopeId};
 use domain::{Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
-use error::{DirectionProblem, ElabResult, GenericProblem, Limit, TestProblem, loop_error};
+use error::{
+    DirectionProblem, ElabResult, GenericProblem, Limit, TestProblem, loop_error, reported,
+};
 pub(crate) use error::{ElabErrorKind, ImportProblem, error, unsupported};
 use extern_module::check_names;
 use function::{Called, Functions, check_parameters};
@@ -126,6 +129,8 @@ enum Binding {
     Interface(usize),
     /// An `inout` port, in `Lowerer::inouts`.
     Inout(usize),
+    /// A name whose declaration has an error. Reading it is `Reported`.
+    Failed,
 }
 
 /// The names declared in one scope of the module body.
@@ -140,8 +145,12 @@ struct Scope {
 #[derive(Debug, Clone, Copy)]
 enum LetState {
     Pending,
-    InProgress { wire: Option<Value> },
+    InProgress {
+        wire: Option<Value>,
+    },
     Done(Value),
+    /// Its value has an error.
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -333,6 +342,12 @@ struct Elaborator<'a> {
     /// What each module's inputs must be where they assert async resets.
     glitches: reset::Glitches,
     ids: HashMap<(Symbol, Params), ModuleId>,
+    /// Whether each module in `modules` has an error, or an instance that has one.
+    broken: Vec<bool>,
+    /// The instances whose ports have an error, which are not elaborated again.
+    failed: HashSet<(Symbol, Params)>,
+    /// The errors found, in the order found.
+    errors: Vec<ElabError>,
     /// The Verilog names modules have taken, elaborated or still being elaborated.
     taken: HashSet<Symbol>,
     /// The name a target's `name` or `--top-name` gives the top module.
@@ -432,6 +447,15 @@ struct Lowerer<'a, 'd> {
     /// While facts are recorded, each block local declared without a value,
     /// by its name's span, and its type.
     slot_types: Vec<(Span, Ty)>,
+    /// Whether the instance has an error.
+    failed: bool,
+    /// The unknown names reported in the instance.
+    unknown: HashSet<Symbol>,
+    /// The signals a statement with an error assigns, by name, which are not
+    /// checked for drivers.
+    undriven: HashSet<Symbol>,
+    /// Whether the part of the body being lowered has looked up a failed name.
+    touched: Cell<bool>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -491,6 +515,10 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             pipeline: None,
             read_values: Vec::new(),
             slot_types: Vec::new(),
+            failed: false,
+            unknown: HashSet::new(),
+            undriven: HashSet::new(),
+            touched: Cell::new(false),
         }
     }
 }
@@ -502,25 +530,54 @@ struct Value {
 }
 
 /// Elaborates the program's top module and every module it instantiates.
+/// Adds the key of each item it instantiates to `reached`.
 pub fn lower_design(
     program: &Program,
     resolver: &Resolver,
     top: Option<&TopRequest>,
     name: Option<&TopName>,
-) -> ElabResult<Design> {
-    let lowered = Types::scope(|| {
-        elaborate(program, resolver, Choice::Top(top, name)).map_err(ElabError::rendered)
-    });
-    lowered.map(|(design, _)| design)
+    reached: &mut HashSet<Symbol>,
+) -> Result<Design, Vec<ElabError>> {
+    let choice = Choice::Top(top, name);
+    let lowered = Types::scope(|| rendered(elaborate(program, resolver, choice, reached)));
+    lowered.map(|elaborated| elaborated.expect("a top module gives a design").0)
 }
 
 /// Elaborates test module `test` as the top module, with its settings.
+/// Adds the key of each item it instantiates to `reached`.
 pub fn lower_test(
     program: &Program,
     resolver: &Resolver,
     test: ItemId,
-) -> ElabResult<(Design, TestSettings)> {
-    Types::scope(|| elaborate(program, resolver, Choice::Test(test)).map_err(ElabError::rendered))
+    reached: &mut HashSet<Symbol>,
+) -> Result<(Design, TestSettings), Vec<ElabError>> {
+    let lowered =
+        Types::scope(|| rendered(elaborate(program, resolver, Choice::Test(test), reached)));
+    lowered.map(|elaborated| elaborated.expect("a test gives a design"))
+}
+
+/// Elaborates, as top modules, the modules, pipelines and extern modules of
+/// the spool's own files whose keys are not in `reached` and whose generic
+/// parameters all have defaults. Returns the errors found.
+pub fn check_unreached(
+    program: &Program,
+    resolver: &Resolver,
+    reached: &HashSet<Symbol>,
+) -> Vec<ElabError> {
+    let mut more = reached.clone();
+    let choice = Choice::Unreached(reached);
+    let checked = Types::scope(|| rendered(elaborate(program, resolver, choice, &mut more)));
+    checked.err().unwrap_or_default()
+}
+
+/// `result`, with each error's message written while its types exist.
+fn rendered<T>(result: Result<T, Vec<ElabError>>) -> Result<T, Vec<ElabError>> {
+    result.map_err(|errors| errors.into_iter().map(ElabError::rendered).collect())
+}
+
+/// The value of `result`, or `None` after adding its error to `errors`.
+fn note<T>(errors: &mut Vec<ElabError>, result: ElabResult<T>) -> Option<T> {
+    result.map_err(|failure| errors.push(failure)).ok()
 }
 
 /// The program's test modules, each with its path from the root package:
@@ -554,7 +611,7 @@ fn is_test(item: &ast::Item) -> bool {
     has_attribute(item, "test")
 }
 
-/// Which module `elaborate` makes the top.
+/// Which modules `elaborate` makes top modules.
 #[derive(Clone, Copy)]
 enum Choice<'r> {
     /// The one a target's `top` names, else the one `#[top]` marks, else
@@ -562,6 +619,10 @@ enum Choice<'r> {
     /// gives, if given.
     Top(Option<&'r TopRequest>, Option<&'r TopName>),
     Test(ItemId),
+    /// Each module, pipeline and extern module of the spool's own files
+    /// whose key is not in the set and whose generic parameters all have
+    /// defaults. It gives no design.
+    Unreached(&'r HashSet<Symbol>),
 }
 
 /// An item of the program, with the file that declares it and its key.
@@ -571,12 +632,16 @@ struct Declared<'a> {
     key: &'a Symbol,
 }
 
-/// Elaborates the chosen top module. Returns the design and, for a test, its settings.
+/// Elaborates the chosen top modules, and adds the key of each item it
+/// instantiates to `reached`. Returns the design and, for a test, its
+/// settings, or every error found.
 fn elaborate(
     program: &Program,
     resolver: &Resolver,
     choice: Choice,
-) -> ElabResult<(Design, TestSettings)> {
+    reached: &mut HashSet<Symbol>,
+) -> Result<Option<(Design, TestSettings)>, Vec<ElabError>> {
+    let mut errors = Vec::new();
     let declared: Vec<Declared> = resolver
         .declared_items()
         .map(|(_, info)| {
@@ -634,35 +699,48 @@ fn elaborate(
         // `#[test]`'s and `#[formal]`'s arguments are checked once the file's
         // constants are known.
         for attribute in &item.attributes {
-            let name = attribute_name(attribute)?;
+            let Some(name) = note(&mut errors, attribute_name(attribute)) else {
+                continue;
+            };
             if !matches!(name.value.as_str(), "test" | "formal") {
-                check_attributes(std::slice::from_ref(attribute), &["top", "crossing"], &[])?;
+                let attribute = std::slice::from_ref(attribute);
+                note(
+                    &mut errors,
+                    check_attributes(attribute, &["top", "crossing"], &[]),
+                );
             }
         }
-        check_unique(&item.attributes)?;
+        note(&mut errors, check_unique(&item.attributes));
         for (port, _) in declared_ports(&module.signature) {
-            extern_module::check_names(&port.attributes, &["name"])?;
+            note(
+                &mut errors,
+                extern_module::check_names(&port.attributes, &["name"]),
+            );
         }
         let name = &module.signature.name;
         if is_test(item) {
-            check_test(item, module)?;
+            note(&mut errors, check_test(item, module));
             tests.insert(declared.key.clone());
         }
-        check_reserved(name)?;
+        note(&mut errors, check_reserved(name));
         items.insert(declared.key.clone(), module);
         if has_attribute(item, "crossing") {
             crossing.insert(declared.key.clone());
         }
     }
     for ((declared, pipeline), module) in pipelines.iter().zip(&pipeline_modules) {
-        check_attributes(&declared.item.attributes, &[], &[])?;
-        check_reserved(&pipeline.name)?;
+        note(
+            &mut errors,
+            check_attributes(&declared.item.attributes, &[], &[]),
+        );
+        note(&mut errors, check_reserved(&pipeline.name));
         items.insert(declared.key.clone(), module);
         pipeline_items.insert(declared.key.clone(), *pipeline);
     }
     for (declared, module) in &extern_modules {
-        extern_module::check_extern_attributes(declared.item, &module.signature)?;
-        check_reserved(&module.signature.name)?;
+        let attributes = extern_module::check_extern_attributes(declared.item, &module.signature);
+        note(&mut errors, attributes);
+        note(&mut errors, check_reserved(&module.signature.name));
         items.insert(declared.key.clone(), module);
         externs.insert(declared.key.clone(), declared.item);
     }
@@ -678,9 +756,12 @@ fn elaborate(
         .collect();
     domain_items.sort_by_key(|(declared, _)| declared.key.as_str() != domain::SYS_KEY);
     for (declared, domain) in domain_items {
-        check_reserved(&domain.name)?;
-        check_attributes(&declared.item.attributes, &[], &[])?;
-        domains.declare(declared.key, domain)?;
+        note(&mut errors, check_reserved(&domain.name));
+        note(
+            &mut errors,
+            check_attributes(&declared.item.attributes, &[], &[]),
+        );
+        note(&mut errors, domains.declare(declared.key, domain));
     }
 
     let mut constants = Constants::default();
@@ -698,7 +779,7 @@ fn elaborate(
         }
         if let ast::ItemKind::Interface(definition) = &item.kind {
             for field in &definition.ports {
-                check_attributes(&field.attributes, &[], &[])?;
+                note(&mut errors, check_attributes(&field.attributes, &[], &[]));
             }
         }
         // An enum's `#[encoding]` is checked by `insert_enum`.
@@ -709,15 +790,19 @@ fn elaborate(
                     .as_single()
                     .is_some_and(|name| name.value.as_str() == "encoding");
             if !encoding {
-                check_attributes(std::slice::from_ref(attribute), &[], &[])?;
+                let attribute = std::slice::from_ref(attribute);
+                note(&mut errors, check_attributes(attribute, &[], &[]));
             }
         }
-        check_unique(&item.attributes)?;
+        note(&mut errors, check_unique(&item.attributes));
         let key = declared.key;
         match &item.kind {
             ast::ItemKind::Struct(definition) => types.insert_struct(key, definition),
             ast::ItemKind::Enum(definition) => {
-                types.insert_enum(key, definition, &item.attributes)?
+                note(
+                    &mut errors,
+                    types.insert_enum(key, definition, &item.attributes),
+                );
             }
             ast::ItemKind::TypeAlias(alias) => types.insert_alias(key, alias),
             ast::ItemKind::Interface(definition) => types.insert_interface(key, definition),
@@ -730,8 +815,11 @@ fn elaborate(
         let ast::ItemKind::Function(function) = &declared.item.kind else {
             continue;
         };
-        check_attributes(&declared.item.attributes, &[], &[])?;
-        check_parameters(function)?;
+        note(
+            &mut errors,
+            check_attributes(&declared.item.attributes, &[], &[]),
+        );
+        note(&mut errors, check_parameters(function));
         functions.insert(declared.key.clone(), function);
     }
 
@@ -739,7 +827,10 @@ fn elaborate(
         let ast::ItemKind::Const(constant) = &declared.item.kind else {
             continue;
         };
-        check_attributes(&declared.item.attributes, &[], &[])?;
+        note(
+            &mut errors,
+            check_attributes(&declared.item.attributes, &[], &[]),
+        );
         constants.insert_key(declared.key.clone(), constant);
     }
 
@@ -748,6 +839,7 @@ fn elaborate(
     let top = match choice {
         Choice::Top(request, _) => select_top(program, resolver, request),
         Choice::Test(test) => Ok(Some(test)),
+        Choice::Unreached(_) => Ok(None),
     };
     let owner = match &top {
         Ok(Some(top)) => resolver.item(*top).name.clone(),
@@ -776,7 +868,7 @@ fn elaborate(
         budget: &budget,
         owner: &owner,
     };
-    constants.evaluate_all(names)?;
+    constants.evaluate_all(names, &mut errors);
 
     let mut periods = Vec::new();
     for declared in &declared {
@@ -787,7 +879,7 @@ fn elaborate(
             file: declared.file,
             ..names
         };
-        if let Some(period) = domain::period(domain, names)? {
+        if let Some(Some(period)) = note(&mut errors, domain::period(domain, names)) {
             periods.push((declared.key, period));
         }
     }
@@ -812,15 +904,15 @@ fn elaborate(
                 | ast::ItemKind::Pipeline(_)
                 | ast::ItemKind::Interface(_)
         ) {
-            check_no_domains(generics)?;
+            note(&mut errors, check_no_domains(generics));
         }
         let mut seen: HashMap<&Symbol, Span> = HashMap::new();
         for generic in generics {
             let name = generic.name();
-            check_item_name(name, resolver, declared.file)?;
-            check_reserved(name)?;
+            note(&mut errors, check_item_name(name, resolver, declared.file));
+            note(&mut errors, check_reserved(name));
             if let Some(first) = seen.insert(&name.value, name.span) {
-                return Err(duplicate(&name.value, first, name.span));
+                errors.push(duplicate(&name.value, first, name.span));
             }
         }
         let parameters = match &item.kind {
@@ -830,7 +922,7 @@ fn elaborate(
         };
         for param in parameters {
             if let Some(&generic) = seen.get(&param.name.value) {
-                return Err(duplicate(&param.name.value, generic, param.name.span));
+                errors.push(duplicate(&param.name.value, generic, param.name.span));
             }
         }
     }
@@ -852,23 +944,30 @@ fn elaborate(
             file: declared.file,
             ..names
         };
-        if let Some(attribute) = find_attribute(item, "test") {
-            let evaluated = assertion::test_settings(attribute, names)?;
-            if matches!(choice, Choice::Test(test) if resolver.item(test).key == *declared.key) {
-                settings = Some(evaluated);
-            }
+        if let Some(attribute) = find_attribute(item, "test")
+            && let Some(evaluated) = note(&mut errors, assertion::test_settings(attribute, names))
+            && matches!(choice, Choice::Test(test) if resolver.item(test).key == *declared.key)
+        {
+            settings = Some(evaluated);
         }
-        if let Some(attribute) = find_attribute(item, "formal") {
-            let evaluated = assertion::formal_reset_cycles(attribute, names)?;
-            if top_key == Some(declared.key) {
-                reset_cycles = evaluated;
-            }
+        if let Some(attribute) = find_attribute(item, "formal")
+            && let Some(evaluated) = note(
+                &mut errors,
+                assertion::formal_reset_cycles(attribute, names),
+            )
+            && top_key == Some(declared.key)
+        {
+            reset_cycles = evaluated;
         }
     }
 
-    let top = top?.expect("compile rejects programs without a module to be the top");
-    let top_key = resolver.item(top).key.clone();
-    let top_item = *items.get(&top_key).expect("the top is a module");
+    let top = match top {
+        Ok(top) => top,
+        Err(failure) => {
+            errors.push(failure);
+            return Err(errors);
+        }
+    };
     let settings = settings.unwrap_or(TestSettings {
         cycles: 0,
         reset_cycles: 0,
@@ -896,22 +995,60 @@ fn elaborate(
         taken: HashSet::new(),
         top_name: match choice {
             Choice::Top(_, name) => name.cloned(),
-            Choice::Test(_) => None,
+            Choice::Test(_) | Choice::Unreached(_) => None,
         },
         displaced: Vec::new(),
         active: Vec::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
+        broken: Vec::new(),
+        failed: HashSet::new(),
+        errors: Vec::new(),
         program,
         resolver,
     };
+
     let request = match choice {
         Choice::Top(request, _) => request,
-        Choice::Test(_) => None,
+        Choice::Test(_) | Choice::Unreached(_) => None,
     };
-    let top = elaborator.instantiate_top(&top_key, top_item, request)?;
-    elaborator.check_emitted_names(top)?;
+    let roots: Vec<Symbol> = match choice {
+        Choice::Top(..) | Choice::Test(_) => {
+            let top = top.expect("compile rejects programs without a module to be the top");
+            vec![resolver.item(top).key.clone()]
+        }
+        Choice::Unreached(reached) => unreached(program, resolver, reached),
+    };
+    let mut top = None;
+    for key in &roots {
+        let instantiated = elaborator.ids.keys().any(|(item, _)| item == key);
+        if instantiated || elaborator.failed.iter().any(|(item, _)| item == key) {
+            continue;
+        }
+        let item = *elaborator.items.get(key).expect("a top is a module");
+        match elaborator.instantiate_top(key, item, request) {
+            Ok(id) => top = Some(id),
+            Err(failure) if failure.kind == ElabErrorKind::Reported => {}
+            Err(failure) => elaborator.errors.push(failure),
+        }
+    }
+    let ids = elaborator.ids.keys().chain(&elaborator.failed);
+    reached.extend(ids.map(|(key, _)| key.clone()));
 
+    if let (Choice::Top(..) | Choice::Test(_), Some(top)) = (choice, top)
+        && elaborator.errors.is_empty()
+    {
+        let checked = elaborator.check_emitted_names(top);
+        note(&mut elaborator.errors, checked);
+    }
+    errors.append(&mut elaborator.errors);
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let (Choice::Top(..) | Choice::Test(_), Some(top)) = (choice, top) else {
+        return Ok(None);
+    };
+    debug_assert!(!elaborator.broken.iter().any(|&broken| broken));
     let design = Design {
         modules: elaborator.modules,
         domains: elaborator.domains.list,
@@ -919,7 +1056,33 @@ fn elaborate(
         reset_cycles,
         enums: elaborator.enums,
     };
-    Ok((design, settings))
+    Ok(Some((design, settings)))
+}
+
+/// The keys of the modules, pipelines and extern modules of the spool's
+/// own files that are not in `reached` and whose generic parameters all
+/// have defaults, in declaration order. Test modules are left out.
+fn unreached(program: &Program, resolver: &Resolver, reached: &HashSet<Symbol>) -> Vec<Symbol> {
+    resolver
+        .spool_items()
+        .filter(|(_, info)| !reached.contains(&info.key))
+        .filter(|(_, info)| {
+            let (file, index) = info.declared();
+            let item = &program.files[file.0 as usize].ast.items[index];
+            let generics = match &item.kind {
+                ast::ItemKind::Module(module) if !is_test(item) => &module.signature.generics,
+                ast::ItemKind::ExternModule(signature) => &signature.generics,
+                ast::ItemKind::Pipeline(pipeline) => &pipeline.generics,
+                _ => return false,
+            };
+            generics.iter().all(|generic| match &generic.kind {
+                ast::GenericParamKind::Type { default, .. } => default.is_some(),
+                ast::GenericParamKind::Const { default, .. } => default.is_some(),
+                ast::GenericParamKind::Domain { .. } => false,
+            })
+        })
+        .map(|(_, info)| info.key.clone())
+        .collect()
 }
 
 /// `InvalidTest` for a test module with ports or marked `#[top]` or `#[formal]`.
@@ -1322,6 +1485,9 @@ impl<'a> Elaborator<'a> {
         if let Some(&id) = self.ids.get(&key) {
             return Ok(id);
         }
+        if self.failed.contains(&key) {
+            return Err(reported(site.unwrap_or(item.signature.name.span)));
+        }
 
         let written = key.1.written(&item.signature.name.value, &self.domains);
 
@@ -1351,28 +1517,59 @@ impl<'a> Elaborator<'a> {
             false => Some(self.module_name(&key.1, item, top, &written, site)),
         };
 
+        let start = self.errors.len();
         self.active.push(key.clone());
         let lowered = match self.externs.get(&key.0).copied() {
             Some(definition) => {
                 let attributes = &definition.attributes;
                 extern_module::lower_extern(self, &key.0, item, attributes, key.1.clone(), budget)
-                    .map(|(module, signature)| (module, signature, Vec::new()))
+                    .map(|(module, signature)| {
+                        // An extern module whose model has an error has one too.
+                        let definition = module.as_extern();
+                        let model = definition.and_then(|definition| definition.model.as_ref());
+                        let broken =
+                            model.is_some_and(|model| self.broken[model.module.0 as usize]);
+                        Lowered {
+                            module,
+                            signature,
+                            sourced: Vec::new(),
+                            broken,
+                        }
+                    })
             }
             None => lower(self, &key.0, item, key.1.clone(), budget),
         };
         self.active.pop();
 
-        let trace = |mut failure: ElabError| match site {
-            Some(site) => {
+        let trace = |failure: &mut ElabError| {
+            if let Some(site) = site {
                 // A nesting error keeps only the outermost instance.
                 if failure.kind == ElabErrorKind::ElaborationLimit(Limit::Nesting) {
                     failure.labels.clear();
                 }
-                failure.with_label(site, format!("in `{written}`, instantiated here"))
+                let label = format!("in `{written}`, instantiated here");
+                failure.labels.push((site, label));
             }
-            None => failure,
         };
-        let (mut module, signature, sourced) = lowered.map_err(trace)?;
+        self.errors[start..].iter_mut().for_each(&trace);
+        let Lowered {
+            mut module,
+            signature,
+            sourced,
+            broken,
+        } = match lowered {
+            Ok(lowered) => lowered,
+            Err(mut failure) => {
+                trace(&mut failure);
+                self.failed.insert(key);
+                // A limit the instance exceeds stops only the instance.
+                if failure.stops() {
+                    self.errors.push(failure);
+                    return Err(reported(site.unwrap_or(item.signature.name.span)));
+                }
+                return Err(failure);
+            }
+        };
 
         if let Some(name) = name {
             module.name = name;
@@ -1384,6 +1581,7 @@ impl<'a> Elaborator<'a> {
         self.written.push(written);
         self.spans.push(item.signature.name.span);
         self.sourced.push(sourced);
+        self.broken.push(broken);
         self.ids.insert(key, id);
         Ok(id)
     }
@@ -1509,7 +1707,7 @@ fn lower<'a>(
     item: &'a ast::ModuleItem,
     params: Params,
     budget: Budget,
-) -> ElabResult<(Module, Signature, Vec<Clocking>)> {
+) -> ElabResult<Lowered> {
     let signature = &item.signature;
     let name = params.mangled(&signature.name.value, &elaborator.domains);
     let written = params.written(&signature.name.value, &elaborator.domains);
@@ -1531,7 +1729,12 @@ fn lower<'a>(
     lowerer.declare_constants(&item.body.statements)?;
 
     let pipeline = lowerer.elaborator.pipelines.get(key).copied();
-    let ports = module_ports(item, lowerer.names(), &[], pipeline, false)?;
+    let mut errors = Vec::new();
+    let ports = module_ports(item, lowerer.names(), &[], pipeline, false, &mut errors);
+    for failure in errors {
+        lowerer.record(failure);
+    }
+    let ports = ports?;
 
     // Only the top module has `inout` ports.
     if lowerer.elaborator.active.len() > 1
@@ -1646,9 +1849,88 @@ fn lower<'a>(
         lowerer.define(&port.name, binding)?;
     }
 
+    // Without a body, the module stands in for one whose body has an
+    // error, so instances of it are still connected.
+    let file = lowerer.elaborator.program.files[lowerer.file.0 as usize]
+        .file
+        .clone();
+    let inouts: Vec<ir::Inout> = ports
+        .inouts
+        .iter()
+        .map(|inout| ir::Inout {
+            name: inout.name.clone(),
+            width: inout.ty.width(),
+        })
+        .collect();
+    let mut placeholder = Module {
+        name: name.clone(),
+        declared: signature.name.value.clone(),
+        written: lowerer.written.clone(),
+        file: file.clone(),
+        kind: ModuleKind::Normal,
+        inputs: inputs.clone(),
+        outputs: Vec::new(),
+        inouts: inouts.clone(),
+        nodes: Vec::new(),
+        order: Vec::new(),
+        constants: Vec::new(),
+        memories: Vec::new(),
+        observed: Vec::new(),
+        assertions: Vec::new(),
+        instances: Vec::new(),
+        summary: Vec::new(),
+        needs: Vec::new(),
+        sources: Vec::new(),
+        driven: Vec::new(),
+        reset_summary: Vec::new(),
+    };
+    for slot in &lowerer.outputs {
+        placeholder.outputs.push(Output {
+            name: slot.port.clone(),
+            width: slot.signal.wire.ty.width(),
+            signed: slot.signal.wire.ty.is_signed(),
+            domain: slot.domain,
+            driver: None,
+            reset: false,
+        });
+        placeholder.summary.push((0..inputs.len()).collect());
+        placeholder.reset_summary.push(Vec::new());
+    }
+    // Records an error and gives the stand-in, or fails with an error that
+    // stops the instance.
+    macro_rules! broken {
+        ($lowerer:expr, $failure:expr) => {{
+            let failure: ElabError = $failure;
+            if failure.stops() {
+                return Err(failure);
+            }
+            $lowerer.record(failure);
+            return Ok(Lowered {
+                module: placeholder,
+                signature: ports,
+                sourced: Vec::new(),
+                broken: true,
+            });
+        }};
+    }
+    macro_rules! checked {
+        ($lowerer:expr, $result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(failure) => broken!($lowerer, failure),
+            }
+        };
+    }
+
     if let Some(pipeline) = pipeline {
         let latency = ports.latency.as_ref().expect("a pipeline has a latency");
-        lowerer.lower_pipeline(pipeline, latency, &input_values)?;
+        let lowered =
+            lowerer.recover(|lowerer| lowerer.lower_pipeline(pipeline, latency, &input_values))?;
+        if lowered.is_none() {
+            let outputs = lowerer.outputs.iter();
+            let names: Vec<Symbol> = outputs.map(|slot| root_name(&slot.signal.name)).collect();
+            lowerer.undriven.extend(names);
+        }
     }
 
     let statements = lowerer.expand(&item.body)?;
@@ -1658,35 +1940,51 @@ fn lower<'a>(
         lowerer.split_elements(Target::Output(index));
     }
 
-    for expanded in &statements {
+    // The statements whose declarations have an error, which are not connected.
+    let mut undeclared = HashSet::new();
+    for (index, expanded) in statements.iter().enumerate() {
         lowerer.current = expanded.scope;
         if let Statement::Stmt(statement) = expanded.statement {
-            lowerer.declare(statement)?;
+            let declared = lowerer.recover(|lowerer| lowerer.declare(statement))?;
+            if declared.is_none() {
+                lowerer.fail_statement(expanded.statement);
+                undeclared.insert(index);
+            }
         }
     }
 
     for index in 0..lowerer.deferred.len() {
-        lowerer.force_deferred(index)?;
+        lowerer.recover(|lowerer| lowerer.force_deferred(index))?;
     }
     for (instance, arguments, span, scope) in std::mem::take(&mut lowerer.connections) {
         lowerer.current = scope;
-        lowerer.connect_instance(instance, arguments, span)?;
+        let connected =
+            lowerer.recover(|lowerer| lowerer.connect_instance(instance, arguments, span))?;
+        if connected.is_none() {
+            lowerer.fail_arguments(arguments);
+        }
     }
 
-    for expanded in &statements {
+    for (index, expanded) in statements.iter().enumerate() {
+        if undeclared.contains(&index) {
+            continue;
+        }
         lowerer.current = expanded.scope;
-        match expanded.statement {
-            Statement::Stmt(statement) => lowerer.connect(statement)?,
-            Statement::Tail(tail) => lowerer.connect_expr(tail)?,
+        let connected = lowerer.recover(|lowerer| match expanded.statement {
+            Statement::Stmt(statement) => lowerer.connect(statement),
+            Statement::Tail(tail) => lowerer.connect_expr(tail),
+        })?;
+        if connected.is_none() {
+            lowerer.fail_statement(expanded.statement);
         }
     }
     lowerer.current = BODY;
 
     for index in 0..lowerer.lets.len() {
-        lowerer.force_let(index)?;
+        lowerer.recover(|lowerer| lowerer.force_let(index))?;
     }
     for index in 0..lowerer.destructured.len() {
-        lowerer.force_destructured(index)?;
+        lowerer.recover(|lowerer| lowerer.force_destructured(index))?;
     }
 
     let mut outputs = vec![];
@@ -1703,11 +2001,18 @@ fn lower<'a>(
     {
         output_names.push(signal.name.clone());
         let ty = signal.wire.ty;
-        assignments.push(signal.drivers.check(&signal.name, ty, signal.span)?);
+        let first = match lowerer.drivers_checked(&signal) {
+            true => signal.drivers.check(&signal.name, ty, signal.span),
+            false => Ok(signal.span),
+        };
+        assignments.push(first.unwrap_or_else(|failure| {
+            lowerer.record(failure);
+            signal.span
+        }));
         let assigned = signal.drivers.elements.iter().flatten();
         elements.push(
             assigned
-                .map(|&(wire, at)| (wire, at.expect("every element is driven")))
+                .map(|&(wire, at)| (wire, at.unwrap_or(signal.span)))
                 .collect(),
         );
 
@@ -1737,13 +2042,35 @@ fn lower<'a>(
         });
     }
 
-    for signal in &lowerer.let_slots {
-        let ty = signal.wire.ty;
-        signal.drivers.check(&signal.name, ty, signal.span)?;
+    let let_slots = std::mem::take(&mut lowerer.let_slots);
+    for signal in &let_slots {
+        if lowerer.drivers_checked(signal) {
+            let checked = signal
+                .drivers
+                .check(&signal.name, signal.wire.ty, signal.span);
+            checked.unwrap_or_else(|failure| {
+                lowerer.record(failure);
+                signal.span
+            });
+        }
+    }
+    lowerer.let_slots = let_slots;
+
+    if lowerer.failed || lowerer.has_broken_instance() {
+        if facts::recording() {
+            lowerer.record_facts();
+        }
+        lowerer.failed = true;
+        return Ok(Lowered {
+            module: placeholder,
+            signature: ports,
+            sourced: Vec::new(),
+            broken: true,
+        });
     }
 
-    let (inferred, node_domains) =
-        lowerer.unify_domains(&inputs, &outputs, &output_names, &assignments, &elements)?;
+    let unified = lowerer.unify_domains(&inputs, &outputs, &output_names, &assignments, &elements);
+    let (inferred, node_domains) = checked!(lowerer, unified);
     for (node, domain) in lowerer.nodes.iter_mut().zip(node_domains) {
         node.domain = domain;
         // A sync read in another domain than its memory has no
@@ -1757,9 +2084,13 @@ fn lower<'a>(
         }
     }
     lowerer.resolve_assertion_domains();
-    lowerer.elaborate_pending(&inferred)?;
+    let pending = lowerer.elaborate_pending(&inferred);
     if facts::recording() {
         lowerer.record_facts();
+    }
+    checked!(lowerer, pending);
+    if lowerer.has_broken_instance() {
+        broken!(lowerer, reported(signature.name.span));
     }
 
     let instances: Vec<Instance> = std::mem::take(&mut lowerer.instances)
@@ -1767,14 +2098,16 @@ fn lower<'a>(
         .map(InstanceSlot::into_instance)
         .collect();
 
-    let (needs, sources, sourced) = lowerer.clockings(&instances, &flattened_names)?;
+    let clockings = lowerer.clockings(&instances, &flattened_names);
+    let (needs, sources, sourced) = checked!(lowerer, clockings);
     let driven = lowerer.reset_drivers(&instances);
     let direct = sources.iter().map(|source| source.clocking);
     let resets = driven
         .iter()
         .map(|&(domain, _)| Clocking::new(domain, ClockSignal::Reset));
     let clockings: Vec<Clocking> = needs.iter().copied().chain(direct).chain(resets).collect();
-    lowerer.check_pins(&flattened_names, &clockings, &instances)?;
+    let pins = lowerer.check_pins(&flattened_names, &clockings, &instances);
+    checked!(lowerer, pins);
 
     let wiring = schedule::Wiring {
         instances: &instances,
@@ -1798,29 +2131,19 @@ fn lower<'a>(
             }
         };
         loop_error(cycle.iter().map(span).collect())
-    })?;
-    let order: Vec<NodeId> = order
+    });
+    let order: Vec<NodeId> = checked!(lowerer, order)
         .into_iter()
         .filter(|id| (id.0 as usize) < lowerer.nodes.len())
         .collect();
 
     let (summary, reset_summary) = schedule::summarize(&lowerer.nodes, &graph, &outputs);
 
-    let inouts = ports
-        .inouts
-        .iter()
-        .map(|inout| ir::Inout {
-            name: inout.name.clone(),
-            width: inout.ty.width(),
-        })
-        .collect();
     let module = Module {
         name,
         declared: signature.name.value.clone(),
         written: lowerer.written.clone(),
-        file: lowerer.elaborator.program.files[lowerer.file.0 as usize]
-            .file
-            .clone(),
+        file,
         kind: ModuleKind::Normal,
         inputs,
         outputs,
@@ -1842,10 +2165,140 @@ fn lower<'a>(
         driven,
         reset_summary,
     };
-    lowerer
+    let checked = lowerer
         .elaborator
-        .check_reset_values(&module, &reset_values)?;
-    Ok((module, ports, sourced))
+        .check_reset_values(&module, &reset_values);
+    if let Err(failure) = checked {
+        let elaborator = &mut *lowerer.elaborator;
+        if failure.stops() {
+            return Err(failure);
+        }
+        elaborator.errors.push(failure);
+        return Ok(Lowered {
+            module: placeholder,
+            signature: ports,
+            sourced: Vec::new(),
+            broken: true,
+        });
+    }
+    Ok(Lowered {
+        module,
+        signature: ports,
+        sourced,
+        broken: false,
+    })
+}
+
+/// A module instance, lowered.
+struct Lowered {
+    module: Module,
+    signature: Signature,
+    /// The clocks and resets it sources, itself or inside its instances.
+    sourced: Vec<Clocking>,
+    /// Whether it has an error, or an instance that has one. Its module
+    /// then has no body.
+    broken: bool,
+}
+
+/// The name of the signal `name` is a part of: `s` for `s.valid` or `s[1]`.
+fn root_name(name: &Symbol) -> Symbol {
+    let text = name.as_str();
+    let end = text.find(['.', '[']).unwrap_or(text.len());
+    Symbol::from(&text[..end])
+}
+
+/// Adds the names `statement` declares to `declared`, and the names of the
+/// signals it assigns, connects or passes to an instance to `driven`.
+fn statement_names<'s>(
+    statement: &'s ast::Stmt,
+    declared: &mut Vec<&'s ast::Ident>,
+    driven: &mut Vec<Symbol>,
+) {
+    match &statement.kind {
+        StmtKind::Let { pattern, value, .. } => {
+            pattern_names(pattern, declared);
+            if let Some(value) = value {
+                expr_names(value, driven);
+            }
+        }
+        StmtKind::Reg { name, .. } | StmtKind::Mem { name, .. } => declared.push(name),
+        StmtKind::Assign { target, value } => {
+            target_names(target, driven);
+            expr_names(value, driven);
+        }
+        StmtKind::Connect { left, right } => {
+            target_names(left, driven);
+            target_names(right, driven);
+        }
+        StmtKind::For { body, .. } => block_names(body, driven),
+        StmtKind::Expr(expr) => expr_names(expr, driven),
+        StmtKind::Empty
+        | StmtKind::Const(_)
+        | StmtKind::Stage
+        | StmtKind::Assertion { .. }
+        | StmtKind::Return(_) => {}
+    }
+}
+
+/// Adds the names of the signals `block` assigns, connects or passes to an
+/// instance to `driven`.
+fn block_names(block: &ast::Block, driven: &mut Vec<Symbol>) {
+    let mut declared = Vec::new();
+    for statement in &block.statements {
+        statement_names(statement, &mut declared, driven);
+    }
+    if let Some(tail) = &block.tail {
+        expr_names(tail, driven);
+    }
+}
+
+/// Adds the names of the signals `expr` assigns, connects or passes to an
+/// instance, in the blocks and calls it holds, to `driven`.
+fn expr_names(expr: &ast::Expr, driven: &mut Vec<Symbol>) {
+    match &expr.kind {
+        ExprKind::Block(block) | ExprKind::Comb(block) => block_names(block, driven),
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            block_names(then_branch, driven);
+            if let Some(otherwise) = else_branch {
+                expr_names(otherwise, driven);
+            }
+        }
+        ExprKind::Match { arms, .. } => {
+            for arm in arms {
+                expr_names(&arm.body, driven);
+            }
+        }
+        ExprKind::Call { arguments, .. } => {
+            for argument in arguments {
+                target_names(&argument.value, driven);
+                expr_names(&argument.value, driven);
+            }
+        }
+        ExprKind::Parenthesized(inner) => expr_names(inner, driven),
+        _ => {}
+    }
+}
+
+/// Adds the names of the signals `target`, an assignment's target, names
+/// to `driven`: `y` for `y`, `y.x`, `y[1]` and `y.next`.
+fn target_names(target: &ast::Expr, driven: &mut Vec<Symbol>) {
+    match &target.kind {
+        ExprKind::Path(path) => driven.extend(path.as_single().map(|name| name.value.clone())),
+        ExprKind::Field { value, .. }
+        | ExprKind::Index { value, .. }
+        | ExprKind::Slice { value, .. }
+        | ExprKind::Parenthesized(value) => target_names(value, driven),
+        ExprKind::Tuple(elements) => {
+            for element in elements {
+                target_names(element, driven);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The ports of `signature` in declaration order, each with whether it is
@@ -1890,17 +2343,23 @@ fn item_outputs(item: &ast::ModuleItem) -> Vec<&ast::Port> {
 /// constants alone, with interface ports flattened. `names` sees the
 /// instance's parameters and constants, and `variables` stand for its
 /// domain parameters still to infer. Only an `external` item, an extern
-/// module, has `clock` and `reset` ports.
+/// module, has `clock` and `reset` ports. The errors of the module's
+/// constants are added to `errors`.
 fn module_ports(
     item: &ast::ModuleItem,
     names: Names,
     variables: &[(Symbol, Var)],
     pipeline: Option<&ast::PipelineItem>,
     external: bool,
+    errors: &mut Vec<ElabError>,
 ) -> ElabResult<Signature> {
     let module = names.module.expect("ports see the module's constants");
     assertion::check_static_assertions(&item.body.statements, names, Mode::Hardware, false)?;
-    module.constants(BODY).evaluate_all(names)?;
+    let start = errors.len();
+    module.constants(BODY).evaluate_all(names, errors);
+    if let Some(stop) = errors[start..].iter().position(ElabError::stops) {
+        return Err(errors.remove(start + stop));
+    }
 
     let domain = |name: &ast::Ident| {
         let variable = variables.iter().find(|(param, _)| *param == name.value);
@@ -2310,6 +2769,130 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
+    /// Records `failure` as an error of the instance, unless it follows
+    /// from one already reported: a `Reported`, or an unknown name the
+    /// instance has reported.
+    fn record(&mut self, failure: ElabError) {
+        self.failed = true;
+        match &failure.kind {
+            ElabErrorKind::Reported => {}
+            ElabErrorKind::UnknownName(name) if !self.unknown.insert(name.clone()) => {}
+            _ => self.elaborator.errors.push(failure),
+        }
+    }
+
+    /// Runs `lower`, which lowers one part of the module body. Its error is
+    /// recorded, unless it looked up a failed name, the state it leaves is
+    /// undone, and the value-less `let`s it declared are not checked for
+    /// drivers. Fails only with an error that stops the instance.
+    fn recover<T>(
+        &mut self,
+        lower: impl FnOnce(&mut Self) -> ElabResult<T>,
+    ) -> ElabResult<Option<T>> {
+        let current = self.current;
+        let path = self.path.len();
+        let locals = self.locals.len();
+        let inferred = self.inferred.len();
+        let inferred_interfaces = self.inferred_interfaces.len();
+        let let_stack = self.let_stack.len();
+        let slots = self.let_slots.len();
+        let depth = self.budget.depth();
+        let loop_span = self.loop_span;
+        let outside = (
+            self.comb.is_none(),
+            self.function.is_none(),
+            self.pipeline.is_none(),
+        );
+        let touched = self.touched.replace(false);
+
+        let lowered = lower(self);
+        let inner = self.touched.replace(touched);
+        let failure = match lowered {
+            Ok(value) => {
+                // The enclosing part has read what this part read.
+                self.touched.set(touched || inner);
+                return Ok(Some(value));
+            }
+            Err(failure) if failure.stops() => return Err(failure),
+            Err(_) if inner => reported(Span::command_line()),
+            Err(failure) => failure,
+        };
+        self.current = current;
+        self.path.truncate(path);
+        self.locals.truncate(locals);
+        self.inferred.truncate(inferred);
+        self.inferred_interfaces.truncate(inferred_interfaces);
+        self.let_stack.truncate(let_stack);
+        self.budget.set_depth(depth);
+        self.loop_span = loop_span;
+        if outside.0 {
+            self.comb = None;
+        }
+        if outside.1 {
+            self.function = None;
+        }
+        if outside.2 {
+            self.pipeline = None;
+        }
+        for slot in &self.let_slots[slots..] {
+            self.undriven.insert(root_name(&slot.name));
+        }
+        self.record(failure);
+        Ok(None)
+    }
+
+    /// Marks what `statement`, which has an error, declares and drives: its
+    /// names are failed, and the signals it assigns or connects, or passes
+    /// to an instance, are not checked for drivers.
+    fn fail_statement(&mut self, statement: Statement) {
+        let mut declared = Vec::new();
+        let mut driven = Vec::new();
+        match statement {
+            Statement::Stmt(statement) => statement_names(statement, &mut declared, &mut driven),
+            Statement::Tail(tail) => expr_names(tail, &mut driven),
+        }
+        for name in declared {
+            self.fail_name(name);
+        }
+        self.undriven.extend(driven);
+    }
+
+    /// Marks the signals `arguments`, the arguments of an instance whose
+    /// connection has an error, name as not checked for drivers.
+    fn fail_arguments(&mut self, arguments: &[ast::Argument]) {
+        let mut driven = Vec::new();
+        for argument in arguments {
+            expr_names(&argument.value, &mut driven);
+        }
+        self.undriven.extend(driven);
+    }
+
+    /// Makes `name`, declared by a statement with an error, a failed name
+    /// in the current scope, unless another declaration has it there.
+    fn fail_name(&mut self, name: &ast::Ident) {
+        match self.definition(&name.value) {
+            Some(span) if span != name.span => {}
+            _ => {
+                let scope = &mut self.scopes[self.current.0];
+                scope.definitions.insert(name.value.clone(), name.span);
+                scope.bindings.insert(name.value.clone(), Binding::Failed);
+            }
+        }
+    }
+
+    /// Whether `signal` is checked for drivers: no statement with an error assigns it.
+    fn drivers_checked(&self, signal: &Signal) -> bool {
+        !self.undriven.contains(&root_name(&signal.name))
+    }
+
+    /// Whether an instance elaborated so far has an error.
+    fn has_broken_instance(&self) -> bool {
+        self.instances.iter().any(|slot| {
+            slot.module
+                .is_some_and(|id| self.elaborator.broken[id.0 as usize])
+        })
+    }
+
     /// The error for assigning to `name`, which is neither an output nor a value-less `let`.
     fn assignment_error(&self, name: &ast::Ident) -> ElabError {
         if let Some(Binding::Inout(_)) = self.binding(&name.value) {
@@ -2330,8 +2913,10 @@ impl<'a> Lowerer<'a, '_> {
             let StmtKind::Const(constant) = &statement.kind else {
                 continue;
             };
-            self.reserve(&constant.name)?;
-            check_item_name(&constant.name, self.elaborator.resolver, self.file)?;
+            self.recover(|lowerer| {
+                lowerer.reserve(&constant.name)?;
+                check_item_name(&constant.name, lowerer.elaborator.resolver, lowerer.file)
+            })?;
         }
         Ok(())
     }
@@ -2369,9 +2954,14 @@ impl<'a> Lowerer<'a, '_> {
         if self.isolated() {
             return None;
         }
-        self.module
+        let binding = self
+            .module
             .chain(self.current)
-            .find_map(|scope| self.scopes[scope.0].bindings.get(name).copied())
+            .find_map(|scope| self.scopes[scope.0].bindings.get(name).copied());
+        if let Some(Binding::Failed) = binding {
+            self.touched.set(true);
+        }
+        binding
     }
 
     /// Where `name` is defined in the current scope or one enclosing it.
@@ -2751,6 +3341,7 @@ impl<'a> Lowerer<'a, '_> {
                 Err(not_a_value(self.interfaces[index].ty, name.span))
             }
             Some(Binding::Inout(_)) => Err(inout_value(name)),
+            Some(Binding::Failed) => Err(reported(name.span)),
         }
     }
 
@@ -2805,6 +3396,7 @@ impl<'a> Lowerer<'a, '_> {
                 let ty = self.inouts[index].0;
                 return Some(self.type_fact(ty, Some(ty.width()), None, &[]));
             }
+            Binding::Failed => return None,
         };
         Some(self.value_fact(value))
     }
@@ -2875,12 +3467,16 @@ impl<'a> Lowerer<'a, '_> {
             LetState::Done(wire) => return Ok(wire),
             LetState::InProgress { wire: Some(wire) } => return Ok(wire),
             LetState::InProgress { wire: None } => return Err(self.let_loop(index)),
+            LetState::Failed => return Err(reported(pending.name.span)),
             LetState::Pending => {}
         }
 
         let outer = std::mem::replace(&mut self.current, pending.scope);
         let lowered = self.lower_let(index, pending);
         self.current = outer;
+        if lowered.is_err() {
+            self.lets[index].state = LetState::Failed;
+        }
         lowered
     }
 
@@ -2963,6 +3559,7 @@ impl<'a> Lowerer<'a, '_> {
         };
 
         match first {
+            Some(_) if self.undriven.contains(&name.value) => Ok(()),
             Some(first) => Err(
                 error(ElabErrorKind::MultipleDrivers(name.value.clone()), span)
                     .with_label(first, "first driven here"),
@@ -3156,6 +3753,7 @@ mod tests {
     mod pipelines;
     mod poison;
     mod port_names;
+    mod recovery;
     mod reset;
     mod signed;
     mod statements;
@@ -3164,14 +3762,14 @@ mod tests {
     mod wide;
 
     use super::*;
-    use crate::compile::{CompileError, compile};
+    use crate::compile::{CompileError, compile, first_error};
     use crate::elab::error::ComptimeMismatch;
     use crate::sim::tests::{mask, step_u64, to_signed};
     use crate::source::SourceId;
 
     /// Lowers `source`, which must lex and parse.
     fn lower_source(source: &str) -> ElabResult<Design> {
-        match compile(SourceId::new(0), source) {
+        match compile(SourceId::new(0), source).map_err(first_error) {
             Ok(design) => Ok(design),
             Err(CompileError::Elab(error)) => Err(error),
             Err(error) => panic!("source should lex and parse: {error}"),

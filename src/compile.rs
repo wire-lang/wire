@@ -1,7 +1,10 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::ast::SourceFile;
-use crate::elab::{ElabError, TestSettings, has_module, lower_design, lower_test, test_modules};
+use crate::elab::{
+    ElabError, TestSettings, check_unreached, has_module, lower_design, lower_test, test_modules,
+};
 use crate::ir::Design;
 use crate::lexer::{LexError, Symbol, lex};
 use crate::parser::{ParseError, parse_source_file};
@@ -27,7 +30,7 @@ pub enum CompileError {
 pub struct Test {
     /// Its path from the root package.
     pub name: Symbol,
-    pub result: Result<(Design, TestSettings), CompileError>,
+    pub result: Result<(Design, TestSettings), Vec<CompileError>>,
 }
 
 /// A source file of a program: its package, and its text.
@@ -49,7 +52,7 @@ const STACK_SIZE: usize = 64 << 20;
 /// Lexes, parses and elaborates `source`'s top module and its instances.
 /// Paths in `source` are relative to the working directory.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn compile(source_id: SourceId, source: &str) -> Result<Design, CompileError> {
+pub fn compile(source_id: SourceId, source: &str) -> Result<Design, Vec<CompileError>> {
     compile_in(source_id, source, Path::new(""))
 }
 
@@ -59,7 +62,7 @@ pub fn compile_in(
     source_id: SourceId,
     source: &str,
     directory: &Path,
-) -> Result<Design, CompileError> {
+) -> Result<Design, Vec<CompileError>> {
     let root = Source {
         package: Vec::new(),
         id: source_id,
@@ -76,10 +79,10 @@ pub fn compile_sources(
     sources: &[Source],
     top: Option<&TopRequest>,
     name: Option<&TopName>,
-) -> Result<Design, CompileError> {
+) -> Result<Design, Vec<CompileError>> {
     on_compiler_thread(|| {
         let program = parse(sources)?;
-        let resolver = Resolver::new(&program).map_err(ElabError::rendered)?;
+        let resolver = resolve(&program)?;
         elaborate(&program, &resolver, top, name)
     })
 }
@@ -91,11 +94,83 @@ pub fn elaborate(
     resolver: &Resolver,
     top: Option<&TopRequest>,
     name: Option<&TopName>,
-) -> Result<Design, CompileError> {
+) -> Result<Design, Vec<CompileError>> {
+    elaborate_reaching(program, resolver, top, name, &mut HashSet::new())
+}
+
+/// `elaborate`, which adds the key of each item it instantiates to `reached`.
+fn elaborate_reaching(
+    program: &Program,
+    resolver: &Resolver,
+    top: Option<&TopRequest>,
+    name: Option<&TopName>,
+    reached: &mut HashSet<Symbol>,
+) -> Result<Design, Vec<CompileError>> {
     if !has_module(program) {
-        return Err(CompileError::NoModule);
+        return Err(vec![CompileError::NoModule]);
     }
-    Ok(lower_design(program, resolver, top, name)?)
+    lower_design(program, resolver, top, name, reached).map_err(elab_errors)
+}
+
+/// Lexes, parses and checks the program made of `sources`, as
+/// `check_program` does with the one top module `top` and `name` give.
+pub fn check_sources(
+    sources: &[Source],
+    top: Option<&TopRequest>,
+    name: Option<&TopName>,
+) -> Vec<CompileError> {
+    on_compiler_thread(|| {
+        let program = match parse(sources) {
+            Ok(program) => program,
+            Err(errors) => return errors,
+        };
+        match resolve(&program) {
+            Ok(resolver) => check_program(&program, &resolver, &[(top, name)]),
+            Err(errors) => errors,
+        }
+    })
+}
+
+/// Elaborates each top module of `tops`, each a top module path and a
+/// name, then each test module, then the modules, pipelines and extern
+/// modules of the spool's own files that none of them reaches and whose
+/// generic parameters all have defaults. Returns every error found.
+pub fn check_program(
+    program: &Program,
+    resolver: &Resolver,
+    tops: &[(Option<&TopRequest>, Option<&TopName>)],
+) -> Vec<CompileError> {
+    let mut errors = Vec::new();
+    let mut reached = HashSet::new();
+    for &(top, name) in tops {
+        let elaborated = elaborate_reaching(program, resolver, top, name, &mut reached);
+        errors.extend(elaborated.err().into_iter().flatten());
+    }
+    for (test, _) in test_modules(program, resolver) {
+        let elaborated = lower_test(program, resolver, test, &mut reached);
+        errors.extend(elaborated.err().into_iter().flat_map(elab_errors));
+    }
+    let unreached = check_unreached(program, resolver, &reached);
+    errors.extend(unreached.into_iter().map(CompileError::Elab));
+    errors
+}
+
+/// The resolved names of `program`.
+pub fn resolve(program: &Program) -> Result<Resolver, Vec<CompileError>> {
+    Resolver::new(program).map_err(|errors| {
+        let rendered = errors.into_iter().map(ElabError::rendered);
+        rendered.map(CompileError::Elab).collect()
+    })
+}
+
+/// The first of `errors`, found first.
+#[cfg(test)]
+pub fn first_error(errors: Vec<CompileError>) -> CompileError {
+    errors.into_iter().next().expect("a failure has an error")
+}
+
+fn elab_errors(errors: Vec<ElabError>) -> Vec<CompileError> {
+    errors.into_iter().map(CompileError::Elab).collect()
 }
 
 /// Lexes and parses `source`, then elaborates each test module whose name
@@ -107,7 +182,7 @@ pub fn compile_tests(
     source: &str,
     directory: &Path,
     filter: &str,
-) -> Result<Vec<Test>, CompileError> {
+) -> Result<Vec<Test>, Vec<CompileError>> {
     let root = Source {
         package: Vec::new(),
         id: source_id,
@@ -120,10 +195,10 @@ pub fn compile_tests(
 
 /// Lexes and parses `sources`, then elaborates each test module whose
 /// path contains `filter`: package by package, then in declaration order.
-pub fn source_tests(sources: &[Source], filter: &str) -> Result<Vec<Test>, CompileError> {
+pub fn source_tests(sources: &[Source], filter: &str) -> Result<Vec<Test>, Vec<CompileError>> {
     on_compiler_thread(|| {
         let program = parse(sources)?;
-        let resolver = Resolver::new(&program).map_err(ElabError::rendered)?;
+        let resolver = resolve(&program)?;
         Ok(elaborate_tests(&program, &resolver, filter))
     })
 }
@@ -135,7 +210,7 @@ pub fn elaborate_tests(program: &Program, resolver: &Resolver, filter: &str) -> 
         .filter(|(_, name)| name.as_str().contains(filter))
         .map(|(test, name)| Test {
             name,
-            result: lower_test(program, resolver, test).map_err(CompileError::from),
+            result: lower_test(program, resolver, test, &mut HashSet::new()).map_err(elab_errors),
         })
         .collect()
 }
@@ -177,18 +252,26 @@ pub fn compile_spool(
     sources: &SourceMap,
     top: Option<&TopRequest>,
     name: Option<&TopName>,
-) -> Result<Design, CompileError> {
+) -> Result<Design, Vec<CompileError>> {
     compile_sources(&spool_sources(spool, sources), top, name)
 }
 
 /// The parsed files of `sources`, after an empty file for the root
 /// package if `sources` has none, and then the standard library's files.
-fn parse(sources: &[Source]) -> Result<Program, CompileError> {
-    let files = sources
-        .iter()
-        .map(parse_file)
-        .collect::<Result<Vec<_>, CompileError>>()?;
-    Ok(program(files))
+/// Fails with the first error of each file that does not lex or parse.
+fn parse(sources: &[Source]) -> Result<Program, Vec<CompileError>> {
+    let mut files = Vec::new();
+    let mut errors = Vec::new();
+    for source in sources {
+        match parse_file(source) {
+            Ok(file) => files.push(file),
+            Err(error) => errors.push(error),
+        }
+    }
+    match errors.is_empty() {
+        true => Ok(program(files)),
+        false => Err(errors),
+    }
 }
 
 /// Lexes and parses `source`.

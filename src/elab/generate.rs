@@ -89,39 +89,59 @@ impl<'a> Lowerer<'a, '_> {
     ) -> ElabResult<()> {
         for statement in &block.statements {
             self.step(statement.span)?;
-            match &statement.kind {
-                StmtKind::For {
-                    variable,
-                    range,
-                    body,
-                } => {
-                    check_attributes(&statement.attributes, &[], &[])?;
-                    self.expand_for(statement.span, variable, range, body, scope, expanded)?;
+            let generate = match &statement.kind {
+                StmtKind::For { .. } => true,
+                StmtKind::Expr(expr) => {
+                    matches!(expr.kind, ExprKind::If { .. } | ExprKind::Match { .. })
                 }
-                StmtKind::Expr(expr) if matches!(expr.kind, ExprKind::If { .. }) => {
-                    check_attributes(&statement.attributes, &[], &[])?;
-                    self.expand_if(expr, scope, expanded)?;
-                }
-                StmtKind::Expr(expr) if matches!(expr.kind, ExprKind::Match { .. }) => {
-                    check_attributes(&statement.attributes, &[], &[])?;
-                    self.expand_match(expr, scope, expanded)?;
-                }
-                _ => expanded.push(Expanded {
+                _ => false,
+            };
+            if !generate {
+                expanded.push(Expanded {
                     statement: Statement::Stmt(statement),
                     scope,
-                }),
+                });
+                continue;
+            }
+            let start = expanded.len();
+            let done = self.recover(|lowerer| {
+                check_attributes(&statement.attributes, &[], &[])?;
+                match &statement.kind {
+                    StmtKind::For {
+                        variable,
+                        range,
+                        body,
+                    } => lowerer.expand_for(statement.span, variable, range, body, scope, expanded),
+                    StmtKind::Expr(expr) if matches!(expr.kind, ExprKind::If { .. }) => {
+                        lowerer.expand_if(expr, scope, expanded)
+                    }
+                    StmtKind::Expr(expr) => lowerer.expand_match(expr, scope, expanded),
+                    _ => unreachable!("only generate constructs are expanded"),
+                }
+            })?;
+            if done.is_none() {
+                expanded.truncate(start);
+                self.fail_statement(Statement::Stmt(statement));
             }
         }
 
         if let Some(tail) = &block.tail {
             self.step(tail.span)?;
-            match tail.kind {
-                ExprKind::If { .. } => self.expand_if(tail, scope, expanded)?,
-                ExprKind::Match { .. } => self.expand_match(tail, scope, expanded)?,
-                _ => expanded.push(Expanded {
+            if !matches!(tail.kind, ExprKind::If { .. } | ExprKind::Match { .. }) {
+                expanded.push(Expanded {
                     statement: Statement::Tail(tail),
                     scope,
-                }),
+                });
+                return Ok(());
+            }
+            let start = expanded.len();
+            let done = self.recover(|lowerer| match tail.kind {
+                ExprKind::If { .. } => lowerer.expand_if(tail, scope, expanded),
+                _ => lowerer.expand_match(tail, scope, expanded),
+            })?;
+            if done.is_none() {
+                expanded.truncate(start);
+                self.fail_statement(Statement::Tail(tail));
             }
         }
         Ok(())
@@ -272,9 +292,16 @@ impl<'a> Lowerer<'a, '_> {
         }
         self.declare_constants(statements)?;
         check_static_assertions(statements, self.names(), Mode::Hardware, false)?;
+        let mut errors = Vec::new();
         self.module
             .constants(self.current)
-            .evaluate_all(self.names())?;
+            .evaluate_all(self.names(), &mut errors);
+        for failure in errors {
+            if failure.stops() {
+                return Err(failure);
+            }
+            self.record(failure);
+        }
         Ok(self.current)
     }
 

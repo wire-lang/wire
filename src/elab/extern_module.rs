@@ -142,7 +142,12 @@ pub(super) fn lower_extern<'a>(
         lowerer.reserve(generic.name())?;
     }
     lowerer.declare_constants(&item.body.statements)?;
-    let ports = module_ports(item, lowerer.names(), &[], None, true)?;
+    let mut errors = Vec::new();
+    let ports = module_ports(item, lowerer.names(), &[], None, true, &mut errors);
+    for failure in errors {
+        lowerer.record(failure);
+    }
+    let ports = ports?;
 
     // Each port's external name, with the span that gives it.
     let mut names = ExternalNames {

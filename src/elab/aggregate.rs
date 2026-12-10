@@ -13,7 +13,9 @@ use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::comptime::{BODY, Eval, Names, ScopeId, evaluate, integer, require, typed_argument};
-use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, Valueless, error, loop_error};
+use super::error::{
+    ElabError, ElabErrorKind, ElabResult, Limit, Valueless, error, loop_error, reported,
+};
 use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::types::{
     Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, invalid_width, lower_type,
@@ -168,10 +170,12 @@ impl<'a> TypeItems<'a> {
         item: &'a ast::EnumItem,
         attributes: &[ast::Attribute],
     ) -> ElabResult<()> {
-        let encoding = encoding(item, attributes)?;
+        // An enum whose encoding has an error is declared with the default one.
+        let encoding = encoding(item, attributes);
+        let chosen = encoding.as_ref().ok().copied().flatten();
         self.items
-            .insert(key.clone(), (key, TypeItem::Enum(item, encoding)));
-        Ok(())
+            .insert(key.clone(), (key, TypeItem::Enum(item, chosen)));
+        encoding.map(|_| ())
     }
 
     pub(super) fn insert_alias(&mut self, key: &'a Symbol, alias: &'a ast::TypeAlias) {
@@ -1033,6 +1037,8 @@ pub(super) enum PatternState {
     InProgress,
     /// Each bound name's wire.
     Done(HashMap<Symbol, Value>),
+    /// Its value has an error.
+    Failed,
 }
 
 impl<'a> Lowerer<'a, '_> {
@@ -1389,6 +1395,7 @@ impl<'a> Lowerer<'a, '_> {
         match entry.state {
             PatternState::Done(_) => return Ok(()),
             PatternState::InProgress => return Err(loop_error(vec![entry.pattern.span])),
+            PatternState::Failed => return Err(reported(entry.pattern.span)),
             PatternState::Pending => {}
         }
 
@@ -1406,7 +1413,13 @@ impl<'a> Lowerer<'a, '_> {
         self.path = path;
         self.current = outer;
 
-        self.destructured[index].state = PatternState::Done(lowered?);
+        self.destructured[index].state = match lowered {
+            Ok(values) => PatternState::Done(values),
+            Err(failure) => {
+                self.destructured[index].state = PatternState::Failed;
+                return Err(failure);
+            }
+        };
         Ok(())
     }
 

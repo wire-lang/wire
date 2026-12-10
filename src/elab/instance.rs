@@ -11,7 +11,7 @@ use super::comb::Target;
 use super::comptime::{Budget, ModuleNames, Names, ScopeId};
 use super::domain::{Var, Variable};
 use super::error::{
-    DirectionProblem, ElabError, ElabErrorKind, ElabResult, TestProblem, Valueless, error,
+    DirectionProblem, ElabError, ElabErrorKind, ElabResult, TestProblem, Valueless, error, reported,
 };
 use super::extern_module::clock_type;
 use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
@@ -218,13 +218,14 @@ impl<'a> Lowerer<'a, '_> {
             // steps are given back.
             let steps = budget.steps();
             let pipeline = self.elaborator.pipelines.get(callee.key).copied();
+            let mut errors = Vec::new();
+            let signature = module_ports(item, names, &variables, pipeline, external, &mut errors);
+            let label = format!("in `{module_name}`, instantiated here");
+            for failure in errors {
+                self.record(failure.with_label(callee.span, label.clone()));
+            }
             let signature =
-                module_ports(item, names, &variables, pipeline, external).map_err(|failure| {
-                    failure.with_label(
-                        callee.span,
-                        format!("in `{module_name}`, instantiated here"),
-                    )
-                })?;
+                signature.map_err(|failure| failure.with_label(callee.span, label.clone()))?;
             budget.restore(steps);
 
             self.pending.push(PendingInstance {
@@ -591,6 +592,7 @@ impl<'a> Lowerer<'a, '_> {
             DeferredState::InProgress => {
                 return Err(uninferred(&entry.open, entry.callee.span));
             }
+            DeferredState::Failed => return Err(reported(entry.callee.span)),
             DeferredState::Pending(_) => {
                 let DeferredState::Pending(partial) =
                     std::mem::replace(&mut entry.state, DeferredState::InProgress)
@@ -626,6 +628,9 @@ impl<'a> Lowerer<'a, '_> {
         self.comb = comb;
         self.locals = locals;
         self.current = outer;
+        if connected.is_err() && matches!(self.deferred[index].state, DeferredState::InProgress) {
+            self.deferred[index].state = DeferredState::Failed;
+        }
         connected
     }
 
@@ -875,6 +880,8 @@ pub(super) enum DeferredState<'a> {
     Pending(Partial<'a>),
     InProgress,
     Done(usize),
+    /// Creating it has an error.
+    Failed,
 }
 
 /// The target of the first assignment to input `port` of instance

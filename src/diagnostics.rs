@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::compile::CompileError;
@@ -43,6 +44,30 @@ impl Diagnostic {
         }
         out
     }
+}
+
+/// The diagnostics of `errors`, each with the same primary location and
+/// message once, with the labels of the first found. Those without a source
+/// location come first, then the others by the path of their file and the
+/// position of their primary span.
+pub fn sorted(
+    errors: impl IntoIterator<Item = CompileError>,
+    sources: &SourceMap,
+) -> Vec<Diagnostic> {
+    let mut seen = HashSet::new();
+    let mut diagnostics: Vec<Diagnostic> = errors
+        .into_iter()
+        .map(Diagnostic::from)
+        .filter(|diagnostic| seen.insert((diagnostic.span, diagnostic.message.clone())))
+        .collect();
+    diagnostics.sort_by_cached_key(|diagnostic| {
+        let span = diagnostic.span;
+        match span.source == SourceId::COMMAND_LINE {
+            true => (false, String::new(), 0),
+            false => (true, sources.file(span.source).name.clone(), span.start),
+        }
+    });
+    diagnostics
 }
 
 /// `file:line:column: text`, at the start of `span`, or `text` alone for a
@@ -141,8 +166,8 @@ mod tests {
     fn render(source: &str) -> String {
         let mut sources = SourceMap::default();
         let id = sources.add("test.wire", source.to_string());
-        let error = compile(id, &sources.file(id).text).expect_err("source should fail");
-        Diagnostic::from(error).render(&sources)
+        let errors = compile(id, &sources.file(id).text).expect_err("source should fail");
+        Diagnostic::from(crate::compile::first_error(errors)).render(&sources)
     }
 
     #[test]

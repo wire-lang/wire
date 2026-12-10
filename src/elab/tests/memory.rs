@@ -2,7 +2,7 @@ use std::path::Path;
 use std::{env, fs};
 
 use super::*;
-use crate::compile::compile_in;
+use crate::compile::{compile_in, first_error};
 use crate::elab::error::TypeWidth;
 use crate::elab::error::{InitFileProblem, Limit, MemorySize, Valueless};
 use crate::ir::{ReadDuringWrite, ReadKind};
@@ -402,7 +402,7 @@ fn init_file_errors() {
                 y = m.read(0);
             }}"
         );
-        match compile_in(SourceId::new(0), &source, &directory) {
+        match compile_in(SourceId::new(0), &source, &directory).map_err(first_error) {
             Err(CompileError::Elab(error)) => {
                 let text = source[error.span.start as usize..error.span.end as usize].to_owned();
                 (error.kind, text)

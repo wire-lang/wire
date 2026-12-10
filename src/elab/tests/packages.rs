@@ -1,5 +1,5 @@
 use super::*;
-use crate::compile::{Source, compile_sources, source_tests};
+use crate::compile::{Source, compile_sources, first_error, source_tests};
 use crate::elab::error::{GenericProblem, Valueless};
 
 /// The sources of a program, each its package's path (`""` for the root
@@ -28,7 +28,7 @@ fn compile_top(files: &[(&str, &str)], top: Option<&str>) -> Result<Design, Comp
     let top = top.map(|text| {
         TopRequest::parse(text, Span::command_line(), None).expect("a top module path")
     });
-    compile_sources(&sources(files), top.as_ref(), None)
+    compile_sources(&sources(files), top.as_ref(), None).map_err(first_error)
 }
 
 fn lower_program(files: &[(&str, &str)]) -> Design {
@@ -776,7 +776,7 @@ fn top_error(files: &[(&str, &str)], top: &str) -> (ElabErrorKind, String) {
     let source = SourceId::new(files.len() as u32);
     let span = Span::new(source, 0, top.len() as u32);
     let request = TopRequest::parse(top, span, Some(0)).expect("a top module path");
-    let error = match compile_sources(&sources(files), Some(&request), None) {
+    let error = match compile_sources(&sources(files), Some(&request), None).map_err(first_error) {
         Err(CompileError::Elab(error)) => error,
         other => panic!("the program should fail to elaborate: {other:?}"),
     };
@@ -982,7 +982,7 @@ fn compile_named(
     let top = top.map(|text| {
         TopRequest::parse(text, Span::command_line(), None).expect("a top module path")
     });
-    let result = compile_sources(&sources(files), top.as_ref(), Some(&name));
+    let result = compile_sources(&sources(files), top.as_ref(), Some(&name)).map_err(first_error);
     let at = match &result {
         Err(CompileError::Elab(error)) if error.span.source == source => {
             Some(given[error.span.start as usize..error.span.end as usize].to_owned())
@@ -1128,7 +1128,7 @@ fn a_duplicate_top_name_from_the_command_line_says_so() {
         module Top(x: in bool) -> (y: out bool) { y = Leaf(x); }";
     let given = TopName::new("Leaf", Span::command_line()).unwrap();
     let Err(CompileError::Elab(error)) =
-        compile_sources(&sources(&[("", root)]), None, Some(&given))
+        compile_sources(&sources(&[("", root)]), None, Some(&given)).map_err(first_error)
     else {
         panic!("the program should fail to elaborate");
     };

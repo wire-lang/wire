@@ -187,13 +187,24 @@ impl Domains {
     }
 
     /// Declares the domain item `key`. The first one declared is `std::Sys`.
+    /// A domain whose settings have an error is still declared, with a clock
+    /// named after it and the default settings, so reading it is no error.
     pub(super) fn declare(&mut self, key: &Symbol, item: &ast::DomainItem) -> ElabResult<()> {
         let id = DomainId(self.list.len() as u32);
         debug_assert_eq!(id == SYS, key.as_str() == SYS_KEY);
-        self.list.push(lower_domain(item)?);
+        let lowered = lower_domain(item);
+        let domain = lowered.clone().unwrap_or_else(|_| Domain {
+            name: item.name.value.clone(),
+            clock: item.name.value.clone(),
+            reset: None,
+            edge: Edge::Rising,
+            init: Init::Defined,
+            period_ps: DEFAULT_PERIOD_PS,
+        });
+        self.list.push(domain);
         self.ids.insert(key.clone(), id);
         self.spans.push(item.name.span);
-        Ok(())
+        lowered.map(|_| ())
     }
 }
 
