@@ -6,6 +6,12 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.6.0](https://github.com/wire-lang/wire/compare/v0.5.0...v0.6.0) (2026-12-10)
+
+### Features
+
+* elab: report every error in one run
+
 ## [v0.5.0](https://github.com/wire-lang/wire/compare/v0.4.0...v0.5.0) (2026-12-10)
 
 ### Features
