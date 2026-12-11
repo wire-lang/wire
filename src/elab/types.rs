@@ -656,11 +656,15 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             ElabErrorKind::NotPackable(name.value.clone()),
             ty.span,
         )),
-        ("bool", []) => Ok(Ty::Bool),
+        ("bool", []) => Ok(builtin(name, Ty::Bool, names)),
         (prefix @ ("u" | "s"), [argument]) => {
             let width = uint_argument(argument, names, prefix)?;
             match u32::try_from(&width) {
-                Ok(width) => integer(prefix == "s", width, ty.span),
+                Ok(width) => Ok(builtin(
+                    name,
+                    integer(prefix == "s", width, ty.span)?,
+                    names,
+                )),
                 Err(_) => Err(invalid_width(format!("{prefix}<{width}>"), width, ty.span)),
             }
         }
@@ -669,7 +673,7 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             if bound < 2 {
                 return Err(error(ElabErrorKind::InvalidIndexBound(bound), ty.span));
             }
-            Ok(Ty::Index(bound))
+            Ok(builtin(name, Ty::Index(bound), names))
         }
         ("bool" | "u" | "s" | "Index", arguments) => {
             let count = usize::from(name.value.as_str() != "bool");
@@ -688,6 +692,20 @@ pub(super) fn lower_port_type(ty: &ast::Type, names: Names) -> ElabResult<Ty> {
             None => Err(super::aggregate::unknown_path(path, names)),
         },
     }
+}
+
+/// `ty`, the built-in type `name` names, recorded for the language server.
+fn builtin(name: &ast::Ident, ty: Ty, names: Names) -> Ty {
+    if super::facts::recording() {
+        let fact = super::facts::TypeFact {
+            instance: super::facts::label(names.owner),
+            ty: ty.to_string(),
+            width: ty.width(),
+            range: super::facts::range(ty),
+        };
+        super::facts::record_type(name.span, fact);
+    }
+    ty
 }
 
 /// The type `name` with generic `arguments` names at `site`: a type

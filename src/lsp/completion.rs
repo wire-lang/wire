@@ -11,7 +11,7 @@ use crate::resolve::Target;
 use crate::source::{SourceId, Span, Spanned};
 
 use super::analysis::Model;
-use super::index::Kind;
+use super::index::{BUILTIN_TYPES, Kind};
 use super::text::Edit;
 
 /// What a completion is.
@@ -187,10 +187,6 @@ const ITEM_KEYWORDS: [&str; 12] = [
 ];
 
 const EXPRESSION_KEYWORDS: [&str; 5] = ["if", "match", "true", "false", "dontcare"];
-
-const BUILTIN_TYPES: [&str; 9] = [
-    "bool", "u", "s", "Index", "uint", "int", "str", "clock", "reset",
-];
 
 fn statement_keywords(block: BlockKind) -> &'static [&'static str] {
     match block {

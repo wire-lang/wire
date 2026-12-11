@@ -134,6 +134,45 @@ pub enum Base {
     Other,
 }
 
+/// A built-in name the index found: a method's, as in `x.trunc()`, or a type's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Builtin {
+    Method(&'static str),
+    Type(&'static str),
+}
+
+/// The built-in methods, `next` and the fields of a domain, which are read
+/// as fields.
+pub const BUILTIN_METHODS: [&str; 17] = [
+    "trunc",
+    "bits",
+    "from_bits",
+    "to_index",
+    "sat_add",
+    "sat_sub",
+    "sat_mul",
+    "any",
+    "all",
+    "parity",
+    "reverse",
+    "read",
+    "write",
+    "len",
+    "next",
+    "has_reset",
+    "async_reset",
+];
+
+pub const BUILTIN_TYPES: [&str; 9] = [
+    "bool", "u", "s", "Index", "uint", "int", "str", "clock", "reset",
+];
+
+/// What a one-word type names.
+enum TypeName {
+    Builtin(&'static str),
+    Declared(Span),
+}
+
 /// A scope of local names.
 #[derive(Debug, Clone)]
 pub struct Scope {
@@ -152,6 +191,8 @@ pub struct Index {
     /// declaration's name refers to itself.
     occurrences: HashMap<SourceId, Vec<(Span, Span)>>,
     pub accesses: Vec<Access>,
+    /// Each built-in method's or type's name, by source, in order.
+    builtins: HashMap<SourceId, Vec<(Span, Builtin)>>,
     pub scopes: Vec<Scope>,
     /// The program file of each source.
     pub files: HashMap<SourceId, FileId>,
@@ -187,6 +228,25 @@ impl Index {
             list.sort_by_key(|(at, _)| (at.start, at.end));
             list.dedup_by_key(|(at, _)| (at.start, at.end));
         }
+        for list in self.builtins.values_mut() {
+            list.sort_by_key(|(at, _)| (at.start, at.end));
+            list.dedup_by_key(|(at, _)| (at.start, at.end));
+        }
+    }
+
+    fn builtin(&mut self, at: Span, builtin: Builtin) {
+        self.builtins
+            .entry(at.source)
+            .or_default()
+            .push((at, builtin));
+    }
+
+    /// The built-in method or type whose name is at `offset`, and the name's span.
+    pub fn builtin_at(&self, source: SourceId, offset: u32) -> Option<(Span, Builtin)> {
+        let list = self.builtins.get(&source)?;
+        let end = list.partition_point(|(at, _)| at.start <= offset);
+        let &(at, builtin) = list[..end].last()?;
+        (offset <= at.end).then_some((at, builtin))
     }
 
     /// Records that the name at `at` refers to `declaration`.
@@ -592,6 +652,54 @@ impl<'i, 'p> Walker<'i, 'p> {
         self.target_span(target, name)
     }
 
+    /// Records what each segment of `segments`, a path that names a type
+    /// or a variant, refers to, and returns what the path names.
+    fn resolve_type_path(&mut self, segments: &[ast::Ident]) -> Option<Span> {
+        let [name] = segments else {
+            return self.resolve_path(segments);
+        };
+        match self.find_type(name)? {
+            TypeName::Declared(declaration) => {
+                self.index.refer(name.span, declaration);
+                Some(declaration)
+            }
+            TypeName::Builtin(_) => None,
+        }
+    }
+
+    /// Records what the one-word type `name` refers to.
+    fn refer_type(&mut self, name: &ast::Ident) {
+        match self.find_type(name) {
+            Some(TypeName::Builtin(ty)) => self.index.builtin(name.span, Builtin::Type(ty)),
+            Some(TypeName::Declared(declaration)) => self.index.refer(name.span, declaration),
+            None => {}
+        }
+    }
+
+    /// What the one-word type `name` names: a built-in type, a type
+    /// parameter, or a type in the file's scope. Locals and other
+    /// parameters are not types, so they do not hide one.
+    fn find_type(&mut self, name: &ast::Ident) -> Option<TypeName> {
+        if let Some(&ty) = BUILTIN_TYPES.iter().find(|&&ty| name.value.as_str() == ty) {
+            return Some(TypeName::Builtin(ty));
+        }
+        for &scope in self.stack.iter().rev() {
+            let found = self.index.scopes[scope]
+                .names
+                .iter()
+                .filter(|(bound, _, from)| *bound == name.value && *from <= name.span.start)
+                .max_by_key(|(_, _, from)| *from)
+                .map(|&(_, declaration, _)| declaration);
+            if let Some(declaration) = found
+                && self.kind_of(declaration) == Some(Kind::TypeParam)
+            {
+                return Some(TypeName::Declared(declaration));
+            }
+        }
+        let target = self.resolver.find(self.file, &name.value)?;
+        self.target_span(target, name).map(TypeName::Declared)
+    }
+
     /// Where `target` is declared. A package is declared at the start of its file.
     fn target_span(&mut self, target: Target, name: &ast::Ident) -> Option<Span> {
         match target {
@@ -690,7 +798,13 @@ impl<'i, 'p> Walker<'i, 'p> {
         let TypeKind::Path { path, .. } = &ty.kind else {
             return None;
         };
-        let found = self.peek_path(&path.segments)?;
+        let found = match path.as_single() {
+            Some(name) => match self.find_type(name)? {
+                TypeName::Declared(declaration) => declaration,
+                TypeName::Builtin(_) => return None,
+            },
+            None => self.peek_path(&path.segments)?,
+        };
         match self.kind_of(found)? {
             Kind::Struct | Kind::Enum | Kind::Interface => Some(found),
             _ => None,
@@ -905,7 +1019,12 @@ impl<'i, 'p> Walker<'i, 'p> {
     fn walk_type(&mut self, ty: &Type) {
         match &ty.kind {
             TypeKind::Path { path, arguments } => {
-                self.resolve_path(&path.segments);
+                match path.segments.as_slice() {
+                    [name] => self.refer_type(name),
+                    segments => {
+                        self.resolve_path(segments);
+                    }
+                }
                 self.walk_generic_arguments(arguments);
             }
             TypeKind::Array { element, length } => {
@@ -936,6 +1055,17 @@ impl<'i, 'p> Walker<'i, 'p> {
     fn walk_generic_arguments(&mut self, arguments: &[GenericArg]) {
         for argument in arguments {
             match argument {
+                // A bare name may be a type or a compile-time value.
+                GenericArg::Type(Type {
+                    kind: TypeKind::Path { path, arguments },
+                    ..
+                }) if arguments.is_empty() && path.as_single().is_some() => {
+                    let name = path.as_single().expect("one segment");
+                    match self.lookup(name) {
+                        Some(declaration) => self.index.refer(name.span, declaration),
+                        None => self.refer_type(name),
+                    }
+                }
                 GenericArg::Type(ty) => self.walk_type(ty),
                 GenericArg::Const(value) => self.walk_expr(value, Order::Ordered),
                 GenericArg::Infer(_) => {}
@@ -1137,7 +1267,12 @@ impl<'i, 'p> Walker<'i, 'p> {
     fn walk_expr(&mut self, expr: &Expr, order: Order) {
         match &expr.kind {
             ExprKind::Path(path) => {
-                self.resolve_path(&path.segments);
+                let found = self.resolve_path(&path.segments);
+                if let (None, [_, .., last]) = (found, path.segments.as_slice())
+                    && last.value.as_str() == "from_bits"
+                {
+                    self.index.builtin(last.span, Builtin::Method("from_bits"));
+                }
             }
             ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::String(_) | ExprKind::Dontcare => {}
             ExprKind::Unary { operand, .. } => self.walk_expr(operand, Order::Ordered),
@@ -1169,6 +1304,12 @@ impl<'i, 'p> Walker<'i, 'p> {
             ExprKind::Field { value, field } => {
                 self.walk_expr(value, Order::Ordered);
                 if let ast::FieldName::Named(name) = &field.value {
+                    if let Some(&method) = BUILTIN_METHODS
+                        .iter()
+                        .find(|&&method| name.as_str() == method)
+                    {
+                        self.index.builtin(field.span, Builtin::Method(method));
+                    }
                     let base = self.base(value);
                     self.index.accesses.push(Access {
                         field: field.span,
@@ -1197,7 +1338,7 @@ impl<'i, 'p> Walker<'i, 'p> {
                 self.walk_expr(length, Order::Ordered);
             }
             ExprKind::Struct { path, fields } => {
-                let item = self.resolve_path(&path.segments);
+                let item = self.resolve_type_path(&path.segments);
                 for field in fields {
                     if let Some(member) =
                         item.and_then(|item| self.index.member(item, &field.name.value))
@@ -1294,13 +1435,13 @@ impl<'i, 'p> Walker<'i, 'p> {
                 }
             },
             PatternKind::TupleStruct { path, elements } => {
-                self.resolve_path(&path.segments);
+                self.resolve_type_path(&path.segments);
                 for element in elements {
                     self.walk_pattern(element, binds);
                 }
             }
             PatternKind::Struct { path, fields, .. } => {
-                let item = self.resolve_path(&path.segments);
+                let item = self.resolve_type_path(&path.segments);
                 for field in fields {
                     match &field.pattern {
                         Some(inner) => {

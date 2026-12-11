@@ -1,6 +1,7 @@
 //! `wire lsp`: the language server.
 
 mod analysis;
+mod builtin;
 mod completion;
 mod features;
 mod index;

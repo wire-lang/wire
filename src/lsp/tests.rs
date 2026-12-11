@@ -254,6 +254,324 @@ module Top(a: in bool) -> (b: out bool) {
     );
 }
 
+/// The hover text of built-in `name`'s form and description, as in `builtin`.
+fn described(form: &str, description: &str) -> String {
+    format!("```wire\n{form}\n```\n{description}\n")
+}
+
+#[test]
+fn hover_on_built_in_methods_shows_the_form_and_each_result() {
+    let fixture = Fixture::new(
+        "\
+enum Op: u<3> { Add = 2, Sub, Neg = 7 }
+
+module Pick<const W: uint>(x: in u<W>) -> (y: out u<W>, h: out u<2>) {
+    reg r: u<W> = 0;
+    r.next = x;
+    y = r.next;
+    h = x.trunc::<2>();
+}
+
+module Kind<domain D>() -> (k: out bool) {
+    k = D.has_reset;
+}
+
+#[top]
+module Top(b: in u<3>, a: in u<2>, d: in u<8>, we: in bool)
+    -> (op: out Op, p: out u<2>, q: out u<2>, v: out u<4>, w: out u<8>, m: out u<8>, k: out bool) {
+    op = Op::from_bits(b);
+    let one = Pick::<4>(x: 0);
+    let two = Pick::<8>(x: 0);
+    p = one.h;
+    q = two.h;
+    v = one.y;
+    w = two.y;
+    mem ram: [u<8>; 4];
+    comb { if we { ram.write(a, d); } }
+    m = ram.read(a);
+    k = Kind::<Sys>();
+}
+",
+    );
+    let errors: Vec<_> = fixture
+        .analysis
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.is_error())
+        .collect();
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let (form, description) = super::builtin::method("trunc");
+    assert_eq!(
+        fixture.hover("trunc", 0),
+        described(form, description) + "\n```wire\nresult: u<2> @Sys\n```\n2 bits\n"
+    );
+    let (form, description) = super::builtin::method("next");
+    assert_eq!(
+        fixture.hover("next;", 0),
+        described(form, description)
+            + "\n```wire\n\
+               result\n\
+               Pick::<4>: u<4> @Sys  // 4 bits\n\
+               Pick::<8>: u<8> @Sys  // 8 bits\n\
+               ```\n"
+    );
+    let (form, description) = super::builtin::method("from_bits");
+    assert_eq!(
+        fixture.hover("from_bits", 0),
+        described(form, description) + "\n```wire\nresult: Op @Sys\n```\n3 bits\n"
+    );
+    let (form, description) = super::builtin::method("read");
+    assert_eq!(
+        fixture.hover("read", 0),
+        described(form, description) + "\n```wire\nresult: u<8> @Sys\n```\n8 bits\n"
+    );
+    // A write gives no value.
+    let (form, description) = super::builtin::method("write");
+    assert_eq!(fixture.hover("write", 0), described(form, description));
+    let (form, description) = super::builtin::method("has_reset");
+    assert_eq!(
+        fixture.hover("has_reset", 0),
+        described(form, description) + "\n```wire\nresult: bool\n```\n1 bit\n"
+    );
+}
+
+#[test]
+fn a_field_named_like_a_method_hovers_as_the_field() {
+    let fixture = Fixture::new(
+        "\
+struct Packet { bits: u<4> }
+
+#[top]
+module Top(p: in Packet) -> (y: out u<4>) {
+    y = p.bits;
+}
+",
+    );
+    assert_eq!(
+        fixture.hover("bits;", 0),
+        "```wire\nfield bits: u<4> @Sys\n```\n4 bits\n"
+    );
+}
+
+#[test]
+fn hover_on_built_in_types_shows_each_lowered_type_and_its_range() {
+    let fixture = Fixture::new(
+        "\
+module Wide<const W: uint>(x: in u<W>) -> (y: out u<W>) {
+    y = x;
+}
+
+#[top]
+module Top(a: in s<8>, b: in s<70>, c: in u<64>, i: in Index<5>)
+    -> (p: out u<4>, q: out u<8>, r: out bool) {
+    const N: uint = 3;
+    p = Wide::<4>(x: 0);
+    q = Wide::<8>(x: 0);
+    r = a == 0 && b == 0 && c == 0 && i == 0;
+}
+",
+    );
+    let (form, description) = super::builtin::ty("u");
+    assert_eq!(
+        fixture.hover("u<W>", 0),
+        described(form, description)
+            + "\n```wire\n\
+               Wide::<4>: u<4>  // 4 bits, 0 … 15\n\
+               Wide::<8>: u<8>  // 8 bits, 0 … 255\n\
+               ```\n"
+    );
+    assert_eq!(
+        fixture.hover("u<64>", 0),
+        described(form, description) + "\n```wire\nu<64>\n```\n64 bits, 0 … 18446744073709551615\n"
+    );
+    let (form, description) = super::builtin::ty("s");
+    assert_eq!(
+        fixture.hover("s<8>", 0),
+        described(form, description) + "\n```wire\ns<8>\n```\n8 bits, -128 … 127\n"
+    );
+    assert_eq!(
+        fixture.hover("s<70>", 0),
+        described(form, description) + "\n```wire\ns<70>\n```\n70 bits, -2^69 … 2^69 - 1\n"
+    );
+    let (form, description) = super::builtin::ty("Index");
+    assert_eq!(
+        fixture.hover("Index", 0),
+        described(form, description) + "\n```wire\nIndex<5>\n```\n3 bits, 0 … 4\n"
+    );
+    let (form, description) = super::builtin::ty("bool");
+    assert_eq!(
+        fixture.hover("bool", 0),
+        described(form, description) + "\n```wire\nbool\n```\n1 bit, false … true\n"
+    );
+    // A compile-time type has no width.
+    let (form, description) = super::builtin::ty("uint");
+    assert_eq!(fixture.hover("uint = 3", 0), described(form, description));
+}
+
+#[test]
+fn a_local_does_not_hide_a_built_in_type() {
+    let fixture = Fixture::new(
+        "\
+#[top]
+module Top(a: in s<8>) -> (y: out s<4>) {
+    let s = a;
+    let t: s<4> = s.trunc();
+    y = t;
+}
+",
+    );
+    assert!(fixture.analysis.diagnostics.is_empty());
+    let (form, description) = super::builtin::ty("s");
+    assert_eq!(
+        fixture.hover("s<4> =", 0),
+        described(form, description) + "\n```wire\ns<4>\n```\n4 bits, -8 … 7\n"
+    );
+    assert_eq!(
+        features::definition(fixture.model(), fixture.source, fixture.find("s<4> =", 0)),
+        None
+    );
+}
+
+#[test]
+fn built_in_types_in_a_generic_struct_are_labelled_with_its_instances() {
+    let fixture = Fixture::new(
+        "\
+struct Pair<const W: uint> { a: u<W>, b: bool }
+
+module Make<const W: uint>(x: in u<W>) -> (y: out Pair<W>) {
+    y = Pair { a: x, b: true };
+}
+
+#[top]
+module Top() -> (p: out Pair<4>, q: out Pair<8>) {
+    p = Make::<4>(x: 0);
+    q = Make::<8>(x: 0);
+}
+",
+    );
+    let (form, description) = super::builtin::ty("u");
+    assert_eq!(
+        fixture.hover("u<W>", 0),
+        described(form, description)
+            + "\n```wire\n\
+               Pair<4>: u<4>  // 4 bits, 0 … 15\n\
+               Pair<8>: u<8>  // 8 bits, 0 … 255\n\
+               ```\n"
+    );
+}
+
+#[test]
+fn locals_do_not_hide_types() {
+    let fixture = Fixture::new(
+        "\
+struct Pair { a: u<4> }
+
+struct Box<const W: uint> { v: u<W> }
+
+module Wide<const W: uint>(x: in u<W>) -> (y: out u<W>) {
+    y = x;
+}
+
+#[top]
+module Top(x: in u<4>) -> (y: out u<4>, z: out u<4>) {
+    let Pair = x;
+    let p: Pair = Pair { a: Pair };
+    let Pair { a: q } = p;
+    y = p.a +% q;
+    const N: uint = 4;
+    z = Wide::<N>(x: x);
+    let b: Box<N> = Box { v: x };
+}
+",
+    );
+    let pair = "struct Pair { a: u<4> }";
+    assert!(fixture.analysis.diagnostics.iter().all(|d| !d.is_error()));
+    assert_eq!(fixture.definition("Pair = Pair", 0), pair);
+    assert_eq!(fixture.definition("Pair {", 1), pair);
+    assert_eq!(fixture.definition("Pair }", 0), "let Pair = x;");
+    assert_eq!(fixture.definition("Pair { a: q", 0), pair);
+    assert_eq!(fixture.definition("a: q", 0), pair);
+    // A field read follows the type the local is declared with.
+    assert_eq!(fixture.definition("a +%", 0), pair);
+    // A bare generic argument may name a constant.
+    assert_eq!(fixture.definition("N>(", 0), "const N: uint = 4;");
+    assert_eq!(fixture.definition("N> =", 0), "const N: uint = 4;");
+    assert_eq!(
+        fixture.hover("b:", 0),
+        "```wire\nlet b: Box<4> @Sys\n```\n4 bits\n"
+    );
+}
+
+#[test]
+fn hover_on_variants_shows_each_enum_and_the_encoding() {
+    let fixture = Fixture::new(
+        "\
+enum Op: u<3> { Add = 2, Sub, Neg = 7 }
+
+#[encoding(one_hot)]
+enum State { Idle, Busy, Done }
+
+enum Signed: s<4> { Low = -1, High = 3 }
+
+enum Maybe<T> {
+    None,
+    /// Holds a value.
+    Some(T),
+    Pair { a: T, b: bool },
+}
+
+enum Unused { A, B = 3 }
+
+module Wrap<const W: uint>(x: in u<W>) -> (y: out Maybe<u<W>>) {
+    y = if x == 0 { Maybe::None } else { Maybe::Pair { a: x, b: true } };
+}
+
+#[top]
+module Top(x: in u<4>) -> (op: out Op, st: out State, z: out Signed, m: out Maybe<u<4>>, n: out Maybe<u<8>>) {
+    op = Op::Sub;
+    st = State::Busy;
+    z = Signed::Low;
+    m = Wrap::<4>(x: x);
+    n = Maybe::Some(0);
+}
+",
+    );
+    assert_eq!(
+        fixture.hover("Sub;", 0),
+        "```wire\nOp::Sub\n```\ntag 3 (0b011): u<3>, 3 bits\n"
+    );
+    assert_eq!(
+        fixture.hover("Busy;", 0),
+        "```wire\nState::Busy\n```\ntag 2 (0b010): u<3>, 3 bits\n"
+    );
+    assert_eq!(
+        fixture.hover("Low", 0),
+        "```wire\nSigned::Low\n```\ntag -1 (0b1111): s<4>, 4 bits\n"
+    );
+    assert_eq!(
+        fixture.hover("Some", 1),
+        "```wire\n\
+         variant Some(T)\n\
+         Maybe<u<4>>::Some(u<4>)  // tag 1 (0b01): u<2>, 7 bits\n\
+         Maybe<u<8>>::Some(u<8>)  // tag 1 (0b01): u<2>, 11 bits\n\
+         ```\n\
+         \n---\n\nHolds a value.\n"
+    );
+    assert_eq!(
+        fixture.hover("Pair {", 1),
+        "```wire\n\
+         variant Pair { a: T, b: bool }\n\
+         Maybe<u<4>>::Pair { a: u<4>, b: bool }  // tag 2 (0b10): u<2>, 7 bits\n\
+         Maybe<u<8>>::Pair { a: u<8>, b: bool }  // tag 2 (0b10): u<2>, 11 bits\n\
+         ```\n"
+    );
+    assert_eq!(
+        fixture.hover("B = 3", 0),
+        "```wire\nenum Unused {\n    B = 3\n}\n```\n"
+    );
+}
+
 #[test]
 fn ordered_bodies_see_names_from_their_declaration_on() {
     let fixture = Fixture::new(

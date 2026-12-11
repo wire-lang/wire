@@ -1,10 +1,11 @@
 //! Hover, definition and references on an analysis.
 
-use crate::elab::facts::Fact;
+use crate::elab::facts::{Fact, TypeFact, VariantFact};
 use crate::source::{SourceId, Span};
 
 use super::analysis::Model;
-use super::index::{Declaration, Kind};
+use super::builtin;
+use super::index::{Builtin, Declaration, Kind};
 
 /// Results shown before the rest are elided.
 const MAX_RESULTS: usize = 8;
@@ -37,7 +38,15 @@ pub fn references(
 
 /// The hover text of the name at `offset`, in Markdown, and the name's span.
 pub fn hover(model: &Model, source: SourceId, offset: u32) -> Option<(Span, String)> {
-    let (name, declaration) = at(model, source, offset)?;
+    let Some((name, declaration)) = at(model, source, offset) else {
+        let (name, builtin) = model.index.builtin_at(source, offset)?;
+        let mut text = String::new();
+        match builtin {
+            Builtin::Method(method) => method_hover(&mut text, model, name, method),
+            Builtin::Type(ty) => type_hover(&mut text, model, name, ty),
+        }
+        return Some((name, text));
+    };
     let declaration = model.index.declarations.get(&declaration)?;
     let facts = model
         .facts
@@ -49,8 +58,10 @@ pub fn hover(model: &Model, source: SourceId, offset: u32) -> Option<(Span, Stri
     let mut text = String::new();
     match facts {
         Some(facts) if declaration.kind.has_value() || is_constant(declaration.kind) => {
-            elaborated(&mut text, declaration, facts)
+            let head = format!("{} {}", keyword(declaration.kind), declaration.name);
+            elaborated(&mut text, &head, declaration.ty.as_deref(), facts)
         }
+        _ if declaration.kind == Kind::Variant => variant_hover(&mut text, model, declaration),
         _ => code(&mut text, &declaration.detail),
     }
     if let Some(docs) = &declaration.docs {
@@ -59,6 +70,101 @@ pub fn hover(model: &Model, source: SourceId, offset: u32) -> Option<(Span, Stri
         text.push('\n');
     }
     Some((name, text))
+}
+
+/// A built-in method's form and what it gives, then the call's result.
+fn method_hover(text: &mut String, model: &Model, name: Span, method: &str) {
+    let (form, description) = builtin::method(method);
+    code(text, form);
+    text.push_str(description);
+    text.push('\n');
+    if let Some(facts) = model
+        .facts
+        .values
+        .get(&name)
+        .filter(|facts| !facts.is_empty())
+    {
+        text.push('\n');
+        elaborated(text, "result", None, facts);
+    }
+}
+
+/// A built-in type's values, then the type each instance lowers it to.
+fn type_hover(text: &mut String, model: &Model, name: Span, ty: &str) {
+    let (form, description) = builtin::ty(ty);
+    code(text, form);
+    text.push_str(description);
+    text.push('\n');
+    let Some(facts) = model
+        .facts
+        .types
+        .get(&name)
+        .filter(|facts| !facts.is_empty())
+    else {
+        return;
+    };
+    let mut distinct: Vec<&TypeFact> = Vec::new();
+    for fact in facts {
+        if distinct.iter().all(|seen| seen.ty != fact.ty) {
+            distinct.push(fact);
+        }
+    }
+    let shown = |fact: &TypeFact| format!("{}, {}", bits(fact.width), fact.range);
+    text.push('\n');
+    if let [fact] = &distinct[..] {
+        code(text, &fact.ty);
+        text.push_str(&shown(fact));
+        text.push('\n');
+        return;
+    }
+    let lines: Vec<String> = distinct
+        .iter()
+        .take(MAX_RESULTS)
+        .map(|fact| format!("{}: {}  // {}", fact.instance, fact.ty, shown(fact)))
+        .collect();
+    code(text, &lines.join("\n"));
+    more(text, distinct.len());
+}
+
+/// A variant with its enum and payload types and its encoding, in each
+/// enum instance, or as written where no instance elaborates.
+fn variant_hover(text: &mut String, model: &Model, declaration: &Declaration) {
+    let facts = model.facts.variants.get(&declaration.span);
+    let encoding =
+        |fact: &VariantFact| format!("tag {}: {}, {}", fact.tag, fact.tag_ty, bits(fact.width));
+    match facts.map(Vec::as_slice).unwrap_or_default() {
+        [] => {
+            let header = model
+                .index
+                .declarations
+                .values()
+                .find(|item| {
+                    item.kind == Kind::Enum
+                        && item.members.iter().any(|(_, at)| *at == declaration.span)
+                })
+                .and_then(|item| Some(item.detail.split_once('{')?.0.trim_end().to_owned()));
+            match header {
+                Some(header) => code(
+                    text,
+                    &format!("{header} {{\n    {}\n}}", declaration.detail),
+                ),
+                None => code(text, &declaration.detail),
+            }
+        }
+        [fact] => {
+            code(text, &fact.variant);
+            text.push_str(&encoding(fact));
+            text.push('\n');
+        }
+        facts => {
+            let mut lines = vec![format!("variant {}", declaration.detail)];
+            for fact in facts.iter().take(MAX_RESULTS) {
+                lines.push(format!("{}  // {}", fact.variant, encoding(fact)));
+            }
+            code(text, &lines.join("\n"));
+            more(text, facts.len());
+        }
+    }
 }
 
 fn is_constant(kind: Kind) -> bool {
@@ -78,10 +184,11 @@ fn keyword(kind: Kind) -> &'static str {
     }
 }
 
-/// One result of elaboration: `u<8> @Sys`, `u<8> = 3`.
-fn result(declaration: &Declaration, fact: &Fact) -> String {
-    let mut text = match (fact.ty.as_str(), &declaration.ty) {
-        ("", Some(written)) => written.clone(),
+/// One result of elaboration: `u<8> @Sys`, `u<8> = 3`. `written` is the
+/// type as written, for a fact without one.
+fn result(written: Option<&str>, fact: &Fact) -> String {
+    let mut text = match (fact.ty.as_str(), written) {
+        ("", Some(written)) => written.to_owned(),
         (ty, _) => ty.to_owned(),
     };
     if let Some(domain) = &fact.domain {
@@ -103,11 +210,12 @@ fn bits(width: u32) -> String {
     }
 }
 
-/// A value's type, width, domain or value in each distinct elaboration.
-fn elaborated(text: &mut String, declaration: &Declaration, facts: &[Fact]) {
+/// A value's type, width, domain or value in each distinct elaboration,
+/// after `head`: `reg count`, `result`.
+fn elaborated(text: &mut String, head: &str, written: Option<&str>, facts: &[Fact]) {
     let mut distinct: Vec<(&Fact, String)> = Vec::new();
     for fact in facts {
-        let shown = result(declaration, fact);
+        let shown = result(written, fact);
         if distinct
             .iter()
             .all(|(seen, text)| *text != shown || seen.width != fact.width)
@@ -115,7 +223,6 @@ fn elaborated(text: &mut String, declaration: &Declaration, facts: &[Fact]) {
             distinct.push((fact, shown));
         }
     }
-    let head = format!("{} {}", keyword(declaration.kind), declaration.name);
     let joined = |result: &str| match result.starts_with('=') {
         true => format!("{head} {result}"),
         false => format!("{head}: {result}"),
@@ -128,7 +235,7 @@ fn elaborated(text: &mut String, declaration: &Declaration, facts: &[Fact]) {
         }
         return;
     }
-    let mut lines = vec![head.clone()];
+    let mut lines = vec![head.to_owned()];
     for (fact, shown) in distinct.iter().take(MAX_RESULTS) {
         let separator = if shown.starts_with('=') { " " } else { ": " };
         let mut line = format!("{}{separator}{shown}", fact.instance);
@@ -138,8 +245,13 @@ fn elaborated(text: &mut String, declaration: &Declaration, facts: &[Fact]) {
         lines.push(line);
     }
     code(text, &lines.join("\n"));
-    if distinct.len() > MAX_RESULTS {
-        text.push_str(&format!("and {} more\n", distinct.len() - MAX_RESULTS));
+    more(text, distinct.len());
+}
+
+/// `and N more` after the results shown, if some are not.
+fn more(text: &mut String, count: usize) {
+    if count > MAX_RESULTS {
+        text.push_str(&format!("and {} more\n", count - MAX_RESULTS));
     }
 }
 

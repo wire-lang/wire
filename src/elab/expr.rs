@@ -114,6 +114,33 @@ pub(super) fn bit_range(
     Ok((low as u32, integer(false, (high - low + 1) as u32, span)?))
 }
 
+/// The span of the built-in method's name that `callee` calls, as in
+/// `x.trunc::<4>` or `T::from_bits`.
+fn builtin_method(callee: &ast::Expr) -> Option<Span> {
+    let target = match &callee.kind {
+        ExprKind::Generic { target, .. } => target,
+        _ => callee,
+    };
+    let (name, span) = match &target.kind {
+        ExprKind::Field { field, .. } => match &field.value {
+            ast::FieldName::Named(name) => (name, field.span),
+            ast::FieldName::Index(_) => return None,
+        },
+        ExprKind::Path(path) if path.segments.len() > 1 => {
+            let last = path.segments.last()?;
+            return (last.value.as_str() == "from_bits").then_some(last.span);
+        }
+        _ => return None,
+    };
+    BUILTIN_METHODS.contains(&name.as_str()).then_some(span)
+}
+
+/// The built-in methods called on a hardware value.
+const BUILTIN_METHODS: [&str; 11] = [
+    "trunc", "bits", "to_index", "sat_add", "sat_sub", "sat_mul", "any", "all", "parity",
+    "reverse", "read",
+];
+
 impl<'a> Lowerer<'a, '_> {
     pub(super) fn lower_expr(
         &mut self,
@@ -233,7 +260,15 @@ impl<'a> Lowerer<'a, '_> {
                         self.check_instantiation(expr.span)?;
                         self.lower_inline_instance(module, arguments, expr.span, expected)
                     }
-                    None => self.lower_call(expr.span, callee, arguments, expected),
+                    None => {
+                        let value = self.lower_call(expr.span, callee, arguments, expected)?;
+                        if super::facts::recording()
+                            && let Some(method) = builtin_method(callee)
+                        {
+                            self.read_values.push((method, value));
+                        }
+                        Ok(value)
+                    }
                 }
             }
             ExprKind::Block(block) => self.lower_value_block(block, expected),

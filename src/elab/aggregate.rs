@@ -339,14 +339,14 @@ impl<'a> TypeItems<'a> {
             None => failure,
         };
         let file = Names { params, ..file };
-        let ty = match item {
+        let ty = super::facts::in_item(&naming.name, || match item {
             TypeItem::Struct(item) => lower_struct(item, naming.clone(), file),
             TypeItem::Enum(item, encoding) => lower_enum(item, encoding, naming.clone(), file),
             TypeItem::Alias(alias) => lower_type(&alias.ty, file),
             TypeItem::Interface(item) => {
                 super::interface::lower_interface(item, naming.clone(), file)
             }
-        }
+        })
         .map_err(trace)?;
 
         self.lowered.borrow_mut().insert(key, ty);
@@ -525,7 +525,7 @@ fn lower_enum(
         return Err(too_wide(u64::from(tag_width)));
     }
 
-    let variants = item
+    let variants: Vec<Variant> = item
         .variants
         .iter()
         .zip(payloads)
@@ -537,6 +537,14 @@ fn lower_enum(
             payload,
         })
         .collect();
+    if super::facts::recording() {
+        let tag_ty = repr.unwrap_or(Ty::U(tag_width));
+        let width = tag_width + payload_width as u32;
+        for ((declared, variant), tag) in item.variants.iter().zip(&variants).zip(&tags) {
+            let fact = variant_fact(&naming.name, variant, tag, tag_ty, width);
+            super::facts::record_variant(declared.name.span, fact);
+        }
+    }
     Ok(Ty::new_enum(Enum {
         name: naming.name,
         qualified: naming.qualified,
@@ -545,6 +553,38 @@ fn lower_enum(
         tag_width,
         variants,
     }))
+}
+
+/// What hover shows of `variant` of the enum `name`: `Maybe<u<8>>::Some(u<8>)`,
+/// with tag `1 (0b1)`.
+fn variant_fact(
+    name: &Symbol,
+    variant: &Variant,
+    tag: &BigInt,
+    tag_ty: Ty,
+    width: u32,
+) -> super::facts::VariantFact {
+    let types = variant.payload.iter().map(|(field, ty)| match field {
+        Some(field) => format!("{field}: {ty}"),
+        None => ty.to_string(),
+    });
+    let payload = types.collect::<Vec<_>>().join(", ");
+    let payload = match variant.form {
+        Form::Unit => String::new(),
+        Form::Tuple => format!("({payload})"),
+        Form::Struct => format!(" {{ {payload} }}"),
+    };
+    let tag_width = tag_ty.width() as usize;
+    let bits = match tag.sign() {
+        Sign::Minus => tag + (BigInt::from(1) << tag_width),
+        _ => tag.clone(),
+    };
+    super::facts::VariantFact {
+        variant: format!("{name}::{}{payload}", variant.name),
+        tag: format!("{tag} (0b{bits:0tag_width$b})"),
+        tag_ty: tag_ty.to_string(),
+        width,
+    }
 }
 
 /// A variant's payload parts in order, named only in a struct variant.
