@@ -27,6 +27,22 @@ pub module Sink<domain D>(src: in Stream<u<8>>, en: in bool) -> (got: out u<8>) 
     got = n;
 }
 
+/// Offers 0, 1, 2, ... out of reset, and 255 while `D` is in reset.
+pub module ResetSource<domain D>() -> (out: out Stream<u<8>>) @D {
+    reg n: u<8> = 0;
+    out.valid = true;
+    out.data = if D.in_reset { 255 } else { n };
+    n.next = if out.ready { n +% 1 } else { n };
+}
+
+#[test(cycles = 8, reset_cycles = 3)]
+module fifo_drops_the_words_offered_in_reset() {
+    // The `Fifo` is ready in reset, so it writes 255 into its memory there.
+    let source = ResetSource::<Sys>();
+    let sink = Sink(Fifo::<_, 2>(source.out), true);
+    cover sink.got == 5;
+}
+
 #[test(cycles = 8)]
 module fifo_fills_and_drains() {
     let source = Source::<Sys>(true);

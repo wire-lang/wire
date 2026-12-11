@@ -1,7 +1,7 @@
 use std::cdc::{AsyncFifo, GrayCount, PulseSync, Sync2, SyncBits};
 use std::stream::Stream;
 use std::test::{expect, stimuli};
-use streams::{Sink, Source};
+use streams::{ResetSource, Sink, Source};
 
 // `Sys` has edges every 10 ns, `Fast` every 5 ns. Both are reset at their
 // edge at 0 ps, so the first edge after reset is at 10 ns for `Sys` and 5 ns
@@ -136,6 +136,14 @@ module Unpairs<domain D>(src: in Stream<(u<8>, bool)>) -> (dst: out Stream<u<8>>
     dst.data = src.data.0;
     src.ready = dst.ready;
     assert !src.valid || src.data.1 == src.data.0[0], "each word carries its lowest bit";
+}
+
+#[test(cycles = 60, reset_cycles = 3)]
+module async_fifo_drops_the_words_offered_in_reset() {
+    // The `AsyncFifo` is ready in reset, so it writes 255 into its memory there.
+    let source = ResetSource::<Fast>();
+    let sink = Sink::<Sys>(AsyncFifo::<_, 4, Fast, Sys>(source.out), true);
+    cover sink.got == 10;
 }
 
 #[test(cycles = 120)]
