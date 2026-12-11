@@ -881,7 +881,14 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
             Comptime::Array(vec![element; count as usize])
         }
         ExprKind::Field { value, field } => match domain_field(value, field, names)? {
-            Some(flag) => flag,
+            Some((_, DomainField::Asserted)) => return Ok(runtime),
+            Some((domain, asked)) => {
+                let reset = names.domains.get(domain).reset.as_ref();
+                Comptime::Bool(match asked {
+                    DomainField::Exists => reset.is_some(),
+                    _ => reset.is_some_and(|reset| reset.kind == ResetKind::Async),
+                })
+            }
             None => {
                 let base = operand!(value, names, mode);
                 value::field(&base, field)?
@@ -905,15 +912,16 @@ fn attempt<'e>(expr: &'e ast::Expr, names: Names, mode: Mode) -> ElabResult<Eval
     Ok(Eval::Value(value))
 }
 
-/// `D.has_reset` or `D.async_reset`, for a domain or domain parameter `D`
-/// or a path to a domain, or `None` if `value` names no domain. Any other
-/// field of a domain is `UnknownName`. An inferred `D` is not known yet:
+/// The domain and the field that `D.has_reset`, `D.async_reset` or
+/// `D.in_reset` reads, for a domain or domain parameter `D` or a path to a
+/// domain, or `None` if `value` names no domain. Any other field of a
+/// domain is `UnknownName`. An inferred `D` is not known yet:
 /// `InvalidGenericArgument`.
-fn domain_field(
+pub(super) fn domain_field(
     value: &ast::Expr,
     field: &Spanned<ast::FieldName>,
     names: Names,
-) -> ElabResult<Option<Comptime>> {
+) -> ElabResult<Option<(DomainId, DomainField)>> {
     let ExprKind::Path(path) = &value.kind else {
         return Ok(None);
     };
@@ -942,28 +950,32 @@ fn domain_field(
             _ => return Ok(None),
         },
     };
-    let reset = names.domains.get(domain).reset.as_ref();
-    let flag = match asked {
-        DomainField::HasReset => reset.is_some(),
-        DomainField::AsyncReset => reset.is_some_and(|reset| reset.kind == ResetKind::Async),
-    };
-    Ok(Some(Comptime::Bool(flag)))
+    Ok(Some((domain, asked)))
 }
 
 /// The fields of a domain.
-enum DomainField {
-    HasReset,
-    AsyncReset,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DomainField {
+    /// `has_reset`.
+    Exists,
+    /// `async_reset`.
+    IsAsync,
+    /// `in_reset`, a hardware value: whether the domain's reset is asserted.
+    Asserted,
 }
 
-/// Which field of a domain `field` names: `has_reset` or `async_reset`.
+/// Which field of a domain `field` names: `has_reset`, `async_reset` or
+/// `in_reset`.
 fn domain_field_kind(field: &Spanned<ast::FieldName>) -> ElabResult<DomainField> {
     let name = match &field.value {
         ast::FieldName::Named(name) if name.as_str() == "has_reset" => {
-            return Ok(DomainField::HasReset);
+            return Ok(DomainField::Exists);
         }
         ast::FieldName::Named(name) if name.as_str() == "async_reset" => {
-            return Ok(DomainField::AsyncReset);
+            return Ok(DomainField::IsAsync);
+        }
+        ast::FieldName::Named(name) if name.as_str() == "in_reset" => {
+            return Ok(DomainField::Asserted);
         }
         ast::FieldName::Named(name) => name.clone(),
         ast::FieldName::Index(index) => Symbol::from(index.to_string().as_str()),

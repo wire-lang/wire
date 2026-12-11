@@ -59,6 +59,10 @@ pub fn method(method: &str) -> (&'static str, &'static str) {
             "D.async_reset",
             "Whether domain `D`'s reset is `async`: a compile-time `bool`, `false` for a domain without a reset.",
         ),
+        "in_reset" => (
+            "D.in_reset",
+            "Whether domain `D`'s reset is asserted, whatever its polarity: a hardware `bool` in `D`, and the constant `false` for a domain without a reset. A memory write under `if !D.in_reset` does not happen in reset.",
+        ),
         _ => ("", ""),
     }
 }

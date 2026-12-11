@@ -926,7 +926,7 @@ impl Place<'_> {
             .get(&declaration)
             .is_some_and(|found| matches!(found.kind, Kind::Domain | Kind::DomainParam));
         if domain {
-            for field in ["has_reset", "async_reset"] {
+            for field in ["has_reset", "async_reset", "in_reset"] {
                 let mut completion = Completion::new(field, Completed::Declared(Kind::Field), 1);
                 completion.detail = Some("bool".to_owned());
                 found.push(completion);

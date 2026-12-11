@@ -258,6 +258,15 @@ impl Design {
                 ..output.clone()
             })
             .collect();
+        // A reset the design drives is read from its driver.
+        for node in &mut flat.nodes {
+            if let NodeKind::Reset(domain) = node.kind
+                && let Some(driver) = driver(&flat.driven, domain)
+            {
+                node.kind = NodeKind::Wire { driver };
+            }
+        }
+
         let wiring = schedule::Wiring {
             instances: &[],
             sources: &[],
@@ -1027,6 +1036,8 @@ pub enum NodeKind {
     Const(ConstId),
     /// An undefined value: poison in simulation, `x` in Verilog.
     Poison,
+    /// The level of the domain's reset signal.
+    Reset(DomainId),
     Not(NodeId),
     /// The AND, OR or XOR of every bit of the operand.
     Reduce(ReduceOp, NodeId),
@@ -1084,6 +1095,7 @@ impl NodeKind {
             NodeKind::Input(_)
             | NodeKind::Const(_)
             | NodeKind::Poison
+            | NodeKind::Reset(_)
             | NodeKind::Reg { reset: None, .. }
             | NodeKind::InstanceOutput { .. }
             | NodeKind::MemRead {
@@ -1126,7 +1138,11 @@ impl NodeKind {
     /// The same node reading `f(id)` wherever it reads `id`.
     pub fn map_operands(self, f: impl Fn(NodeId) -> NodeId) -> Self {
         match self {
-            Self::Input(_) | Self::Const(_) | Self::Poison | Self::InstanceOutput { .. } => self,
+            Self::Input(_)
+            | Self::Const(_)
+            | Self::Poison
+            | Self::Reset(_)
+            | Self::InstanceOutput { .. } => self,
             Self::Not(operand) => Self::Not(f(operand)),
             Self::Reduce(op, operand) => Self::Reduce(op, f(operand)),
             Self::Reverse(operand) => Self::Reverse(f(operand)),

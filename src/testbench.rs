@@ -2246,6 +2246,42 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn resets_read_as_values_match_verilator() {
+        differential(
+            "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }
+            module Gated<domain D>(we: in bool @D, d: in u<4> @D) -> (y: out u<4> @D) @D {
+                #[read(async)]
+                mem m: [u<4>; 2] = [0, 0];
+                comb {
+                    if we && !D.in_reset {
+                        m.write(d[0:0], m.read(d[0:0]) +% d);
+                    }
+                }
+                y = m.read(d[1:1]);
+            }
+            #[top]
+            module M(we: in bool, d: in u<4>, hwe: in bool @Hot, hd: in u<4> @Hot) -> (
+                y: out u<4>,
+                r: out bool,
+                hy: out u<4> @Hot,
+                hr: out bool @Hot,
+                hq: out u<4> @Hot,
+            ) {
+                y = Gated(we, d);
+                r = Sys.in_reset;
+                hy = Gated(hwe, hd);
+                hr = Hot.in_reset;
+                #[reset(Hot.in_reset)]
+                reg q: u<4> @Hot = 9;
+                q.next = q +% hd;
+                hq = q;
+            }",
+            96,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn past_after_resets_matches_verilator() {
         // `A` has an async reset that is pulsed between two of its edges.
         // `Sys` has a sync reset asserted for single edges. Verilator has no

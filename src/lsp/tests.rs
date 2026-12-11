@@ -337,6 +337,23 @@ module Top(b: in u<3>, a: in u<2>, d: in u<8>, we: in bool)
 }
 
 #[test]
+fn hover_on_in_reset_shows_a_value_of_the_domain() {
+    let fixture = Fixture::new(
+        "\
+#[top]
+module Top() -> (y: out bool) {
+    y = Sys.in_reset;
+}
+",
+    );
+    let (form, description) = super::builtin::method("in_reset");
+    assert_eq!(
+        fixture.hover("in_reset", 0),
+        described(form, description) + "\n```wire\nresult: bool @Sys\n```\n1 bit\n"
+    );
+}
+
+#[test]
 fn a_field_named_like_a_method_hovers_as_the_field() {
     let fixture = Fixture::new(
         "\

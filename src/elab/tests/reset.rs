@@ -604,3 +604,184 @@ fn a_domains_has_reset_is_a_comptime_bool() {
     );
     assert_eq!(error_text(inferred), "D");
 }
+
+/// A memory word that counts the edges where `we` is true and `D` is not
+/// in reset.
+const GATED: &str = "module Gated<domain D>(we: in bool @D) -> (y: out u<8> @D) {
+        #[read(async)]
+        mem m: [u<8>; 1] @D = [0];
+        comb {
+            if we && !D.in_reset {
+                m.write(0, m.read(0) +% 1);
+            }
+        }
+        y = m.read(0);
+    }";
+
+#[test]
+fn in_reset_is_whether_the_reset_is_asserted() {
+    let source = "domain A { clock: aclk, reset: arst_n async low }
+        domain N { clock: nclk }
+        #[top]
+        module Top() -> (y: out bool, z: out bool @A, w: out bool @N) {
+            y = Sys.in_reset;
+            z = root::A.in_reset;
+            w = N.in_reset;
+        }";
+    let design = lower_source(source).unwrap();
+    // Reading a reset needs it, and uses no clock.
+    assert_eq!(design.top().reset_domains(), [SYS, DomainId(1)]);
+    assert_eq!(design.top().clocked_domains(), []);
+
+    let mut simulator = Simulator::new(&design);
+    let peek = |simulator: &mut Simulator, port: &str| {
+        let value = simulator.peek(port).unwrap();
+        assert!(value.is_defined());
+        value.bits.to_u32().unwrap()
+    };
+    assert_eq!(peek(&mut simulator, "y"), 0);
+    assert_eq!(peek(&mut simulator, "z"), 0);
+    assert_eq!(peek(&mut simulator, "w"), 0);
+
+    // It follows a sync reset at once too, and reads true whatever the polarity.
+    simulator.set("rst", Bits::from_bool(true)).unwrap();
+    simulator.set("arst_n", Bits::from_bool(false)).unwrap();
+    assert_eq!(peek(&mut simulator, "y"), 1);
+    assert_eq!(peek(&mut simulator, "z"), 1);
+    assert_eq!(peek(&mut simulator, "w"), 0);
+
+    simulator.set("rst", Bits::from_bool(false)).unwrap();
+    simulator.set("arst_n", Bits::from_bool(true)).unwrap();
+    assert_eq!(peek(&mut simulator, "y"), 0);
+    assert_eq!(peek(&mut simulator, "z"), 0);
+}
+
+#[test]
+fn in_reset_is_in_its_domain() {
+    let source = "domain A { clock: aclk, reset: arst async high }
+        module Top() -> (y: out bool @A) { y = Sys.in_reset; }";
+    assert!(matches!(
+        lower_error(source),
+        ElabErrorKind::DomainMismatch { .. }
+    ));
+
+    // Without a reset it is a constant, which has no domain.
+    let constant = "domain N { clock: nclk }
+        module Top() -> (y: out bool) { y = N.in_reset; }";
+    let design = lower_source(constant).unwrap();
+    assert_eq!(design.top().reset_domains(), []);
+}
+
+#[test]
+fn in_reset_is_not_a_compile_time_value() {
+    let source = "module Top() -> (y: out bool) { const C: bool = Sys.in_reset; y = C; }";
+    assert!(matches!(lower_error(source), ElabErrorKind::NotComptime(_)));
+    assert_eq!(error_text(source), "Sys.in_reset");
+
+    let field = "module Top() -> (y: out bool) { y = Sys.reset; }";
+    assert_eq!(
+        lower_error(field),
+        ElabErrorKind::UnknownName("reset".into())
+    );
+}
+
+#[test]
+fn a_write_under_in_reset_waits_for_the_reset() {
+    let source = format!(
+        "{GATED}
+        #[top]
+        module Top(we: in bool) -> (y: out u<8>) {{ y = Gated(we); }}"
+    );
+    let design = lower_source(&source).unwrap();
+    // The memory alone needs no reset. Reading the reset does.
+    assert_eq!(design.top().reset_domains(), [SYS]);
+
+    let mut simulator = Simulator::new(&design);
+    simulator.set("we", Bits::from_bool(true)).unwrap();
+    simulator.set("rst", Bits::from_bool(true)).unwrap();
+    let mut values = Vec::new();
+    for step in 0..6 {
+        if step == 3 {
+            simulator.set("rst", Bits::from_bool(false)).unwrap();
+        }
+        values.push(simulator.peek("y").unwrap().bits.to_u32().unwrap());
+        simulator.step(SYS).unwrap();
+    }
+    assert_eq!(values, [0, 0, 0, 0, 1, 2]);
+
+    // In a domain without a reset, the write is never held off.
+    let free = format!(
+        "{GATED}
+        domain N {{ clock: nclk }}
+        #[top]
+        module Top(we: in bool @N) -> (y: out u<8> @N) {{ y = Gated(we); }}"
+    );
+    assert_eq!(lower_source(&free).unwrap().top().reset_domains(), []);
+    assert_eq!(trace(&free, &[("we", 1)], DomainId(1), 3, "y"), [0, 1, 2]);
+}
+
+#[test]
+fn in_reset_follows_a_reset_the_design_drives() {
+    let source = format!(
+        "{WATCHDOG}
+        {GATED}
+        #[top]
+        module Top(kick: in bool) -> (r: out bool, y: out u<8>) {{
+            let w = Watchdog(kick);
+            r = Sys.in_reset;
+            y = Gated(true);
+        }}"
+    );
+    let design = lower_source(&source).unwrap();
+    assert_eq!(design.top().reset_domains(), []);
+    // The watchdog expires at edge 7 and resets itself at the next one.
+    assert_eq!(
+        trace(&source, &[("kick", 0)], SYS, 10, "r"),
+        [0, 0, 0, 0, 0, 0, 0, 1, 0, 0]
+    );
+    assert_eq!(
+        trace(&source, &[("kick", 0)], SYS, 10, "y"),
+        [0, 1, 2, 3, 4, 5, 6, 7, 7, 8]
+    );
+}
+
+#[test]
+fn a_reset_that_reads_itself_is_a_loop() {
+    let source = "module Hold() -> (r: out reset @Sys) { r = Sys.in_reset; }
+        #[top]
+        module Top() -> (y: out bool) {
+            let h = Hold();
+            reg q: bool = false;
+            q.next = !q;
+            y = q;
+        }";
+    assert!(matches!(
+        lower_error(source),
+        ElabErrorKind::CombinationalLoop { .. }
+    ));
+    assert_eq!(error_text(source), "Hold()");
+}
+
+#[test]
+fn only_an_async_reset_is_a_term_of_an_async_reset() {
+    let source = "domain A { clock: aclk, reset: arst_n async low }
+        module Top(d: in bool @A) -> (y: out bool @A) {
+            #[reset(A.in_reset || d_seen)]
+            reg r: bool @A = false;
+            reg d_seen: bool @A;
+            d_seen.next = d;
+            r.next = true;
+            y = r;
+        }";
+    assert!(lower_source(source).is_ok());
+
+    // Any logic may drive a sync reset.
+    let sync = "module Top() -> (y: out bool) {
+            #[reset(Sys.in_reset)]
+            reg r: bool = false;
+            r.next = true;
+            y = r;
+        }";
+    assert_eq!(lower_error(sync), ElabErrorKind::ResetGlitch);
+    assert_eq!(error_text(sync), "Sys.in_reset");
+}

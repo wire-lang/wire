@@ -268,6 +268,10 @@ impl ResetGraph {
                     }
                 }
                 NodeKind::InstanceOutput { .. } => {}
+                NodeKind::Reset(domain) => {
+                    self.passes[value].push(domain.0 as usize);
+                    self.reads[value].push(domain.0 as usize);
+                }
                 kind => {
                     let operands: Vec<usize> = printing
                         .operands(module, NodeId(index as u32))
@@ -478,8 +482,9 @@ fn emit_module(
 
     // Outside the region, a domain's clock is read by its emitted registers,
     // the emitted memories it writes or reads and the instances with a port
-    // for it. Its reset is read by the emitted registers it loads and the
-    // instances with a port for it.
+    // for it. Its reset is read by the emitted registers it loads, the
+    // emitted nodes that read it as a value and the instances with a port
+    // for it.
     let clocking_read = |clocking: Clocking| {
         let id = clocking.domain;
         let registers = module.nodes.iter().enumerate().any(|(index, node)| {
@@ -495,6 +500,7 @@ fn emit_module(
                         Signal::Clock => true,
                         Signal::Reset => init.is_some() && reset.is_none(),
                     },
+                    NodeKind::Reset(domain) => domain == id && clocking.signal == Signal::Reset,
                     NodeKind::MemRead {
                         memory,
                         kind: ReadKind::Sync(_),
@@ -838,7 +844,7 @@ fn emit_module(
                 NodeKind::Input(port) if module.inputs[port].signed => {
                     format!("$unsigned({})", ident(&module.inputs[port].name))
                 }
-                NodeKind::Input(_) | NodeKind::Reg { .. } => continue,
+                NodeKind::Input(_) | NodeKind::Reg { .. } | NodeKind::Reset(_) => continue,
                 _ if literals[index].is_some() => match bases[index] {
                     true => printer.text(id).to_string(),
                     false => continue,
@@ -1290,6 +1296,11 @@ fn node_names<'d>(
         {
             names[index] = Some(ident(&module.inputs[port].name).into_owned());
         }
+        // A reset read as a value is read from its port or wire.
+        if let NodeKind::Reset(domain) = node.kind {
+            let reset = Clocking::new(domain, Signal::Reset);
+            names[index] = Some(ident(clocking_name(design, reset)).into_owned());
+        }
     }
 
     // Elaboration has checked that pinned names are free.
@@ -1598,6 +1609,7 @@ fn temporary_names(
             && match module.node(id).kind {
                 _ if literals[index].is_some() => bases[index],
                 NodeKind::Input(_)
+                | NodeKind::Reset(_)
                 | NodeKind::InstanceOutput { .. }
                 | NodeKind::MemRead {
                     kind: ReadKind::Sync(_),
@@ -3019,6 +3031,7 @@ fn with_operands(kind: NodeKind, f: impl Fn(NodeId) -> NodeId) -> NodeKind {
         NodeKind::Input(_)
         | NodeKind::Const(_)
         | NodeKind::Poison
+        | NodeKind::Reset(_)
         | NodeKind::InstanceOutput { .. }
         | NodeKind::MemRead { .. } => kind,
     }
@@ -3035,6 +3048,7 @@ fn temporary_kind(module: &Module, literals: &[Option<String>], id: NodeId) -> b
             NodeKind::Input(_)
             | NodeKind::Const(_)
             | NodeKind::Poison
+            | NodeKind::Reset(_)
             | NodeKind::Wire { .. }
             | NodeKind::Reg { .. }
             | NodeKind::InstanceOutput { .. }
@@ -3639,6 +3653,7 @@ impl<'p> Printer<'p> {
             NodeKind::Input(_)
             | NodeKind::Const(_)
             | NodeKind::Poison
+            | NodeKind::Reset(_)
             | NodeKind::Wire { .. }
             | NodeKind::Reg { .. }
             | NodeKind::InstanceOutput { .. } => unreachable!("not an operator"),
@@ -5523,6 +5538,74 @@ b
             "{concatenated}"
         );
         assert!(!concatenated.contains("SYNCASYNCNET"), "{concatenated}");
+    }
+
+    #[test]
+    fn a_reset_read_as_a_value_prints_as_its_port() {
+        let out = verilog(
+            "module M(we: in bool) -> (y: out u<8>, r: out bool) {
+                #[read(async)]
+                mem m: [u<8>; 2] = [0, 0];
+                comb { if we && !Sys.in_reset { m.write(0, m.read(0) +% 1); } }
+                y = m.read(1);
+                r = Sys.in_reset;
+            }",
+        );
+        // The memory alone has no use for the reset. Reading it adds the port.
+        assert!(
+            out.contains(
+                "module M (\n    input wire clk,\n    input wire rst,\n    input wire we,"
+            ),
+            "{out}"
+        );
+        assert!(out.contains("we & ~rst"), "{out}");
+        assert!(out.contains("    assign r = rst;\n"), "{out}");
+        assert!(!out.contains("lint_off"), "{out}");
+
+        // An active-low reset reads as true while it is low.
+        let low = verilog(
+            "domain D { clock: c, reset: r_n sync low }
+            module M() -> (y: out bool @D) { y = D.in_reset; }",
+        );
+        assert!(
+            low.contains("module M (\n    input wire r_n,\n    output wire y\n);"),
+            "{low}"
+        );
+        assert!(low.contains("    assign y = ~r_n;\n"), "{low}");
+
+        // A reset the module's instance drives is read from its wire.
+        let driven = verilog(
+            "module Watchdog(kick: in bool) -> (expired: out reset @Sys) {
+                reg idle: u<3> = 0;
+                idle.next = if kick { 0 } else { idle.sat_add(1) };
+                expired = idle == 7;
+            }
+            #[top]
+            module Top(kick: in bool) -> (y: out bool) {
+                let w = Watchdog(kick);
+                y = Sys.in_reset;
+            }",
+        );
+        assert!(driven.contains("    wire rst;\n"), "{driven}");
+        assert!(driven.contains(".expired(rst)"), "{driven}");
+        assert!(driven.contains("    assign y = rst;\n"), "{driven}");
+    }
+
+    #[test]
+    fn an_async_reset_read_as_a_value_at_an_edge_waives_syncasyncnet() {
+        let source = "domain D { clock: c, reset: r async high }
+            module M(we: in bool @D) -> (y: out u<8> @D, n: out bool @D) @D {
+                reg q: bool = false;
+                q.next = !q;
+                n = q;
+                #[read(async)]
+                mem m: [u<8>; 2] = [0, 0];
+                comb { if we && !D.in_reset { m.write(0, m.read(0) +% 1); } }
+                y = m.read(1);
+            }";
+        assert!(verilog(source).contains("SYNCASYNCNET"));
+        // A sync reset asserts nothing asynchronously.
+        assert!(!verilog(&source.replace("async high", "sync high")).contains("SYNCASYNCNET"));
     }
 
     #[test]

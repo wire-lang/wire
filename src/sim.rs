@@ -320,7 +320,7 @@ impl Simulator {
         } else if let Some((domain, polarity)) = self.reset_port(port) {
             expect_width(port, 1, &value)?;
             let asserted = value.bit(0) == (polarity == ResetPolarity::High);
-            self.resets[domain.0 as usize] = asserted;
+            self.drive_reset(domain, asserted);
             // An async reset acts at once, so a pulse between edges is not lost.
             let reset = self.domains[domain.0 as usize].reset.as_ref();
             if asserted && reset.is_some_and(|reset| reset.kind == ResetKind::Async) {
@@ -446,16 +446,14 @@ impl Simulator {
             self.domains[domain.0 as usize].name
         );
 
-        self.resets[domain.0 as usize] = true;
-        self.settled = false;
+        self.drive_reset(domain, true);
         self.retrace = true;
 
         for _ in 0..cycles {
             self.step(domain)?;
         }
 
-        self.resets[domain.0 as usize] = false;
-        self.settled = false;
+        self.drive_reset(domain, false);
         self.retrace = true;
         Ok(())
     }
@@ -614,6 +612,16 @@ impl Simulator {
         }
         self.engine.run();
         self.settled = true;
+    }
+
+    /// Asserts or releases `domain`'s reset, one of the design's resets.
+    /// The values that read its level follow at once.
+    fn drive_reset(&mut self, domain: DomainId, asserted: bool) {
+        self.resets[domain.0 as usize] = asserted;
+        let reset = self.domains[domain.0 as usize].reset.as_ref();
+        let high = reset.is_some_and(|reset| reset.polarity == ResetPolarity::High);
+        self.engine.set_reset(domain, asserted == high);
+        self.settled = false;
     }
 
     /// Whether `domain`'s reset is asserted, or `None` where it is poison.

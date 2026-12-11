@@ -2,7 +2,9 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, UnaryOperator};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, NodeId, NodeKind, ObservedKind, ReduceOp, ShiftKind};
+use crate::ir::{
+    BinaryOp, DomainId, NodeId, NodeKind, ObservedKind, ReduceOp, ResetPolarity, ShiftKind,
+};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
@@ -11,7 +13,8 @@ use super::aggregate::{
     variant_path,
 };
 use super::comptime::{
-    Comptime, Eval, Mode, Names, block_value, comptime_condition, evaluate, no_value, require,
+    Comptime, DomainField, Eval, Mode, Names, block_value, comptime_condition, domain_field,
+    evaluate, no_value, require,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
 use super::generics::{argument_span, uninferred};
@@ -1369,12 +1372,31 @@ impl<'a> Lowerer<'a, '_> {
         field: &Spanned<ast::FieldName>,
         span: Span,
     ) -> ElabResult<Value> {
+        if let Some((domain, DomainField::Asserted)) = domain_field(base, field, self.names())? {
+            return Ok(self.lower_in_reset(domain, span));
+        }
         if let Some(part) = self.lower_part_read(base, field)? {
             return Ok(part);
         }
         let value = self.lower_expr(base, None)?;
         let part = self.part(value.ty, field)?;
         Ok(self.slice(value, part.lo, part.ty, span))
+    }
+
+    /// `D.in_reset`: whether `domain`'s reset is asserted. A domain without
+    /// a reset is never in reset.
+    fn lower_in_reset(&mut self, domain: DomainId, span: Span) -> Value {
+        let polarity = self.elaborator.domains.get(domain).reset.as_ref();
+        let Some(polarity) = polarity.map(|reset| reset.polarity) else {
+            let node = self.push_const(Bits::from_u64(0, 1), span);
+            return Value { node, ty: Ty::Bool };
+        };
+        let level = self.push(NodeKind::Reset(domain), 1, span);
+        let node = match polarity {
+            ResetPolarity::High => level,
+            ResetPolarity::Low => self.push(NodeKind::Not(level), 1, span),
+        };
+        Value { node, ty: Ty::Bool }
     }
 
     /// `T::from_bits(x)`: `x` as a `T`, with each out-of-range `Index` part and invalid enum tag poison.

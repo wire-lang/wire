@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast;
-use crate::ir::{DomainId, Instance, Module, ModuleId, NodeId, NodeKind};
+use crate::ir::{DomainId, Instance, Module, ModuleId, NodeId, NodeKind, ResetKind};
 use crate::source::Span;
 
 use super::domain::Domains;
@@ -22,7 +22,7 @@ pub(super) enum Need {
     /// An `||` or `|` of terms, or a term.
     Or,
     /// A bit of a register, a top-level input, an extern module output or
-    /// a constant, or `!` of a term.
+    /// a constant, a domain's async reset, or `!` of a term.
     Term,
 }
 
@@ -153,6 +153,7 @@ impl Elaborator<'_> {
         let mut obligations = Vec::new();
         for (node, bit, need, user) in roots {
             let reached = trace(
+                &self.domains,
                 &self.modules,
                 &mut self.glitches.traced,
                 module,
@@ -195,6 +196,7 @@ impl Elaborator<'_> {
 /// bit is what `need` says, else the value that breaks the rule. A bit of
 /// an instance output is traced into the instance's module.
 fn trace(
+    domains: &Domains,
     modules: &[Module],
     traced: &mut HashMap<(ModuleId, usize, u32, Need), Traced>,
     module: &Module,
@@ -202,6 +204,10 @@ fn trace(
     bit: u32,
     need: Need,
 ) -> Traced {
+    let is_async = |domain: DomainId| {
+        let reset = domains.get(domain).reset.as_ref();
+        reset.is_some_and(|reset| reset.kind == ResetKind::Async)
+    };
     let mut reached = Vec::new();
     let mut seen = HashSet::new();
     let mut stack = vec![(node, bit, need)];
@@ -213,6 +219,8 @@ fn trace(
         let width = |id: NodeId| module.node(id).width;
         match node.kind {
             NodeKind::Reg { .. } | NodeKind::Const(_) => {}
+            // Any logic may drive a sync reset.
+            NodeKind::Reset(domain) if is_async(domain) => {}
             NodeKind::Input(port) => reached.push((port, bit, need)),
             NodeKind::Wire { driver } => stack.push((driver, bit, need)),
             NodeKind::Slice { value, lo } => stack.push((value, lo + bit, need)),
@@ -242,7 +250,7 @@ fn trace(
                     Some(inner) => inner.clone(),
                     None => {
                         let driver = submodule.outputs[port].node();
-                        let inner = trace(modules, traced, submodule, driver, bit, need);
+                        let inner = trace(domains, modules, traced, submodule, driver, bit, need);
                         traced.insert(key, inner.clone());
                         inner
                     }

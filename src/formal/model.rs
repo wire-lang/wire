@@ -115,6 +115,8 @@ struct Builder<'m> {
     system: System,
     ports: Vec<TermId>,
     reset: Option<TermId>,
+    /// The level of each reset that is read and belongs to another domain.
+    other_resets: HashMap<DomainId, TermId>,
     values: Vec<Option<TermId>>,
     masks: Vec<TermId>,
     /// The value and mask states of each register and sync read, by node id.
@@ -140,6 +142,7 @@ impl<'m> Builder<'m> {
             system,
             ports: Vec::new(),
             reset: None,
+            other_resets: HashMap::new(),
             values: vec![None; count],
             masks: vec![placeholder; count],
             registers: vec![None; count],
@@ -406,6 +409,7 @@ impl<'m> Builder<'m> {
 
         let (value, mask) = match kind {
             NodeKind::Input(port) => (self.ports[port], mask),
+            NodeKind::Reset(domain) => (self.reset_level(domain), mask),
             NodeKind::Const(constant) => {
                 let bits = self.module.constant(constant).clone();
                 (self.system.constant(bits), mask)
@@ -655,6 +659,27 @@ impl<'m> Builder<'m> {
         }
         let chosen = s.input(Sort::Bits(s.width(word)), None);
         s.ite(at.inside, word, chosen)
+    }
+
+    /// The level of the reset of `domain`, which the design doesn't drive.
+    /// The reset of a domain the design doesn't use takes any level.
+    fn reset_level(&mut self, domain: DomainId) -> TermId {
+        if domain != self.domain {
+            if let Some(&level) = self.other_resets.get(&domain) {
+                return level;
+            }
+            let level = self.system.input(Sort::Bits(1), None);
+            self.other_resets.insert(domain, level);
+            return level;
+        }
+        let asserted = self
+            .reset
+            .expect("a reset the design doesn't drive is an input");
+        let reset = self.design.domain(domain).reset.as_ref();
+        match reset.map(|reset| reset.polarity) {
+            Some(ResetPolarity::Low) => self.system.not(asserted),
+            _ => asserted,
+        }
     }
 
     /// The domain's reset, if it has one and it is async: see `domain_reset`.

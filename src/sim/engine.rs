@@ -24,6 +24,8 @@ pub struct Engine {
     widths: Vec<u32>,
     /// The slot of each input port.
     inputs: Vec<Option<u32>>,
+    /// The slot of each node that holds the level of a domain's reset.
+    resets: Vec<(DomainId, u32)>,
     program: Vec<Instr>,
     memories: Vec<Contents>,
     /// The registers of each domain, by id.
@@ -374,6 +376,7 @@ impl Engine {
         let mut state = Vec::new();
         let mut slots = vec![u32::MAX; module.nodes.len()];
         let mut inputs = vec![None; module.inputs.len()];
+        let mut resets = Vec::new();
         let mut ports: Vec<Ports> = module.memories.iter().map(|_| Ports::default()).collect();
         let mut program = Vec::new();
         let allocate = |state: &mut Vec<u64>, width: u32| {
@@ -410,6 +413,13 @@ impl Engine {
                     store(&mut state, slot, &defined(module, constant, node.width))
                 }
                 NodeKind::Poison => store(&mut state, slot, &Value::poison(node.width)),
+                NodeKind::Reset(domain) => {
+                    // A reset starts deasserted.
+                    let reset = domains[domain.0 as usize].reset.as_ref();
+                    let low = reset.is_some_and(|reset| reset.polarity == ResetPolarity::Low);
+                    store(&mut state, slot, &Value::defined(Bits::from_bool(low)));
+                    resets.push((domain, slot));
+                }
                 NodeKind::Reg {
                     domain,
                     init: Some(init),
@@ -559,6 +569,7 @@ impl Engine {
             slots,
             widths: module.nodes.iter().map(|node| node.width).collect(),
             inputs,
+            resets,
             program,
             memories,
             registers,
@@ -567,6 +578,17 @@ impl Engine {
             stores: Vec::new(),
             written: Vec::new(),
             placed: Vec::new(),
+        }
+    }
+
+    /// Gives the nodes that hold the level of `domain`'s reset `level`.
+    pub fn set_reset(&mut self, domain: DomainId, level: bool) {
+        for &(_, slot) in self.resets.iter().filter(|(of, _)| *of == domain) {
+            store(
+                &mut self.state,
+                slot,
+                &Value::defined(Bits::from_bool(level)),
+            );
         }
     }
 
@@ -1082,6 +1104,7 @@ fn instruction(
         NodeKind::Input(_)
         | NodeKind::Const(_)
         | NodeKind::Poison
+        | NodeKind::Reset(_)
         | NodeKind::Wire { .. }
         | NodeKind::Reg { .. } => unreachable!("a node without an instruction"),
         NodeKind::InstanceOutput { .. } => unreachable!("a flattened design has no instances"),

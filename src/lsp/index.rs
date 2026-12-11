@@ -143,7 +143,7 @@ pub enum Builtin {
 
 /// The built-in methods, `next` and the fields of a domain, which are read
 /// as fields.
-pub const BUILTIN_METHODS: [&str; 17] = [
+pub const BUILTIN_METHODS: [&str; 18] = [
     "trunc",
     "bits",
     "from_bits",
@@ -161,6 +161,7 @@ pub const BUILTIN_METHODS: [&str; 17] = [
     "next",
     "has_reset",
     "async_reset",
+    "in_reset",
 ];
 
 pub const BUILTIN_TYPES: [&str; 9] = [

@@ -532,6 +532,41 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
             count.next = count +% 1;
             c = count;
         }",
+        // Resets read as values: a sync one, an async active-low one, one
+        // the design drives and one of a domain it doesn't use.
+        "domain B { clock: bclk, reset: brst sync high }
+        #[top]
+        module T(we: in bool) -> (c: out u<4>, r: out bool, b: out bool @B) {
+            #[read(async)]
+            mem m: [u<4>; 1] = [0];
+            comb { if we && !Sys.in_reset { m.write(0, m.read(0) +% 1); } }
+            c = m.read(0);
+            r = Sys.in_reset;
+            b = B.in_reset;
+        }",
+        "domain A { clock: aclk, reset: arst_n async low }
+        #[top]
+        module T(we: in bool @A) -> (c: out u<4> @A, n: out u<4> @A) {
+            #[read(async)]
+            mem m: [u<4>; 1] @A = [0];
+            comb { if we && !A.in_reset { m.write(0, m.read(0) +% 1); } }
+            c = m.read(0);
+            reg count: u<4> @A = 0;
+            count.next = if A.in_reset { 7 } else { count +% 1 };
+            n = count;
+        }",
+        "module Watchdog(kick: in bool) -> (expired: out reset @Sys) {
+            reg idle: u<2> = 0;
+            idle.next = if kick { 0 } else { idle.sat_add(1) };
+            expired = idle == 3;
+        }
+        #[top]
+        module T(kick: in bool) -> (c: out u<4>) {
+            let w = Watchdog(kick);
+            reg held: u<4>;
+            held.next = if Sys.in_reset { held } else { held +% 1 };
+            c = held;
+        }",
     ];
     for source in sources {
         let design = design(source);

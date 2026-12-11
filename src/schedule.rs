@@ -20,16 +20,17 @@ pub struct Graph {
     pub operands: Vec<Vec<NodeId>>,
     /// For each extra node, the index in `Wiring::sources` of its reset.
     pub modeled: Vec<usize>,
-    /// The nodes that read async reset ports of the module
-    /// combinationally, each with their domains.
+    /// The nodes that read reset ports of the module combinationally,
+    /// each with their domains.
     ports: HashMap<NodeId, Vec<DomainId>>,
 }
 
 /// Each node's combinational operands. An instance output's operands are
 /// the instance inputs its submodule's summary lists, so loops through
 /// submodules are found without flattening. A register reads its async
-/// reset, and an instance output the async resets its submodule's reset
-/// summary lists, from the node that drives them here, if one does.
+/// reset, a `Reset` node its domain's reset, and an instance output the
+/// resets its submodule's reset summary lists, from the node that drives
+/// them here, if one does.
 pub fn dependencies(
     nodes: &[Node],
     wiring: &Wiring,
@@ -119,6 +120,7 @@ pub fn dependencies(
                 reset: None,
                 ..
             } if is_async(domain) => read_resets(id, &[domain], &mut list),
+            NodeKind::Reset(domain) => read_resets(id, &[domain], &mut list),
             _ => {}
         }
         operands.push(list);
@@ -143,7 +145,7 @@ pub fn dependencies(
 }
 
 /// For each output, the inputs it reads combinationally, and the domains
-/// whose async reset port it reads combinationally, each ascending.
+/// whose reset port it reads combinationally, each ascending.
 pub fn summarize(
     nodes: &[Node],
     graph: &Graph,

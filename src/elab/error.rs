@@ -95,7 +95,7 @@ pub enum ElabErrorKind {
     #[error("combinational loop through {} nodes", path.len())]
     CombinationalLoop { path: Vec<Span> },
     #[error(
-        "this value asserts an async reset and can glitch; use an `||` of bits of registers, top-level inputs, extern module outputs or constants, each negated or not"
+        "this value asserts an async reset and can glitch; use an `||` of bits of registers, top-level inputs, extern module outputs, constants or the `in_reset` of a domain with an async reset, each negated or not"
     )]
     ResetGlitch,
     #[error("bit range [{high}:{low}] is invalid for {ty}")]
