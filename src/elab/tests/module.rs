@@ -324,3 +324,77 @@ fn names_verilator_rejects_are_reserved() {
         "`process` is reserved: it brings in Verilator's built-in package `std`"
     );
 }
+
+#[test]
+fn declarations_nothing_elaborates_are_checked_for_reserved_names() {
+    let top = "#[top] module Top(a: in bool) -> (y: out bool) { y = a; }";
+    for (item, name) in [
+        ("struct S { this: bool }", "this"),
+        ("enum E { process, B }", "process"),
+        ("enum E { A { super: bool } }", "super"),
+        (
+            "enum E { A(bool) } struct S { a: [bool; { let mailbox = 2; mailbox }] }",
+            "mailbox",
+        ),
+        ("interface I { semaphore: out bool }", "semaphore"),
+        ("fn f() -> bool { let process = true; process }", "process"),
+        (
+            "fn f(a: (bool, bool)) -> bool { let (randomize, _) = a; randomize }",
+            "randomize",
+        ),
+        (
+            "fn f(a: u<2>) -> bool { match a { mailbox => true } }",
+            "mailbox",
+        ),
+        (
+            "extern module X(process: in bool) -> (y: out bool);",
+            "process",
+        ),
+        (
+            "module M<T>(a: in T) -> (y: out T) { reg super: T = a; super.next = a; y = super; }",
+            "super",
+        ),
+        (
+            "module M<T>(a: in T) -> (y: out T) { comb { for semaphore in 0..1 { y = a; } } }",
+            "semaphore",
+        ),
+    ] {
+        let source = format!("{item}\n{top}");
+        let error = lower_source(&source).unwrap_err();
+        assert_eq!(
+            error.kind,
+            ElabErrorKind::ReservedName(Symbol::from(name)),
+            "{item}"
+        );
+        assert_eq!(
+            &source[error.span.start as usize..error.span.end as usize],
+            name,
+            "{item}"
+        );
+        assert_eq!(
+            error.message,
+            ElabErrorKind::ReservedName(Symbol::from(name)).to_string()
+        );
+    }
+}
+
+#[test]
+fn a_reserved_name_nothing_elaborates_is_reported_with_other_errors() {
+    let source = "struct S { process: bool }
+        #[top] module Top(a: in bool) -> (y: out bool) { y = b; }";
+    let errors = compile(SourceId::new(0), source).unwrap_err();
+    let kinds: Vec<String> = errors
+        .iter()
+        .map(|error| match error {
+            CompileError::Elab(error) => format!("{:?}", error.kind),
+            other => other.to_string(),
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "UnknownName(Symbol(\"b\"))",
+            "ReservedName(Symbol(\"process\"))"
+        ]
+    );
+}

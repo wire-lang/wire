@@ -9,7 +9,7 @@ use crate::elab::{
 use crate::ir::Design;
 use crate::lexer::{LexError, Symbol, lex};
 use crate::parser::{ParseError, parse_source_file};
-use crate::resolve::{Program, ProgramFile, Resolver};
+use crate::resolve::{Program, ProgramFile, Resolver, reserved_declarations};
 use crate::source::{SourceId, SourceMap, Span};
 use crate::spool::{Spool, SpoolError, TopName, TopRequest};
 
@@ -136,6 +136,13 @@ pub fn build_sources(
             &mut HashSet::new(),
             &mut usage,
         );
+        let result = match result {
+            Ok(design) => match add_reserved(&program, Vec::new()) {
+                errors if errors.is_empty() => Ok(design),
+                errors => Err(errors),
+            },
+            Err(errors) => Err(add_reserved(&program, errors)),
+        };
         Compiled {
             result,
             warnings: usage.warnings(),
@@ -211,6 +218,7 @@ pub fn check_program(
     }
     let unreached = check_unreached(program, resolver, &reached, &mut usage);
     errors.extend(unreached.into_iter().map(CompileError::Elab));
+    let errors = add_reserved(program, errors);
     Checked {
         errors,
         warnings: usage.warnings(),
@@ -229,6 +237,21 @@ pub fn resolve(program: &Program) -> Result<Resolver, Vec<CompileError>> {
 #[cfg(test)]
 pub fn first_error(errors: Vec<CompileError>) -> CompileError {
     errors.into_iter().next().expect("a failure has an error")
+}
+
+/// `errors` and each reserved name that `program` declares and
+/// `errors` doesn't report yet, since elaboration checks only what it reaches.
+fn add_reserved(program: &Program, mut errors: Vec<CompileError>) -> Vec<CompileError> {
+    for reserved in reserved_declarations(program) {
+        let reported = errors.iter().any(|found| match found {
+            CompileError::Elab(found) => found.span == reserved.span && found.kind == reserved.kind,
+            _ => false,
+        });
+        if !reported {
+            errors.push(CompileError::Elab(reserved.rendered()));
+        }
+    }
+    errors
 }
 
 fn elab_errors(errors: Vec<ElabError>) -> Vec<CompileError> {
@@ -261,7 +284,10 @@ pub fn source_tests(sources: &[Source], filter: &str) -> Result<Tests, Vec<Compi
     on_compiler_thread(|| {
         let program = parse(sources)?;
         let resolver = resolve(&program)?;
-        Ok(elaborate_tests(&program, &resolver, filter))
+        match add_reserved(&program, Vec::new()) {
+            errors if errors.is_empty() => Ok(elaborate_tests(&program, &resolver, filter)),
+            errors => Err(errors),
+        }
     })
 }
 

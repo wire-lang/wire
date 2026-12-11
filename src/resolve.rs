@@ -9,6 +9,8 @@ use crate::elab::{ElabError, ElabErrorKind, ImportProblem, check_built_in, dupli
 use crate::lexer::Symbol;
 use crate::source::Span;
 
+mod reserved;
+
 /// The parsed files of a spool.
 pub struct Program {
     /// The root package's file first.
@@ -991,6 +993,18 @@ impl Package {
 }
 
 /// The name an item declares, or `None` for a `use`.
+/// `ReservedName` for each item of `program` that declares a reserved name,
+/// at the first such name, whether elaboration reaches the item or not.
+pub fn reserved_declarations(program: &Program) -> Vec<ElabError> {
+    program
+        .files
+        .iter()
+        .flat_map(|file| &file.ast.items)
+        .filter_map(reserved::reserved_declaration)
+        .map(|name| error(ElabErrorKind::ReservedName(name.value.clone()), name.span))
+        .collect()
+}
+
 pub fn item_name(kind: &ItemKind) -> Option<&Ident> {
     Some(match kind {
         ItemKind::Use(_) => return None,
