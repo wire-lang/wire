@@ -18,7 +18,9 @@ use super::interface::Member;
 use super::matching::MatchKind;
 use super::types::Ty;
 use super::unused::{Reads, allows_unused, checked_name, unused_assignment};
-use super::{Binding, Lowerer, Value, check_attributes, check_reserved_word, is_next, single_name};
+use super::{
+    Binding, Control, Lowerer, Value, check_attributes, check_reserved_word, is_next, single_name,
+};
 
 /// Something a `comb` block assigns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1082,7 +1084,12 @@ impl<'a> Lowerer<'a, '_> {
 
         let select = self.lower_expr(condition, Some(Ty::Bool))?;
         self.expect_type(select, Ty::Bool, condition.span)?;
-        self.observe(select.node, ObservedKind::Condition, condition.span);
+        self.decide(
+            select.node,
+            ObservedKind::Condition,
+            condition.span,
+            Control::Statement,
+        );
 
         let before = self.comb().env.clone();
         let held = self.comb().held.clone();

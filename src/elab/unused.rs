@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast;
-use crate::ir::{Module, NodeId, NodeKind, ObservedKind, ReadKind};
+use crate::ir::{Module, NodeId, NodeKind, ReadKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -183,13 +183,14 @@ impl Usage {
     }
 
     /// Settles the candidates from `mark` on, of an instance that lowered to
-    /// `module`. Without a module, the instance has an error, and they count
-    /// as read.
-    pub(super) fn settle(&mut self, mark: usize, module: Option<&Module>) {
+    /// `module`, whose `if`s and `match`es decide on `decisions`. Without a
+    /// module, the instance has an error, and they count as read.
+    pub(super) fn settle(&mut self, mark: usize, module: Option<(&Module, &[(NodeId, Span)])>) {
         if self.pending.len() <= mark {
             return;
         }
-        let walked = module.map(|module| (read_values(module), dead_conditions(module)));
+        let walked = module
+            .map(|(module, decisions)| (read_values(module), dead_conditions(module, decisions)));
         for candidate in self.pending.split_off(mark) {
             let (read, condition) = match (&walked, candidate.reads) {
                 (None, _) => (true, None),
@@ -316,10 +317,11 @@ fn read_values(module: &Module) -> Marks<()> {
     marks
 }
 
-/// What the conditions, tests and guards of `module` read that select
-/// nothing, each marked with the first such condition that reads it. They
-/// are those of an `if` or a `match` whose every path does the same.
-fn dead_conditions(module: &Module) -> Marks<Span> {
+/// What the conditions, tests and guards in `decisions` read that select
+/// nothing in `module`, each marked with the first such condition that
+/// reads it. They are those of an `if` or a `match` whose every path does
+/// the same.
+fn dead_conditions(module: &Module, decisions: &[(NodeId, Span)]) -> Marks<Span> {
     let selects: HashSet<NodeId> = module
         .nodes
         .iter()
@@ -329,15 +331,9 @@ fn dead_conditions(module: &Module) -> Marks<Span> {
         })
         .collect();
     let mut marks = Marks::new(module);
-    let conditions = module.observed.iter().filter(|observed| {
-        let deciding = matches!(
-            observed.kind,
-            ObservedKind::Condition | ObservedKind::Test | ObservedKind::Guard
-        );
-        deciding && !selects.contains(&observed.node)
-    });
-    for observed in conditions {
-        marks.walk(module, [observed.node], observed.span);
+    let conditions = decisions.iter().filter(|(node, _)| !selects.contains(node));
+    for &(node, span) in conditions {
+        marks.walk(module, [node], span);
     }
     marks
 }

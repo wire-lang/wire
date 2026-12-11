@@ -616,8 +616,8 @@ fn stage_registers_are_shared() {
 
 #[test]
 fn conditions_are_delayed_to_what_they_guard() {
-    // The `if` on `inc(b)` and the assertion run in stage 1, so the
-    // condition `a == 0` they run under is delayed into stage 1.
+    // The assertion runs in stage 1, so the condition `a == 0` it runs
+    // under is delayed into stage 1.
     let items = "pipeline inc(x: u<8>) -> u<8> latency 1 { stage; x +% 1 }
         pipeline p(a: u<8>, b: u<8>) -> u<8> latency 1 {
             let r: u<8> = if a == 0 {
@@ -634,17 +634,6 @@ fn conditions_are_delayed_to_what_they_guard() {
     let pipeline = module(&design, "p");
     let is_register = |node: NodeId| matches!(pipeline.node(node).kind, NodeKind::Reg { .. });
 
-    let observed = pipeline
-        .observed
-        .iter()
-        .find(|observed| !observed.path.is_empty());
-    let observed = observed.expect("the inner `if` is observed");
-    assert!(
-        observed
-            .path
-            .iter()
-            .all(|&(condition, _)| is_register(condition))
-    );
     let assertion = &pipeline.assertions[0];
     assert!(
         assertion

@@ -7,7 +7,7 @@ use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::ast::{self, PatternKind};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, NodeId, NodeKind, Observed, ObservedKind};
+use crate::ir::{BinaryOp, NodeId, NodeKind, ObservedKind};
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
@@ -18,7 +18,7 @@ use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::types::{Form, Part, Ty};
 use super::unused::{Cover, Reads, unreachable_arm};
 use super::value;
-use super::{Lowerer, Value, duplicate};
+use super::{Control, Lowerer, Value, duplicate};
 
 /// A pattern checked against a type.
 #[derive(Debug, Clone)]
@@ -89,7 +89,7 @@ struct DeferredArm<'e> {
 }
 
 /// Removes the observations whose indices are in `ranges`.
-fn drop_observed(observed: &mut Vec<Observed>, ranges: &[std::ops::Range<usize>]) {
+fn drop_observed<T>(observed: &mut Vec<T>, ranges: &[std::ops::Range<usize>]) {
     let mut index = 0;
     observed.retain(|_| {
         let keep = !ranges.iter().any(|range| range.contains(&index));
@@ -778,13 +778,15 @@ impl<'a> Lowerer<'a, '_> {
     /// What selects `arm` among the arms left: its pattern's condition and,
     /// where that holds, its guard, with the arm's bindings in scope. `None`
     /// if it takes every value that reaches it, as the `last` arm does
-    /// without a guard. The pattern's condition and the guard are observed.
+    /// without a guard. In a statement, the pattern's condition and the
+    /// guard are observed.
     fn arm_test(
         &mut self,
         arm: &ast::MatchArm,
         checked: &Checked,
         scrutinee: Value,
         last: bool,
+        control: Control,
     ) -> ElabResult<Option<NodeId>> {
         let span = arm.pattern.span;
         let test = if last && arm.guard.is_none() {
@@ -793,15 +795,15 @@ impl<'a> Lowerer<'a, '_> {
             self.condition(&checked.pat, scrutinee, span)
         };
         if let Some(test) = test {
-            self.observe(test, ObservedKind::Test, span);
+            self.decide(test, ObservedKind::Test, span, control);
         }
         let Some(guard) = &arm.guard else {
             return Ok(test);
         };
         let Some(test) = test else {
-            return self.lower_guard(guard).map(Some);
+            return self.lower_guard(guard, control).map(Some);
         };
-        let guard = self.on_path(test, true, |this| this.lower_guard(guard))?;
+        let guard = self.on_path(test, true, |this| this.lower_guard(guard, control))?;
         let unmatched = self.push_const(Bits::from_bool(false), span);
         let select = NodeKind::Mux {
             select: test,
@@ -811,11 +813,11 @@ impl<'a> Lowerer<'a, '_> {
         Ok(Some(self.push(select, 1, span)))
     }
 
-    /// A guard that reads hardware, as an observed `bool`.
-    fn lower_guard(&mut self, guard: &ast::Expr) -> ElabResult<NodeId> {
+    /// A guard that reads hardware, as a `bool`, observed in a statement.
+    fn lower_guard(&mut self, guard: &ast::Expr, control: Control) -> ElabResult<NodeId> {
         let lowered = self.lower_expr(guard, Some(Ty::Bool))?;
         self.expect_type(lowered, Ty::Bool, guard.span)?;
-        self.observe(lowered.node, ObservedKind::Guard, guard.span);
+        self.decide(lowered.node, ObservedKind::Guard, guard.span, control);
         Ok(lowered.node)
     }
 
@@ -859,7 +861,7 @@ impl<'a> Lowerer<'a, '_> {
             let last = index + 1 == arms.len();
             let arm_value = match index < typed {
                 true => self
-                    .arm_test(arm, checked, value, last)
+                    .arm_test(arm, checked, value, last, Control::Expression)
                     .map(|test| (test, None)),
                 false => self
                     .lower_arm(arm, checked, value, last, ty.or(expected))
@@ -988,7 +990,7 @@ impl<'a> Lowerer<'a, '_> {
             }
             let arm_value = match index < typed {
                 true => guard
-                    .map(|guard| self.lower_guard(guard))
+                    .map(|guard| self.lower_guard(guard, Control::Expression))
                     .transpose()
                     .map(|guard| (guard, None)),
                 false => self
@@ -1103,7 +1105,9 @@ impl<'a> Lowerer<'a, '_> {
         body: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<(Option<NodeId>, Value)> {
-        let guard = guard.map(|guard| self.lower_guard(guard)).transpose()?;
+        let guard = guard
+            .map(|guard| self.lower_guard(guard, Control::Expression))
+            .transpose()?;
         let body = match guard {
             Some(guard) => self.on_path(guard, true, |this| this.lower_expr(body, expected))?,
             None => self.lower_expr(body, expected)?,
@@ -1120,7 +1124,7 @@ impl<'a> Lowerer<'a, '_> {
         last: bool,
         expected: Option<Ty>,
     ) -> ElabResult<(Option<NodeId>, Value)> {
-        let test = self.arm_test(arm, checked, scrutinee, last)?;
+        let test = self.arm_test(arm, checked, scrutinee, last, Control::Expression)?;
         let body = match test {
             Some(test) => self.on_path(test, true, |this| this.lower_expr(&arm.body, expected))?,
             None => self.lower_expr(&arm.body, expected)?,
@@ -1167,7 +1171,8 @@ impl<'a> Lowerer<'a, '_> {
         let scope = self.chain_scope(chained)?;
         self.comb().scopes.push(scope);
         let guard = chained.arm.guard.as_ref();
-        let select = self.lower_guard(guard.expect("an alternative's guard reads hardware"))?;
+        let guard = guard.expect("an alternative's guard reads hardware");
+        let select = self.lower_guard(guard, Control::Statement)?;
 
         let before = self.comb().env.clone();
         let held = self.comb().held.clone();
@@ -1237,7 +1242,7 @@ impl<'a> Lowerer<'a, '_> {
             .map(|(name, value)| (name, Local::Value(value)))
             .collect();
         self.comb().scopes.push(scope);
-        let select = self.arm_test(arm, checked, scrutinee, rest.is_empty())?;
+        let select = self.arm_test(arm, checked, scrutinee, rest.is_empty(), Control::Statement)?;
 
         let before = self.comb().env.clone();
         let held = self.comb().held.clone();

@@ -1499,6 +1499,34 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn poisoned_if_and_match_expressions_match_verilator() {
+        // `word` and `loose` are poison until the first edge. The
+        // expressions that decide on them make their values poison.
+        differential(
+            "domain Free { clock: clk }
+            module Decode(go: in bool, d: in u<4>) -> (kind: out u<8>, picked: out u<8>) @Free {
+                #[read(sync)]
+                mem rom: [u<4>; 4] = [1, 2, 4, 7];
+                reg n: u<2> = 0;
+                n.next = n +% 1;
+                let word = rom.read(n);
+                let decoded: u<8> = match word[1:0] {
+                    0b00 => 10,
+                    0b01 => 11,
+                    0b10 => 12,
+                    0b11 => 13,
+                };
+                kind = if go { decoded } else { 0 };
+                reg loose: u<4>;
+                loose.next = d;
+                picked = match d { 0 if loose[0] => 1, _ => if loose[1] { 2 } else { 3 } };
+            }",
+            200,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn registers_without_reset_values_match_verilator() {
         differential(
             "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }

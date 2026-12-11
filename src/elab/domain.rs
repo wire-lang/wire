@@ -1084,7 +1084,7 @@ impl Lowerer<'_, '_> {
             mark(assertion.condition);
             assertion.path.iter().for_each(|&(node, _)| mark(node));
         }
-        for observed in &self.observed {
+        for observed in self.observed.iter().map(|recorded| &recorded.observed) {
             mark(observed.node);
             observed.path.iter().for_each(|&(node, _)| mark(node));
         }

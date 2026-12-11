@@ -115,6 +115,23 @@ impl Drivers {
     }
 }
 
+/// How a hardware `if` or `match` is written. The condition, arm tests and
+/// guards of a statement are observed. Those of an expression only select
+/// its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Control {
+    Expression,
+    Statement,
+}
+
+/// A value recorded where the code being lowered runs, and whether the
+/// backends check it for poison.
+#[derive(Debug, Clone)]
+struct Recorded {
+    observed: Observed,
+    checked: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Binding {
     Value(Value),
@@ -441,7 +458,9 @@ struct Lowerer<'a, 'd> {
     /// Where the code being lowered runs: each condition or arm test with
     /// the value it must hold, outermost first.
     path: Vec<(NodeId, bool)>,
-    observed: Vec<Observed>,
+    /// The observed values, and the conditions, tests and guards of `if`
+    /// and `match` expressions.
+    observed: Vec<Recorded>,
     assertions: Vec<ir::Assertion>,
     /// The pipeline whose body is being lowered.
     pipeline: Option<Pipeline>,
@@ -2231,6 +2250,19 @@ fn lower<'a>(
 
     let (summary, reset_summary) = schedule::summarize(&lowerer.nodes, &graph, &outputs);
 
+    let decisions: Vec<(NodeId, Span)> = lowerer
+        .observed
+        .iter()
+        .map(|recorded| &recorded.observed)
+        .filter(|observed| observed.kind != ObservedKind::ReadAddress)
+        .map(|observed| (observed.node, observed.span))
+        .collect();
+    let observed = lowerer
+        .observed
+        .into_iter()
+        .filter(|recorded| recorded.checked)
+        .map(|recorded| recorded.observed)
+        .collect();
     let module = Module {
         name,
         declared: signature.name.value.clone(),
@@ -2248,7 +2280,7 @@ fn lower<'a>(
             .into_iter()
             .map(|slot| slot.memory)
             .collect(),
-        observed: lowerer.observed,
+        observed,
         assertions: lowerer.assertions,
         instances,
         summary,
@@ -2261,7 +2293,10 @@ fn lower<'a>(
         .elaborator
         .check_reset_values(&module, &reset_values);
     if checked.is_ok() {
-        lowerer.elaborator.usage.settle(usage, Some(&module));
+        lowerer
+            .elaborator
+            .usage
+            .settle(usage, Some((&module, &decisions)));
     }
     if let Err(failure) = checked {
         let elaborator = &mut *lowerer.elaborator;
@@ -2700,13 +2735,25 @@ impl<'a> Lowerer<'a, '_> {
 
     /// Checks `node` for poison where the code being lowered runs.
     fn observe(&mut self, node: NodeId, kind: ObservedKind, span: Span) {
+        self.record_observed(node, kind, span, true);
+    }
+
+    /// Records `node`, a condition, arm test or guard of an `if` or `match`
+    /// written as `control`, where the code being lowered runs. Only a
+    /// statement's is checked for poison.
+    fn decide(&mut self, node: NodeId, kind: ObservedKind, span: Span, control: Control) {
+        self.record_observed(node, kind, span, control == Control::Statement);
+    }
+
+    fn record_observed(&mut self, node: NodeId, kind: ObservedKind, span: Span, checked: bool) {
         let (node, path) = self.aligned_path(node);
-        self.observed.push(Observed {
+        let observed = Observed {
             node,
             kind,
             path,
             span,
-        });
+        };
+        self.observed.push(Recorded { observed, checked });
     }
 
     /// Runs `lower` where `condition` holds `value`.

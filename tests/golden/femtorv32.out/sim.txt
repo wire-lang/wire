@@ -1,7 +1,7 @@
 warning: output `mem_addr` holds poison
 warning: output `mem_wdata` holds poison
         0 ps [Fpga]: mem_addr=0b00000000xxxxxxxxxxxxxxxxxxxxxxxx mem_wdata=x mem_wmask=0 mem_rstrb=0
-tests/golden/femtorv32/src/root.wire:111:9: error[PoisonObserved]: the test of this `match` arm is poison at 0 ps, in cycle 0 of `Fpga`
+tests/golden/femtorv32/src/root.wire:289:12: error[PoisonObserved]: the condition is poison at 0 ps, in cycle 0 of `Fpga`
     |
-111 |         0b00000 => Class::Load,
-    |         ^^^^^^^
+289 |         if write_back && instr.rd != 0 {
+    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^
