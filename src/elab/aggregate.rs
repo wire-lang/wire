@@ -21,6 +21,7 @@ use super::types::{
     Enum, Form, MAX_WIDTH, Origin, Part, Struct, Ty, Variant, invalid_width, lower_type,
     named_type, qualified,
 };
+use super::unused::{Reads, SignalKind};
 use super::value::Comptime;
 use super::{Lowerer, Value, attribute_word, check_attributes, check_reserved_word, duplicate};
 
@@ -1030,6 +1031,8 @@ pub(super) struct Destructured<'a> {
     pub(super) value: &'a ast::Expr,
     pub(super) scope: ScopeId,
     pub(super) state: PatternState,
+    /// Whether `#[allow(unused)]` is on it.
+    pub(super) allowed: bool,
 }
 
 pub(super) enum PatternState {
@@ -1399,7 +1402,7 @@ impl<'a> Lowerer<'a, '_> {
             PatternState::Pending => {}
         }
 
-        let (pattern, ty, value) = (entry.pattern, entry.ty, entry.value);
+        let (pattern, ty, value, allowed) = (entry.pattern, entry.ty, entry.value, entry.allowed);
         let outer = std::mem::replace(&mut self.current, entry.scope);
         self.destructured[index].state = PatternState::InProgress;
 
@@ -1407,7 +1410,7 @@ impl<'a> Lowerer<'a, '_> {
         let comb = self.comb.take();
         let locals = std::mem::take(&mut self.locals);
         let path = std::mem::take(&mut self.path);
-        let lowered = self.lower_destructured(pattern, ty, value);
+        let lowered = self.lower_destructured(pattern, ty, value, allowed);
         self.comb = comb;
         self.locals = locals;
         self.path = path;
@@ -1429,6 +1432,7 @@ impl<'a> Lowerer<'a, '_> {
         pattern: &'a ast::Pattern,
         ty: Option<&ast::Type>,
         value: &ast::Expr,
+        allowed: bool,
     ) -> ElabResult<HashMap<Symbol, Value>> {
         let (ty, domain) = match ty {
             Some(ty) => {
@@ -1452,6 +1456,8 @@ impl<'a> Lowerer<'a, '_> {
                 None => self.push_value(NodeKind::Wire { driver: part.node }, ty, name.span),
             };
             self.name_node(wire.node, &name.value);
+            let reads = Reads::Nodes(vec![wire.node]);
+            self.check_unused(SignalKind::Signal, name, allowed, reads);
             values.insert(name.value.clone(), wire);
         }
         Ok(values)

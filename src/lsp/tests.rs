@@ -528,6 +528,17 @@ fn errors_without_a_location_go_at_the_start_of_the_file() {
 }
 
 #[test]
+fn warnings_are_reported_as_warnings() {
+    let fixture =
+        Fixture::new("#[top]\nmodule Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a; }\n");
+    let diagnostics = &fixture.analysis.diagnostics;
+    assert_eq!(diagnostics.len(), 1);
+    assert!(!diagnostics[0].is_error());
+    assert_eq!(diagnostics[0].code, "UnusedSignal");
+    assert_eq!(diagnostics[0].span.start, find(&fixture.text, "b:", 0));
+}
+
+#[test]
 fn a_diagnostic_found_twice_is_reported_once() {
     let fixture = Fixture::new(
         "\

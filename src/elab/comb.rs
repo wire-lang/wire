@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use crate::ast::{self, ExprKind, StmtKind};
@@ -10,11 +11,13 @@ use super::aggregate::pattern_names;
 use super::comptime::{Comptime, Eval, comptime_condition, evaluate};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::expr::bit_range;
+use super::extern_module::check_names;
 use super::function::check_expression_statement;
 use super::generate::loop_range;
 use super::interface::Member;
 use super::matching::MatchKind;
 use super::types::Ty;
+use super::unused::{Reads, allows_unused, checked_name, unused_assignment};
 use super::{Binding, Lowerer, Value, check_attributes, check_reserved_word, is_next, single_name};
 
 /// Something a `comb` block assigns.
@@ -58,11 +61,35 @@ struct Slot {
     ty: Ty,
     /// For a local `let` annotated `T @ D`: `D`, and the local's name.
     domain: Option<(DomainId, ast::Ident)>,
+    /// For a local `let` checked for reads, its index in `Lowerer::local_lets`.
+    tracked: Option<usize>,
+}
+
+/// An assignment of the block being lowered to the whole of a target or
+/// local, checked for reads.
+#[derive(Debug, Clone)]
+struct Assigned {
+    /// The target as the warning names it: `y` or `r.next`.
+    name: Symbol,
+    span: Span,
+    /// Whether a path reads the value it assigns.
+    read: Cell<bool>,
+    /// The first assignment found that replaces it on a path.
+    replaced: Option<Span>,
+}
+
+/// Whether each assignment and block-local `let` checked so far is read,
+/// and what first replaces each assignment.
+pub(super) struct ReadState {
+    assigned: Vec<(bool, Option<Span>)>,
+    lets: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) enum Local {
     Value(Value),
+    /// A hardware `let` checked for reads, with its index in `Lowerer::local_lets`.
+    Let(Value, usize),
     Slot(usize),
     /// A `let` the claim pass has seen but not lowered.
     Declared,
@@ -80,6 +107,10 @@ pub(super) struct Comb {
     /// Each slot's value on the path being lowered, by index.
     pub(super) env: Vec<Option<NodeId>>,
     pub(super) scopes: Vec<HashMap<Symbol, Local>>,
+    assigned: Vec<Assigned>,
+    /// For each slot, by index, the assignments in `assigned` whose values
+    /// it may hold on the path being lowered.
+    pub(super) held: Vec<Vec<usize>>,
 }
 
 impl Comb {
@@ -108,6 +139,7 @@ impl Comb {
     }
 
     fn read(&self, slot: usize, name: &ast::Ident) -> ElabResult<Value> {
+        self.read_held(slot);
         match self.env.get(slot).copied().flatten() {
             Some(node) => Ok(Value {
                 node,
@@ -118,6 +150,61 @@ impl Comb {
                 name.span,
             )),
         }
+    }
+
+    /// Records that the path being lowered reads the value `slot` holds.
+    fn read_held(&self, slot: usize) {
+        for &index in self.held.get(slot).into_iter().flatten() {
+            self.assigned[index].read.set(true);
+        }
+    }
+
+    /// Records an assignment to the whole of `slot` at `span`, which
+    /// replaces what the slot holds. A `checked` one is checked for reads.
+    fn assign_whole(&mut self, slot: usize, span: Span, checked: bool) {
+        if !matches!(
+            self.slots[slot].target,
+            Target::Output(_) | Target::Let(_) | Target::Next(_) | Target::Local
+        ) {
+            return;
+        }
+        if self.held.len() <= slot {
+            self.held.resize(slot + 1, Vec::new());
+        }
+        for index in std::mem::take(&mut self.held[slot]) {
+            let replaced = &mut self.assigned[index].replaced;
+            replaced.get_or_insert(span);
+        }
+        if checked && checked_name(&self.slots[slot].name) {
+            let name = match self.slots[slot].target {
+                Target::Next(_) => Symbol::from(format!("{}.next", self.slots[slot].name).as_str()),
+                _ => self.slots[slot].name.clone(),
+            };
+            self.held[slot].push(self.assigned.len());
+            self.assigned.push(Assigned {
+                name,
+                span,
+                read: Cell::new(false),
+                replaced: None,
+            });
+        }
+    }
+
+    /// The values each slot may hold on either of two paths, each given
+    /// by what its slots may hold.
+    pub(super) fn join(then: &[Vec<usize>], otherwise: &[Vec<usize>]) -> Vec<Vec<usize>> {
+        let length = then.len().max(otherwise.len());
+        (0..length)
+            .map(|slot| {
+                let mut held = then.get(slot).cloned().unwrap_or_default();
+                for index in otherwise.get(slot).into_iter().flatten() {
+                    if !held.contains(index) {
+                        held.push(*index);
+                    }
+                }
+                held
+            })
+            .collect()
     }
 
     fn set(&mut self, slot: usize, node: NodeId) {
@@ -135,7 +222,16 @@ impl<'a> Lowerer<'a, '_> {
         };
         let slot = match comb.local(&name.value) {
             Some(Local::Value(value)) => return Ok(Some(value)),
-            Some(Local::Slot(slot)) => slot,
+            Some(Local::Let(value, index)) => {
+                self.read_let(index, name.span);
+                return Ok(Some(value));
+            }
+            Some(Local::Slot(slot)) => {
+                if let Some(index) = comb.slots[slot].tracked {
+                    self.read_let(index, name.span);
+                }
+                slot
+            }
             Some(Local::Declared) => unreachable!("declared locals don't outlive the claim pass"),
             Some(Local::Variable(_)) => return Ok(None),
             None => match self
@@ -181,6 +277,28 @@ impl<'a> Lowerer<'a, '_> {
         slot.ok_or_else(|| error(ElabErrorKind::NotAssignable(name), span))
     }
 
+    /// What the code lowered so far reads and replaces.
+    pub(super) fn read_state(&mut self) -> ReadState {
+        let assigned = self.comb().assigned.iter();
+        let assigned = assigned.map(|assigned| (assigned.read.get(), assigned.replaced));
+        ReadState {
+            assigned: assigned.collect(),
+            lets: self.local_lets.iter().map(|(_, read)| read.get()).collect(),
+        }
+    }
+
+    /// Forgets what was read and replaced since `state` was taken.
+    pub(super) fn restore_reads(&mut self, state: ReadState) {
+        let assigned = self.comb().assigned.iter_mut().zip(state.assigned);
+        for (assigned, (read, replaced)) in assigned {
+            assigned.read.set(read);
+            assigned.replaced = replaced;
+        }
+        for ((_, flag), read) in self.local_lets.iter().zip(state.lets) {
+            flag.set(read);
+        }
+    }
+
     pub(super) fn comb(&mut self) -> &mut Comb {
         self.comb
             .as_mut()
@@ -220,6 +338,7 @@ impl<'a> Lowerer<'a, '_> {
             && let Some(slot) = self.next_slot(register)?
         {
             let comb = self.comb();
+            comb.read_held(slot);
             let node = comb.env[slot].expect("a `.next` always has a value");
             return Ok(Value {
                 node,
@@ -378,6 +497,7 @@ impl<'a> Lowerer<'a, '_> {
                     name,
                     ty,
                     domain: None,
+                    tracked: None,
                 });
             }
             return Ok(());
@@ -424,6 +544,7 @@ impl<'a> Lowerer<'a, '_> {
             name: name.value.clone(),
             ty,
             domain: None,
+            tracked: None,
         });
         Ok(())
     }
@@ -436,6 +557,8 @@ impl<'a> Lowerer<'a, '_> {
             writes: Vec::new(),
             env: Vec::new(),
             scopes: Vec::new(),
+            assigned: Vec::new(),
+            held: Vec::new(),
         });
         let mut slots = Vec::new();
         let claimed = self.claim_targets(block, &mut slots);
@@ -454,10 +577,26 @@ impl<'a> Lowerer<'a, '_> {
             writes: Vec::new(),
             env,
             scopes: Vec::new(),
+            assigned: Vec::new(),
+            held: Vec::new(),
         });
 
+        let lets = self.local_lets.len();
         let lowered = self.lower_comb_block(block);
         let comb = self.comb.take().expect("the block's state is still there");
+        // The end of the block reads what each slot holds.
+        for slot in 0..comb.held.len() {
+            comb.read_held(slot);
+        }
+        for assigned in &comb.assigned {
+            let (read, replaced) = match assigned.replaced {
+                Some(replaced) => (assigned.read.get(), replaced),
+                None => (true, assigned.span),
+            };
+            let warning = unused_assignment(&assigned.name, assigned.span, replaced);
+            self.elaborator.usage.add(warning, None, Reads::Known(read));
+        }
+        self.settle_lets(lets);
         lowered?;
 
         for (slot, value) in comb.slots.iter().zip(&comb.env) {
@@ -515,6 +654,7 @@ impl<'a> Lowerer<'a, '_> {
                 name: Symbol::from("write"),
                 ty,
                 domain: None,
+                tracked: None,
             });
             comb.set(slot, node);
             slot
@@ -558,13 +698,25 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     fn lower_comb_statement(&mut self, statement: &ast::Stmt) -> ElabResult<()> {
-        check_attributes(&statement.attributes, &[], &[])?;
+        let attributes = &statement.attributes;
+        let allowed = match &statement.kind {
+            StmtKind::Assign { .. } | StmtKind::Let { .. } => {
+                check_names(attributes, &["allow"])?;
+                allows_unused(attributes)?
+            }
+            _ => {
+                check_attributes(attributes, &[], &[])?;
+                false
+            }
+        };
         match &statement.kind {
             // A block's constants are bound on entering it.
             StmtKind::Empty | StmtKind::Const(_) => Ok(()),
-            StmtKind::Assign { target, value } => self.lower_comb_assign(target, value),
+            StmtKind::Assign { target, value } => {
+                self.lower_comb_assign(target, value, target.span.join(&value.span), allowed)
+            }
             StmtKind::Let { pattern, ty, value } => {
-                self.lower_comb_let(pattern, ty.as_ref(), value.as_ref())
+                self.lower_comb_let(pattern, ty.as_ref(), value.as_ref(), allowed)
             }
             StmtKind::Expr(expr) => self.lower_comb_control(expr),
             StmtKind::For {
@@ -658,19 +810,37 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    fn lower_comb_assign(&mut self, target: &ast::Expr, value: &ast::Expr) -> ElabResult<()> {
-        self.store(target, &mut |lowerer, ty| {
+    /// `target = value`, which spans `span` and which `allowed` exempts from
+    /// the check for reads.
+    fn lower_comb_assign(
+        &mut self,
+        target: &ast::Expr,
+        value: &ast::Expr,
+        span: Span,
+        allowed: bool,
+    ) -> ElabResult<()> {
+        let root = match &self.assigned_root(target).kind {
+            ExprKind::Path(path) => path.as_single().map(|name| name.span),
+            _ => None,
+        };
+        let outer = std::mem::replace(&mut self.store_root, root);
+        let stored = self.store(target, Some((span, !allowed)), &mut |lowerer, ty| {
             let lowered = lowerer.lower_expr(value, Some(ty))?;
             lowerer.expect_type(lowered, ty, value.span)?;
             Ok(lowered)
-        })
+        });
+        self.store_root = outer;
+        stored
     }
 
     /// Assigns the value `produce` makes for the target's type. A projection
     /// reads the whole target, replaces its part, and stores the result.
+    /// `whole` is where the statement is and whether it is checked for
+    /// reads, for an assignment to the whole of a target.
     fn store(
         &mut self,
         target: &ast::Expr,
+        whole: Option<(Span, bool)>,
         produce: &mut dyn FnMut(&mut Self, Ty) -> ElabResult<Value>,
     ) -> ElabResult<()> {
         // Assigning part of something that can't be assigned is the same error as assigning all of it.
@@ -680,6 +850,9 @@ impl<'a> Lowerer<'a, '_> {
                 let ty = self.comb().slots[slot].ty;
                 let value = produce(self, ty)?;
                 self.set_slot(slot, value, target.span);
+                if let Some((span, checked)) = whole {
+                    self.comb().assign_whole(slot, span, checked);
+                }
                 return Ok(());
             }
         } else {
@@ -720,10 +893,13 @@ impl<'a> Lowerer<'a, '_> {
                 let ty = self.comb().slots[slot].ty;
                 let value = produce(self, ty)?;
                 self.set_slot(slot, value, target.span);
+                if let Some((span, checked)) = whole {
+                    self.comb().assign_whole(slot, span, checked);
+                }
                 return Ok(());
             }
         };
-        self.store(base, &mut |_, _| Ok(whole))
+        self.store(base, None, &mut |_, _| Ok(whole))
     }
 
     /// Sets `slot` to `value`, assigned at `at`. A local annotated `T @ D`
@@ -743,7 +919,7 @@ impl<'a> Lowerer<'a, '_> {
                 let name = single_name(path)?;
                 match self.comb().local(&name.value) {
                     Some(Local::Slot(slot)) => return Ok(slot),
-                    Some(Local::Value(_) | Local::Variable(_)) => {
+                    Some(Local::Value(_) | Local::Let(..) | Local::Variable(_)) => {
                         return Err(error(
                             ElabErrorKind::NotAssignable(name.value.clone()),
                             name.span,
@@ -771,19 +947,22 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
+    /// A `let` of a `comb` block, which `allowed` exempts from the check for reads.
     fn lower_comb_let(
         &mut self,
         pattern: &ast::Pattern,
         ty: Option<&ast::Type>,
         value: Option<&ast::Expr>,
+        allowed: bool,
     ) -> ElabResult<()> {
         let name = match &pattern.kind {
             ast::PatternKind::Path(path) if path.as_single().is_some() => single_name(path)?,
             _ => {
                 let value = value.expect("the parser requires a value");
-                return self.lower_comb_destructuring(pattern, ty, value);
+                return self.lower_comb_destructuring(pattern, ty, value, allowed);
             }
         };
+        let tracked = !allowed && checked_name(&name.value);
         self.check_local_name(name)?;
 
         // Without a type, a compile-time value binds that value.
@@ -813,18 +992,23 @@ impl<'a> Lowerer<'a, '_> {
                     lowered = self.pinned_wire(lowered, domain, name, value.span);
                 }
                 self.read_local(name.span, lowered);
-                Local::Value(lowered)
+                match tracked {
+                    true => Local::Let(lowered, self.track_let(name)),
+                    false => Local::Value(lowered),
+                }
             }
             (Some(ty), None) => {
                 if super::facts::recording() {
                     self.slot_types.push((name.span, ty));
                 }
+                let tracked = tracked.then(|| self.track_let(name));
                 let comb = self.comb();
                 comb.slots.push(Slot {
                     target: Target::Local,
                     name: name.value.clone(),
                     ty,
                     domain: domain.map(|domain| (domain, name.clone())),
+                    tracked,
                 });
                 Local::Slot(comb.slots.len() - 1)
             }
@@ -838,12 +1022,14 @@ impl<'a> Lowerer<'a, '_> {
         Ok(())
     }
 
-    /// `let pattern = value;` in a `comb` block: each bound name is a local holding its part.
+    /// `let pattern = value;` in a `comb` block: each bound name is a local
+    /// holding its part. `allowed` exempts them from the check for reads.
     fn lower_comb_destructuring(
         &mut self,
         pattern: &ast::Pattern,
         ty: Option<&ast::Type>,
         value: &ast::Expr,
+        allowed: bool,
     ) -> ElabResult<()> {
         let (ty, domain) = match ty {
             Some(ty) => {
@@ -865,11 +1051,15 @@ impl<'a> Lowerer<'a, '_> {
                 part = self.pinned_wire(part, domain, name, value.span);
             }
             self.read_local(name.span, part);
+            let local = match !allowed && checked_name(&name.value) {
+                true => Local::Let(part, self.track_let(name)),
+                false => Local::Value(part),
+            };
             self.comb()
                 .scopes
                 .last_mut()
                 .expect("a block is open")
-                .insert(name.value.clone(), Local::Value(part));
+                .insert(name.value.clone(), local);
         }
         Ok(())
     }
@@ -895,8 +1085,10 @@ impl<'a> Lowerer<'a, '_> {
         self.observe(select.node, ObservedKind::Condition, condition.span);
 
         let before = self.comb().env.clone();
+        let held = self.comb().held.clone();
         self.on_path(select.node, true, |this| this.lower_comb_block(then_branch))?;
         let then_env = std::mem::replace(&mut self.comb().env, before);
+        let then_held = std::mem::replace(&mut self.comb().held, held);
         if let Some(otherwise) = else_branch {
             self.on_path(select.node, false, |this| {
                 this.lower_comb_control(otherwise)
@@ -905,7 +1097,9 @@ impl<'a> Lowerer<'a, '_> {
         let else_env = std::mem::take(&mut self.comb().env);
 
         let merged = self.merge(select.node, &then_env, &else_env, span);
-        self.comb().env = merged;
+        let comb = self.comb();
+        comb.env = merged;
+        comb.held = Comb::join(&then_held, &comb.held);
         Ok(())
     }
 

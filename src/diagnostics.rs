@@ -3,15 +3,24 @@ use std::fmt::Write;
 
 use crate::color::{self, Palette, Style};
 use crate::compile::CompileError;
-use crate::elab::ElabError;
+use crate::elab::{ElabError, Warning};
 use crate::lexer::LexError;
 use crate::parser::ParseError;
 use crate::source::{SourceId, SourceMap, Span};
 use crate::spool::SpoolError;
 
+/// Whether a diagnostic is an error or a warning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Severity {
+    #[default]
+    Error,
+    Warning,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
-    /// The error kind, or empty for an error that has none.
+    pub severity: Severity,
+    /// The error or warning kind, or empty for an error that has none.
     pub code: &'static str,
     pub message: String,
     pub span: Span,
@@ -21,11 +30,16 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn new(code: &'static str, message: impl Into<String>, span: Span) -> Self {
         Self {
+            severity: Severity::Error,
             code,
             message: message.into(),
             span,
             labels: Vec::new(),
         }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
     }
 
     /// An error without a kind or a location, such as a problem with a file.
@@ -37,16 +51,20 @@ impl Diagnostic {
     /// `palette`.
     pub fn render(&self, sources: &SourceMap, palette: Palette) -> String {
         let mut out = String::new();
+        let (word, style) = match self.severity {
+            Severity::Error => ("error", color::ERROR),
+            Severity::Warning => ("warning", color::WARNING),
+        };
         let level = match self.code {
-            "" => "error".to_string(),
-            code => format!("error[{code}]"),
+            "" => word.to_string(),
+            code => format!("{word}[{code}]"),
         };
         let header = format!(
             "{}{}",
-            palette.paint(color::ERROR, level),
+            palette.paint(style, level),
             palette.paint(color::BOLD, format!(": {}", self.message))
         );
-        write_snippet(&mut out, sources, self.span, &header, palette, color::ERROR);
+        write_snippet(&mut out, sources, self.span, &header, palette, style);
         for (span, label) in &self.labels {
             let header = format!("{}: {label}", palette.paint(color::NOTE, "note"));
             write_snippet(&mut out, sources, *span, &header, palette, color::NOTE);
@@ -79,13 +97,13 @@ pub fn warning(text: &str, palette: Palette) -> String {
 /// location come first, then the others by the path of their file and the
 /// position of their primary span.
 pub fn sorted(
-    errors: impl IntoIterator<Item = CompileError>,
+    errors: impl IntoIterator<Item = impl Into<Diagnostic>>,
     sources: &SourceMap,
 ) -> Vec<Diagnostic> {
     let mut seen = HashSet::new();
     let mut diagnostics: Vec<Diagnostic> = errors
         .into_iter()
-        .map(Diagnostic::from)
+        .map(Into::into)
         .filter(|diagnostic| seen.insert((diagnostic.span, diagnostic.message.clone())))
         .collect();
     diagnostics.sort_by_cached_key(|diagnostic| {
@@ -178,10 +196,23 @@ impl From<ParseError> for Diagnostic {
 impl From<ElabError> for Diagnostic {
     fn from(error: ElabError) -> Self {
         Self {
+            severity: Severity::Error,
             code: (&error.kind).into(),
             message: error.to_string(),
             span: error.span,
             labels: error.labels,
+        }
+    }
+}
+
+impl From<Warning> for Diagnostic {
+    fn from(warning: Warning) -> Self {
+        Self {
+            severity: Severity::Warning,
+            code: warning.kind.into(),
+            message: warning.message,
+            span: warning.span,
+            labels: warning.labels,
         }
     }
 }
@@ -286,6 +317,29 @@ test.wire:2:5: note: first driven here
             strip_escapes(&colored),
             diagnostic.render(&sources, Palette::default())
         );
+    }
+
+    #[test]
+    fn renders_warnings_in_yellow() {
+        let mut sources = SourceMap::default();
+        let id = sources.add("test.wire", "let t = a;\n".to_string());
+        let mut warning = Diagnostic::new("UnusedSignal", "`t` is never read", Span::new(id, 4, 5));
+        warning.severity = Severity::Warning;
+        assert_eq!(
+            warning.render(&sources, Palette::default()),
+            "\
+test.wire:1:5: warning[UnusedSignal]: `t` is never read
+  |
+1 | let t = a;
+  |     ^
+"
+        );
+        let colored = warning.render(&sources, Palette { on: true });
+        assert!(
+            colored.contains("\x1b[1;33mwarning[UnusedSignal]\x1b[0m"),
+            "{colored}"
+        );
+        assert!(colored.contains("\x1b[1;33m^\x1b[0m"), "{colored}");
     }
 
     #[test]

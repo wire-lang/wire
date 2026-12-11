@@ -19,6 +19,7 @@ use super::error::{
 };
 use super::literal::memory_words;
 use super::types::{Ty, lower_type};
+use super::unused::{Reads, SignalKind, allows_unused};
 use super::value::{describe, mismatch};
 use super::{
     Binding, Lowerer, Value, attribute_argument, attribute_name, attribute_word, check_attributes,
@@ -62,6 +63,8 @@ struct Settings<'s> {
     trace: Option<(bool, Span)>,
     /// Where `#[name]` is.
     name: Option<Span>,
+    /// Where `#[allow(unused)]` is.
+    allow: Option<Span>,
 }
 
 impl<'a> Lowerer<'a, '_> {
@@ -105,6 +108,8 @@ impl<'a> Lowerer<'a, '_> {
 
         let index = self.memories.len();
         self.define(name, Binding::Memory(index))?;
+        let reads = Reads::Memory(index);
+        self.check_unused(SignalKind::Memory, name, settings.allow.is_some(), reads);
         self.request_pin(&statement.attributes, name)?;
         let pinned = self.take_pin(&name.value, None);
         self.memories.push(MemorySlot {
@@ -169,8 +174,9 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// Reads `#[read]`, `#[read_during_write]`, `#[init_file]` and `#[trace]`, and
-    /// checks the other attributes. `#[name]` is read when the memory is declared.
+    /// Reads `#[read]`, `#[read_during_write]`, `#[init_file]`, `#[trace]` and
+    /// `#[allow]`, and checks the other attributes. `#[name]` is read when the
+    /// memory is declared.
     fn memory_settings<'s>(&self, attributes: &'s [ast::Attribute]) -> ElabResult<Settings<'s>> {
         let mut settings = Settings::default();
         for attribute in attributes {
@@ -180,6 +186,14 @@ impl<'a> Lowerer<'a, '_> {
                     return Err(duplicate(&name.value, first, attribute.span));
                 }
                 settings.name = Some(attribute.span);
+                continue;
+            }
+            if name.value.as_str() == "allow" {
+                if let Some(first) = settings.allow {
+                    return Err(duplicate(&name.value, first, attribute.span));
+                }
+                allows_unused(std::slice::from_ref(attribute))?;
+                settings.allow = Some(attribute.span);
                 continue;
             }
             if !MEMORY_ATTRIBUTES.contains(&name.value.as_str()) {

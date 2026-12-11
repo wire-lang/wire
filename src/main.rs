@@ -94,6 +94,10 @@ enum Command {
         /// The target to check, instead of the spool's default
         #[bpaf(long, argument("NAME"), complete(complete_target))]
         target: Option<String>,
+
+        /// Fail if there are warnings
+        #[bpaf(long)]
+        deny_warnings: bool,
     },
 
     /// Rewrite the sources in the canonical layout
@@ -376,8 +380,11 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             Ok(ExitCode::SUCCESS)
         }
         Command::Check {
-            sources, target, ..
-        } => check(&sources, target.as_deref()),
+            sources,
+            target,
+            deny_warnings,
+            ..
+        } => check(&sources, target.as_deref(), deny_warnings),
         Command::Fmt { check, sources, .. } => fmt(&sources, check),
         Command::Help { command } => Ok(help(command.as_deref())),
         Command::Version | Command::VersionFlag => {
@@ -681,7 +688,7 @@ fn read(from: &Sources) -> Result<(Spool, SourceMap), Box<dyn Error>> {
         None => spool::load_file(from.file.as_deref().unwrap_or(Path::new("")), &mut sources),
         Some(directory) => spool::load(&directory, &mut sources),
     };
-    let spool = spool.map_err(|error| rendered(vec![error.into()], &sources))?;
+    let spool = spool.map_err(|error| rendered([CompileError::from(error)], &sources))?;
     Ok((spool, sources))
 }
 
@@ -831,8 +838,18 @@ fn load_named(
     let (spool, sources) = read(from)?;
     let Selection { top, name, build } = select(&spool, target, top_name)?;
 
-    let design = compile_spool(&spool, &sources, top, name.as_ref())
-        .map_err(|errors| rendered(errors, &sources))?;
+    let compiled = compile_spool(&spool, &sources, top, name.as_ref());
+    let warnings = compiled.warnings.into_iter().map(Diagnostic::from);
+    let design = match compiled.result {
+        Ok(design) => {
+            print_warnings(warnings, &sources);
+            design
+        }
+        Err(errors) => {
+            let errors = errors.into_iter().map(Diagnostic::from);
+            return Err(rendered(errors.chain(warnings), &sources));
+        }
+    };
     Ok(Loaded {
         design,
         sources,
@@ -841,7 +858,10 @@ fn load_named(
 }
 
 /// The diagnostics of `errors`, sorted and rendered with their source locations.
-fn rendered(errors: Vec<CompileError>, sources: &SourceMap) -> Box<dyn Error> {
+fn rendered(
+    errors: impl IntoIterator<Item = impl Into<Diagnostic>>,
+    sources: &SourceMap,
+) -> Box<dyn Error> {
     let diagnostics = sorted(errors, sources);
     let text = diagnostics
         .iter()
@@ -849,30 +869,50 @@ fn rendered(errors: Vec<CompileError>, sources: &SourceMap) -> Box<dyn Error> {
     Box::new(Rendered(text.collect()))
 }
 
-/// Elaborates the top module of `from` that `target` selects and every
-/// test module. Prints the diagnostics of those that fail, and fails if
-/// one does.
-fn check(from: &Sources, target: Option<&str>) -> Result<ExitCode, Box<dyn Error>> {
-    let diagnostics = check_diagnostics(from, target)?;
-    for text in &diagnostics {
-        eprint!("{text}");
-    }
-    match diagnostics.is_empty() {
-        true => Ok(ExitCode::SUCCESS),
-        false => Ok(ExitCode::FAILURE),
+/// Prints `warnings` to standard error, sorted and each once.
+fn print_warnings(warnings: impl IntoIterator<Item = Diagnostic>, sources: &SourceMap) {
+    for warning in sorted(warnings, sources) {
+        eprint!("{}", warning.render(sources, color::stderr()));
     }
 }
 
-/// Each distinct rendered diagnostic of `check`, sorted by file and position.
-fn check_diagnostics(from: &Sources, target: Option<&str>) -> Result<Vec<String>, Box<dyn Error>> {
+/// Elaborates the top module of `from` that `target` selects and every
+/// test module. Prints the errors and warnings found, and fails if there
+/// is an error, or with `deny_warnings` a warning.
+fn check(
+    from: &Sources,
+    target: Option<&str>,
+    deny_warnings: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
+    let diagnostics = check_diagnostics(from, target)?;
+    for (_, text) in &diagnostics {
+        eprint!("{text}");
+    }
+    match diagnostics.iter().any(|&(error, _)| error || deny_warnings) {
+        true => Ok(ExitCode::FAILURE),
+        false => Ok(ExitCode::SUCCESS),
+    }
+}
+
+/// Each distinct rendered diagnostic of `check`, sorted by file and
+/// position, with whether it is an error.
+fn check_diagnostics(
+    from: &Sources,
+    target: Option<&str>,
+) -> Result<Vec<(bool, String)>, Box<dyn Error>> {
     let (spool, sources) = read(from)?;
     let Selection { top, name, .. } = select(&spool, target, None)?;
 
-    let errors = check_sources(&spool_sources(&spool, &sources), top, name.as_ref());
-    let diagnostics = sorted(errors, &sources);
+    let checked = check_sources(&spool_sources(&spool, &sources), top, name.as_ref());
+    let errors = checked.errors.into_iter().map(Diagnostic::from);
+    let warnings = checked.warnings.into_iter().map(Diagnostic::from);
+    let diagnostics = sorted(errors.chain(warnings), &sources);
     Ok(diagnostics
         .iter()
-        .map(|diagnostic| diagnostic.render(&sources, color::stderr()))
+        .map(|diagnostic| {
+            let text = diagnostic.render(&sources, color::stderr());
+            (diagnostic.is_error(), text)
+        })
         .collect())
 }
 
@@ -882,10 +922,11 @@ fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<d
     let (spool, sources) = read(from)?;
     let tests = source_tests(&spool_sources(&spool, &sources), filter)
         .map_err(|errors| rendered(errors, &sources))?;
+    print_warnings(tests.warnings.into_iter().map(Diagnostic::from), &sources);
 
     let mut passed = 0;
     let mut failed = 0;
-    for test in tests {
+    for test in tests.tests {
         let failures = match test.result {
             Ok((design, settings)) => run_test(&design, settings, verilator),
             Err(errors) => {
@@ -1463,7 +1504,7 @@ module Core<const W: uint>(x: in u<W>) -> (y: out u<W>, z: out bool) {
             "{error}"
         );
         assert!(error.contains("wire.toml:18:8"), "{error}");
-        let diagnostics = check_diagnostics(&spool, Some("clash")).unwrap();
+        let diagnostics = check_texts(&spool, Some("clash")).unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert!(
             diagnostics[0].contains("DuplicateName"),
@@ -1561,6 +1602,52 @@ module Core<const W: uint>(x: in u<W>) -> (y: out u<W>, z: out bool) {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// The text of each diagnostic `wire check` prints.
+    fn check_texts(from: &Sources, target: Option<&str>) -> Result<Vec<String>, Box<dyn Error>> {
+        let diagnostics = check_diagnostics(from, target)?;
+        Ok(diagnostics.into_iter().map(|(_, text)| text).collect())
+    }
+
+    #[test]
+    fn the_commands_that_elaborate_get_the_warnings() {
+        let root = scratch("warnings");
+        let file = root.join("warnings.wire");
+        let sources = Sources {
+            spool: None,
+            file: Some(file.clone()),
+        };
+        let unread = "#[top]
+module Top(x: in u<4>, z: in u<4>) -> (y: out u<4>) { y = x; }
+#[test(cycles = 1)]
+module counts() { let spare: u<4> = 3; }
+";
+        fs::write(&file, unread).unwrap();
+        let (spool, map) = read(&sources).unwrap();
+        let compiled = compile_spool(&spool, &map, None, None);
+        assert!(compiled.result.is_ok());
+        let messages: Vec<String> = compiled.warnings.into_iter().map(|w| w.message).collect();
+        assert_eq!(messages, ["input `z` is never read"]);
+        let tests = source_tests(&spool_sources(&spool, &map), "").unwrap();
+        let messages: Vec<String> = tests.warnings.into_iter().map(|w| w.message).collect();
+        assert_eq!(messages, ["`spare` is never read"]);
+
+        // A command that fails prints the warnings of the instances
+        // without errors with the errors.
+        let broken = "module A(x: in u<4>, z: in u<4>) -> (y: out u<4>) { y = x; }
+module B() -> (y: out u<4>) { y = 99; }
+#[top]
+module Top(x: in u<4>) -> (y: out u<4>, v: out u<4>) { y = A(x: x, z: x); v = B(); }
+";
+        fs::write(&file, broken).unwrap();
+        let error = load(&sources, None).unwrap_err().to_string();
+        assert!(error.contains("error[ValueOutOfRange]"), "{error}");
+        assert!(
+            error.contains("warning[UnusedSignal]: input `z`"),
+            "{error}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn check_reports_the_top_module_and_the_tests() {
         let root = scratch("check");
@@ -1573,19 +1660,32 @@ module Core<const W: uint>(x: in u<W>) -> (y: out u<W>, z: out bool) {
 module Top(x: in u<4>) -> (y: out u<4>) { y = x; }
 ";
         fs::write(&file, top).unwrap();
-        assert!(check_diagnostics(&sources, None).unwrap().is_empty());
+        assert!(check_texts(&sources, None).unwrap().is_empty());
 
         // A test that fails to elaborate is reported though the top elaborates.
         let broken_test = "#[test(cycles = 2)]
 module bad() { let x: u<4> = 300; }
 ";
         fs::write(&file, format!("{top}{broken_test}")).unwrap();
-        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        let diagnostics = check_texts(&sources, None).unwrap();
         assert_eq!(diagnostics.len(), 1);
         assert!(
             diagnostics[0].contains("error[ValueOutOfRange]"),
             "{}",
             diagnostics[0]
+        );
+
+        // A warning is reported, but is no error.
+        let unread = "#[top]
+module Top(x: in u<4>, z: in u<4>) -> (y: out u<4>) { y = x; }
+";
+        fs::write(&file, unread).unwrap();
+        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        let (error, text) = &diagnostics[0];
+        assert!(
+            !error && text.contains("warning[UnusedSignal]: input `z`"),
+            "{text}"
         );
 
         // An error both find is reported once.
@@ -1596,7 +1696,7 @@ module Top() -> (y: out u<4>) { y = 1; }
 module counts() {}
 ";
         fs::write(&file, shared).unwrap();
-        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        let diagnostics = check_texts(&sources, None).unwrap();
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert!(
             diagnostics[0].contains("error[UnresolvedImport]"),
@@ -1612,7 +1712,7 @@ module Top(x: in u<4>) -> (y: out u<4>) { let z: u<4> = 300; y = x ^ z; }
 module uses_top() { let t = Top(x: 1); }
 ";
         fs::write(&file, instantiated).unwrap();
-        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        let diagnostics = check_texts(&sources, None).unwrap();
         assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
         assert!(
             !diagnostics[0].contains("instantiated here"),
@@ -1630,7 +1730,7 @@ module Top(x: in u<4>) -> (y: out u<4>) { let z: u<4> = 300; y = x ^ z; }
 module bad() { let t: u<4> = 400; }
 ";
         fs::write(&file, several).unwrap();
-        let diagnostics = check_diagnostics(&sources, None).unwrap();
+        let diagnostics = check_texts(&sources, None).unwrap();
         let kinds: Vec<&str> = diagnostics
             .iter()
             .map(|text| {

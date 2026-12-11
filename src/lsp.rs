@@ -311,7 +311,10 @@ impl<'c> Server<'c> {
                 let path = location.uri.to_file_path().unwrap_or_default();
                 by_file.entry(path).or_default().push(LspDiagnostic {
                     range: location.range,
-                    severity: Some(DiagnosticSeverity::ERROR),
+                    severity: Some(match diagnostic.is_error() {
+                        true => DiagnosticSeverity::ERROR,
+                        false => DiagnosticSeverity::WARNING,
+                    }),
                     code: (!diagnostic.code.is_empty())
                         .then(|| NumberOrString::String(diagnostic.code.to_owned())),
                     source: Some("wire".to_owned()),

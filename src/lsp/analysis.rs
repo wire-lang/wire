@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::compile::{CompileError, Source, check_program, parse_file, program as program_of};
+use crate::compile::{
+    Checked, CompileError, Source, check_program, parse_file, program as program_of,
+};
 use crate::diagnostics::Diagnostic;
 use crate::elab::facts::{self, Facts};
 use crate::lexer::Symbol;
@@ -118,8 +120,9 @@ impl Analysis {
                 return analysis;
             }
         };
-        let (errors, facts) = facts::collect(|| elaborate_all(&spool, &program, &resolver));
-        analysis.report(errors);
+        let (checked, facts) = facts::collect(|| elaborate_all(&spool, &program, &resolver));
+        analysis.report(checked.errors);
+        analysis.report(checked.warnings);
         let index = Index::new(&program, &resolver, &analysis.sources);
         analysis.model = Some(Model {
             program,
@@ -134,7 +137,7 @@ impl Analysis {
     /// Adds the diagnostics of `errors` that differ from those found before.
     /// One without a location goes at the start of `wire.toml`, or of the
     /// file of a program of one file.
-    fn report(&mut self, errors: Vec<CompileError>) {
+    fn report(&mut self, errors: Vec<impl Into<Diagnostic>>) {
         let fallback = match &self.root {
             Root::Spool(directory) => directory.join(MANIFEST),
             Root::File(path) => path.clone(),
@@ -156,7 +159,7 @@ impl Analysis {
             .map(|diagnostic| (diagnostic.span, diagnostic.message.clone()))
             .collect();
         for error in errors {
-            let mut diagnostic = Diagnostic::from(error);
+            let mut diagnostic: Diagnostic = error.into();
             if diagnostic.span.source == SourceId::COMMAND_LINE {
                 diagnostic.span = Span::new(fallback, 0, 0);
             }
@@ -211,8 +214,8 @@ fn facts_item(facts: &Facts, at: Span) -> Option<Span> {
 
 /// Elaborates each target's top module, or the top module of a spool
 /// without targets, each test module, and the modules none of them
-/// reaches, and returns their errors.
-fn elaborate_all(spool: &Spool, program: &Program, resolver: &Resolver) -> Vec<CompileError> {
+/// reaches, and returns their errors and warnings.
+fn elaborate_all(spool: &Spool, program: &Program, resolver: &Resolver) -> Checked {
     let targets = spool
         .manifest
         .as_ref()

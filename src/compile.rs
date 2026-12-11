@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::ast::SourceFile;
 use crate::elab::{
-    ElabError, TestSettings, check_unreached, has_module, lower_design, lower_test, test_modules,
+    ElabError, TestSettings, Usage, Warning, check_unreached, has_module, lower_design, lower_test,
+    test_modules,
 };
 use crate::ir::Design;
 use crate::lexer::{LexError, Symbol, lex};
@@ -24,6 +25,34 @@ pub enum CompileError {
     Spool(#[from] SpoolError),
     #[error("no module can be the top module")]
     NoModule,
+}
+
+/// What compiling gives, and the warnings it found.
+pub struct Compiled<T> {
+    pub result: Result<T, Vec<CompileError>>,
+    pub warnings: Vec<Warning>,
+}
+
+impl<T> Compiled<T> {
+    fn failed(errors: Vec<CompileError>) -> Self {
+        Self {
+            result: Err(errors),
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// What checking a program found.
+#[derive(Default)]
+pub struct Checked {
+    pub errors: Vec<CompileError>,
+    pub warnings: Vec<Warning>,
+}
+
+/// The test modules elaborated, and the warnings found in them.
+pub struct Tests {
+    pub tests: Vec<Test>,
+    pub warnings: Vec<Warning>,
 }
 
 /// A test module, elaborated as the top module.
@@ -80,36 +109,55 @@ pub fn compile_sources(
     top: Option<&TopRequest>,
     name: Option<&TopName>,
 ) -> Result<Design, Vec<CompileError>> {
+    build_sources(sources, top, name).result
+}
+
+/// `compile_sources`, with the warnings it finds.
+pub fn build_sources(
+    sources: &[Source],
+    top: Option<&TopRequest>,
+    name: Option<&TopName>,
+) -> Compiled<Design> {
     on_compiler_thread(|| {
-        let program = parse(sources)?;
-        let resolver = resolve(&program)?;
-        elaborate(&program, &resolver, top, name)
+        let program = match parse(sources) {
+            Ok(program) => program,
+            Err(errors) => return Compiled::failed(errors),
+        };
+        let resolver = match resolve(&program) {
+            Ok(resolver) => resolver,
+            Err(errors) => return Compiled::failed(errors),
+        };
+        let mut usage = Usage::default();
+        let result = elaborate_reaching(
+            &program,
+            &resolver,
+            top,
+            name,
+            &mut HashSet::new(),
+            &mut usage,
+        );
+        Compiled {
+            result,
+            warnings: usage.warnings(),
+        }
     })
 }
 
 /// Elaborates the top module of `program` that `top` names, if given,
-/// under the name `name` gives, if given.
-pub fn elaborate(
-    program: &Program,
-    resolver: &Resolver,
-    top: Option<&TopRequest>,
-    name: Option<&TopName>,
-) -> Result<Design, Vec<CompileError>> {
-    elaborate_reaching(program, resolver, top, name, &mut HashSet::new())
-}
-
-/// `elaborate`, which adds the key of each item it instantiates to `reached`.
+/// under the name `name` gives, if given. Adds the key of each item it
+/// instantiates to `reached`, and what it finds read to `usage`.
 fn elaborate_reaching(
     program: &Program,
     resolver: &Resolver,
     top: Option<&TopRequest>,
     name: Option<&TopName>,
     reached: &mut HashSet<Symbol>,
+    usage: &mut Usage,
 ) -> Result<Design, Vec<CompileError>> {
     if !has_module(program) {
         return Err(vec![CompileError::NoModule]);
     }
-    lower_design(program, resolver, top, name, reached).map_err(elab_errors)
+    lower_design(program, resolver, top, name, reached, usage).map_err(elab_errors)
 }
 
 /// Lexes, parses and checks the program made of `sources`, as
@@ -118,41 +166,55 @@ pub fn check_sources(
     sources: &[Source],
     top: Option<&TopRequest>,
     name: Option<&TopName>,
-) -> Vec<CompileError> {
+) -> Checked {
     on_compiler_thread(|| {
         let program = match parse(sources) {
             Ok(program) => program,
-            Err(errors) => return errors,
+            Err(errors) => return Checked::from(errors),
         };
         match resolve(&program) {
             Ok(resolver) => check_program(&program, &resolver, &[(top, name)]),
-            Err(errors) => errors,
+            Err(errors) => Checked::from(errors),
         }
     })
+}
+
+impl From<Vec<CompileError>> for Checked {
+    fn from(errors: Vec<CompileError>) -> Self {
+        Self {
+            errors,
+            warnings: Vec::new(),
+        }
+    }
 }
 
 /// Elaborates each top module of `tops`, each a top module path and a
 /// name, then each test module, then the modules, pipelines and extern
 /// modules of the spool's own files that none of them reaches and whose
-/// generic parameters all have defaults. Returns every error found.
+/// generic parameters all have defaults. Returns every error found, and
+/// the warnings about what none of them reads.
 pub fn check_program(
     program: &Program,
     resolver: &Resolver,
     tops: &[(Option<&TopRequest>, Option<&TopName>)],
-) -> Vec<CompileError> {
+) -> Checked {
     let mut errors = Vec::new();
     let mut reached = HashSet::new();
+    let mut usage = Usage::default();
     for &(top, name) in tops {
-        let elaborated = elaborate_reaching(program, resolver, top, name, &mut reached);
+        let elaborated = elaborate_reaching(program, resolver, top, name, &mut reached, &mut usage);
         errors.extend(elaborated.err().into_iter().flatten());
     }
     for (test, _) in test_modules(program, resolver) {
-        let elaborated = lower_test(program, resolver, test, &mut reached);
+        let elaborated = lower_test(program, resolver, test, &mut reached, &mut usage);
         errors.extend(elaborated.err().into_iter().flat_map(elab_errors));
     }
-    let unreached = check_unreached(program, resolver, &reached);
+    let unreached = check_unreached(program, resolver, &reached, &mut usage);
     errors.extend(unreached.into_iter().map(CompileError::Elab));
-    errors
+    Checked {
+        errors,
+        warnings: usage.warnings(),
+    }
 }
 
 /// The resolved names of `program`.
@@ -190,12 +252,12 @@ pub fn compile_tests(
         directory: directory.to_path_buf(),
         file: Symbol::from(""),
     };
-    source_tests(&[root], filter)
+    source_tests(&[root], filter).map(|tests| tests.tests)
 }
 
 /// Lexes and parses `sources`, then elaborates each test module whose
 /// path contains `filter`: package by package, then in declaration order.
-pub fn source_tests(sources: &[Source], filter: &str) -> Result<Vec<Test>, Vec<CompileError>> {
+pub fn source_tests(sources: &[Source], filter: &str) -> Result<Tests, Vec<CompileError>> {
     on_compiler_thread(|| {
         let program = parse(sources)?;
         let resolver = resolve(&program)?;
@@ -204,15 +266,23 @@ pub fn source_tests(sources: &[Source], filter: &str) -> Result<Vec<Test>, Vec<C
 }
 
 /// Elaborates each test module of `program` whose path contains `filter`.
-pub fn elaborate_tests(program: &Program, resolver: &Resolver, filter: &str) -> Vec<Test> {
-    test_modules(program, resolver)
+pub fn elaborate_tests(program: &Program, resolver: &Resolver, filter: &str) -> Tests {
+    let mut usage = Usage::default();
+    let tests = test_modules(program, resolver)
         .into_iter()
         .filter(|(_, name)| name.as_str().contains(filter))
-        .map(|(test, name)| Test {
-            name,
-            result: lower_test(program, resolver, test, &mut HashSet::new()).map_err(elab_errors),
+        .map(|(test, name)| {
+            let elaborated = lower_test(program, resolver, test, &mut HashSet::new(), &mut usage);
+            Test {
+                name,
+                result: elaborated.map_err(elab_errors),
+            }
         })
-        .collect()
+        .collect();
+    Tests {
+        tests,
+        warnings: usage.warnings(),
+    }
 }
 
 /// The sources of `spool`, whose texts are in `sources`.
@@ -252,8 +322,8 @@ pub fn compile_spool(
     sources: &SourceMap,
     top: Option<&TopRequest>,
     name: Option<&TopName>,
-) -> Result<Design, Vec<CompileError>> {
-    compile_sources(&spool_sources(spool, sources), top, name)
+) -> Compiled<Design> {
+    build_sources(&spool_sources(spool, sources), top, name)
 }
 
 /// The parsed files of `sources`, after an empty file for the root

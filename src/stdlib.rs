@@ -113,7 +113,9 @@ mod tests {
         let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("std/tests");
         let mut sources = SourceMap::default();
         let spool = spool::load(&directory, &mut sources).expect("the test spool loads");
-        let tests = source_tests(&spool_sources(&spool, &sources), "").expect("the tests parse");
+        let tests = source_tests(&spool_sources(&spool, &sources), "")
+            .expect("the tests parse")
+            .tests;
         assert!(tests.len() >= 37, "found {} tests", tests.len());
 
         let runs = parallel_map(tests, |test| {

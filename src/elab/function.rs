@@ -17,10 +17,12 @@ use super::comptime::{
     evaluate, is_compile_time, no_value, typed_argument,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error};
+use super::extern_module::check_names;
 use super::generate::loop_range;
 use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
+use super::unused::allows_unused;
 use super::value::{Function, Signature, convert, declared_type};
 use super::{Lowerer, Value, check_attributes, check_reserved_word, duplicate, single_name};
 
@@ -591,7 +593,17 @@ impl<'a> Lowerer<'a, '_> {
         self.bind_block_constants(block, false)?;
         for statement in &block.statements {
             self.step(statement.span)?;
-            check_attributes(&statement.attributes, &[], &[])?;
+            let attributes = &statement.attributes;
+            let allowed = match &statement.kind {
+                StmtKind::Let { .. } if self.tracks_lets() => {
+                    check_names(attributes, &["allow"])?;
+                    allows_unused(attributes)?
+                }
+                _ => {
+                    check_attributes(attributes, &[], &[])?;
+                    false
+                }
+            };
             let flow = match &statement.kind {
                 // A block's constants are bound on entering it.
                 StmtKind::Empty | StmtKind::Const(_) => Flow::Next,
@@ -600,7 +612,7 @@ impl<'a> Lowerer<'a, '_> {
                         let what = "declare a `let` without a value";
                         return Err(self.hardware_statement(what, statement.span));
                     };
-                    self.run_let(pattern, ty.as_ref(), value, in_body)?;
+                    self.run_let(pattern, ty.as_ref(), value, in_body, allowed)?;
                     Flow::Next
                 }
                 StmtKind::For {
@@ -682,13 +694,15 @@ impl<'a> Lowerer<'a, '_> {
 
     /// `let pattern: ty = value;`: a compile-time value binds that value,
     /// else each name binds its part of the lowered value. In a pipeline's
-    /// body, which `in_body` tells, each part is a named signal.
+    /// body, which `in_body` tells, each part is a named signal. `allowed`
+    /// exempts the names from the check for reads.
     fn run_let(
         &mut self,
         pattern: &ast::Pattern,
         ty: Option<&ast::Type>,
         value: &ast::Expr,
         in_body: bool,
+        allowed: bool,
     ) -> ElabResult<()> {
         let mut bound = Vec::new();
         pattern_names(pattern, &mut bound);
@@ -727,7 +741,7 @@ impl<'a> Lowerer<'a, '_> {
                 part = self.name_in_pipeline(part, &name.value, name.span);
             }
             self.read_local(name.span, part);
-            self.bind_local(name.value.clone(), Local::Value(part));
+            self.bind_let(name, part, allowed);
         }
         Ok(())
     }

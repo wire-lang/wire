@@ -135,7 +135,9 @@ impl<'a> Lowerer<'a, '_> {
             self.check_local_name(&param.name)?;
             self.bind_local(param.name.value.clone(), Local::Value(*input));
         }
+        let lets = self.local_lets.len();
         let value = self.run_body_in_scope(&item.body);
+        self.settle_lets(lets);
         self.close_locals(mark);
         let value = value?;
 

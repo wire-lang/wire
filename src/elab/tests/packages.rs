@@ -709,6 +709,7 @@ fn tests_are_named_by_path_in_package_order() {
     let names = |filter: &str| -> Vec<String> {
         source_tests(&sources(&files), filter)
             .unwrap()
+            .tests
             .into_iter()
             .map(|test| test.name.to_string())
             .collect()

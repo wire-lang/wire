@@ -48,6 +48,29 @@ impl Shape {
             Shape::Clock { .. } | Shape::Inout { .. } => {}
         }
     }
+
+    /// The paths of the input fields of this shape, as `req.ready`.
+    pub(super) fn input_fields(&self) -> Vec<Symbol> {
+        let mut fields = Vec::new();
+        self.collect_input_fields("", &mut fields);
+        fields
+    }
+
+    fn collect_input_fields(&self, path: &str, fields: &mut Vec<Symbol>) {
+        match self {
+            Shape::Leaf { input: true, .. } => fields.push(Symbol::from(path)),
+            Shape::Interface { fields: parts, .. } => {
+                for (name, part) in parts {
+                    let path = match path {
+                        "" => name.to_string(),
+                        _ => format!("{path}.{name}"),
+                    };
+                    part.collect_input_fields(&path, fields);
+                }
+            }
+            Shape::Leaf { .. } | Shape::Clock { .. } | Shape::Inout { .. } => {}
+        }
+    }
 }
 
 /// A port as declared: an input or an output, and its flattened ports.

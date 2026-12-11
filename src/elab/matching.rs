@@ -12,7 +12,7 @@ use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
 use super::aggregate::named_path;
-use super::comb::Local;
+use super::comb::{Comb, Local};
 use super::comptime::{Budget, Comptime, Eval, Mode, Names, condition, evaluate};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::types::{Form, Part, Ty};
@@ -1059,18 +1059,22 @@ impl<'a> Lowerer<'a, '_> {
         let select = self.lower_guard(guard.expect("an alternative's guard reads hardware"))?;
 
         let before = self.comb().env.clone();
+        let held = self.comb().held.clone();
         self.on_path(select, true, |this| {
             this.lower_comb_control(&chained.arm.body)
         })?;
         self.comb().scopes.pop();
         let then_env = std::mem::replace(&mut self.comb().env, before);
+        let then_held = std::mem::replace(&mut self.comb().held, held);
         self.on_path(select, false, |this| {
             this.lower_comb_chain(rest, last, span)
         })?;
         let else_env = std::mem::take(&mut self.comb().env);
 
         let merged = self.merge(select, &then_env, &else_env, span);
-        self.comb().env = merged;
+        let comb = self.comb();
+        comb.env = merged;
+        comb.held = Comb::join(&then_held, &comb.held);
         Ok(())
     }
 
@@ -1110,7 +1114,9 @@ impl<'a> Lowerer<'a, '_> {
                     None => Some(self.push(NodeKind::Poison, ty.width(), span)),
                 })
                 .collect();
-            self.comb().env = env;
+            let comb = self.comb();
+            comb.env = env;
+            comb.held = Vec::new();
             return Ok(());
         };
 
@@ -1123,6 +1129,7 @@ impl<'a> Lowerer<'a, '_> {
         let select = self.arm_test(arm, checked, scrutinee, rest.is_empty())?;
 
         let before = self.comb().env.clone();
+        let held = self.comb().held.clone();
         match select {
             Some(select) => {
                 self.on_path(select, true, |this| this.lower_comb_control(&arm.body))?
@@ -1131,16 +1138,21 @@ impl<'a> Lowerer<'a, '_> {
         }
         self.comb().scopes.pop();
         let then_env = std::mem::replace(&mut self.comb().env, before);
+        let then_held = std::mem::replace(&mut self.comb().held, held);
 
         let Some(select) = select else {
             // The arms after one that takes every value are checked, but
-            // never run, so nothing in them is observed.
+            // never run, so nothing in them is observed or read.
             if !rest.is_empty() {
                 let reached = self.observed.len();
+                let reads = self.read_state();
                 self.lower_comb_arms(rest, scrutinee, span)?;
                 self.observed.truncate(reached);
+                self.restore_reads(reads);
             }
-            self.comb().env = then_env;
+            let comb = self.comb();
+            comb.env = then_env;
+            comb.held = then_held;
             return Ok(());
         };
         self.on_path(select, false, |this| {
@@ -1149,7 +1161,9 @@ impl<'a> Lowerer<'a, '_> {
         let else_env = std::mem::take(&mut self.comb().env);
 
         let merged = self.merge(select, &then_env, &else_env, span);
-        self.comb().env = merged;
+        let comb = self.comb();
+        comb.env = merged;
+        comb.held = Comb::join(&then_held, &comb.held);
         Ok(())
     }
 }

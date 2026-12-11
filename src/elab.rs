@@ -20,6 +20,7 @@ mod naming;
 mod pipeline;
 mod reset;
 mod types;
+mod unused;
 mod value;
 
 use std::cell::Cell;
@@ -63,6 +64,8 @@ use literal::constant;
 use memory::MemorySlot;
 use pipeline::{Pipeline, pipeline_module};
 use types::{Ty, Types, lower_type};
+use unused::{Reads, SignalKind, allows_unused, checked_name, unused_signal};
+pub use unused::{Usage, Warning};
 
 /// An output or a value-less `let`: its wire, and where it is driven.
 struct Signal {
@@ -160,6 +163,8 @@ struct PendingLet<'a> {
     value: &'a ast::Expr,
     state: LetState,
     scope: ScopeId,
+    /// Whether `#[allow(unused)]` is on it.
+    allowed: bool,
 }
 
 /// A port of a module instance, after flattening interfaces.
@@ -348,6 +353,8 @@ struct Elaborator<'a> {
     failed: HashSet<(Symbol, Params)>,
     /// The errors found, in the order found.
     errors: Vec<ElabError>,
+    /// Whether anything reads each declaration and assignment checked.
+    usage: Usage,
     /// The Verilog names modules have taken, elaborated or still being elaborated.
     taken: HashSet<Symbol>,
     /// The name a target's `name` or `--top-name` gives the top module.
@@ -456,6 +463,12 @@ struct Lowerer<'a, 'd> {
     undriven: HashSet<Symbol>,
     /// Whether the part of the body being lowered has looked up a failed name.
     touched: Cell<bool>,
+    /// The `let`s of the `comb` block or pipeline body being lowered, each
+    /// with whether a later expression reads it.
+    local_lets: Vec<(ast::Ident, Cell<bool>)>,
+    /// The name being assigned while a `comb` block stores into part of
+    /// it, which reading the rest of it doesn't count as a read of.
+    store_root: Option<Span>,
 }
 
 impl<'a, 'd> Lowerer<'a, 'd> {
@@ -519,6 +532,8 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             unknown: HashSet::new(),
             undriven: HashSet::new(),
             touched: Cell::new(false),
+            local_lets: Vec::new(),
+            store_root: None,
         }
     }
 }
@@ -530,43 +545,49 @@ struct Value {
 }
 
 /// Elaborates the program's top module and every module it instantiates.
-/// Adds the key of each item it instantiates to `reached`.
+/// Adds the key of each item it instantiates to `reached`, and what it
+/// finds read to `usage`.
 pub fn lower_design(
     program: &Program,
     resolver: &Resolver,
     top: Option<&TopRequest>,
     name: Option<&TopName>,
     reached: &mut HashSet<Symbol>,
+    usage: &mut Usage,
 ) -> Result<Design, Vec<ElabError>> {
     let choice = Choice::Top(top, name);
-    let lowered = Types::scope(|| rendered(elaborate(program, resolver, choice, reached)));
+    let lowered = Types::scope(|| rendered(elaborate(program, resolver, choice, reached, usage)));
     lowered.map(|elaborated| elaborated.expect("a top module gives a design").0)
 }
 
 /// Elaborates test module `test` as the top module, with its settings.
-/// Adds the key of each item it instantiates to `reached`.
+/// Adds the key of each item it instantiates to `reached`, and what it
+/// finds read to `usage`.
 pub fn lower_test(
     program: &Program,
     resolver: &Resolver,
     test: ItemId,
     reached: &mut HashSet<Symbol>,
+    usage: &mut Usage,
 ) -> Result<(Design, TestSettings), Vec<ElabError>> {
-    let lowered =
-        Types::scope(|| rendered(elaborate(program, resolver, Choice::Test(test), reached)));
+    let choice = Choice::Test(test);
+    let lowered = Types::scope(|| rendered(elaborate(program, resolver, choice, reached, usage)));
     lowered.map(|elaborated| elaborated.expect("a test gives a design"))
 }
 
 /// Elaborates, as top modules, the modules, pipelines and extern modules of
 /// the spool's own files whose keys are not in `reached` and whose generic
-/// parameters all have defaults. Returns the errors found.
+/// parameters all have defaults. Returns the errors found, and adds what
+/// it finds read to `usage`.
 pub fn check_unreached(
     program: &Program,
     resolver: &Resolver,
     reached: &HashSet<Symbol>,
+    usage: &mut Usage,
 ) -> Vec<ElabError> {
     let mut more = reached.clone();
     let choice = Choice::Unreached(reached);
-    let checked = Types::scope(|| rendered(elaborate(program, resolver, choice, &mut more)));
+    let checked = Types::scope(|| rendered(elaborate(program, resolver, choice, &mut more, usage)));
     checked.err().unwrap_or_default()
 }
 
@@ -640,6 +661,7 @@ fn elaborate(
     resolver: &Resolver,
     choice: Choice,
     reached: &mut HashSet<Symbol>,
+    usage: &mut Usage,
 ) -> Result<Option<(Design, TestSettings)>, Vec<ElabError>> {
     let mut errors = Vec::new();
     let declared: Vec<Declared> = resolver
@@ -714,8 +736,9 @@ fn elaborate(
         for (port, _) in declared_ports(&module.signature) {
             note(
                 &mut errors,
-                extern_module::check_names(&port.attributes, &["name"]),
+                extern_module::check_names(&port.attributes, &["name", "allow"]),
             );
+            note(&mut errors, allows_unused(&port.attributes));
         }
         let name = &module.signature.name;
         if is_test(item) {
@@ -1004,6 +1027,7 @@ fn elaborate(
         broken: Vec::new(),
         failed: HashSet::new(),
         errors: Vec::new(),
+        usage: std::mem::take(usage),
         program,
         resolver,
     };
@@ -1034,6 +1058,7 @@ fn elaborate(
     }
     let ids = elaborator.ids.keys().chain(&elaborator.failed);
     reached.extend(ids.map(|(key, _)| key.clone()));
+    *usage = std::mem::take(&mut elaborator.usage);
 
     if let (Choice::Top(..) | Choice::Test(_), Some(top)) = (choice, top)
         && elaborator.errors.is_empty()
@@ -1518,6 +1543,7 @@ impl<'a> Elaborator<'a> {
         };
 
         let start = self.errors.len();
+        let mark = self.usage.mark();
         self.active.push(key.clone());
         let lowered = match self.externs.get(&key.0).copied() {
             Some(definition) => {
@@ -1540,6 +1566,8 @@ impl<'a> Elaborator<'a> {
             None => lower(self, &key.0, item, key.1.clone(), budget),
         };
         self.active.pop();
+        // An instance that lowers without an error has settled its own.
+        self.usage.settle(mark, None);
 
         let trace = |failure: &mut ElabError| {
             if let Some(site) = site {
@@ -1847,6 +1875,25 @@ fn lower<'a>(
             Shape::Clock { .. } => unreachable!("only extern modules have `clock` ports"),
         };
         lowerer.define(&port.name, binding)?;
+    }
+
+    // Each input, each port of an interface type with input fields, and
+    // each pipeline parameter is checked for reads.
+    let usage = lowerer.elaborator.usage.mark();
+    for ((port, _), declared) in declared_ports(signature).zip(&ports.ports) {
+        let mut leaves = Vec::new();
+        declared.shape.leaves(&mut leaves);
+        let inputs = leaves.into_iter().filter(|&(input, _)| input);
+        let nodes: Vec<NodeId> = inputs.map(|(_, index)| input_values[index].node).collect();
+        if !nodes.is_empty() {
+            let kind = match (declared.input, pipeline) {
+                (true, Some(_)) => SignalKind::Parameter,
+                (true, None) => SignalKind::Input,
+                (false, _) => SignalKind::Fields(declared.shape.input_fields()),
+            };
+            let allowed = allows_unused(&port.attributes).unwrap_or(true);
+            lowerer.check_unused(kind, &port.name, allowed, Reads::Nodes(nodes));
+        }
     }
 
     // Without a body, the module stands in for one whose body has an
@@ -2168,6 +2215,9 @@ fn lower<'a>(
     let checked = lowerer
         .elaborator
         .check_reset_values(&module, &reset_values);
+    if checked.is_ok() {
+        lowerer.elaborator.usage.settle(usage, Some(&module));
+    }
     if let Err(failure) = checked {
         let elaborator = &mut *lowerer.elaborator;
         if failure.stops() {
@@ -2769,6 +2819,57 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
+    /// Checks the declaration of `name` for reads, as `reads` tells them,
+    /// unless `allowed` or its name starts with `_`.
+    fn check_unused(&mut self, kind: SignalKind, name: &ast::Ident, allowed: bool, reads: Reads) {
+        if allowed || !checked_name(&name.value) {
+            return;
+        }
+        let (warning, ineffective) = unused_signal(kind, &name.value, name.span);
+        self.elaborator.usage.add(warning, Some(ineffective), reads);
+    }
+
+    /// Binds block-local `let` `name` to the hardware value `value`. One of
+    /// a `comb` block or a pipeline's body is checked for reads, unless
+    /// `allowed` or its name starts with `_`.
+    fn bind_let(&mut self, name: &ast::Ident, value: Value, allowed: bool) {
+        let local = match self.tracks_lets() && !allowed && checked_name(&name.value) {
+            true => Local::Let(value, self.track_let(name)),
+            false => Local::Value(value),
+        };
+        self.bind_local(name.value.clone(), local);
+    }
+
+    /// Whether the `let`s being lowered are checked for reads: those of a
+    /// `comb` block or a pipeline's body, outside the functions it calls.
+    fn tracks_lets(&self) -> bool {
+        !self.isolated() && (self.comb.is_some() || self.pipeline.is_some())
+    }
+
+    /// Starts checking block-local `let` `name` for reads. Returns its index.
+    fn track_let(&mut self, name: &ast::Ident) -> usize {
+        self.local_lets.push((name.clone(), Cell::new(false)));
+        self.local_lets.len() - 1
+    }
+
+    /// Records that the expression at `at` reads block-local `let` `index`,
+    /// unless `at` is the name a `comb` block is storing into part of.
+    fn read_let(&self, index: usize, at: Span) {
+        if self.store_root != Some(at) {
+            self.local_lets[index].1.set(true);
+        }
+    }
+
+    /// Checks the block-local `let`s tracked from `mark` on.
+    fn settle_lets(&mut self, mark: usize) {
+        for (name, read) in self.local_lets.split_off(mark) {
+            let (warning, _) = unused_signal(SignalKind::Signal, &name.value, name.span);
+            self.elaborator
+                .usage
+                .add(warning, None, Reads::Known(read.get()));
+        }
+    }
+
     /// Records `failure` as an error of the instance, unless it follows
     /// from one already reported: a `Reported`, or an unknown name the
     /// instance has reported.
@@ -3023,14 +3124,25 @@ impl<'a> Lowerer<'a, '_> {
         }
         let attributes = &statement.attributes;
         match &statement.kind {
-            StmtKind::Reg { init: Some(_), .. } => check_names(attributes, &["name", "reset"])?,
-            StmtKind::Reg { .. } | StmtKind::Let { .. } => check_names(attributes, &["name"])?,
+            StmtKind::Reg { init: Some(_), .. } => {
+                check_names(attributes, &["name", "reset", "allow"])?
+            }
+            StmtKind::Reg { .. } | StmtKind::Let { .. } => {
+                check_names(attributes, &["name", "allow"])?
+            }
             _ => check_attributes(attributes, &[], &[])?,
         }
+        let allowed = allows_unused(attributes)?;
         match &statement.kind {
             StmtKind::Reg { name, ty, init } => {
                 self.request_pin(attributes, name)?;
-                self.declare_register(statement, name, ty, init)
+                self.declare_register(statement, name, ty, init)?;
+                let Some(Binding::Value(register)) = self.binding(&name.value) else {
+                    unreachable!("a register is bound to its node");
+                };
+                let reads = Reads::Nodes(vec![register.node]);
+                self.check_unused(SignalKind::Signal, name, allowed, reads);
+                Ok(())
             }
             StmtKind::Let { pattern, ty, value } => {
                 let name = match &pattern.kind {
@@ -3040,13 +3152,13 @@ impl<'a> Lowerer<'a, '_> {
                     _ => {
                         Lowerer::reject_destructured_pin(attributes, pattern)?;
                         let value = value.as_ref().expect("the parser requires a value");
-                        return self.declare_destructured(pattern, ty.as_ref(), value);
+                        return self.declare_destructured(pattern, ty.as_ref(), value, allowed);
                     }
                 };
                 self.request_pin(attributes, name)?;
 
                 let Some(value) = value else {
-                    return self.declare_valueless(name, ty.as_ref());
+                    return self.declare_valueless(name, ty.as_ref(), allowed);
                 };
 
                 if let ExprKind::Call { arguments, .. } = &value.kind
@@ -3094,6 +3206,7 @@ impl<'a> Lowerer<'a, '_> {
                     value,
                     state: LetState::Pending,
                     scope: self.current,
+                    allowed,
                 });
                 self.define(name, Binding::Let(index))
             }
@@ -3108,6 +3221,7 @@ impl<'a> Lowerer<'a, '_> {
         pattern: &'a ast::Pattern,
         ty: Option<&'a ast::Type>,
         value: &'a ast::Expr,
+        allowed: bool,
     ) -> ElabResult<()> {
         let index = self.destructured.len();
         self.destructured.push(Destructured {
@@ -3116,6 +3230,7 @@ impl<'a> Lowerer<'a, '_> {
             value,
             scope: self.current,
             state: PatternState::Pending,
+            allowed,
         });
 
         let mut bound = Vec::new();
@@ -3127,11 +3242,20 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// `let name: T;`: a placeholder wire, split per part if driven one part at a time.
-    fn declare_valueless(&mut self, name: &ast::Ident, ty: Option<&ast::Type>) -> ElabResult<()> {
+    fn declare_valueless(
+        &mut self,
+        name: &ast::Ident,
+        ty: Option<&ast::Type>,
+        allowed: bool,
+    ) -> ElabResult<()> {
         let Some(ty) = ty else {
             unreachable!("the parser requires a type or a value");
         };
+        let fields = self.let_slots.len();
         if self.declare_bundle(name, ty)? {
+            let nodes = self.let_slots[fields..].iter().map(|slot| slot.wire.node);
+            let reads = Reads::Nodes(nodes.collect());
+            self.check_unused(SignalKind::Signal, name, allowed, reads);
             return Ok(());
         }
         let index = self.let_slots.len();
@@ -3152,6 +3276,12 @@ impl<'a> Lowerer<'a, '_> {
             span: name.span,
         });
         self.split_elements(Target::Let(index));
+
+        // A `let` driven one element at a time is read through its elements.
+        let elements = self.let_slots[index].drivers.elements.iter().flatten();
+        let parts = elements.map(|&(element, _)| element);
+        let reads = Reads::Nodes(std::iter::once(wire.node).chain(parts).collect());
+        self.check_unused(SignalKind::Signal, name, allowed, reads);
         Ok(())
     }
 
@@ -3319,8 +3449,13 @@ impl<'a> Lowerer<'a, '_> {
             .iter()
             .rev()
             .find(|(bound, _)| *bound == name.value);
-        if let Some(&(_, Local::Value(value))) = local {
-            return Ok(self.read_in_stage(value));
+        match local {
+            Some(&(_, Local::Value(value))) => return Ok(self.read_in_stage(value)),
+            Some(&(_, Local::Let(value, index))) => {
+                self.read_let(index, name.span);
+                return Ok(self.read_in_stage(value));
+            }
+            _ => {}
         }
         match self.binding(&name.value) {
             Some(Binding::Value(value)) => Ok(value),
@@ -3521,6 +3656,8 @@ impl<'a> Lowerer<'a, '_> {
         };
 
         self.name_node(wire.node, &pending.name.value);
+        let reads = Reads::Nodes(vec![wire.node]);
+        self.check_unused(SignalKind::Signal, pending.name, pending.allowed, reads);
         if let Some(domain) = domain {
             let pin = domain::Pin::new(domain, pending.name, Some(pending.value.span));
             self.domain_pins.insert(wire.node, pin);
@@ -3759,6 +3896,7 @@ mod tests {
     mod statements;
     mod stdlib;
     mod type_parameters;
+    mod unused;
     mod wide;
 
     use super::*;

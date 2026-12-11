@@ -23,6 +23,7 @@ fn program_errors(files: &[(&str, &str)]) -> Vec<(usize, &'static str, String)> 
         .collect();
     let mut seen = HashSet::new();
     let mut diagnostics: Vec<Diagnostic> = check_sources(&sources, None, None)
+        .errors
         .into_iter()
         .map(Diagnostic::from)
         .filter(|diagnostic| seen.insert((diagnostic.span, diagnostic.message.clone())))
@@ -395,6 +396,7 @@ fn nesting_too_deep_stops_only_the_innermost_instance() {
         file: Symbol::from(""),
     }];
     let labels: Vec<String> = check_sources(&source, None, None)
+        .errors
         .into_iter()
         .map(Diagnostic::from)
         .filter(|diagnostic| diagnostic.code == "ValueOutOfRange")
