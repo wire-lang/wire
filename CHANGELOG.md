@@ -6,6 +6,13 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.7.0](https://github.com/wire-lang/wire/compare/v0.6.0...v0.7.0) (2026-12-11)
+
+### Features
+
+* cli: color diagnostics, warnings and test results
+* elab: warn about signals and assignments nothing reads
+
 ## [v0.6.0](https://github.com/wire-lang/wire/compare/v0.5.0...v0.6.0) (2026-12-10)
 
 ### Features
