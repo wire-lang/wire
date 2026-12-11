@@ -1,4 +1,4 @@
-// sim: --cycles 6 --set d=42 --set sel=1
+// sim: --cycles 6 --reset-cycles 0 --set d=42 --set sel=1
 domain Cold { clock: cclk, reset: crst sync high, init: unknown, period_ps: 20_000 }
 
 module Top(d: in u<8>, sel: in bool) -> (

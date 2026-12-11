@@ -44,7 +44,8 @@ use crate::ir::{Design, Port};
 use crate::sim::{SimError, Value, shown};
 use crate::source::{SourceMap, Span};
 use crate::spool::{Spool, TopName, TopRequest};
-use crate::testing::{Failure as TestFailure, missing_model, run_test, sim_diagnostic};
+use crate::testbench::level;
+use crate::testing::{Failure as TestFailure, Held, missing_model, run_test, sim_diagnostic};
 
 /// Compile and simulate wire designs
 #[derive(Debug, Clone, Bpaf)]
@@ -144,11 +145,15 @@ enum Command {
     /// Simulate the top module with constant inputs
     #[bpaf(command)]
     Sim {
-        /// Clock edges to simulate
+        /// Clock edges to simulate after the reset
         #[bpaf(short, long, argument("N"), fallback(8), display_fallback)]
         cycles: usize,
 
-        /// Drive an input or reset port
+        /// Edges to hold each reset for first, or 0 to assert no reset
+        #[bpaf(long, argument("K"), fallback(1), display_fallback)]
+        reset_cycles: u64,
+
+        /// Drive an input or reset port for the whole run
         #[bpaf(short, long, argument("PORT=VALUE"))]
         set: Vec<Assignment>,
 
@@ -408,6 +413,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         }
         Command::Sim {
             cycles,
+            reset_cycles,
             set,
             vcd,
             sources,
@@ -423,7 +429,12 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 Stream::Out => println!("{text}"),
                 Stream::Err => eprintln!("{text}"),
             };
-            run_sim(&loaded, cycles, &set, trace.as_deref(), &mut print)?;
+            let run = Run {
+                cycles,
+                reset_cycles,
+                set: &set,
+            };
+            run_sim(&loaded, run, trace.as_deref(), &mut print)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Formal {
@@ -1105,8 +1116,7 @@ enum Stream {
 /// `print`, and renders the errors that point into the sources.
 fn run_sim(
     loaded: &Loaded,
-    cycles: usize,
-    set: &[Assignment],
+    run: Run,
     vcd: Option<&Path>,
     print: &mut dyn FnMut(Stream, String),
 ) -> Result<(), Box<dyn Error>> {
@@ -1115,7 +1125,7 @@ fn run_sim(
         .design
         .simulation()
         .map_err(|missing| Rendered(missing_model(&missing).render(sources, color::stderr())))?;
-    simulate(&design, cycles, set, vcd, print).map_err(|error| match error {
+    simulate(&design, run, vcd, print).map_err(|error| match error {
         Failure::Sim(
             error @ (SimError::PoisonObserved { .. } | SimError::AssertionFailed { .. }),
         ) => {
@@ -1136,20 +1146,28 @@ enum Failure {
     Other(String),
 }
 
-/// Simulates `design` for `cycles` edge times with the inputs `set` gives,
-/// printing the outputs before each with `print`. With `vcd`, writes a
-/// trace there up to the first edge not simulated.
+/// What `wire sim` runs: `cycles` edge times after the resets it holds for
+/// `reset_cycles` edges each, with the ports that `set` drives.
+#[derive(Clone, Copy)]
+struct Run<'a> {
+    cycles: usize,
+    reset_cycles: u64,
+    set: &'a [Assignment],
+}
+
+/// Simulates `design` as `run` says, printing the outputs before each edge
+/// time with `print`. With `vcd`, writes a trace there up to the first edge
+/// not simulated.
 fn simulate(
     design: &Design,
-    cycles: usize,
-    set: &[Assignment],
+    run: Run,
     vcd: Option<&Path>,
     print: &mut dyn FnMut(Stream, String),
 ) -> Result<(), Failure> {
     let module = design.top();
     let mut simulator = sim::Simulator::new(design);
 
-    for Assignment { name, value } in set {
+    for Assignment { name, value } in run.set {
         if simulator.is_reset_port(name) {
             let level = match u8::try_from(value) {
                 Ok(0) => false,
@@ -1183,6 +1201,10 @@ fn simulate(
         simulator.set(name, bits)?;
     }
 
+    let held = Held::assert(design, &mut simulator, run.reset_cycles, |reset| {
+        run.set.iter().any(|assignment| assignment.name == reset)
+    });
+
     let cannot_write =
         |path: &Path, error| Failure::Other(format!("cannot write `{}`: {error}", path.display()));
     if let Some(path) = vcd {
@@ -1191,7 +1213,7 @@ fn simulate(
             .map_err(|error| cannot_write(path, error))?;
     }
 
-    let ran = run_cycles(&mut simulator, design, cycles, vcd.is_some(), print);
+    let ran = run_cycles(&mut simulator, design, held, run, vcd.is_some(), print);
     let closed = match vcd {
         Some(path) => simulator
             .close_vcd()
@@ -1208,20 +1230,26 @@ fn simulate(
     ran.and(closed)
 }
 
-/// Prints the outputs of `design`'s top module before each of `cycles`
-/// edge times and commits the edges. With `trace`, then runs up to the
-/// first edge not simulated, where the trace ends.
+/// Prints the outputs of `design`'s top module before each edge time and
+/// commits the edges: those up to the release of the last reset of `held`,
+/// then `run.cycles` more. Each line gives the levels of the resets of its
+/// domains first. With `trace`, then runs up to the first edge not
+/// simulated, where the trace ends.
 fn run_cycles(
     simulator: &mut sim::Simulator,
     design: &Design,
-    cycles: usize,
+    mut held: Held,
+    run: Run,
     trace: bool,
     print: &mut dyn FnMut(Stream, String),
 ) -> Result<(), Failure> {
     let module = design.top();
     let mut warned = vec![false; module.outputs.len()];
 
-    for _ in 0..cycles {
+    let resets = module.reset_domains();
+
+    let mut left = run.cycles;
+    while !held.is_empty() || left > 0 {
         let mut values = Vec::new();
 
         for (index, output) in module.outputs.iter().enumerate() {
@@ -1234,12 +1262,25 @@ fn run_cycles(
             values.push(format!("{}={}", output.name, shown(&value, output.signed)));
         }
 
-        let values = values.join(" ");
-
         let Some((time, domains)) = simulator.next_edge() else {
-            print(Stream::Out, values);
+            print(Stream::Out, values.join(" "));
             break;
         };
+
+        let mut levels = Vec::new();
+        for &id in domains.iter().filter(|id| resets.contains(id)) {
+            let Some(reset) = &design.domain(id).reset else {
+                continue;
+            };
+            let set = run.set.iter().find(|set| set.name == reset.name.as_str());
+            let high = match set {
+                Some(set) => set.value == BigInt::from(1),
+                None => level(reset, held.holds(id)),
+            };
+            levels.push(format!("{}={}", reset.name, u8::from(high)));
+        }
+        levels.extend(values);
+        let values = levels.join(" ");
 
         let ticking: Vec<&str> = domains
             .iter()
@@ -1250,6 +1291,11 @@ fn run_cycles(
             format!("{time:>9} ps [{}]: {values}", ticking.join(", ")),
         );
         simulator.step(domains[0])?;
+
+        if held.is_empty() {
+            left -= 1;
+        }
+        held.committed(design, simulator, &domains);
     }
 
     if trace && let Some((time, _)) = simulator.next_edge() {
@@ -1806,7 +1852,7 @@ module bad() { let t: u<4> = 400; }
             }",
         )
         .unwrap();
-        let ran = simulate(&design, 5, &[], Some(&path), &mut |_, _| {});
+        let ran = simulate(&design, run(5, 1, &[]), Some(&path), &mut |_, _| {});
         assert!(
             matches!(ran, Err(Failure::Sim(SimError::AssertionFailed { .. }))),
             "{ran:?}"
@@ -1826,10 +1872,165 @@ module bad() { let t: u<4> = 400; }
             module Top() -> (q: out bool) @D { reg r: bool = false; r.next = !r; q = r; }",
         )
         .unwrap();
-        simulate(&design, 2, &[], Some(&path), &mut |_, _| {}).unwrap();
+        simulate(&design, run(2, 1, &[]), Some(&path), &mut |_, _| {}).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.ends_with("#10\n1!\n0\"\n0#\n#15\n0!\n#20\n"), "{text}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn run(cycles: usize, reset_cycles: u64, set: &[Assignment]) -> Run<'_> {
+        Run {
+            cycles,
+            reset_cycles,
+            set,
+        }
+    }
+
+    /// What `wire sim` prints to standard output for `source` and `run`.
+    fn transcript(source: &str, run: Run) -> Vec<String> {
+        let design = crate::compile::compile(crate::source::SourceId::new(0), source).unwrap();
+        let mut lines = Vec::new();
+        let mut print = |stream, line: String| {
+            if matches!(stream, Stream::Out) {
+                lines.push(line.trim_start().to_string());
+            }
+        };
+        simulate(&design, run, None, &mut print).unwrap();
+        lines
+    }
+
+    fn set(name: &str, value: u8) -> Assignment {
+        Assignment {
+            name: name.to_string(),
+            value: BigInt::from(value),
+        }
+    }
+
+    /// `count` resets. `writes` counts every edge, in reset or not.
+    const RESETTABLE: &str = "domain D { clock: clk, reset: rst sync high, period_ps: 10 }
+        module Top() -> (count: out u<4>, writes: out u<4>) @D {
+            reg c: u<4> = 0;
+            c.next = c +% 1;
+            count = c;
+
+            #[read(async)]
+            mem m: [u<4>; 2] = [0; 2];
+            let now = m.read(0);
+            m.write(0, now +% 1);
+            writes = now;
+        }";
+
+    #[test]
+    fn sim_holds_each_reset_before_the_cycles_it_counts() {
+        assert_eq!(
+            transcript(RESETTABLE, run(2, 1, &[])),
+            [
+                "0 ps [D]: rst=1 count=0 writes=0",
+                "10 ps [D]: rst=0 count=0 writes=1",
+                "20 ps [D]: rst=0 count=1 writes=2",
+            ]
+        );
+        assert_eq!(
+            transcript(RESETTABLE, run(1, 3, &[])),
+            [
+                "0 ps [D]: rst=1 count=0 writes=0",
+                "10 ps [D]: rst=1 count=0 writes=1",
+                "20 ps [D]: rst=1 count=0 writes=2",
+                "30 ps [D]: rst=0 count=0 writes=3",
+            ]
+        );
+    }
+
+    #[test]
+    fn sim_without_reset_cycles_asserts_no_reset() {
+        assert_eq!(
+            transcript(RESETTABLE, run(2, 0, &[])),
+            [
+                "0 ps [D]: rst=0 count=0 writes=0",
+                "10 ps [D]: rst=0 count=1 writes=1"
+            ]
+        );
+    }
+
+    #[test]
+    fn sim_leaves_a_reset_that_is_set_at_its_level() {
+        assert_eq!(
+            transcript(RESETTABLE, run(2, 1, &[set("rst", 0)])),
+            [
+                "0 ps [D]: rst=0 count=0 writes=0",
+                "10 ps [D]: rst=0 count=1 writes=1"
+            ]
+        );
+        assert_eq!(
+            transcript(RESETTABLE, run(2, 1, &[set("rst", 1)])),
+            [
+                "0 ps [D]: rst=1 count=0 writes=0",
+                "10 ps [D]: rst=1 count=0 writes=1"
+            ]
+        );
+    }
+
+    #[test]
+    fn sim_releases_each_reset_after_edges_of_its_own_domain() {
+        let source = "domain Fast { clock: fclk, reset: frst sync high, period_ps: 10 }
+            domain Slow { clock: sclk, reset: srst sync high, period_ps: 30 }
+            module Top() -> (f: out u<4> @Fast, s: out u<4> @Slow) {
+                reg a: u<4> @Fast = 0;
+                a.next = a +% 1;
+                f = a;
+                reg b: u<4> @Slow = 0;
+                b.next = b +% 1;
+                s = b;
+            }";
+        assert_eq!(
+            transcript(source, run(2, 2, &[])),
+            [
+                "0 ps [Fast, Slow]: frst=1 srst=1 f=0 s=0",
+                "10 ps [Fast]: frst=1 f=0 s=0",
+                "20 ps [Fast]: frst=0 f=0 s=0",
+                "30 ps [Fast, Slow]: frst=0 srst=1 f=1 s=0",
+                "40 ps [Fast]: frst=0 f=2 s=0",
+                "50 ps [Fast]: frst=0 f=3 s=0",
+            ]
+        );
+    }
+
+    #[test]
+    fn sim_asserts_an_active_low_reset_at_0() {
+        let source = "domain D { clock: clk, reset: rst_n async low, init: unknown, period_ps: 10 }
+            module Top() -> (count: out u<4>) @D {
+                reg c: u<4> = 5;
+                c.next = c +% 1;
+                count = c;
+            }";
+        assert_eq!(
+            transcript(source, run(2, 1, &[])),
+            [
+                "0 ps [D]: rst_n=0 count=5",
+                "10 ps [D]: rst_n=1 count=5",
+                "20 ps [D]: rst_n=1 count=6"
+            ]
+        );
+        assert_eq!(
+            transcript(source, run(1, 0, &[])),
+            ["0 ps [D]: rst_n=1 count=x"]
+        );
+    }
+
+    #[test]
+    fn sim_of_a_design_without_a_clock_prints_its_outputs_once() {
+        let source = "module Top(a: in u<4>) -> (b: out u<4>) { b = a; }";
+        assert_eq!(transcript(source, run(3, 1, &[])), ["b=0"]);
+    }
+
+    #[test]
+    fn sim_resets_for_one_edge_unless_told() {
+        let cycles = |words: &[&str]| match command().run_inner(words).unwrap() {
+            Command::Sim { reset_cycles, .. } => reset_cycles,
+            _ => unreachable!("the command is `sim`"),
+        };
+        assert_eq!(cycles(&["sim"]), 1);
+        assert_eq!(cycles(&["sim", "--reset-cycles", "0"]), 0);
     }
 
     #[test]

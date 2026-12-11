@@ -1,6 +1,7 @@
-        0 ps [Sys, Half]: now=0 soon=1 pair=0 low=9 slow=0
-    10000 ps [Sys]: now=1 soon=2 pair=16 low=9 slow=0
-    20000 ps [Sys, Half]: now=2 soon=3 pair=32 low=9 slow=0
-    30000 ps [Sys]: now=3 soon=4 pair=48 low=9 slow=0
-    40000 ps [Sys, Half]: now=4 soon=5 pair=64 low=9 slow=0
-    50000 ps [Sys]: now=5 soon=6 pair=80 low=9 slow=0
+        0 ps [Sys, Half]: rst=1 rst_half=1 now=0 soon=1 pair=0 low=9 slow=0
+    10000 ps [Sys]: rst=0 now=0 soon=1 pair=0 low=9 slow=0
+    20000 ps [Sys, Half]: rst=0 rst_half=0 now=1 soon=2 pair=16 low=9 slow=0
+    30000 ps [Sys]: rst=0 now=2 soon=3 pair=32 low=9 slow=0
+    40000 ps [Sys, Half]: rst=0 rst_half=0 now=3 soon=4 pair=48 low=9 slow=0
+    50000 ps [Sys]: rst=0 now=4 soon=5 pair=64 low=9 slow=0
+    60000 ps [Sys, Half]: rst=0 rst_half=0 now=5 soon=6 pair=80 low=9 slow=0

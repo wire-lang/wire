@@ -1,6 +1,7 @@
-        0 ps [Sys, Pix, Fb]: p=0 locked=1 frame=0
-    10000 ps [Sys, Fb]: p=-21 locked=1 frame=1
-    20000 ps [Sys, Fb]: p=-42 locked=1 frame=1
-    30000 ps [Sys, Fb]: p=-63 locked=1 frame=1
-    40000 ps [Sys, Pix, Fb]: p=-84 locked=1 frame=1
-    50000 ps [Sys, Fb]: p=-105 locked=1 frame=2
+        0 ps [Sys, Pix, Fb]: rst=1 rst_pix=1 p=0 locked=1 frame=0
+    10000 ps [Sys, Fb]: rst=0 p=0 locked=1 frame=0
+    20000 ps [Sys, Fb]: rst=0 p=-21 locked=1 frame=0
+    30000 ps [Sys, Fb]: rst=0 p=-42 locked=1 frame=0
+    40000 ps [Sys, Pix, Fb]: rst=0 rst_pix=0 p=-63 locked=1 frame=0
+    50000 ps [Sys, Fb]: rst=0 p=-84 locked=1 frame=1
+    60000 ps [Sys, Fb]: rst=0 p=-105 locked=1 frame=1

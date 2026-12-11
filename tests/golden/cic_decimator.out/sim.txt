@@ -1,6 +1,7 @@
-        0 ps [Sys]: input_tready=1 output_tvalid=1 output_tdata=0
-    10000 ps [Sys]: input_tready=1 output_tvalid=0 output_tdata=0
-    20000 ps [Sys]: input_tready=1 output_tvalid=1 output_tdata=0
-    30000 ps [Sys]: input_tready=1 output_tvalid=0 output_tdata=0
-    40000 ps [Sys]: input_tready=1 output_tvalid=1 output_tdata=0
-    50000 ps [Sys]: input_tready=1 output_tvalid=0 output_tdata=5
+        0 ps [Sys]: rst=1 input_tready=1 output_tvalid=1 output_tdata=0
+    10000 ps [Sys]: rst=0 input_tready=1 output_tvalid=1 output_tdata=0
+    20000 ps [Sys]: rst=0 input_tready=1 output_tvalid=0 output_tdata=0
+    30000 ps [Sys]: rst=0 input_tready=1 output_tvalid=1 output_tdata=0
+    40000 ps [Sys]: rst=0 input_tready=1 output_tvalid=0 output_tdata=0
+    50000 ps [Sys]: rst=0 input_tready=1 output_tvalid=1 output_tdata=0
+    60000 ps [Sys]: rst=0 input_tready=1 output_tvalid=0 output_tdata=5

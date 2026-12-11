@@ -1,11 +1,12 @@
 warning: output `words_data` holds poison
-        0 ps [Sys, Pix]: words_valid=0 words_data=x ticks=0 started=0
-     4000 ps [Pix]: words_valid=0 words_data=x ticks=0 started=0
-     8000 ps [Pix]: words_valid=0 words_data=x ticks=0 started=0
-    10000 ps [Sys]: words_valid=0 words_data=x ticks=0 started=1
-    12000 ps [Pix]: words_valid=0 words_data=x ticks=0 started=1
-    16000 ps [Pix]: words_valid=0 words_data=x ticks=0 started=0
-    20000 ps [Sys, Pix]: words_valid=0 words_data=x ticks=1 started=0
-    24000 ps [Pix]: words_valid=0 words_data=x ticks=1 started=0
-    28000 ps [Pix]: words_valid=0 words_data=0 ticks=1 started=0
-    30000 ps [Sys]: words_valid=0 words_data=0 ticks=2 started=0
+        0 ps [Sys, Pix]: rst=1 prst=1 words_valid=0 words_data=x ticks=0 started=0
+     4000 ps [Pix]: prst=0 words_valid=0 words_data=x ticks=0 started=0
+     8000 ps [Pix]: prst=0 words_valid=0 words_data=x ticks=0 started=0
+    10000 ps [Sys]: rst=0 words_valid=0 words_data=x ticks=0 started=0
+    12000 ps [Pix]: prst=0 words_valid=0 words_data=x ticks=0 started=0
+    16000 ps [Pix]: prst=0 words_valid=0 words_data=x ticks=0 started=0
+    20000 ps [Sys, Pix]: rst=0 prst=0 words_valid=0 words_data=x ticks=0 started=1
+    24000 ps [Pix]: prst=0 words_valid=0 words_data=x ticks=0 started=0
+    28000 ps [Pix]: prst=0 words_valid=0 words_data=x ticks=0 started=0
+    30000 ps [Sys]: rst=0 words_valid=0 words_data=x ticks=1 started=0
+    32000 ps [Pix]: prst=0 words_valid=0 words_data=x ticks=1 started=0

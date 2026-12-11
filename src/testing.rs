@@ -54,6 +54,73 @@ pub fn run_test(design: &Design, settings: TestSettings, verilator: bool) -> Vec
     failures
 }
 
+/// The resets a run asserts at its start, each with the edges of its
+/// domain it is still held for.
+pub struct Held(Vec<(DomainId, u64)>);
+
+impl Held {
+    /// Asserts each of `design`'s resets whose domain has a clock and that
+    /// `kept` does not name, to hold it for `cycles` of its domain's edges.
+    pub fn assert(
+        design: &Design,
+        simulator: &mut Simulator,
+        cycles: u64,
+        kept: impl Fn(&str) -> bool,
+    ) -> Self {
+        let top = design.top();
+        let clocked = top.clocked_domains();
+        let mut held = Vec::new();
+        // A reset is held for edges of its domain, so only if the domain has a clock.
+        for id in top.reset_domains() {
+            let name = reset_name(design, id);
+            if cycles > 0 && clocked.contains(&id) && !kept(name) {
+                drive(design, simulator, id, true);
+                held.push((id, cycles));
+            }
+        }
+        Self(held)
+    }
+
+    /// Whether every reset is released.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the reset of `domain` is still held.
+    pub fn holds(&self, domain: DomainId) -> bool {
+        self.0.iter().any(|&(id, _)| id == domain)
+    }
+
+    /// Counts the committed edges of `edges` and releases each reset held
+    /// for long enough.
+    pub fn committed(&mut self, design: &Design, simulator: &mut Simulator, edges: &[DomainId]) {
+        for (id, left) in &mut self.0 {
+            if edges.contains(id) {
+                *left -= 1;
+            }
+            if *left == 0 {
+                drive(design, simulator, *id, false);
+            }
+        }
+        self.0.retain(|(_, left)| *left > 0);
+    }
+}
+
+/// The name of the reset of `domain`, which has one.
+fn reset_name(design: &Design, domain: DomainId) -> &str {
+    let reset = design.domain(domain).reset.as_ref();
+    reset.expect("the domain has a reset").name.as_str()
+}
+
+/// Asserts or releases the reset of `domain`, one of `design`'s resets.
+fn drive(design: &Design, simulator: &mut Simulator, domain: DomainId, asserted: bool) {
+    let reset = design.domain(domain).reset.as_ref();
+    let reset = reset.expect("the domain has a reset");
+    simulator
+        .set(reset.name.as_str(), Bits::from_bool(level(reset, asserted)))
+        .expect("the top module has the reset port of each domain in use");
+}
+
 /// Holds each domain's reset for `settings.reset_cycles` of its edges, then
 /// runs `settings.cycles` edges of the fastest domain. Returns the edge
 /// times it ran, and the error that stopped it, if one did.
@@ -62,31 +129,8 @@ fn simulate(
     settings: TestSettings,
     simulator: &mut Simulator,
 ) -> (Vec<Event>, Option<SimError>) {
-    let top = design.top();
-    let clocked = top.clocked_domains();
-    let mut resets = vec![false; design.domains.len()];
-    let mut held: Vec<(DomainId, u64)> = Vec::new();
-    // A reset is held for edges of its domain, so only if the domain has a clock.
-    for id in top.reset_domains() {
-        if clocked.contains(&id) && settings.reset_cycles > 0 {
-            held.push((id, settings.reset_cycles));
-            resets[id.0 as usize] = true;
-        }
-    }
-    let drive = |simulator: &mut Simulator, id: DomainId, asserted: bool| {
-        let reset = design
-            .domain(id)
-            .reset
-            .as_ref()
-            .expect("a held domain has a reset");
-        let level = Bits::from_bool(level(reset, asserted));
-        simulator
-            .set(reset.name.as_str(), level)
-            .expect("the top module has the reset port of each domain in use");
-    };
-    for &(id, _) in &held {
-        drive(simulator, id, true);
-    }
+    let clocked = design.top().clocked_domains();
+    let mut held = Held::assert(design, simulator, settings.reset_cycles, |_| false);
 
     // The smallest period, the first declared on a tie.
     let fastest = clocked
@@ -101,9 +145,12 @@ fn simulate(
             return (events, None);
         }
         let (_, edges) = simulator.next_edge().expect("a domain is in use");
+        let resets = (0..design.domains.len())
+            .map(|id| held.holds(DomainId(id as u32)))
+            .collect();
         events.push(Event {
             inputs: Vec::new(),
-            resets: resets.clone(),
+            resets,
             outputs: Vec::new(),
             edges: edges.clone(),
         });
@@ -114,16 +161,7 @@ fn simulate(
         if running && edges.iter().any(|&id| Some(id) == fastest) {
             ran += 1;
         }
-        for (id, left) in &mut held {
-            if edges.contains(id) {
-                *left -= 1;
-            }
-        }
-        for &(id, _) in held.iter().filter(|(_, left)| *left == 0) {
-            drive(simulator, id, false);
-            resets[id.0 as usize] = false;
-        }
-        held.retain(|(_, left)| *left > 0);
+        held.committed(design, simulator, &edges);
     }
 }
 

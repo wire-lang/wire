@@ -1,12 +1,13 @@
-        0 ps [Sys]: count=0 done=0
-    10000 ps [Sys]: count=1 done=0
-    20000 ps [Sys]: count=2 done=0
-    30000 ps [Sys]: count=3 done=0
-    40000 ps [Sys]: count=4 done=0
-    50000 ps [Sys]: count=5 done=0
-    60000 ps [Sys]: count=6 done=0
-    70000 ps [Sys]: count=7 done=0
-    80000 ps [Sys]: count=8 done=0
-    90000 ps [Sys]: count=9 done=1
-   100000 ps [Sys]: count=0 done=0
-   110000 ps [Sys]: count=1 done=0
+        0 ps [Sys]: rst=1 count=0 done=0
+    10000 ps [Sys]: rst=0 count=0 done=0
+    20000 ps [Sys]: rst=0 count=1 done=0
+    30000 ps [Sys]: rst=0 count=2 done=0
+    40000 ps [Sys]: rst=0 count=3 done=0
+    50000 ps [Sys]: rst=0 count=4 done=0
+    60000 ps [Sys]: rst=0 count=5 done=0
+    70000 ps [Sys]: rst=0 count=6 done=0
+    80000 ps [Sys]: rst=0 count=7 done=0
+    90000 ps [Sys]: rst=0 count=8 done=0
+   100000 ps [Sys]: rst=0 count=9 done=1
+   110000 ps [Sys]: rst=0 count=0 done=0
+   120000 ps [Sys]: rst=0 count=1 done=0

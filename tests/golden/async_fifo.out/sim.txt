@@ -1,7 +1,7 @@
 warning: output `rdata` holds poison
-        0 ps [Wr, Rd]: wfull=0 awfull=0 rdata=x rempty=1 arempty=0
-    10000 ps [Wr, Rd]: wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
-    20000 ps [Wr, Rd]: wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
-    30000 ps [Wr, Rd]: wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
-    40000 ps [Wr, Rd]: wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
-    50000 ps [Wr, Rd]: wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
+        0 ps [Wr, Rd]: wrst_n=0 rrst_n=0 wfull=0 awfull=0 rdata=x rempty=1 arempty=0
+    10000 ps [Wr, Rd]: wrst_n=0 rrst_n=0 wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
+    20000 ps [Wr, Rd]: wrst_n=0 rrst_n=0 wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
+    30000 ps [Wr, Rd]: wrst_n=0 rrst_n=0 wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
+    40000 ps [Wr, Rd]: wrst_n=0 rrst_n=0 wfull=0 awfull=0 rdata=5 rempty=1 arempty=0
+    50000 ps [Wr, Rd]: wrst_n=0 rrst_n=0 wfull=0 awfull=0 rdata=5 rempty=1 arempty=0

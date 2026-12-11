@@ -1,6 +1,7 @@
-        0 ps [Sys]: n=0
-    10000 ps [Sys]: n=1
-    20000 ps [Sys]: n=2
-    30000 ps [Sys]: n=3
-    40000 ps [Sys]: n=4
-    50000 ps [Sys]: n=5
+        0 ps [Sys]: rst=1 n=0
+    10000 ps [Sys]: rst=0 n=0
+    20000 ps [Sys]: rst=0 n=1
+    30000 ps [Sys]: rst=0 n=2
+    40000 ps [Sys]: rst=0 n=3
+    50000 ps [Sys]: rst=0 n=4
+    60000 ps [Sys]: rst=0 n=5

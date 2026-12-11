@@ -1,9 +1,9 @@
 warning: output `held` holds poison
 warning: output `joined` holds poison
 warning: output `warm` holds poison
-        0 ps [Sys, Cold]: held=x joined=0bxxxxxxxx00101010 low=42 picked=42 warm=x
+        0 ps [Sys, Cold]: crst=0 held=x joined=0bxxxxxxxx00101010 low=42 picked=42 warm=x
     10000 ps [Sys]: held=42 joined=10794 low=42 picked=42 warm=x
-    20000 ps [Sys, Cold]: held=42 joined=10794 low=42 picked=42 warm=x
+    20000 ps [Sys, Cold]: crst=0 held=42 joined=10794 low=42 picked=42 warm=x
     30000 ps [Sys]: held=42 joined=10794 low=42 picked=42 warm=x
-    40000 ps [Sys, Cold]: held=42 joined=10794 low=42 picked=42 warm=x
+    40000 ps [Sys, Cold]: crst=0 held=42 joined=10794 low=42 picked=42 warm=x
     50000 ps [Sys]: held=42 joined=10794 low=42 picked=42 warm=x

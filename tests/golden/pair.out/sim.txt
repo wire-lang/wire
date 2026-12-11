@@ -1,6 +1,7 @@
-        0 ps [Sys, Fast]: x=0 y=0
-    10000 ps [Sys, Fast]: x=1 y=1
-    20000 ps [Sys, Fast]: x=1 y=1
-    30000 ps [Sys, Fast]: x=1 y=1
-    40000 ps [Sys, Fast]: x=1 y=1
-    50000 ps [Sys, Fast]: x=1 y=1
+        0 ps [Sys, Fast]: rst=1 frst=1 x=0 y=0
+    10000 ps [Sys, Fast]: rst=0 frst=0 x=0 y=0
+    20000 ps [Sys, Fast]: rst=0 frst=0 x=1 y=1
+    30000 ps [Sys, Fast]: rst=0 frst=0 x=1 y=1
+    40000 ps [Sys, Fast]: rst=0 frst=0 x=1 y=1
+    50000 ps [Sys, Fast]: rst=0 frst=0 x=1 y=1
+    60000 ps [Sys, Fast]: rst=0 frst=0 x=1 y=1

@@ -1,11 +1,8 @@
 warning: output `o_RX_Count` holds poison
-warning: output `o_RX_DV` holds poison
-warning: output `o_RX_Byte` holds poison
-warning: output `o_SPI_Clk` holds poison
-warning: output `o_SPI_MOSI` holds poison
-warning: output `o_SPI_CS_n` holds poison
-        0 ps [Fpga]: o_TX_Ready=0 o_RX_Count=x o_RX_DV=x o_RX_Byte=x o_SPI_Clk=x o_SPI_MOSI=x o_SPI_CS_n=x
-tests/golden/spi_master/src/root.wire:73:13: error[PoisonObserved]: the test of this `match` arm is poison at 0 ps, in cycle 0 of `Fpga`
-   |
-73 |             State::Idle => {
-   |             ^^^^^^^^^^^
+        0 ps [Fpga]: i_Rst_L=0 o_TX_Ready=0 o_RX_Count=x o_RX_DV=0 o_RX_Byte=0 o_SPI_Clk=0 o_SPI_MOSI=0 o_SPI_CS_n=1
+    10000 ps [Fpga]: i_Rst_L=1 o_TX_Ready=0 o_RX_Count=0 o_RX_DV=0 o_RX_Byte=0 o_SPI_Clk=0 o_SPI_MOSI=0 o_SPI_CS_n=1
+    20000 ps [Fpga]: i_Rst_L=1 o_TX_Ready=0 o_RX_Count=0 o_RX_DV=0 o_RX_Byte=0 o_SPI_Clk=0 o_SPI_MOSI=0 o_SPI_CS_n=0
+    30000 ps [Fpga]: i_Rst_L=1 o_TX_Ready=0 o_RX_Count=0 o_RX_DV=0 o_RX_Byte=0 o_SPI_Clk=0 o_SPI_MOSI=1 o_SPI_CS_n=0
+    40000 ps [Fpga]: i_Rst_L=1 o_TX_Ready=0 o_RX_Count=0 o_RX_DV=0 o_RX_Byte=0 o_SPI_Clk=0 o_SPI_MOSI=1 o_SPI_CS_n=0
+    50000 ps [Fpga]: i_Rst_L=1 o_TX_Ready=0 o_RX_Count=0 o_RX_DV=0 o_RX_Byte=0 o_SPI_Clk=0 o_SPI_MOSI=1 o_SPI_CS_n=0
+    60000 ps [Fpga]: i_Rst_L=1 o_TX_Ready=0 o_RX_Count=0 o_RX_DV=0 o_RX_Byte=0 o_SPI_Clk=0 o_SPI_MOSI=1 o_SPI_CS_n=0

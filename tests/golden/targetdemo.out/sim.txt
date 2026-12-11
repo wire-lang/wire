@@ -1,4 +1,5 @@
-        0 ps [Sys]: count=0
-    10000 ps [Sys]: count=3
-    20000 ps [Sys]: count=6
-    30000 ps [Sys]: count=9
+        0 ps [Sys]: rst=1 count=0
+    10000 ps [Sys]: rst=0 count=0
+    20000 ps [Sys]: rst=0 count=3
+    30000 ps [Sys]: rst=0 count=6
+    40000 ps [Sys]: rst=0 count=9

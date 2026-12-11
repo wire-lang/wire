@@ -1,6 +1,7 @@
-        0 ps [Sys]: s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=1 tx_busy=0 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
-    10000 ps [Sys]: s_axis_tready=1 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
-    20000 ps [Sys]: s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
-    30000 ps [Sys]: s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
-    40000 ps [Sys]: s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
-    50000 ps [Sys]: s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
+        0 ps [Sys]: rst=1 s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=1 tx_busy=0 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
+    10000 ps [Sys]: rst=0 s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=1 tx_busy=0 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
+    20000 ps [Sys]: rst=0 s_axis_tready=1 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
+    30000 ps [Sys]: rst=0 s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
+    40000 ps [Sys]: rst=0 s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
+    50000 ps [Sys]: rst=0 s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0
+    60000 ps [Sys]: rst=0 s_axis_tready=0 m_axis_tvalid=0 m_axis_tdata=0 txd=0 tx_busy=1 rx_busy=0 rx_overrun_error=0 rx_frame_error=0

@@ -1,6 +1,7 @@
-        0 ps [Sys]: gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=0
-    10000 ps [Sys]: gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=1
-    20000 ps [Sys]: gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=2
-    30000 ps [Sys]: gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=3
-    40000 ps [Sys]: gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=4
-    50000 ps [Sys]: gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=5
+        0 ps [Sys]: rst=1 gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=0
+    10000 ps [Sys]: rst=0 gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=0
+    20000 ps [Sys]: rst=0 gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=1
+    30000 ps [Sys]: rst=0 gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=2
+    40000 ps [Sys]: rst=0 gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=3
+    50000 ps [Sys]: rst=0 gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=4
+    60000 ps [Sys]: rst=0 gray=19 swapped=724 decoded=2748 same=0 tagged=1449 cmd=5 count=5

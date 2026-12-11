@@ -1,8 +1,9 @@
 warning: output `old` holds poison
 warning: output `latest` holds poison
 warning: output `picked` holds poison
-        0 ps [Sys]: square=25 old=x latest=x glyph=60 count=0 picked=x
-tests/golden/memory_poison.wire:39:14: error[PoisonObserved]: the read address is poison at 0 ps, in cycle 0 of `Sys`
+        0 ps [Sys]: rst=1 square=25 old=x latest=x glyph=60 count=0 picked=x
+    10000 ps [Sys]: rst=0 square=25 old=0 latest=x glyph=60 count=0 picked=x
+tests/golden/memory_poison.wire:39:14: error[PoisonObserved]: the read address is poison at 10000 ps, in cycle 1 of `Sys`
    |
 39 |     picked = squares.read(latest[2:0]);
    |              ^^^^^^^^^^^^^^^^^^^^^^^^^

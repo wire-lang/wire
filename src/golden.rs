@@ -19,7 +19,7 @@ use std::process;
 
 use crate::spool;
 use crate::verilog::emit_verilog;
-use crate::{Command, Rendered, Sources, Stream, command, load, run_sim};
+use crate::{Command, Rendered, Run, Sources, Stream, command, load, run_sim};
 
 const CORPUS: &str = "tests/golden";
 
@@ -94,6 +94,7 @@ fn sim_command(case: &Case) -> Command {
 fn outputs(case: &Case) -> BTreeMap<String, String> {
     let Command::Sim {
         cycles,
+        reset_cycles,
         set,
         target,
         ..
@@ -120,7 +121,12 @@ fn outputs(case: &Case) -> BTreeMap<String, String> {
         transcript.push_str(&line);
         transcript.push('\n');
     };
-    if let Err(error) = run_sim(&loaded, cycles, &set, None, &mut print) {
+    let run = Run {
+        cycles,
+        reset_cycles,
+        set: &set,
+    };
+    if let Err(error) = run_sim(&loaded, run, None, &mut print) {
         transcript.push_str(&error_text(error.as_ref()));
     }
     files.insert("sim.txt".to_string(), transcript);

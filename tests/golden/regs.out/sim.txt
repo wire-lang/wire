@@ -1,6 +1,7 @@
-        0 ps [Sys]: rdata=0
-    10000 ps [Sys]: rdata=9
-    20000 ps [Sys]: rdata=9
-    30000 ps [Sys]: rdata=9
-    40000 ps [Sys]: rdata=9
-    50000 ps [Sys]: rdata=9
+        0 ps [Sys]: rst=1 rdata=0
+    10000 ps [Sys]: rst=0 rdata=0
+    20000 ps [Sys]: rst=0 rdata=9
+    30000 ps [Sys]: rst=0 rdata=9
+    40000 ps [Sys]: rst=0 rdata=9
+    50000 ps [Sys]: rst=0 rdata=9
+    60000 ps [Sys]: rst=0 rdata=9
