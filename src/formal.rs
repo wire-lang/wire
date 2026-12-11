@@ -267,8 +267,9 @@ impl Check<'_> {
                     |probe| match probe {
                         Probe::Node(node) => values[node.0 as usize].clone(),
                         Probe::Word(memory, index) => {
-                            let words = self.model.words[memory.0 as usize];
-                            Value::defined(replay.word(words, u64::from(index)).clone())
+                            let memory = memory.0 as usize;
+                            let word = self.model.word(&replay, memory, u64::from(index));
+                            Value::defined(word.clone())
                         }
                     },
                     |domain| levels[domain.0 as usize],

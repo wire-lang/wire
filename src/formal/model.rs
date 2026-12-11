@@ -10,6 +10,7 @@ use crate::ir::{
     ReadDuringWrite, ReadKind, ReduceOp, ResetKind, ResetPolarity, ShiftKind,
 };
 
+use super::eval::Replay;
 use super::system::{Binary, Sort, System, TermId, Unary};
 
 /// A check the simulator makes before an edge, which can fail.
@@ -40,6 +41,8 @@ pub struct Model {
     pub masks: Vec<TermId>,
     /// The array state of each memory's words, by flattened memory id.
     pub words: Vec<TermId>,
+    /// The overlay of each memory with contents for its first words only.
+    pub overlays: Vec<Option<Overlay>>,
     /// Each failure, in the order the simulator checks them, with the term
     /// that holds when it happens.
     pub failures: Vec<(Failure, TermId)>,
@@ -54,6 +57,17 @@ impl Model {
     /// The bad-state property of entry `index` of `covers`.
     pub fn cover_property(index: usize) -> usize {
         1 + index
+    }
+
+    /// Word `index` of memory `memory` at the replay's step.
+    pub fn word<'r>(&self, replay: &'r Replay, memory: usize, index: u64) -> &'r Bits {
+        if let Some(overlay) = self.overlays[memory] {
+            let given = index < u64::from(overlay.given);
+            if given && !replay.word(overlay.touched, index).bit(0) {
+                return replay.word(overlay.contents, index);
+            }
+        }
+        replay.word(self.words[memory], index)
     }
 }
 
@@ -79,6 +93,11 @@ pub fn build(design: &Design, module: &Module, domain: DomainId) -> Model {
         values: builder.values,
         masks: builder.masks,
         words: builder.memories.iter().map(|memory| memory.words).collect(),
+        overlays: builder
+            .memories
+            .iter()
+            .map(|memory| memory.overlay)
+            .collect(),
         failures: builder.failures,
         covers: builder.covers,
     }
@@ -97,6 +116,23 @@ struct Reset {
 struct MemoryState {
     words: TermId,
     masks: TermId,
+    overlay: Option<Overlay>,
+}
+
+/// The contents of a memory that has them for its first words only. Until
+/// something writes one of those words, a read sees it here instead of in
+/// the memory's arrays.
+#[derive(Debug, Clone, Copy)]
+pub struct Overlay {
+    /// An array that holds the contents, a constant.
+    pub contents: TermId,
+    /// How many words have contents.
+    pub given: u32,
+    /// The state of the array of flags that holds whether each word has been
+    /// written.
+    pub touched: TermId,
+    /// The one-bit state that holds once a write has poisoned every word.
+    pub poisoned: TermId,
 }
 
 /// Where an address points in a memory's arrays.
@@ -241,6 +277,7 @@ impl<'m> Builder<'m> {
             let words = self.system.state(sort, None);
             let masks = self.system.state(sort, None);
             let (zero, ones) = (self.system.zero(element), self.system.ones(element));
+            let mut overlay = None;
             if memory.init.is_empty() {
                 self.system.set_init(masks, ones);
             } else if memory.init.len() == memory.depth {
@@ -249,37 +286,93 @@ impl<'m> Builder<'m> {
                 // model checker's cost grows with the number of writes.
                 let common = most_common(&memory.init);
                 let fill = self.system.constant(common.clone());
-                let mut contents = fill;
-                for (address, word) in memory.init.iter().enumerate() {
-                    if word != common {
-                        if contents == fill {
-                            contents = self.constant_array(sort, fill);
-                        }
-                        let s = &mut self.system;
-                        let address = s.constant(Bits::from_u64(address as u64, index));
-                        let word = s.constant(word);
-                        contents = s.write(contents, address, word);
+                let contents = match memory.init.iter().all(|word| word == common) {
+                    true => fill,
+                    false => {
+                        let base = self.constant_array(sort, fill);
+                        self.write_words(base, &memory.init, &common)
                     }
-                }
+                };
                 self.system.set_init(words, contents);
                 self.system.set_init(masks, zero);
             } else {
-                // Words without contents start free.
-                let mut contents = self.system.state(sort, None);
-                self.system.set_next(contents, contents);
-                let mut defined = self.constant_array(sort, ones);
-                for (address, word) in memory.init.iter().enumerate() {
-                    let s = &mut self.system;
-                    let address = s.constant(Bits::from_u64(address as u64, index));
-                    let word = s.constant(word);
-                    contents = s.write(contents, address, word);
-                    defined = s.write(defined, address, zero);
-                }
-                self.system.set_init(words, contents);
-                self.system.set_init(masks, defined);
+                // Only the first words have contents. The arrays start as
+                // those of a memory without contents, and a read sees a word
+                // of the contents instead until something writes it, so the
+                // number of writes does not grow with the contents.
+                self.system.set_init(masks, ones);
+                let common = most_common(&memory.init);
+                let fill = self.system.constant(common.clone());
+                let base = self.constant_array(sort, fill);
+                let contents = self.write_words(base, &memory.init, &common);
+                let flags = Sort::Array { index, element: 1 };
+                let touched = self.system.state(flags, None);
+                let no = self.system.bool(false);
+                self.system.set_init(touched, no);
+                let poisoned = self.system.state(Sort::Bits(1), None);
+                self.system.set_init(poisoned, no);
+                overlay = Some(Overlay {
+                    contents,
+                    given: memory.init.len(),
+                    touched,
+                    poisoned,
+                });
             }
-            self.memories.push(MemoryState { words, masks });
+            self.memories.push(MemoryState {
+                words,
+                masks,
+                overlay,
+            });
         }
+    }
+
+    /// `array` with each word of `contents` that is not `skip` written at
+    /// its address.
+    fn write_words(&mut self, mut array: TermId, contents: &Contents, skip: &Bits) -> TermId {
+        let Sort::Array { index, .. } = self.system.sort(array) else {
+            unreachable!("words are written to an array");
+        };
+        for (address, word) in contents.iter().enumerate() {
+            if word != *skip {
+                let s = &mut self.system;
+                let address = s.constant(Bits::from_u64(address as u64, index));
+                let word = s.constant(word);
+                array = s.write(array, address, word);
+            }
+        }
+        array
+    }
+
+    /// The word and mask a read of memory `memory` sees at `index`, from the
+    /// arrays `words` and `masks` and, with an overlay, its flags `touched`.
+    /// A word of the contents that nothing has written comes from the overlay.
+    fn stored(
+        &mut self,
+        memory: usize,
+        (words, masks, touched): (TermId, TermId, Option<TermId>),
+        index: TermId,
+    ) -> (TermId, TermId) {
+        let s = &mut self.system;
+        let (word, mask) = (s.read(words, index), s.read(masks, index));
+        let (Some(overlay), Some(touched)) = (self.memories[memory].overlay, touched) else {
+            return (word, mask);
+        };
+        let Sort::Array { index: width, .. } = s.sort(words) else {
+            unreachable!("a memory is an array");
+        };
+        let given = s.constant(Bits::from_u64(u64::from(overlay.given), width));
+        let inside = s.binary(Binary::Ult, index, given);
+        let written = s.read(touched, index);
+        let unwritten = s.not(written);
+        let fresh = s.and(inside, unwritten);
+        let content = s.read(overlay.contents, index);
+        let element = s.width(word);
+        let (zero, ones) = (s.zero(element), s.ones(element));
+        let content_mask = s.ite(overlay.poisoned, ones, zero);
+        (
+            s.ite(fresh, content, word),
+            s.ite(fresh, content_mask, mask),
+        )
     }
 
     /// Starts a reader: a node, register, memory port or property. Each
@@ -502,17 +595,24 @@ impl<'m> Builder<'m> {
                 address,
                 kind: ReadKind::Async,
             } => {
-                let MemoryState { words, masks } = self.memories[memory.0 as usize];
+                let memory_index = memory.0 as usize;
+                let MemoryState {
+                    words,
+                    masks,
+                    overlay,
+                } = self.memories[memory_index];
                 let depth = self.module.memory(memory).depth;
                 let address_value = self.read(address);
                 let address_mask = self.mask(address);
                 let at = self.locate(address_value, depth, words);
-                let value = self.read_word(words, at);
+                let touched = overlay.map(|overlay| overlay.touched);
+                let (word, word_mask) =
+                    self.stored(memory_index, (words, masks, touched), at.index);
+                let value = self.chosen_outside(word, at);
                 let s = &mut self.system;
                 let unknown = s.any(address_mask);
                 let outside = s.not(at.inside);
                 let poisoned = s.or(unknown, outside);
-                let word_mask = s.read(masks, at.index);
                 let ones = s.ones(width);
                 (value, s.ite(poisoned, ones, word_mask))
             }
@@ -650,10 +750,9 @@ impl<'m> Builder<'m> {
         Location { index, inside }
     }
 
-    /// The word of `words` at `at`. Past the last word, the value is chosen.
-    fn read_word(&mut self, words: TermId, at: Location) -> TermId {
+    /// `word`, read at `at`. Past the last word, the value is chosen.
+    fn chosen_outside(&mut self, word: TermId, at: Location) -> TermId {
         let s = &mut self.system;
-        let word = s.read(words, at.index);
         if at.inside == s.bool(true) {
             return word;
         }
@@ -789,12 +888,17 @@ impl<'m> Builder<'m> {
     /// ports write in order, and a bit two of them write takes any value.
     fn memory(&mut self, index: usize) {
         let memory = &self.module.memories[index];
-        let MemoryState { words, masks } = self.memories[index];
+        let MemoryState {
+            words,
+            masks,
+            overlay,
+        } = self.memories[index];
         let (depth, width) = (memory.depth, memory.width);
         let sort = self.system.sort(words);
 
         let mut contents = words;
         let mut defined = masks;
+        let mut touched = overlay.map(|overlay| overlay.touched);
         // Whether a port poisons every word.
         let mut everything = Vec::new();
         // Each earlier port's enable, location, whether the simulator sees
@@ -813,6 +917,7 @@ impl<'m> Builder<'m> {
                 self.mask(port.data),
             );
             let at = self.locate(address, depth, words);
+            let (old, old_mask) = self.stored(index, (contents, defined, touched), at.index);
             let s = &mut self.system;
             let (lo, part) = (port.lo, s.width(data));
 
@@ -844,11 +949,12 @@ impl<'m> Builder<'m> {
                     data = s.ite(clash, mixed, data);
                 }
             }
-            let old = s.read(contents, at.index);
             let word = place(s, old, data, lo);
             let writes = s.and(enable, at.inside);
-            let written = s.write(contents, at.index, word);
-            contents = s.ite(writes, written, contents);
+            if touched.is_none() {
+                let written = s.write(contents, at.index, word);
+                contents = s.ite(writes, written, contents);
+            }
 
             // A poisoned or outside address with an enable that is not a
             // defined 0 poisons every word. A poisoned enable poisons the
@@ -866,10 +972,27 @@ impl<'m> Builder<'m> {
                 let marked = s.or(part_mask, shared);
                 part_mask = s.ite(clash, marked, part_mask);
             }
-            let old_mask = s.read(defined, at.index);
             let word_mask = place(s, old_mask, part_mask, lo);
-            let marked = s.write(defined, at.index, word_mask);
-            defined = s.ite(writes_word, marked, defined);
+            match touched {
+                None => {
+                    let marked = s.write(defined, at.index, word_mask);
+                    defined = s.ite(writes_word, marked, defined);
+                }
+                Some(flags) => {
+                    // A word that changes moves out of the overlay whole,
+                    // its value and its mask together.
+                    let changes = s.or(writes, writes_word);
+                    let word = s.ite(writes, word, old);
+                    let word_mask = s.ite(writes_word, word_mask, old_mask);
+                    let written = s.write(contents, at.index, word);
+                    contents = s.ite(changes, written, contents);
+                    let marked = s.write(defined, at.index, word_mask);
+                    defined = s.ite(changes, marked, defined);
+                    let yes = s.bool(true);
+                    let flagged = s.write(flags, at.index, yes);
+                    touched = Some(s.ite(changes, flagged, flags));
+                }
+            }
 
             earlier.push((enable, at, writes_word, (lo, part)));
         }
@@ -882,6 +1005,11 @@ impl<'m> Builder<'m> {
         let after = self.system.ite(everything, poisoned, defined);
         self.system.set_next(words, contents);
         self.system.set_next(masks, after);
+        if let (Some(overlay), Some(touched)) = (overlay, touched) {
+            self.system.set_next(overlay.touched, touched);
+            let poisoned = self.system.or(overlay.poisoned, everything);
+            self.system.set_next(overlay.poisoned, poisoned);
+        }
 
         for (node, definition) in self.module.nodes.iter().enumerate() {
             let NodeKind::MemRead {
@@ -899,11 +1027,12 @@ impl<'m> Builder<'m> {
             let (value, mask) = self.registers[node].expect("every sync read has a state");
             let (address_value, address_mask) = (self.read(address), self.mask(address));
             let at = self.locate(address_value, depth, words);
-            let (from, from_masks) = match policy {
-                ReadDuringWrite::Old => (words, masks),
-                ReadDuringWrite::New => (contents, defined),
+            let from = match policy {
+                ReadDuringWrite::Old => (words, masks, overlay.map(|overlay| overlay.touched)),
+                ReadDuringWrite::New => (contents, defined, touched),
             };
-            let word = self.read_word(from, at);
+            let (word, word_mask) = self.stored(index, from, at.index);
+            let word = self.chosen_outside(word, at);
             let s = &mut self.system;
             s.set_init(mask, ones);
             let address_known = s.none(address_mask);
@@ -912,7 +1041,6 @@ impl<'m> Builder<'m> {
                 let untouched = s.not(everything);
                 valid = s.and(valid, untouched);
             }
-            let word_mask = s.read(from_masks, at.index);
             let loaded_mask = s.ite(valid, word_mask, ones);
             s.set_next(value, word);
             s.set_next(mask, loaded_mask);

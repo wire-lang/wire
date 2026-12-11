@@ -629,28 +629,6 @@ fn the_model_computes_what_the_simulator_does_with_masked_writes() {
     }
 }
 
-#[test]
-fn memory_contents_are_written_over_their_most_common_word() {
-    let source = "module T(a: in u<3>) -> (q: out u<4>) {
-            #[read(sync)]
-            mem rom: [u<4>; 8] = [7, 0, 0, 5, 0, 0, 7, 0];
-            q = rom.read(a);
-        }";
-    let design = design(source);
-    let (module, model) = built(&design);
-
-    let writes = model.system.terms.iter();
-    let writes = writes.filter(|term| matches!(term, Term::Write { .. }));
-    assert_eq!(writes.count(), 3);
-
-    let [(domain, _)] = used_domains(&module)[..] else {
-        panic!("the design uses one domain");
-    };
-    for seed in 0..16 {
-        compare(&design, &module, domain, seed);
-    }
-}
-
 const COUNTER: &str = "module T(up: in bool) -> (y: out u<4>) {
         reg n: u<4> = 0;
         n.next = if up { n +% 1 } else { n };
@@ -856,7 +834,72 @@ fn observed_poison_is_a_counterexample() {
 }
 
 #[test]
-fn memory_contents_write_only_the_words_that_differ_from_the_first() {
+#[ignore = "needs Pono"]
+fn contents_of_the_first_words_hold_and_the_rest_take_any_value() {
+    let file = words_file(&["3", "6"]);
+    let source = |word: u32| {
+        format!(
+            "module T(a: in u<2>) -> (y: out u<4>) {{
+                #[read(async), init_file(\"{}\")]
+                mem m: [u<4>; 4];
+                y = m.read(a);
+                assert m.read({word}) == 6;
+            }}",
+            file.display()
+        )
+    };
+    let (lines, passed, _) = formal(&source(1), 4, false);
+    assert!(passed, "{lines:#?}");
+    let (lines, passed, _) = formal(&source(2), 4, false);
+    assert!(!passed);
+    assert_eq!(
+        lines,
+        [
+            "        0 ps [Sys]: rst=1 a=0",
+            "    10000 ps [Sys]: rst=0 a=0",
+            "AssertionFailed: `assert` failed at 10000 ps, in cycle 1 of `Sys`",
+            "formal result: FAILED. counterexample in cycle 1",
+        ]
+    );
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn a_counterexample_trace_holds_words_of_the_contents() {
+    let file = words_file(&["3", "6"]);
+    let source = format!(
+        "module T(we: in bool, wa: in u<2>, wd: in u<4>) -> (y: out u<4>) {{
+            #[read(async), init_file(\"{}\")]
+            mem m: [u<4>; 4];
+            comb {{ if we {{ m.write(wa, wd); }} }}
+            y = m.read(0);
+            assert m.read(1) != 9;
+        }}",
+        file.display()
+    );
+    let (lines, passed, trace) = formal(&source, 4, true);
+    assert!(!passed, "{lines:#?}");
+    let trace = fs::read_to_string(trace).expect("the trace is written");
+    let code = |name: &str| {
+        let line = trace
+            .lines()
+            .find(|line| line.contains(&format!(" {name} [3:0] $end")))
+            .unwrap_or_else(|| panic!("{name} is declared: {trace}"));
+        line.split(' ').nth(3).unwrap().to_string()
+    };
+    let (first, second) = (code("m[0]"), code("m[1]"));
+    // The edge at 0 writes word 1, and the initial dump holds its commit.
+    // Word 0 is still the one the contents give.
+    let changes = trace.split_once("$enddefinitions $end\n").unwrap().1;
+    let dump = changes.split_once("$end\n").unwrap().0;
+    assert!(dump.contains(&format!("\nb0011 {first}\n")), "{trace}");
+    assert!(dump.contains(&format!("\nb1001 {second}\n")), "{trace}");
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn memory_contents_write_only_the_words_that_differ_from_the_most_common() {
     let rom = |contents: &str| {
         format!(
             "module T(a: in u<4>) -> (q: out u<4>) {{
@@ -869,7 +912,8 @@ fn memory_contents_write_only_the_words_that_differ_from_the_first() {
         )
     };
     let varied = "[5, 5, 9, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 7]";
-    for (contents, expected) in [("[5; 16]", 0), (varied, 2)] {
+    let code = "[7, 0, 0, 5, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0]";
+    for (contents, expected) in [("[5; 16]", 0), (varied, 2), (code, 3)] {
         let design = design(&rom(contents));
         let (module, model) = built(&design);
         let writes = model
@@ -884,4 +928,83 @@ fn memory_contents_write_only_the_words_that_differ_from_the_first() {
             compare(&design, &module, domain, seed);
         }
     }
+}
+
+/// A file in a new scratch directory that holds `words`, one per line.
+fn words_file(words: &[&str]) -> std::path::PathBuf {
+    let file = scratch_directory().join("words.hex");
+    fs::write(&file, words.join("\n")).expect("the file is written");
+    file
+}
+
+#[test]
+fn contents_of_the_first_words_write_only_the_words_that_differ() {
+    let file = words_file(&["5", "5", "9", "5", "0", "5"]);
+    let source = format!(
+        "module T(a: in u<12>) -> (q: out u<8>) {{
+            #[read(sync), init_file(\"{}\")]
+            mem rom: [u<8>; 4096];
+            q = rom.read(a);
+        }}",
+        file.display()
+    );
+    let design = design(&source);
+    let (module, model) = built(&design);
+
+    let writes = model.system.terms.iter();
+    let writes = writes.filter(|term| matches!(term, Term::Write { .. }));
+    assert_eq!(writes.count(), 2);
+
+    let [(domain, _)] = used_domains(&module)[..] else {
+        panic!("the design uses one domain");
+    };
+    for seed in 0..8 {
+        compare(&design, &module, domain, seed);
+    }
+    let _ = fs::remove_dir_all(file.parent().unwrap());
+}
+
+#[test]
+fn the_model_computes_what_the_simulator_does_with_contents_of_the_first_words() {
+    // Memories of each read kind with contents for three of their eight
+    // words. Masked and whole writes move words out of the contents. `c`
+    // writes data read from its own words, which may be poison.
+    let file = words_file(&["05", "2a", "05"]);
+    let source = format!(
+        "type W = [u<2>; 3];
+        type K = [bool; 3];
+        module T(
+            we: in bool, a: in u<3>, d: in u<6>, k: in u<3>,
+            b: in u<3>, e: in u<6>, ra: in u<3>,
+        ) -> (x: out u<6>, y: out u<6>, z: out u<6>) {{
+            #[read(sync), read_during_write(new), init_file(\"{file}\")]
+            mem n: [W; 8];
+            comb {{ if we {{ n.write(a, W::from_bits(d), K::from_bits(k)); }} }}
+            n.write(b, W::from_bits(e));
+            x = n.read(ra).bits();
+
+            #[read(sync), read_during_write(old), init_file(\"{file}\")]
+            mem o: [W; 8];
+            comb {{ if we {{ o.write(a, W::from_bits(d), K::from_bits(k)); }} }}
+            y = o.read(ra).bits();
+
+            #[read(async), init_file(\"{file}\")]
+            mem c: [W; 8];
+            let word = c.read(ra);
+            comb {{ if we {{ c.write(a, word, K::from_bits(k)); }} }}
+            c.write(b, W::from_bits(e));
+            z = c.read(b).bits();
+        }}",
+        file = file.display()
+    );
+    let design = design(&source);
+    let (module, model) = built(&design);
+    assert!(model.overlays.iter().all(Option::is_some));
+    let [(domain, _)] = used_domains(&module)[..] else {
+        panic!("the design uses one domain");
+    };
+    for seed in 0..32 {
+        compare(&design, &module, domain, seed);
+    }
+    let _ = fs::remove_dir_all(file.parent().unwrap());
 }
