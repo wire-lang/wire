@@ -3971,11 +3971,12 @@ pub fn is_keyword(name: &str) -> bool {
     KEYWORDS.binary_search(&name).is_ok()
 }
 
-/// Escapes names that are reserved in Verilog or SystemVerilog, e.g. `bit`
-/// becomes `\bit `. The trailing space ends the escaped identifier.
+/// Escapes names that are reserved in Verilog or SystemVerilog, and
+/// `randomize`, which Verilator lexes as a keyword: `bit` becomes `\bit `.
+/// The trailing space ends the escaped identifier.
 pub fn ident(name: &Symbol) -> Cow<'_, str> {
     let name = name.as_str();
-    if is_keyword(name) {
+    if is_keyword(name) || name == "randomize" {
         Cow::Owned(format!("\\{name} "))
     } else {
         Cow::Borrowed(name)

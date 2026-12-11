@@ -105,6 +105,14 @@ fn a_pinned_keyword_is_escaped() {
 }
 
 #[test]
+fn randomize_is_escaped() {
+    let source = "#[params(randomize = 1)] extern module Ip(x: in bool) -> (y: out bool);
+        #[top] module Top(x: in bool) -> (b: out bool) { b = Ip(x); }";
+    let text = top_verilog(source);
+    assert!(text.contains("Ip #(.\\randomize (1)) "), "{text}");
+}
+
+#[test]
 fn names_are_pinned_in_generate_branches_and_single_iterations() {
     let source = "module Top(a: in u<4>) -> (b: out u<4>, c: out u<4>) {
             const ON: bool = true;
