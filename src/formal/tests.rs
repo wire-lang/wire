@@ -594,6 +594,28 @@ fn the_model_computes_what_the_simulator_does_with_masked_writes() {
     }
 }
 
+#[test]
+fn memory_contents_are_written_over_their_most_common_word() {
+    let source = "module T(a: in u<3>) -> (q: out u<4>) {
+            #[read(sync)]
+            mem rom: [u<4>; 8] = [7, 0, 0, 5, 0, 0, 7, 0];
+            q = rom.read(a);
+        }";
+    let design = design(source);
+    let (module, model) = built(&design);
+
+    let writes = model.system.terms.iter();
+    let writes = writes.filter(|term| matches!(term, Term::Write { .. }));
+    assert_eq!(writes.count(), 3);
+
+    let [(domain, _)] = used_domains(&module)[..] else {
+        panic!("the design uses one domain");
+    };
+    for seed in 0..16 {
+        compare(&design, &module, domain, seed);
+    }
+}
+
 const COUNTER: &str = "module T(up: in bool) -> (y: out u<4>) {
         reg n: u<4> = 0;
         n.next = if up { n +% 1 } else { n };

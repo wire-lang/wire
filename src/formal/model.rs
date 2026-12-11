@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use crate::bits::Bits;
 use crate::ir::{
-    AssertionKind, BinaryOp, Design, DomainId, Init, Limit, Module, NodeId, NodeKind,
+    AssertionKind, BinaryOp, Contents, Design, DomainId, Init, Limit, Module, NodeId, NodeKind,
     ReadDuringWrite, ReadKind, ReduceOp, ResetKind, ResetPolarity, ShiftKind,
 };
 
@@ -241,14 +241,14 @@ impl<'m> Builder<'m> {
             if memory.init.is_empty() {
                 self.system.set_init(masks, ones);
             } else if memory.init.len() == memory.depth {
-                // Every word has contents: an array of the first word, with
-                // the words that differ from it written over it. A model
-                // checker's cost grows with the number of writes.
-                let first = memory.init.get(0).expect("a memory has a word");
-                let fill = self.system.constant(first.clone());
+                // Every word has contents: an array of the most common word,
+                // with the words that differ from it written over it. A
+                // model checker's cost grows with the number of writes.
+                let common = most_common(&memory.init);
+                let fill = self.system.constant(common.clone());
                 let mut contents = fill;
                 for (address, word) in memory.init.iter().enumerate() {
-                    if word != first {
+                    if word != common {
                         if contents == fill {
                             contents = self.constant_array(sort, fill);
                         }
@@ -1061,4 +1061,18 @@ fn place(s: &mut System, word: TermId, part: TermId, lo: u32) -> TermId {
         placed = s.concat(high, placed);
     }
     placed
+}
+
+/// The word that occurs most often in `contents`, the lowest-addressed of
+/// those that tie.
+fn most_common(contents: &Contents) -> Bits {
+    let mut counts: HashMap<Bits, (usize, usize)> = HashMap::new();
+    for (address, word) in contents.iter().enumerate() {
+        counts.entry(word).or_insert((0, address)).0 += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|&(_, (count, first))| (count, std::cmp::Reverse(first)))
+        .map(|(word, _)| word)
+        .expect("a memory has a word")
 }
