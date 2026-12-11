@@ -17,7 +17,16 @@ use crate::source::{SourceId, SourceMap, Span};
 pub const MANIFEST: &str = "wire.toml";
 
 /// Names no declaration, package or spool may have.
-pub const RESERVED_NAMES: [&str; 3] = ["std", "this", "root"];
+pub const RESERVED_NAMES: [&str; 8] = [
+    "std",
+    "this",
+    "root",
+    "super",
+    "mailbox",
+    "process",
+    "randomize",
+    "semaphore",
+];
 
 /// The sources of a spool, or of a single file compiled without one.
 #[derive(Debug)]
@@ -66,6 +75,9 @@ impl TopName {
         }
         if crate::verilog::is_keyword(text) {
             return Err(format!("`{text}` is a Verilog keyword"));
+        }
+        if RESERVED_NAMES.contains(&text) {
+            return Err(format!("`{text}` is a reserved name"));
         }
         Ok(TopName {
             name: Symbol::from(text),
@@ -824,6 +836,14 @@ top = 'Top'
             invalid(&target("\"logic\"")),
             "`logic` is a Verilog keyword"
         );
+        assert_eq!(
+            invalid(&target("\"mailbox\"")),
+            "`mailbox` is a reserved name"
+        );
+        assert_eq!(
+            invalid(&target("\"process\"")),
+            "`process` is a reserved name"
+        );
         assert_eq!(invalid(&target("4")), "`name` is not a string");
     }
 
@@ -958,6 +978,7 @@ top = 'Top'
         assert_eq!(name_problem("/// x"), Some("is not an identifier"));
         assert_eq!(name_problem("5"), Some("is not an identifier"));
         assert_eq!(name_problem("root"), Some("is reserved"));
+        assert_eq!(name_problem("semaphore"), Some("is reserved"));
         assert_eq!(name_problem(""), Some("is not an identifier"));
     }
 

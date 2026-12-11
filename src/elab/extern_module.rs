@@ -361,11 +361,13 @@ impl ExternalNames {
 
 impl<'a> Lowerer<'a, '_> {
     /// The external name `#[name("NAME")]` gives, a compile-time `str` that
-    /// is a Verilog identifier, else `InvalidAttributeArguments`.
+    /// is a Verilog identifier, else `InvalidAttributeArguments`, and not a
+    /// reserved name, else `ReservedName`.
     pub(super) fn external_name(&self, attribute: &ast::Attribute) -> ElabResult<(Symbol, Span)> {
         let expr = super::attribute_argument(attribute, NAME_ARGUMENTS)?;
         match super::comptime::require(expr, self.names())? {
             Comptime::Str(name) if crate::verilog::is_identifier(name.as_str()) => {
+                super::check_reserved_text(&name, expr.span)?;
                 Ok((name, expr.span))
             }
             _ => Err(invalid_attribute_arguments(attribute, NAME_ARGUMENTS)),

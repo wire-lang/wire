@@ -634,7 +634,12 @@ fn ambiguous_top(name: &Option<Symbol>) -> String {
 
 fn reserved(name: &Symbol) -> String {
     match name.as_str() {
-        "std" | "this" => format!("`{name}` is reserved: Verilator rejects it as a name"),
+        "std" | "this" | "super" => {
+            format!("`{name}` is reserved: Verilator rejects it as a name")
+        }
+        "mailbox" | "process" | "randomize" | "semaphore" => {
+            format!("`{name}` is reserved: it brings in Verilator's built-in package `std`")
+        }
         "root" => format!("`{name}` is reserved: it starts a path from the root package"),
         _ => {
             format!("`{name}` contains `__` or ends in `_`, which generated Verilog names reserve")

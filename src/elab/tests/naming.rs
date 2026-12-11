@@ -105,6 +105,33 @@ fn a_pinned_keyword_is_escaped() {
 }
 
 #[test]
+fn a_pinned_reserved_name_is_reserved() {
+    for (statement, name) in [
+        (r#"#[name("super")] let w = a;"#, "super"),
+        (
+            r#"#[name("process")] reg w: bool = false; w.next = a;"#,
+            "process",
+        ),
+        (
+            r#"#[name("mailbox")] mem w: [bool; 2]; w.write(0, a);"#,
+            "mailbox",
+        ),
+        (r#"#[name("randomize")] let w = Inner(a);"#, "randomize"),
+    ] {
+        let source = format!(
+            "module Inner(x: in bool) -> (y: out bool) {{ y = x; }}
+            #[top] module Top(a: in bool) -> (b: out bool) {{ {statement} b = a; }}"
+        );
+        assert_eq!(
+            lower_error(&source),
+            ElabErrorKind::ReservedName(Symbol::from(name)),
+            "{statement}"
+        );
+        assert_eq!(error_text(&source), format!("\"{name}\""));
+    }
+}
+
+#[test]
 fn randomize_is_escaped() {
     let source = "#[params(randomize = 1)] extern module Ip(x: in bool) -> (y: out bool);
         #[top] module Top(x: in bool) -> (b: out bool) { b = Ip(x); }";

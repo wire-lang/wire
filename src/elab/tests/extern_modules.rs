@@ -208,6 +208,28 @@ fn parameters_are_compile_time_values() {
 }
 
 #[test]
+fn a_reserved_external_name_is_reserved() {
+    let ports = "(a: in u<8>, b: in u<8>) -> (y: out u<8>)";
+    for (attributes, name) in [
+        (r#"#[name("randomize")]"#, "randomize"),
+        (r#"#[name("std")]"#, "std"),
+    ] {
+        let source = instantiated("", attributes, ports);
+        assert_eq!(
+            lower_error(&source),
+            ElabErrorKind::ReservedName(Symbol::from(name))
+        );
+        assert_eq!(error_text(&source), format!("\"{name}\""));
+    }
+    let source = instantiated(
+        "",
+        "",
+        r#"(#[name("semaphore")] a: in u<8>, b: in u<8>) -> (y: out u<8>)"#,
+    );
+    assert_eq!(error_text(&source), "\"semaphore\"");
+}
+
+#[test]
 fn invalid_name_and_params_attributes() {
     let ports = "(a: in u<8>, b: in u<8>) -> (y: out u<8>)";
     let invalid = |attributes: &str| {

@@ -1300,13 +1300,16 @@ const BUILT_IN_TYPES: [&str; 9] = [
     "bool", "u", "s", "Index", "uint", "int", "str", "clock", "reset",
 ];
 
-/// `ReservedName` if the declared `name` is `std`, `this` or `root`.
+/// `ReservedName` if the declared `name` is a reserved name.
 fn check_reserved_word(name: &ast::Ident) -> ElabResult<()> {
-    match crate::spool::RESERVED_NAMES.contains(&name.value.as_str()) {
-        true => Err(error(
-            ElabErrorKind::ReservedName(name.value.clone()),
-            name.span,
-        )),
+    check_reserved_text(&name.value, name.span)
+}
+
+/// `ReservedName` at `span` if `name`, declared or given by `#[name]`, is a
+/// reserved name.
+fn check_reserved_text(name: &Symbol, span: Span) -> ElabResult<()> {
+    match crate::spool::RESERVED_NAMES.contains(&name.as_str()) {
+        true => Err(error(ElabErrorKind::ReservedName(name.clone()), span)),
         false => Ok(()),
     }
 }

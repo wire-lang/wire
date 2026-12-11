@@ -278,3 +278,49 @@ fn std_and_this_are_reserved() {
         "`this` is reserved: Verilator rejects it as a name"
     );
 }
+
+#[test]
+fn names_verilator_rejects_are_reserved() {
+    for name in ["super", "mailbox", "process", "randomize", "semaphore"] {
+        for source in [
+            format!("module {name}() -> (y: out bool) {{ y = true; }}"),
+            format!("module M({name}: in bool) -> (y: out bool) {{ y = {name}; }}"),
+            format!("module M() -> ({name}: out bool) {{ {name} = true; }}"),
+            format!("module M() -> (y: out bool) {{ let {name} = true; y = {name}; }}"),
+            format!(
+                "module M() -> (y: out bool) {{ reg {name}: bool = false; {name}.next = !{name}; y = {name}; }}"
+            ),
+            format!("module M() -> (y: out bool) {{ mem {name}: [bool; 2]; y = {name}.read(0); }}"),
+            format!(
+                "module I() -> (y: out bool) {{ y = true; }} #[top] module M() -> (y: out bool) {{ let {name} = I(); y = {name}.y; }}"
+            ),
+            format!(
+                "domain D {{ clock: {name} }} module M() -> (y: out bool @D) {{ reg r: bool @D = false; r.next = !r; y = r; }}"
+            ),
+            format!(
+                "domain D {{ clock: clk, reset: {name} sync high }} module M() -> (y: out bool @D) {{ reg r: bool @D = false; r.next = !r; y = r; }}"
+            ),
+            format!(
+                "struct S {{ {name}: bool }} module M(p: in S) -> (y: out bool) {{ y = true; }}"
+            ),
+            format!("module M() -> (y: out bool) {{ y = {{ let {name} = true; {name} }}; }}"),
+        ] {
+            let error = lower_source(&source).unwrap_err();
+            assert_eq!(
+                error.kind,
+                ElabErrorKind::ReservedName(Symbol::from(name)),
+                "{source}"
+            );
+            let span = &source[error.span.start as usize..error.span.end as usize];
+            assert_eq!(span, name, "{source}");
+        }
+    }
+    assert_eq!(
+        ElabErrorKind::ReservedName(Symbol::from("super")).to_string(),
+        "`super` is reserved: Verilator rejects it as a name"
+    );
+    assert_eq!(
+        ElabErrorKind::ReservedName(Symbol::from("process")).to_string(),
+        "`process` is reserved: it brings in Verilator's built-in package `std`"
+    );
+}

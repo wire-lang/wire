@@ -4005,7 +4005,7 @@ const VERILATOR_RESERVED: &[&str] = &[
 
 /// Sorted list of reserved keywords (IEEE 1800-2017, a superset of IEEE 1364-2005).
 #[rustfmt::skip]
-const KEYWORDS: &[&str] = &[
+pub(crate) const KEYWORDS: &[&str] = &[
     "accept_on", "alias", "always", "always_comb", "always_ff", "always_latch", "and", "assert",
     "assign", "assume", "automatic", "before", "begin", "bind", "bins", "binsof", "bit", "break",
     "buf", "bufif0", "bufif1", "byte", "case", "casex", "casez", "cell", "chandle", "checker",

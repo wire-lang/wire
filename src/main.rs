@@ -1584,6 +1584,11 @@ module Core<const W: uint>(x: in u<W>) -> (y: out u<W>, z: out bool) {
             error.to_string(),
             "`--top-name`: `wire` is a Verilog keyword"
         );
+        let error = load_named(&single, None, Some("randomize")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "`--top-name`: `randomize` is a reserved name"
+        );
         let error = load_named(&single, None, Some("a.b")).unwrap_err();
         assert_eq!(
             error.to_string(),

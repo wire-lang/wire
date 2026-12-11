@@ -268,7 +268,10 @@ impl PortNames {
             _ => return Err(invalid()),
         };
         let identifier = |expr: &ast::Expr| match super::comptime::require(expr, names)? {
-            Comptime::Str(name) if crate::verilog::is_identifier(name.as_str()) => Ok(name),
+            Comptime::Str(name) if crate::verilog::is_identifier(name.as_str()) => {
+                super::check_reserved_text(&name, expr.span)?;
+                Ok(name)
+            }
             _ => Err(invalid()),
         };
 

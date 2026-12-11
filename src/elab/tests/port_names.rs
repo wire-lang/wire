@@ -160,6 +160,26 @@ fn port_names_are_identifiers_after_at_most_one_name() {
 }
 
 #[test]
+fn a_reserved_port_name_is_reserved() {
+    for (attribute, name) in [
+        (r#"#[name("super")] x: in u<8>"#, "super"),
+        (r#"#[name("process")] s: in Stream<u<8>>"#, "process"),
+        (
+            r#"#[name(valid = "mailbox")] s: in Stream<u<8>>"#,
+            "mailbox",
+        ),
+    ] {
+        let source = program("", &format!("({attribute}) -> ()"), "");
+        assert_eq!(
+            lower_error(&source),
+            ElabErrorKind::ReservedName(Symbol::from(name)),
+            "{attribute}"
+        );
+        assert_eq!(error_text(&source), format!("\"{name}\""));
+    }
+}
+
+#[test]
 fn a_field_the_interface_lacks_is_unknown() {
     let source = program(
         "",

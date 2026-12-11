@@ -2884,6 +2884,391 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     }
 
+    /// The names the top level of the package `std` declares in the
+    /// installed Verilator's `verilated_std.sv`.
+    fn verilator_std_names() -> Vec<String> {
+        let output = Command::new("verilator")
+            .args(["--getenv", "VERILATOR_ROOT"])
+            .output()
+            .expect("run verilator");
+        let root = String::from_utf8_lossy(&output.stdout);
+        let path = Path::new(root.trim()).join("include/verilated_std.sv");
+        let text = fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("cannot read `{}`: {error}", path.display()));
+
+        let mut names = Vec::new();
+        let mut inside = false;
+        let mut blocks = 0usize;
+        let mut braces = 0usize;
+        for line in text.lines() {
+            let line = line.split("//").next().unwrap_or("");
+            let words: Vec<&str> = line
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .filter(|word| !word.is_empty())
+                .collect();
+            let qualifiers = ["static", "virtual", "local", "protected", "automatic"];
+            let mut rest = words
+                .iter()
+                .copied()
+                .skip_while(|word| qualifiers.contains(word));
+            let first = rest.next();
+            let top = inside && blocks == 0 && braces == 0;
+            match first {
+                Some("package") if words.get(1) == Some(&"std") => inside = true,
+                Some("endpackage") => inside = false,
+                Some("class") => {
+                    if top {
+                        names.extend(rest.next().map(str::to_owned));
+                    }
+                    blocks += 1;
+                }
+                Some("function" | "task") => {
+                    if top {
+                        let head = line.split(['(', ';']).next().unwrap_or(line);
+                        let mut words = head
+                            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                            .filter(|word| !word.is_empty());
+                        names.extend(words.next().map(str::to_owned));
+                    }
+                    // A `pure` or `extern` method has no body.
+                    if !words.contains(&"pure") && !words.contains(&"extern") {
+                        blocks += 1;
+                    }
+                }
+                Some("endclass" | "endfunction" | "endtask") => blocks -= 1,
+                Some("typedef") if top && !line.contains('{') => {
+                    names.extend(words.last().map(|word| (*word).to_owned()));
+                }
+                _ => {}
+            }
+            let closed = line.matches('}').count();
+            if inside && blocks == 0 && braces > 0 && braces <= closed {
+                names.extend(words.first().map(|word| (*word).to_owned()));
+            }
+            braces = (braces + line.matches('{').count()).saturating_sub(closed);
+        }
+        for item in ["mailbox", "process", "randomize", "semaphore"] {
+            assert!(
+                names.iter().any(|name| name == item),
+                "no `{item}` in `{}`: {names:?}",
+                path.display()
+            );
+        }
+        names
+    }
+
+    /// A Wire source with `names` in one position of the Verilog output.
+    type Position = fn(&[&str]) -> String;
+
+    /// `a ^ b ^ ...`, or `false` for no terms.
+    fn xor(terms: impl IntoIterator<Item = String>) -> String {
+        let terms: Vec<String> = terms.into_iter().collect();
+        match terms.is_empty() {
+            true => "false".to_owned(),
+            false => terms.join(" ^ "),
+        }
+    }
+
+    /// Bit `i % 8` of the input `a`.
+    fn bit(i: usize) -> String {
+        format!("a[{}]", i % 8)
+    }
+
+    const NAME_POSITIONS: &[(&str, Position)] = &[
+        ("top input", |names| {
+            let ports: Vec<String> = names.iter().map(|n| format!("{n}: in bool")).collect();
+            let y = xor(names.iter().map(|n| n.to_string()));
+            format!(
+                "#[top] module Top({}) -> (y: out bool) {{ y = {y}; }}",
+                ports.join(", ")
+            )
+        }),
+        ("top output", |names| {
+            let ports: Vec<String> = names.iter().map(|n| format!("{n}: out bool")).collect();
+            let body: String = names.iter().map(|n| format!("{n} = a; ")).collect();
+            format!(
+                "#[top] module Top(a: in bool) -> ({}) {{ {body}}}",
+                ports.join(", ")
+            )
+        }),
+        ("top inout", |names| {
+            let ports: String = names.iter().map(|n| format!(", {n}: inout bool")).collect();
+            let body: String = names.iter().map(|n| format!("Pad(a, {n}); ")).collect();
+            format!(
+                "extern module Pad(o: in bool, io: inout bool) -> ();
+                #[top] module Top(a: in bool{ports}) -> () {{ {body}}}"
+            )
+        }),
+        ("submodule port", |names| {
+            let inputs: Vec<String> = names.iter().map(|n| format!("{n}: in bool")).collect();
+            let outputs: Vec<String> = names.iter().map(|n| format!("{n}: out bool")).collect();
+            let drive: String = names.iter().map(|n| format!("{n} = a; ")).collect();
+            let read = xor(names.iter().map(|n| n.to_string()));
+            let fields: Vec<String> = names.iter().map(|n| format!("s.{n}")).collect();
+            format!(
+                "module In({}) -> (y: out bool) {{ y = {read}; }}
+                module Out(a: in bool) -> ({}) {{ {drive}}}
+                #[top] module Top(a: in bool) -> (y: out bool) {{ let s = Out(a); y = In({}); }}",
+                inputs.join(", "),
+                outputs.join(", "),
+                fields.join(", ")
+            )
+        }),
+        ("let", |names| {
+            let body: String = (names.iter().enumerate())
+                .map(|(i, n)| format!("let {n} = {} ^ b[{}]; ", bit(i), i / 8 % 8))
+                .collect();
+            let y = xor(names.iter().map(|n| n.to_string()));
+            format!(
+                "#[top] module Top(a: in u<8>, b: in u<8>) -> (y: out bool) {{ {body}y = {y}; }}"
+            )
+        }),
+        ("reg", |names| {
+            let body: String = (names.iter().enumerate())
+                .map(|(i, n)| format!("reg {n}: bool = false; {n}.next = {}; ", bit(i)))
+                .collect();
+            let y = xor(names.iter().map(|n| n.to_string()));
+            format!("#[top] module Top(a: in u<8>) -> (y: out bool) {{ {body}y = {y}; }}")
+        }),
+        ("mem", |names| {
+            let body: String = (names.iter().enumerate())
+                .map(|(i, n)| format!("mem {n}: [bool; 2]; {n}.write(w, {}); ", bit(i)))
+                .collect();
+            let y = xor(names.iter().map(|n| format!("{n}.read(r)")));
+            format!(
+                "#[top] module Top(a: in u<8>, w: in u<1>, r: in u<1>) -> (y: out bool) {{ {body}y = {y}; }}"
+            )
+        }),
+        ("instance", |names| {
+            let body: String = (names.iter().enumerate())
+                .map(|(i, n)| format!("let {n} = Inner({}); ", bit(i)))
+                .collect();
+            let y = xor(names.iter().map(|n| format!("{n}.y")));
+            format!(
+                "module Inner(x: in bool) -> (y: out bool) {{ y = !x; }}
+                #[top] module Top(a: in u<8>) -> (y: out bool) {{ {body}y = {y}; }}"
+            )
+        }),
+        ("pinned name", |names| {
+            let mut body = String::new();
+            let mut reads = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                let (statement, read) = match i % 4 {
+                    0 => (format!("let v{i} = {};", bit(i)), format!("v{i}")),
+                    1 => (
+                        format!("reg v{i}: bool = false; v{i}.next = {};", bit(i)),
+                        format!("v{i}"),
+                    ),
+                    2 => (
+                        format!("mem v{i}: [bool; 2]; v{i}.write(w, {});", bit(i)),
+                        format!("v{i}.read(r)"),
+                    ),
+                    _ => (format!("let v{i} = Inner({});", bit(i)), format!("v{i}.y")),
+                };
+                body += &format!("#[name(\"{n}\")] {statement} ");
+                reads.push(read);
+            }
+            format!(
+                "module Inner(x: in bool) -> (y: out bool) {{ y = !x; }}
+                #[top] module Top(a: in u<8>, w: in u<1>, r: in u<1>) -> (y: out bool) {{ {body}y = {}; }}",
+                xor(reads)
+            )
+        }),
+        ("pinned port name", |names| {
+            let ports: Vec<String> = (names.iter().enumerate())
+                .map(|(i, n)| format!("#[name(\"{n}\")] p{i}: in bool"))
+                .collect();
+            let y = xor((0..names.len()).map(|i| format!("p{i}")));
+            format!(
+                "#[top] module Top({}) -> (y: out bool) {{ y = {y}; }}",
+                ports.join(", ")
+            )
+        }),
+        ("module name", |names| {
+            let modules: String = names
+                .iter()
+                .map(|n| format!("module {n}(x: in bool) -> (y: out bool) {{ y = !x; }}\n"))
+                .collect();
+            let y = xor(names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| format!("{n}({})", bit(i))));
+            format!("{modules}#[top] module Top(a: in u<8>) -> (y: out bool) {{ y = {y}; }}")
+        }),
+        ("clock name", |names| {
+            let domains: String = (names.iter().enumerate())
+                .map(|(i, n)| format!("domain D{i} {{ clock: {n} }}\n"))
+                .collect();
+            let outputs: Vec<String> = (0..names.len())
+                .map(|i| format!("o{i}: out bool @D{i}"))
+                .collect();
+            let body: String = (0..names.len())
+                .map(|i| format!("reg r{i}: bool @D{i} = false; r{i}.next = !r{i}; o{i} = r{i}; "))
+                .collect();
+            format!(
+                "{domains}#[top] module Top() -> ({}) {{ {body}}}",
+                outputs.join(", ")
+            )
+        }),
+        ("reset name", |names| {
+            let domains: String = (names.iter().enumerate())
+                .map(|(i, n)| {
+                    let kind = if i % 2 == 0 { "sync" } else { "async" };
+                    format!("domain D{i} {{ clock: c{i}, reset: {n} {kind} high }}\n")
+                })
+                .collect();
+            let outputs: Vec<String> = (0..names.len())
+                .map(|i| format!("o{i}: out bool @D{i}"))
+                .collect();
+            let body: String = (0..names.len())
+                .map(|i| format!("reg r{i}: bool @D{i} = false; r{i}.next = !r{i}; o{i} = r{i}; "))
+                .collect();
+            format!(
+                "{domains}#[top] module Top() -> ({}) {{ {body}}}",
+                outputs.join(", ")
+            )
+        }),
+        ("extern module", |names| {
+            let mut items = String::new();
+            let mut reads = Vec::new();
+            for (i, n) in names.iter().enumerate() {
+                items += &format!("extern module {n}(x: in bool) -> (y: out bool);\n");
+                items +=
+                    &format!("#[name(\"{n}\")] extern module E{i}(x: in bool) -> (y: out bool);\n");
+                reads.push(format!("{n}({})", bit(i)));
+                reads.push(format!("E{i}({})", bit(i)));
+            }
+            let ports: Vec<String> = names.iter().map(|n| format!("{n}: in bool")).collect();
+            let params: Vec<String> = (names.iter().enumerate())
+                .map(|(i, n)| format!("{n} = {i}"))
+                .collect();
+            items += &format!("extern module P({}) -> (y: out bool);\n", ports.join(", "));
+            items += &format!(
+                "#[params({})] extern module Q(x: in bool) -> (y: out bool);\n",
+                params.join(", ")
+            );
+            let arguments: Vec<String> = (0..names.len()).map(bit).collect();
+            reads.push(format!("P({})", arguments.join(", ")));
+            reads.push("Q(a[0])".to_owned());
+            format!(
+                "{items}#[top] module Top(a: in u<8>) -> (y: out bool) {{ y = {}; }}",
+                xor(reads)
+            )
+        }),
+    ];
+
+    /// Modules that stand for the extern modules of `NAME_POSITIONS`.
+    fn black_boxes(position: &str, names: &[&str]) -> Vec<(String, String)> {
+        let module = |name: &str, text: String| {
+            (
+                format!("{name}.v"),
+                format!("{TIMESCALE}\n{text}\nendmodule\n"),
+            )
+        };
+        let mut files = Vec::new();
+        match position {
+            "top inout" => files.push(module(
+                "Pad",
+                "module Pad(input wire o, inout wire io);\n    assign io = o;".to_owned(),
+            )),
+            "extern module" => {
+                for name in names {
+                    files.push(module(
+                        name,
+                        format!(
+                            "module {}(input wire x, output wire y);\n    assign y = x;",
+                            ident(&Symbol::from(*name))
+                        ),
+                    ));
+                }
+                let ports: Vec<String> = names
+                    .iter()
+                    .map(|n| format!("input wire {}", ident(&Symbol::from(*n))))
+                    .collect();
+                let read: Vec<String> = names
+                    .iter()
+                    .map(|n| ident(&Symbol::from(*n)).into_owned())
+                    .collect();
+                files.push(module(
+                    "P",
+                    format!(
+                        "module P({}, output wire y);\n    assign y = {};",
+                        ports.join(", "),
+                        read.join(" ^ ")
+                    ),
+                ));
+                let params: Vec<String> = names
+                    .iter()
+                    .map(|n| format!("parameter {} = 0", ident(&Symbol::from(*n))))
+                    .collect();
+                files.push(module(
+                    "Q",
+                    format!(
+                        "/* verilator lint_off UNUSEDPARAM */\nmodule Q #({}) (input wire x, output wire y);\n    assign y = x;",
+                        params.join(", ")
+                    ),
+                ));
+            }
+            _ => {}
+        }
+        files
+    }
+
+    /// Every Verilog keyword, reserved name and name of Verilator's package
+    /// `std` that Wire accepts in a position lints there. An extern module's
+    /// parameter is declared in Verilog the design doesn't emit, so a name is
+    /// tried as one only where Wire accepts it as an extern module's name.
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn names_wire_accepts_lint_in_every_position() {
+        let std_names = verilator_std_names();
+        let mut candidates: Vec<&str> = crate::verilog::KEYWORDS.to_vec();
+        candidates.extend(crate::spool::RESERVED_NAMES);
+        candidates.extend(std_names.iter().map(String::as_str));
+        candidates.sort_unstable();
+        candidates.dedup();
+
+        let mut failures = Vec::new();
+        for &(position, source) in NAME_POSITIONS {
+            let accepted: Vec<&str> = candidates
+                .iter()
+                .copied()
+                .filter(|name| compile(SourceId::new(0), &source(&[name])).is_ok())
+                .collect();
+            for reserved in crate::spool::RESERVED_NAMES {
+                if accepted.contains(&reserved) {
+                    failures.push(format!(
+                        "{position}: Wire accepts the reserved name `{reserved}`"
+                    ));
+                }
+            }
+            if !accepted.contains(&"wire")
+                && position != "module name"
+                && position != "extern module"
+            {
+                failures.push(format!("{position}: Wire rejects the keyword `wire`"));
+            }
+            let design = match compile(SourceId::new(0), &source(&accepted)) {
+                Ok(design) => design,
+                Err(_) => {
+                    failures.push(format!(
+                        "{position}: the names Wire accepts one by one don't compile together"
+                    ));
+                    continue;
+                }
+            };
+            let mut files: Vec<(String, String)> = emit_verilog(&design)
+                .into_iter()
+                .map(|(name, text)| (format!("{name}.v"), text))
+                .collect();
+            files.extend(black_boxes(position, &accepted));
+            if let Err(error) = lint(&files) {
+                failures.push(format!("{position}:\n{error}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
     /// Runs `verilator --lint-only -Wall` on `files` in a scratch directory.
     fn lint(files: &[(String, String)]) -> Result<(), String> {
         let directory = scratch_directory();
