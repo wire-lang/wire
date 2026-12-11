@@ -1,6 +1,7 @@
 //! `wire lsp`: the language server.
 
 mod analysis;
+mod completion;
 mod features;
 mod index;
 #[cfg(test)]
@@ -25,18 +26,19 @@ use lsp_types::request::{
 };
 use lsp_types::{
     CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
-    Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
-    DocumentFormattingParams, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents,
-    HoverParams, HoverProviderCapability, InitializeParams, InsertTextFormat, InsertTextMode,
-    Location, MarkupContent, MarkupKind, NumberOrString, OneOf, Position, PositionEncodingKind,
-    PublishDiagnosticsParams, Range, ReferenceParams, ServerCapabilities,
-    TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
+    CompletionTextEdit, Diagnostic as LspDiagnostic, DiagnosticRelatedInformation,
+    DiagnosticSeverity, DocumentFormattingParams, Documentation, GotoDefinitionParams,
+    GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability,
+    InitializeParams, InsertReplaceEdit, InsertTextFormat, InsertTextMode, Location, MarkupContent,
+    MarkupKind, NumberOrString, OneOf, Position, PositionEncodingKind, PublishDiagnosticsParams,
+    Range, ReferenceParams, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextEdit, Url,
 };
 
 use crate::source::{SourceId, Span};
 
 use analysis::{Analysis, Model, Root};
-use features::Completed;
+use completion::Completed;
 use index::Kind;
 use text::{Edit, Encoding, Lines, difference};
 
@@ -57,13 +59,16 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         true => Encoding::Utf8,
         false => Encoding::Utf16,
     };
-    let snippets = params
+    let item = params
         .capabilities
         .text_document
         .and_then(|document| document.completion)
         .and_then(|completion| completion.completion_item)
-        .and_then(|item| item.snippet_support)
-        .unwrap_or(false);
+        .unwrap_or_default();
+    let completion = Completing {
+        snippets: item.snippet_support.unwrap_or(false),
+        insert_replace: item.insert_replace_support.unwrap_or(false),
+    };
     let capabilities = ServerCapabilities {
         position_encoding: Some(match encoding {
             Encoding::Utf8 => PositionEncodingKind::UTF8,
@@ -88,7 +93,7 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         }),
     )?;
 
-    crate::compile::on_compiler_thread(|| Server::new(&connection, encoding, snippets).serve())?;
+    crate::compile::on_compiler_thread(|| Server::new(&connection, encoding, completion).serve())?;
     drop(connection);
     threads.join()?;
     Ok(())
@@ -110,11 +115,19 @@ impl State {
     }
 }
 
+/// What the client takes in completion items.
+#[derive(Debug, Clone, Copy, Default)]
+struct Completing {
+    /// Templates in the snippet syntax.
+    snippets: bool,
+    /// Edits with an insert and a replace range.
+    insert_replace: bool,
+}
+
 struct Server<'c> {
     connection: &'c Connection,
     encoding: Encoding,
-    /// Whether the client expands snippets.
-    snippets: bool,
+    completing: Completing,
     /// The text of each open document.
     documents: HashMap<PathBuf, String>,
     /// The program each open document belongs to.
@@ -131,11 +144,11 @@ struct Server<'c> {
 }
 
 impl<'c> Server<'c> {
-    fn new(connection: &'c Connection, encoding: Encoding, snippets: bool) -> Self {
+    fn new(connection: &'c Connection, encoding: Encoding, completing: Completing) -> Self {
         Self {
             connection,
             encoding,
-            snippets,
+            completing,
             documents: HashMap::new(),
             roots: HashMap::new(),
             recent: Vec::new(),
@@ -453,27 +466,53 @@ impl<'c> Server<'c> {
     fn complete(&self, params: CompletionParams) -> Option<CompletionResponse> {
         let position = params.text_document_position;
         let view = self.view(&position.text_document.uri, position.position)?;
-        let (start, context) = features::context(&view.text, view.cursor as usize);
-        let found = features::complete(
+        let completions = completion::complete(
             view.model,
             view.source,
-            view.offset,
+            view.analyzed,
             &view.text,
-            start,
-            &context,
-            self.snippets,
+            view.cursor as usize,
+            self.completing.snippets,
         );
-        let items = found
+        let lines = Lines::new(&view.text);
+        let at = |offset: usize| lines.position(offset as u32, self.encoding);
+        let (start, cursor, end) = (
+            at(completions.start),
+            at((view.cursor as usize).max(completions.start)),
+            at(completions.end),
+        );
+        let items = completions
+            .found
             .into_iter()
             .map(|completion| {
-                let snippet = completion.kind == Completed::Snippet;
+                let new_text = completion
+                    .insert
+                    .clone()
+                    .unwrap_or_else(|| completion.label.clone());
+                let edit = match self.completing.insert_replace {
+                    true => CompletionTextEdit::InsertAndReplace(InsertReplaceEdit {
+                        new_text,
+                        insert: Range::new(start, cursor),
+                        replace: Range::new(start, end),
+                    }),
+                    false => {
+                        CompletionTextEdit::Edit(TextEdit::new(Range::new(start, cursor), new_text))
+                    }
+                };
+                let template = completion.template;
                 CompletionItem {
                     kind: Some(completion_kind(completion.kind)),
                     detail: completion.detail,
+                    documentation: completion.documentation.map(|value| {
+                        Documentation::MarkupContent(MarkupContent {
+                            kind: MarkupKind::Markdown,
+                            value,
+                        })
+                    }),
                     sort_text: Some(format!("{}{}", completion.rank, completion.label)),
-                    insert_text: completion.insert,
-                    insert_text_format: snippet.then_some(InsertTextFormat::SNIPPET),
-                    insert_text_mode: snippet.then_some(InsertTextMode::ADJUST_INDENTATION),
+                    text_edit: Some(edit),
+                    insert_text_format: template.then_some(InsertTextFormat::SNIPPET),
+                    insert_text_mode: template.then_some(InsertTextMode::ADJUST_INDENTATION),
                     label: completion.label,
                     ..CompletionItem::default()
                 }
@@ -500,6 +539,7 @@ impl<'c> Server<'c> {
                 source: SourceId::std_file(index as u32),
                 offset,
                 cursor: offset,
+                analyzed: &crate::stdlib::file(index).text,
                 text,
             });
         }
@@ -515,6 +555,7 @@ impl<'c> Server<'c> {
             source,
             offset,
             cursor,
+            analyzed,
             text,
         })
     }
@@ -604,6 +645,8 @@ struct View<'a> {
     offset: u32,
     /// The request's position in the document's current text.
     cursor: u32,
+    /// The text the analysis analyzed.
+    analyzed: &'a str,
     text: String,
 }
 
@@ -617,7 +660,11 @@ fn completion_kind(completed: Completed) -> CompletionItemKind {
     let kind = match completed {
         Completed::Declared(kind) => kind,
         Completed::Method => return CompletionItemKind::METHOD,
+        Completed::Keyword => return CompletionItemKind::KEYWORD,
         Completed::Snippet => return CompletionItemKind::SNIPPET,
+        Completed::BuiltinType => return CompletionItemKind::STRUCT,
+        Completed::Attribute => return CompletionItemKind::PROPERTY,
+        Completed::Value => return CompletionItemKind::VALUE,
     };
     match kind {
         Kind::Module | Kind::ExternModule => CompletionItemKind::CLASS,

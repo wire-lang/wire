@@ -55,6 +55,104 @@ pub enum ParseErrorKind {
 
 pub type ParseResult<T> = Result<T, ParseError>;
 
+/// What the parser tests for where its tokens end, for completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expected {
+    /// An item at a file's top level, after `pub` if `public`.
+    Item {
+        public: bool,
+    },
+    /// A statement in a block of kind `block`. `valued` if the block's tail
+    /// may be its value.
+    Statement {
+        block: BlockKind,
+        valued: bool,
+    },
+    /// An expression. `value` is the value it is assigned to or compared
+    /// with, as a name and the fields read through it.
+    Expression {
+        value: Option<Vec<Symbol>>,
+    },
+    Type,
+    /// A generic argument: a type or an expression.
+    GenericArgument,
+    /// A domain's name, after `@`.
+    Domain,
+    /// A `match` arm's pattern. `value` is the scrutinee, as for
+    /// [`Expected::Expression`].
+    Pattern {
+        value: Option<Vec<Symbol>>,
+    },
+    /// A `let` pattern.
+    LetPattern,
+    /// The first segment of a `use` path.
+    UsePath,
+    /// A member of `path`, in a `use` path or list.
+    UseMember(Vec<Symbol>),
+    /// An attribute's name.
+    Attribute(AttributePlace),
+    /// An argument of attribute `name`, whose `(` is at offset `open`.
+    AttributeArgument {
+        name: Symbol,
+        open: u32,
+    },
+    /// A field of a literal of the struct `path`, whose `{` is at offset
+    /// `open`.
+    LiteralField {
+        path: Vec<Symbol>,
+        open: u32,
+    },
+    /// An argument of a call of `callee`, whose `(` is at offset `open`.
+    Argument {
+        callee: Vec<Symbol>,
+        open: u32,
+    },
+    /// A keyword no construct above covers.
+    Keyword(&'static str),
+}
+
+/// The kind of block a statement is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    /// A module body, or a block of a generate construct in one.
+    Module,
+    /// A function body, or a block of a generate construct in one.
+    Function,
+    /// A pipeline body.
+    Pipeline,
+    Other,
+}
+
+/// Whose patterns a parser is parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Patterns {
+    Let,
+    Arm,
+}
+
+/// What an attribute is written on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributePlace {
+    Item,
+    Port,
+    InterfacePort,
+    Statement,
+    Field,
+    Variant,
+}
+
+/// What the parser tests for at the end of `tokens`, which start where an
+/// item starts. `None` if it finds an error before their end.
+pub fn expected_at_end(source_id: SourceId, tokens: Vec<Spanned<Token>>) -> Option<Vec<Expected>> {
+    let mut parser = Parser::new(source_id, tokens);
+    parser.completing = true;
+    match parser.parse_items() {
+        Ok(_) => Some(parser.expectations),
+        Err(error) if error.span.start >= parser.source_end => Some(parser.expectations),
+        Err(_) => None,
+    }
+}
+
 fn found(actual: &Option<TokenKind>) -> &'static str {
     actual.map_or("end of file", TokenKind::describe)
 }
@@ -124,6 +222,22 @@ struct Parser {
     source_end: u32,
     /// Span of the most recently consumed token.
     previous: Span,
+    /// Whether to record what is expected at the end of the tokens.
+    completing: bool,
+    expectations: Vec<Expected>,
+    /// The kind of the block the next statements are in.
+    block: BlockKind,
+    /// Whether the tail of the block the next statements are in may be its
+    /// value.
+    valued: bool,
+    /// The value the next atom is assigned to or compared with.
+    value: Option<Vec<Symbol>>,
+    /// Whose patterns are being parsed.
+    patterns: Patterns,
+    /// What the ports being parsed belong to.
+    ports: AttributePlace,
+    /// The prefix of the `use` list being parsed.
+    use_prefix: Option<Vec<Symbol>>,
 }
 
 impl Parser {
@@ -151,6 +265,14 @@ impl Parser {
             source_id,
             source_end,
             previous: Span::new(source_id, 0, 0),
+            completing: false,
+            expectations: Vec::new(),
+            block: BlockKind::Other,
+            valued: false,
+            value: None,
+            patterns: Patterns::Let,
+            ports: AttributePlace::Port,
+            use_prefix: None,
         }
     }
 
@@ -181,6 +303,7 @@ impl Parser {
         while !self.at_eof() {
             items.push(self.parse_item()?);
         }
+        self.expect_here(Expected::Item { public: false });
         Ok(items)
     }
 
@@ -214,11 +337,14 @@ impl Parser {
     fn parse_item(&mut self) -> ParseResult<Item> {
         let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
-        let attributes = self.parse_attributes()?;
+        let attributes = self.parse_attributes(AttributePlace::Item)?;
         let visibility = match self.eat(TokenKind::Pub) {
             Some(token) => Visibility::Public(token.span),
             None => Visibility::Private,
         };
+        self.expect_here(Expected::Item {
+            public: matches!(visibility, Visibility::Public(_)),
+        });
 
         let kind = match self.kind() {
             Some(TokenKind::Use) => ItemKind::Use(self.parse_use()?),
@@ -249,26 +375,27 @@ impl Parser {
         })
     }
 
-    fn parse_attributes(&mut self) -> ParseResult<Vec<Attribute>> {
+    fn parse_attributes(&mut self, place: AttributePlace) -> ParseResult<Vec<Attribute>> {
         let mut attributes = Vec::new();
 
         while self.eat(TokenKind::Hash).is_some() {
-            let group = self.parse_delimited(
-                TokenKind::LeftBracket,
-                TokenKind::RightBracket,
-                Self::parse_attribute,
-            )?;
+            let group =
+                self.parse_delimited(TokenKind::LeftBracket, TokenKind::RightBracket, |parser| {
+                    parser.parse_attribute(place)
+                })?;
             attributes.extend(group);
         }
 
         Ok(attributes)
     }
 
-    fn parse_attribute(&mut self) -> ParseResult<Attribute> {
+    fn parse_attribute(&mut self, place: AttributePlace) -> ParseResult<Attribute> {
+        self.expect_here(Expected::Attribute(place));
         let start = self.span();
         let path = self.parse_path()?;
         let arguments = if self.at(TokenKind::LeftParen) {
-            Some(self.parse_attribute_arguments()?)
+            let name = path.segments.last().unwrap().value.clone();
+            Some(self.parse_attribute_arguments(name)?)
         } else {
             None
         };
@@ -280,12 +407,15 @@ impl Parser {
         })
     }
 
-    fn parse_attribute_arguments(&mut self) -> ParseResult<Vec<AttributeArgument>> {
-        self.parse_delimited(
-            TokenKind::LeftParen,
-            TokenKind::RightParen,
-            Self::parse_attribute_argument,
-        )
+    fn parse_attribute_arguments(&mut self, name: Symbol) -> ParseResult<Vec<AttributeArgument>> {
+        let open = self.span().start;
+        self.parse_delimited(TokenKind::LeftParen, TokenKind::RightParen, |parser| {
+            parser.expect_here(Expected::AttributeArgument {
+                name: name.clone(),
+                open,
+            });
+            parser.parse_attribute_argument()
+        })
     }
 
     /// `(name =)? value`, where a value is an expression.
@@ -317,6 +447,10 @@ impl Parser {
     }
 
     fn parse_use_tree(&mut self) -> ParseResult<UseTree> {
+        self.expect_here(match &self.use_prefix {
+            Some(prefix) => Expected::UseMember(prefix.clone()),
+            None => Expected::UsePath,
+        });
         let start = self.span();
         let mut segments = vec![self.expect_ident()?];
 
@@ -337,6 +471,9 @@ impl Parser {
                 });
             }
 
+            let mut path = self.use_prefix.clone().unwrap_or_default();
+            path.extend(segments.iter().map(|segment| segment.value.clone()));
+            self.expect_here(Expected::UseMember(path.clone()));
             match self.kind() {
                 Some(TokenKind::Star) => {
                     self.advance();
@@ -348,11 +485,13 @@ impl Parser {
                     });
                 }
                 Some(TokenKind::LeftBrace) => {
+                    let outer = self.use_prefix.replace(path);
                     let items = self.parse_delimited(
                         TokenKind::LeftBrace,
                         TokenKind::RightBrace,
                         Self::parse_use_tree,
                     )?;
+                    self.use_prefix = outer;
                     return Ok(UseTree {
                         kind: UseTreeKind::List {
                             prefix: make_path(segments),
@@ -504,7 +643,7 @@ impl Parser {
     fn parse_field_decl(&mut self) -> ParseResult<FieldDecl> {
         let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
-        let attributes = self.parse_attributes()?;
+        let attributes = self.parse_attributes(AttributePlace::Field)?;
         let name = self.expect_ident()?;
         self.expect(TokenKind::Colon)?;
         let ty = self.parse_type()?;
@@ -544,7 +683,7 @@ impl Parser {
     fn parse_variant(&mut self) -> ParseResult<Variant> {
         let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
-        let attributes = self.parse_attributes()?;
+        let attributes = self.parse_attributes(AttributePlace::Variant)?;
         let name = self.expect_ident()?;
         let fields = match self.kind() {
             Some(TokenKind::LeftParen) => VariantFields::Tuple(self.parse_delimited(
@@ -575,11 +714,13 @@ impl Parser {
         self.expect(TokenKind::Interface)?;
         let name = self.expect_ident()?;
         let generics = self.parse_generic_params()?;
+        self.ports = AttributePlace::InterfacePort;
         let ports = self.parse_delimited(
             TokenKind::LeftBrace,
             TokenKind::RightBrace,
             Self::parse_port,
         )?;
+        self.ports = AttributePlace::Port;
 
         Ok(InterfaceItem {
             name,
@@ -590,11 +731,14 @@ impl Parser {
 
     fn parse_module(&mut self) -> ParseResult<ModuleItem> {
         let signature = self.parse_module_signature()?;
+        self.block = BlockKind::Module;
+        self.valued = false;
         let body = self.parse_block()?;
         Ok(ModuleItem { signature, body })
     }
 
     fn parse_module_signature(&mut self) -> ParseResult<ModuleSignature> {
+        self.expect_here(Expected::Keyword("module"));
         self.expect(TokenKind::Module)?;
         let name = self.expect_ident()?;
         let generics = self.parse_generic_params()?;
@@ -626,7 +770,7 @@ impl Parser {
     fn parse_port(&mut self) -> ParseResult<Port> {
         let docs = self.take_docs().map(|docs| docs.value);
         let start = self.span();
-        let attributes = self.parse_attributes()?;
+        let attributes = self.parse_attributes(self.ports)?;
         let name = self.expect_ident()?;
         self.expect(TokenKind::Colon)?;
         let direction = self.parse_direction();
@@ -644,6 +788,9 @@ impl Parser {
 
     /// `in`/`out`/`inout` are directions only when a type follows them.
     fn parse_direction(&mut self) -> Option<Spanned<Direction>> {
+        for keyword in ["in", "out", "inout"] {
+            self.expect_here(Expected::Keyword(keyword));
+        }
         let direction = match self.current_ident()? {
             "in" => Direction::In,
             "out" => Direction::Out,
@@ -660,7 +807,8 @@ impl Parser {
                     | TokenKind::Flip
                     | TokenKind::Fn
             )
-        ) {
+        ) && !self.open_end(1)
+        {
             return None;
         }
 
@@ -673,6 +821,7 @@ impl Parser {
 
     fn parse_domain_annotation(&mut self) -> ParseResult<Option<Ident>> {
         if self.eat(TokenKind::At).is_some() {
+            self.expect_here(Expected::Domain);
             Ok(Some(self.expect_ident()?))
         } else {
             Ok(None)
@@ -690,9 +839,12 @@ impl Parser {
         )?;
         self.expect(TokenKind::Arrow)?;
         let return_type = self.parse_type()?;
+        self.expect_here(Expected::Keyword("latency"));
         self.expect(TokenKind::Latency)?;
         let latency = self.parse_expr_with(Restrictions::CONDITION)?;
         let domain = self.parse_domain_annotation()?;
+        self.block = BlockKind::Pipeline;
+        self.valued = true;
         let body = self.parse_block()?;
 
         Ok(PipelineItem {
@@ -720,6 +872,8 @@ impl Parser {
         } else {
             None
         };
+        self.block = BlockKind::Function;
+        self.valued = return_type.is_some();
         let body = self.parse_block()?;
 
         Ok(FunctionItem {
@@ -822,6 +976,7 @@ impl Parser {
         let mut ty = self.parse_type_atom()?;
 
         if self.eat(TokenKind::At).is_some() {
+            self.expect_here(Expected::Domain);
             let domain = self.expect_ident()?;
             ty = Type {
                 kind: TypeKind::Domain {
@@ -836,6 +991,7 @@ impl Parser {
     }
 
     fn parse_type_atom(&mut self) -> ParseResult<Type> {
+        self.expect_here(Expected::Type);
         let start = self.span();
         let kind = match self.kind() {
             Some(TokenKind::Ident) => {
@@ -917,6 +1073,7 @@ impl Parser {
     }
 
     fn parse_generic_arg(&mut self) -> ParseResult<GenericArg> {
+        self.expect_here(Expected::GenericArgument);
         if self.at(TokenKind::Underscore)
             && matches!(
                 self.nth_kind(1),
@@ -980,17 +1137,31 @@ impl Parser {
     }
 
     fn parse_block(&mut self) -> ParseResult<Block> {
+        let block = self.block;
+        let valued = self.valued;
         let start = self.expect(TokenKind::LeftBrace)?.span;
         let mut statements = Vec::new();
         let mut tail = None;
 
         while !self.at(TokenKind::RightBrace) {
+            self.expect_here(Expected::Statement { block, valued });
             if self.at_eof() {
                 return Err(self.expected(TokenKind::RightBrace));
             }
 
             let docs = self.take_docs();
-            let attributes = self.parse_attributes()?;
+            let attributes = self.parse_attributes(AttributePlace::Statement)?;
+            self.expect_here(Expected::Statement { block, valued });
+            if self.completing && self.at_eof() {
+                return Err(self.expected(TokenKind::RightBrace));
+            }
+            // The blocks of a generate construct in a module or function
+            // body are of the same kind.
+            self.block = match block {
+                BlockKind::Module | BlockKind::Function => block,
+                BlockKind::Pipeline | BlockKind::Other => BlockKind::Other,
+            };
+            self.valued = valued;
             let statement_start = self.span();
             let declaration = matches!(
                 self.kind(),
@@ -1041,6 +1212,7 @@ impl Parser {
                         Some(TokenKind::Equal) => {
                             self.advance();
                             self.check_assignment_target(&expression)?;
+                            self.value = value_path(&expression);
                             let value = self.parse_expr()?;
                             self.expect(TokenKind::Semicolon)?;
                             StmtKind::Assign {
@@ -1154,6 +1326,7 @@ impl Parser {
     }
 
     fn parse_for(&mut self) -> ParseResult<StmtKind> {
+        let block = self.block;
         self.expect(TokenKind::For)?;
         let variable = match self.eat(TokenKind::Underscore) {
             Some(_) => None,
@@ -1166,6 +1339,8 @@ impl Parser {
             self.expect(TokenKind::DotDot)?;
         }
         let end = self.parse_expr_with(Restrictions::CONDITION)?;
+        self.block = block;
+        self.valued = false;
         let body = self.parse_block()?;
 
         Ok(StmtKind::For {
@@ -1244,6 +1419,9 @@ impl Parser {
                 self.advance();
             }
 
+            if matches!(operator, BinaryOperator::Equal | BinaryOperator::NotEqual) {
+                self.value = value_path(&left);
+            }
             let right = self.parse_binary(power + 1, restrictions)?;
             let span = left.span.join(&right.span);
             let chained =
@@ -1357,7 +1535,7 @@ impl Parser {
                     Expr::new(kind, self.span_from(start))
                 }
                 Some(TokenKind::LeftParen) => {
-                    let arguments = self.parse_arguments()?;
+                    let arguments = self.parse_arguments(callee_path(&expression))?;
                     Expr::new(
                         ExprKind::Call {
                             callee: Box::new(expression),
@@ -1420,12 +1598,18 @@ impl Parser {
         }
     }
 
-    fn parse_arguments(&mut self) -> ParseResult<Vec<Argument>> {
-        self.parse_delimited(
-            TokenKind::LeftParen,
-            TokenKind::RightParen,
-            Self::parse_argument,
-        )
+    /// The arguments of a call of `callee`, if it is a path.
+    fn parse_arguments(&mut self, callee: Option<Vec<Symbol>>) -> ParseResult<Vec<Argument>> {
+        let open = self.span().start;
+        self.parse_delimited(TokenKind::LeftParen, TokenKind::RightParen, |parser| {
+            if let Some(callee) = &callee {
+                parser.expect_here(Expected::Argument {
+                    callee: callee.clone(),
+                    open,
+                });
+            }
+            parser.parse_argument()
+        })
     }
 
     fn parse_argument(&mut self) -> ParseResult<Argument> {
@@ -1447,11 +1631,15 @@ impl Parser {
     }
 
     fn parse_atom(&mut self, restrictions: Restrictions) -> ParseResult<Expr> {
+        let value = self.value.take();
+        self.expect_here(Expected::Expression { value });
         match self.kind() {
             Some(TokenKind::Ident) => return self.parse_path_expr(restrictions),
             Some(TokenKind::LeftParen) => return self.parse_paren_expr(),
             Some(TokenKind::LeftBracket) => return self.parse_array_expr(),
             Some(TokenKind::LeftBrace | TokenKind::Comb | TokenKind::If | TokenKind::Match) => {
+                self.block = BlockKind::Other;
+                self.valued = true;
                 return self.parse_block_like();
             }
             _ => {}
@@ -1488,11 +1676,20 @@ impl Parser {
             && self.struct_literal_ahead()
         {
             let start = path.span;
-            let fields = self.parse_delimited(
-                TokenKind::LeftBrace,
-                TokenKind::RightBrace,
-                Self::parse_field_init,
-            )?;
+            let open = self.span().start;
+            let literal: Vec<Symbol> = path
+                .segments
+                .iter()
+                .map(|segment| segment.value.clone())
+                .collect();
+            let fields =
+                self.parse_delimited(TokenKind::LeftBrace, TokenKind::RightBrace, |parser| {
+                    parser.expect_here(Expected::LiteralField {
+                        path: literal.clone(),
+                        open,
+                    });
+                    parser.parse_field_init()
+                })?;
             return Ok(Expr::new(
                 ExprKind::Struct { path, fields },
                 self.span_from(start),
@@ -1503,8 +1700,12 @@ impl Parser {
         Ok(Expr::new(ExprKind::Path(path), span))
     }
 
-    /// `Path {}` or `Path { ident:`.
+    /// `Path {}` or `Path { ident:`, or `Path {` where the tokens of a
+    /// completing parser end.
     fn struct_literal_ahead(&self) -> bool {
+        if self.open_end(1) {
+            return true;
+        }
         match self.nth_kind(1) {
             Some(TokenKind::RightBrace) => true,
             Some(TokenKind::Ident) => self.nth_kind(2) == Some(TokenKind::Colon),
@@ -1587,6 +1788,8 @@ impl Parser {
             Some(TokenKind::LeftBrace) => ExprKind::Block(self.parse_block()?),
             Some(TokenKind::Comb) => {
                 self.advance();
+                self.block = BlockKind::Other;
+                self.valued = false;
                 ExprKind::Comb(self.parse_block()?)
             }
             Some(TokenKind::If) => return self.parse_if(),
@@ -1598,11 +1801,15 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> ParseResult<Expr> {
+        let (block, valued) = (self.block, self.valued);
         let start = self.expect(TokenKind::If)?.span;
         let condition = self.parse_expr_with(Restrictions::CONDITION)?;
+        (self.block, self.valued) = (block, valued);
         let then_branch = self.parse_block()?;
 
+        self.expect_here(Expected::Keyword("else"));
         let else_branch = if self.eat(TokenKind::Else).is_some() {
+            (self.block, self.valued) = (block, valued);
             let branch = if self.at(TokenKind::If) {
                 self.parse_if()?
             } else {
@@ -1626,12 +1833,16 @@ impl Parser {
     }
 
     fn parse_match(&mut self) -> ParseResult<Expr> {
+        let (block, valued) = (self.block, self.valued);
         let start = self.expect(TokenKind::Match)?.span;
         let scrutinee = self.parse_expr_with(Restrictions::CONDITION)?;
+        let value = value_path(&scrutinee);
         self.expect(TokenKind::LeftBrace)?;
 
         let mut arms = Vec::new();
         while !self.at(TokenKind::RightBrace) {
+            (self.block, self.valued) = (block, valued);
+            self.value.clone_from(&value);
             let arm = self.parse_match_arm()?;
             let needs_comma = !arm.body.is_block_like();
             arms.push(arm);
@@ -1652,14 +1863,18 @@ impl Parser {
     }
 
     fn parse_match_arm(&mut self) -> ParseResult<MatchArm> {
+        let (block, valued) = (self.block, self.valued);
         let start = self.span();
+        self.patterns = Patterns::Arm;
         let pattern = self.parse_pattern()?;
+        self.patterns = Patterns::Let;
         let guard = if self.eat(TokenKind::If).is_some() {
             Some(self.parse_expr()?)
         } else {
             None
         };
         self.expect(TokenKind::FatArrow)?;
+        (self.block, self.valued) = (block, valued);
 
         // A block-bodied arm ends at its `}`, so the next arm may start with `(`.
         let body = if self.at_block_like() {
@@ -1723,6 +1938,11 @@ impl Parser {
     }
 
     fn parse_pattern_atom(&mut self) -> ParseResult<Pattern> {
+        let value = self.value.take();
+        self.expect_here(match self.patterns {
+            Patterns::Arm => Expected::Pattern { value },
+            Patterns::Let => Expected::LetPattern,
+        });
         let start = self.span();
 
         let kind = match self.kind() {
@@ -1844,7 +2064,9 @@ impl Parser {
         let mut segments = vec![self.expect_ident()?];
 
         // Stops before `::<`, which is a turbofish.
-        while self.at(TokenKind::DoubleColon) && self.nth_kind(1) == Some(TokenKind::Ident) {
+        while self.at(TokenKind::DoubleColon)
+            && (self.nth_kind(1) == Some(TokenKind::Ident) || self.open_end(1))
+        {
             self.advance();
             segments.push(self.expect_ident()?);
         }
@@ -1922,6 +2144,20 @@ impl Parser {
 
     fn at_eof(&self) -> bool {
         self.current().is_none() || self.at(TokenKind::Eof)
+    }
+
+    /// Records that `expected` can start here, if this is the end of the
+    /// tokens and the parser is completing.
+    fn expect_here(&mut self, expected: Expected) {
+        if self.completing && self.at_eof() && !self.expectations.contains(&expected) {
+            self.expectations.push(expected);
+        }
+    }
+
+    /// Whether token `offset` ahead is the end of the tokens of a parser
+    /// that is completing, where whatever is typed next may follow.
+    fn open_end(&self, offset: usize) -> bool {
+        self.completing && matches!(self.nth_kind(offset), None | Some(TokenKind::Eof))
     }
 
     /// Consumes the current token. A doc comment before it that no
@@ -2015,6 +2251,39 @@ impl Parser {
 
     fn eof_span(&self) -> Span {
         Span::new(self.source_id, self.source_end, self.source_end)
+    }
+}
+
+/// The names of `expression` if it is a name, or a field read through
+/// names: `x`, `s.state`, `r.next`.
+fn value_path(expression: &Expr) -> Option<Vec<Symbol>> {
+    match &expression.kind {
+        ExprKind::Path(path) if path.segments.len() == 1 => {
+            Some(vec![path.segments[0].value.clone()])
+        }
+        ExprKind::Field { value, field } => match &field.value {
+            FieldName::Named(name) => {
+                let mut names = value_path(value)?;
+                names.push(name.clone());
+                Some(names)
+            }
+            FieldName::Index(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// The path a call's callee names, with or without generic arguments.
+fn callee_path(callee: &Expr) -> Option<Vec<Symbol>> {
+    match &callee.kind {
+        ExprKind::Path(path) => Some(
+            path.segments
+                .iter()
+                .map(|segment| segment.value.clone())
+                .collect(),
+        ),
+        ExprKind::Generic { target, .. } => callee_path(target),
+        _ => None,
     }
 }
 
@@ -2510,6 +2779,10 @@ mod tests {
             "expected an expression, found `;`"
         );
         assert_eq!(message("fn f() {"), "expected `}`, found end of file");
+        assert_eq!(
+            message("module M() {\n    #[name(\"x\")]\n"),
+            "expected an expression, found end of file"
+        );
     }
 
     #[test]

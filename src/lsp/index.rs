@@ -134,30 +134,12 @@ pub enum Base {
     Other,
 }
 
-/// What opens a scope.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScopeKind {
-    /// An item, for its generic parameters.
-    Item,
-    /// The braces of a `match`, around its arms.
-    Arms,
-    /// A match arm, for its bindings.
-    Arm,
-    /// The braces of a struct literal, around its fields.
-    Fields,
-    /// A module body, or a block of a generate construct in one.
-    ModuleBlock,
-    /// Any other block.
-    Block,
-}
-
 /// A scope of local names.
 #[derive(Debug, Clone)]
 pub struct Scope {
     pub source: SourceId,
     pub start: u32,
     pub end: u32,
-    pub kind: ScopeKind,
     pub parent: Option<usize>,
     /// Each name, its declaration, and the offset from which it is visible.
     pub names: Vec<(Symbol, Span, u32)>,
@@ -256,14 +238,6 @@ impl Index {
             })
             .min_by_key(|(_, scope)| scope.end - scope.start)
             .map(|(number, _)| number)
-    }
-
-    /// The innermost scope of `source` with `offset` strictly inside it.
-    pub fn scope_inside(&self, source: SourceId, offset: u32) -> Option<&Scope> {
-        self.scopes
-            .iter()
-            .filter(|scope| scope.source == source && scope.start < offset && offset < scope.end)
-            .min_by_key(|scope| scope.end - scope.start)
     }
 
     /// The local names visible at `offset` from scope `scope`, innermost first.
@@ -576,13 +550,12 @@ impl<'i, 'p> Walker<'i, 'p> {
 
     // Scopes.
 
-    fn open(&mut self, start: u32, end: u32, kind: ScopeKind) -> usize {
+    fn open(&mut self, start: u32, end: u32) -> usize {
         let number = self.index.scopes.len();
         self.index.scopes.push(Scope {
             source: self.source,
             start,
             end,
-            kind,
             parent: self.stack.last().copied(),
             names: Vec::new(),
         });
@@ -738,7 +711,7 @@ impl<'i, 'p> Walker<'i, 'p> {
             ItemKind::Function(function) => &function.generics,
             ItemKind::Use(_) | ItemKind::Const(_) | ItemKind::Domain(_) => &[],
         };
-        self.open(item.span.start, item.span.end, ScopeKind::Item);
+        self.open(item.span.start, item.span.end);
         for generic in generics {
             self.bind(&generic.name().value, generic.name().span, item.span.start);
         }
@@ -974,11 +947,7 @@ impl<'i, 'p> Walker<'i, 'p> {
 
     /// Walks `block` in a scope of its own, with `names` visible in all of it.
     fn walk_block(&mut self, block: &Block, order: Order, names: &[&ast::Ident]) {
-        let kind = match order {
-            Order::Unordered => ScopeKind::ModuleBlock,
-            Order::Ordered => ScopeKind::Block,
-        };
-        self.open(block.span.start, block.span.end, kind);
+        self.open(block.span.start, block.span.end);
         for name in names {
             self.bind(&name.value, name.span, block.span.start);
         }
@@ -1229,7 +1198,6 @@ impl<'i, 'p> Walker<'i, 'p> {
             }
             ExprKind::Struct { path, fields } => {
                 let item = self.resolve_path(&path.segments);
-                self.open(path.span.end, expr.span.end, ScopeKind::Fields);
                 for field in fields {
                     if let Some(member) =
                         item.and_then(|item| self.index.member(item, &field.name.value))
@@ -1238,7 +1206,6 @@ impl<'i, 'p> Walker<'i, 'p> {
                     }
                     self.walk_expr(&field.value, Order::Ordered);
                 }
-                self.close();
             }
             ExprKind::Block(block) => self.walk_block(block, order, &[]),
             ExprKind::Comb(block) => self.walk_block(block, Order::Ordered, &[]),
@@ -1255,9 +1222,8 @@ impl<'i, 'p> Walker<'i, 'p> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 self.walk_expr(scrutinee, Order::Ordered);
-                self.open(scrutinee.span.end, expr.span.end, ScopeKind::Arms);
                 for arm in arms {
-                    self.open(arm.span.start, arm.span.end, ScopeKind::Arm);
+                    self.open(arm.span.start, arm.span.end);
                     let mut names = Vec::new();
                     self.match_bindings(&arm.pattern, &mut names);
                     for name in &names {
@@ -1272,7 +1238,6 @@ impl<'i, 'p> Walker<'i, 'p> {
                     self.walk_expr(&arm.body, order);
                     self.close();
                 }
-                self.close();
             }
         }
     }

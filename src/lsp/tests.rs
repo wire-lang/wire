@@ -4,13 +4,20 @@ use std::path::{Path, PathBuf};
 
 use crate::source::{SourceId, Span};
 
-use super::Server;
 use super::analysis::{Analysis, Model, Root};
+use super::completion::{self, Completed, Completion};
 use super::features;
 use super::text::{Edit, Encoding, difference};
+use super::{Completing, Server};
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use lsp_types::{NumberOrString, Position, PublishDiagnosticsParams, Url};
+
+/// A client that expands snippets.
+const CLIENT: Completing = Completing {
+    snippets: true,
+    insert_replace: false,
+};
 
 /// The analysis of `text` as the one-file program `/virtual/main.wire`.
 struct Fixture {
@@ -73,23 +80,16 @@ impl Fixture {
     }
 
     /// The completions in `current` with the cursor at `cursor`.
-    fn complete_at(
-        &self,
-        current: &str,
-        cursor: usize,
-        snippets: bool,
-    ) -> Vec<features::Completion> {
-        let offset = Edit::new(&self.text, current).to_old(cursor as u32);
-        let (start, context) = features::context(current, cursor);
-        features::complete(
+    fn complete_at(&self, current: &str, cursor: usize, snippets: bool) -> Vec<Completion> {
+        completion::complete(
             self.model(),
             self.source,
-            offset,
+            &self.text,
             current,
-            start,
-            &context,
+            cursor,
             snippets,
         )
+        .found
     }
 }
 
@@ -294,171 +294,625 @@ module Top(a: in u<2>) -> (b: out u<2>) {
     assert_eq!(fixture.definition("other,", 0), "other => other,");
 }
 
-#[test]
-fn completion_offers_names_members_and_inputs() {
-    let fixture = Fixture::new(COUNTERS);
-
-    let names = fixture.complete(COUNTERS, "big = b", 0);
-    for name in [
-        "b", "go", "a", "small", "Counter", "Top", "LIMIT", "std", "delay",
-    ] {
-        assert!(names.contains(&name.to_owned()), "{name} in {names:?}");
-    }
-    assert!(!names.contains(&"c".to_owned()));
-    assert!(!names.contains(&"module".to_owned()));
-
-    let typing = COUNTERS.replace("small = if go { a.count }", "small = if go { a. }");
-    let members = fixture.complete(&typing, "{ a.", 0);
-    assert_eq!(members, ["en", "count", "wrap"]);
-
-    let typing = COUNTERS.replace("c.next = if", "c.ne = if");
-    let methods = fixture.complete(&typing, "c.ne", 0);
-    assert!(methods.contains(&"next".to_owned()), "{methods:?}");
-    assert!(methods.contains(&"trunc".to_owned()));
-
-    let typing = COUNTERS.replace("let b = Counter::<8>(en: a.wrap);", "let b = Counter::<8>(");
-    let inputs = fixture.complete(&typing, "Counter::<8>(", 0);
-    assert_eq!(inputs[0], "en:");
-
-    let typing = COUNTERS.replace("big = b.count;", "big = std::;");
-    let packages = fixture.complete(&typing, "std::", 0);
-    assert!(packages.contains(&"math".to_owned()), "{packages:?}");
-}
-
-#[test]
-fn completion_after_an_enum_offers_its_variants() {
-    let text = "\
+const PLACES: &str = "\
+/// The operation.
 enum Op { Add, Sub }
 
-module Top(a: in bool) -> (b: out Op) {
-    b = if a { Op::Add } else { Op::Sub };
-}
-";
-    let fixture = Fixture::new(text);
-    let typing = text.replace("Op::Sub", "Op::");
-    let variants = fixture.complete(&typing, "Op::", 1);
-    assert_eq!(variants, ["Add", "Sub"]);
-}
-
-const PLACES: &str = "\
 struct Pair {
     a: u<8>,
+    /// The second.
+    b: u<8>,
 }
+
+const LIMIT: u<4> = 9;
 
 fn twice(x: u<8>) -> u<9> {
     x + x
 }
 
+/// Adds or subtracts.
+module Alu(op: in Op, x: in u<8>) -> (y: out u<8>) {
+    y = x;
+}
+
+pipeline double(v: u<8>) -> u<9> latency 1 {
+  stage;
+    v + v
+}
+
 #[top]
 module Top(go: in bool) -> (count: out u<8>) {
     reg c: u<8> = 0;
+    reg op: Op = Op::Add;
     c.next = c;
+    op.next = op;
     comb {
         count = c;
     }
-    let y = go;
-    let p = Pair { a: c };
-    match 1 {
-        1 => {}
+    let p = Pair { a: c, b: c };
+    let alu = Alu(op: op, x: c);
+    match op {
+        Op::Add => {}
         _ => {}
     }
 }
 ";
 
-/// The snippets completion offers in `PLACES` with `typed` in place of the
-/// first `written`. The cursor is at the `|` in `typed`.
-fn snippets_at(fixture: &Fixture, written: &str, typed: &str) -> Vec<String> {
+/// The completions at the `|` in `typed`, which replaces the first
+/// `written` in `PLACES`.
+fn completions_at(fixture: &Fixture, written: &str, typed: &str) -> Vec<Completion> {
     let (before, after) = typed.split_once('|').expect("a cursor");
     let typing = PLACES.replacen(written, &format!("{before}{after}"), 1);
     let cursor = find(PLACES, written, 0) as usize + before.len();
-    fixture
-        .complete_at(&typing, cursor, true)
+    fixture.complete_at(&typing, cursor, true)
+}
+
+/// The labels completion offers at the `|` in `typed`, which replaces the
+/// first `written` in `PLACES`.
+fn at(fixture: &Fixture, written: &str, typed: &str) -> Vec<String> {
+    completions_at(fixture, written, typed)
         .into_iter()
-        .filter(|completion| completion.kind == features::Completed::Snippet)
         .map(|completion| completion.label)
         .collect()
 }
 
-#[test]
-fn snippets_are_offered_where_items_and_statements_start() {
-    let fixture = Fixture::new(PLACES);
-    let items = [
-        "module",
-        "top",
-        "test",
-        "extern",
-        "domain",
-        "struct",
-        "enum",
-        "interface",
-        "fn",
-        "pipeline",
-    ];
-    let end = PLACES.trim_end();
-    assert_eq!(snippets_at(&fixture, end, &format!("{end}\nmo|")), items);
-    assert_eq!(
-        snippets_at(&fixture, end, &format!("{end}\n// note\n#[top]\nmo|")),
-        items
-    );
-    assert_eq!(
-        snippets_at(&fixture, "struct Pair", "mo|\nstruct Pair"),
-        items
-    );
+/// The items, functions and packages of `PLACES`' file scope.
+const SCOPE: [&str; 20] = [
+    "Alu", "LIMIT", "Op", "Pair", "Sys", "Top", "clog2", "delay", "double", "fell", "max", "min",
+    "past", "pow", "pow2", "root", "rose", "stable", "std", "twice",
+];
 
-    let public: Vec<&str> = items
+/// A whole completion list: `locals`, then the names of `SCOPE`, then
+/// `keywords`, each sorted.
+fn list(locals: &[&str], keywords: &[&str]) -> Vec<String> {
+    list_with(locals, &[], keywords)
+}
+
+/// [`list`], with `more` names among those of `SCOPE`.
+fn list_with(locals: &[&str], more: &[&str], keywords: &[&str]) -> Vec<String> {
+    let mut locals = locals.to_vec();
+    locals.sort_unstable();
+    let mut keywords = keywords.to_vec();
+    keywords.sort_unstable();
+    let mut scope = [SCOPE.as_slice(), more].concat();
+    scope.sort_unstable();
+    [locals, scope, keywords]
+        .concat()
         .into_iter()
-        .filter(|name| !matches!(*name, "top" | "test"))
-        .collect();
-    assert_eq!(
-        snippets_at(&fixture, end, &format!("{end}\npub mo|")),
-        public
-    );
-    assert_eq!(
-        snippets_at(&fixture, end, &format!("{end}\n#[top]\npub /* note */ mo|")),
-        public
-    );
-    assert!(snippets_at(&fixture, end, &format!("{end}\npub pub mo|")).is_empty());
-    assert!(snippets_at(&fixture, "let y = go;", "let y = go;\n    pub re|").is_empty());
-    assert!(snippets_at(&fixture, "c.next = c;", "c.next = pub m|").is_empty());
+        .map(str::to_owned)
+        .collect()
+}
 
-    assert_eq!(
-        snippets_at(&fixture, "let y = go;", "let y = go;\n    re|"),
-        ["reg", "comb", "match", "for"]
-    );
-    assert_eq!(
-        snippets_at(&fixture, "count = c;", "count = c;\n        fo|"),
-        ["match", "for"]
-    );
-    assert_eq!(
-        snippets_at(&fixture, "    x + x", "    m|\n    x + x"),
-        ["match", "for"]
-    );
+const TOP_LOCALS: [&str; 6] = ["alu", "c", "count", "go", "op", "p"];
+const MODULE: [&str; 11] = [
+    "let", "reg", "mem", "const", "comb", "if", "match", "for", "assert", "assume", "cover",
+];
+const BLOCK: [&str; 8] = [
+    "let", "const", "if", "match", "for", "assert", "assume", "cover",
+];
+const EXPRESSION: [&str; 5] = ["if", "match", "true", "false", "dontcare"];
+const TYPES: [&str; 13] = [
+    "Index", "Op", "Pair", "bool", "clock", "int", "reset", "root", "s", "std", "str", "u", "uint",
+];
 
-    assert!(snippets_at(&fixture, "c.next = c;", "c.next = m|").is_empty());
-    assert!(snippets_at(&fixture, "    a: u<8>,", "    m|").is_empty());
-    assert!(snippets_at(&fixture, "go: in bool", "go: in bool, m|").is_empty());
-    assert!(snippets_at(&fixture, "let y = go;", "let y = go\n    re|").is_empty());
-    assert!(snippets_at(&fixture, "#[top]", "#[top]\n// m|").is_empty());
-    assert!(snippets_at(&fixture, end, &format!("{end}\n// mo|")).is_empty());
-    assert!(snippets_at(&fixture, "match 1 {", "match 1 {\n        f|").is_empty());
-    assert!(snippets_at(&fixture, "= Pair {", "= Pair {\n        f|").is_empty());
+#[test]
+fn items_start_at_the_top_level() {
+    let fixture = Fixture::new(PLACES);
+    let end = PLACES.trim_end();
+    let items = [
+        "const",
+        "domain",
+        "enum",
+        "extern",
+        "fn",
+        "interface",
+        "module",
+        "pipeline",
+        "pub",
+        "struct",
+        "test",
+        "top",
+        "type",
+        "use",
+    ];
+    assert_eq!(at(&fixture, end, &format!("{end}\nmo|")), items);
     assert_eq!(
-        snippets_at(&fixture, "1 => {", "1 => {\n            f|"),
-        ["reg", "comb", "match", "for"]
+        at(&fixture, end, &format!("{end}\n// note\n#[top]\nmo|")),
+        items
+    );
+    assert_eq!(at(&fixture, "struct Pair", "mo|\nstruct Pair"), items);
+    assert_eq!(
+        at(&fixture, end, &format!("{end}\n#[top]\npub /* note */ mo|")),
+        [
+            "const",
+            "domain",
+            "enum",
+            "extern",
+            "fn",
+            "interface",
+            "module",
+            "pipeline",
+            "struct",
+            "type",
+            "use"
+        ]
+    );
+    assert_eq!(at(&fixture, end, &format!("{end}\nextern mo|")), ["module"]);
+    assert!(at(&fixture, end, &format!("{end}\npub pub mo|")).is_empty());
+    assert!(at(&fixture, end, &format!("{end}\n// mo|")).is_empty());
+    assert!(at(&fixture, end, &format!("{end}\nmodule |")).is_empty());
+}
+
+#[test]
+fn statements_start_in_blocks_of_each_kind() {
+    let fixture = Fixture::new(PLACES);
+    assert_eq!(
+        at(&fixture, "    c.next = c;", "    c.next = c;\n    re|"),
+        list(&TOP_LOCALS, &MODULE)
+    );
+    assert_eq!(
+        at(&fixture, "Op::Add => {}", "Op::Add => { re| }"),
+        list(&TOP_LOCALS, &MODULE)
+    );
+    assert_eq!(
+        at(
+            &fixture,
+            "    match op {",
+            "    if go { re| }\n    match op {"
+        ),
+        list(&TOP_LOCALS, &MODULE)
+    );
+    assert_eq!(
+        at(
+            &fixture,
+            "        count = c;",
+            "        count = c;\n        fo|"
+        ),
+        list(&TOP_LOCALS, &BLOCK)
+    );
+    assert_eq!(
+        at(&fixture, "let p = Pair { a: c, b: c };", "let p = { re| };"),
+        list(&TOP_LOCALS, &[BLOCK.as_slice(), &["if"]].concat())
+    );
+    // A function or pipeline body's tail is its value, so `if` comes twice.
+    let function = [BLOCK.as_slice(), &["if", "return"]].concat();
+    assert_eq!(
+        at(&fixture, "    x + x", "    m|\n    x + x"),
+        list(&["x"], &function)
+    );
+    let pipeline = [BLOCK.as_slice(), &["if", "stage"]].concat();
+    assert_eq!(
+        at(&fixture, "  stage;", "  stage;\n  s|"),
+        list(&["v"], &pipeline)
+    );
+    assert_eq!(
+        at(&fixture, "    match op {", "    if go {} |\n    match op {"),
+        list(&TOP_LOCALS, &[MODULE.as_slice(), &["else"]].concat())
     );
 }
 
 #[test]
-fn snippets_need_a_client_that_expands_them() {
+fn expressions_types_and_domains_take_their_own_names() {
     let fixture = Fixture::new(PLACES);
-    let typing = format!("{}\nmo", PLACES.trim_end());
+    assert_eq!(
+        at(&fixture, "c.next = c;", "c.next = |c;"),
+        list(&TOP_LOCALS, &EXPRESSION)
+    );
+    let builtin = [
+        "Index", "bool", "clock", "int", "reset", "s", "str", "u", "uint",
+    ];
+    assert_eq!(
+        at(&fixture, "reg c: u<8> = 0;", "let d = Alu::<|"),
+        list_with(&TOP_LOCALS, &builtin, &EXPRESSION)
+    );
+    let mut types = TYPES.map(str::to_owned).to_vec();
+    types.push("flip".to_owned());
+    assert_eq!(at(&fixture, "reg c: u<8> = 0;", "reg c: |"), types);
+    let mut port = types.clone();
+    port.extend(["in", "inout", "out"].map(str::to_owned));
+    assert_eq!(at(&fixture, "go: in bool", "go: |"), port);
+    assert_eq!(at(&fixture, "go: in bool", "go: in |"), types);
+    assert_eq!(at(&fixture, "reg c: u<8> = 0;", "reg c: u<8> @|"), ["Sys"]);
+    assert_eq!(at(&fixture, "-> u<9> latency", "-> u<9> |"), ["latency"]);
+    assert_eq!(
+        at(&fixture, "reg c: u<8> = 0;", "let x = if go { c } |"),
+        ["else"]
+    );
+}
+
+#[test]
+fn names_being_declared_numbers_and_broken_text_get_nothing() {
+    let fixture = Fixture::new(PLACES);
+    for (written, typed) in [
+        ("reg c: u<8> = 0;", "reg |"),
+        ("reg c: u<8> = 0;", "for |"),
+        ("reg c: u<8> = 0;", "let x = 1|"),
+        ("reg c: u<8> = 0;", "let x = c |"),
+        ("go: in bool", "g|: in bool"),
+        ("enum Op { Add, Sub }", "enum Op { Add, | }"),
+        ("/// The operation.", "use root:|\n/// The operation."),
+        ("reg c: u<8> = 0;", "reg c: u<8> = ;\n    re|"),
+        ("c.next = c;", "f() = |"),
+        ("c.next = c;", "c.next = f().|"),
+    ] {
+        assert!(
+            at(&fixture, written, typed).is_empty(),
+            "{typed}: {:?}",
+            at(&fixture, written, typed)
+        );
+    }
+
+    // An error in another item is no matter.
+    let broken = PLACES.replace("    x + x\n", "    x + \n");
+    let typing = broken.replace("c.next = c;", "c.next = c;\n    re");
+    let cursor = find(&typing, "\n    re", 0) as usize + 7;
+    let found: Vec<String> = fixture
+        .complete_at(&typing, cursor, true)
+        .into_iter()
+        .map(|completion| completion.label)
+        .collect();
+    assert_eq!(found, list(&TOP_LOCALS, &MODULE));
+
+    // Nor is an edit in an item before it.
+    let renamed = PLACES.replace("module Alu(", "module Alus(");
+    let typing = renamed.replace("c.next = c;", "c.next = c;\n    re");
+    let cursor = find(&typing, "\n    re", 0) as usize + 7;
+    let found: Vec<String> = fixture
+        .complete_at(&typing, cursor, true)
+        .into_iter()
+        .map(|completion| completion.label)
+        .collect();
+    assert_eq!(found, list(&TOP_LOCALS, &MODULE));
+}
+
+#[test]
+fn patterns_and_expected_enums_offer_variants_first() {
+    let fixture = Fixture::new(PLACES);
+    let destructure = ["Pair", "root", "std"];
+    assert_eq!(at(&fixture, "reg c: u<8> = 0;", "let |"), destructure);
+    assert_eq!(at(&fixture, "reg c: u<8> = 0;", "let (a, |"), destructure);
+    assert!(at(&fixture, "reg c: u<8> = 0;", "let Pair { a, | } = p;").is_empty());
+    assert_eq!(
+        at(&fixture, "Op::Add => {}", "|"),
+        ["Op::Add", "Op::Sub", "LIMIT", "Op", "Pair", "root", "std"]
+    );
+    let mut expected = vec!["Op::Add".to_owned(), "Op::Sub".to_owned()];
+    expected.extend(list(&TOP_LOCALS, &EXPRESSION));
+    assert_eq!(at(&fixture, "op.next = op;", "op.next = |"), expected);
+    assert_eq!(at(&fixture, "op.next = op;", "op = |"), expected);
+    assert_eq!(at(&fixture, "c.next = c;", "c.next = if op == |"), expected);
+    assert_eq!(
+        at(&fixture, "c.next = c;", "c.next = if alu.y != |"),
+        list(&TOP_LOCALS, &EXPRESSION)
+    );
+
+    let renamed = PLACES.replace(
+        "module Alu(op: in Op,",
+        "use Op as Operation;\nmodule Alu(op: in Op,",
+    );
+    let fixture = Fixture::new(&renamed);
+    let typing = renamed.replace("op.next = op;", "op.next = ");
+    let cursor = find(&typing, "op.next = ", 0) as usize + 10;
+    let found = fixture.complete_at(&typing, cursor, true);
+    assert_eq!(found[0].label, "Op::Add");
+}
+
+#[test]
+fn variants_take_the_name_the_enum_has_in_the_file() {
+    let root = scratch("aliased-enum");
+    write(
+        &root,
+        &[
+            ("wire.toml", "[spool]\nname = \"chip\"\n"),
+            ("src/states.wire", "pub enum State { Idle, Busy }\n"),
+            (
+                "src/root.wire",
+                "use states::State as S;\n\n#[top]\nmodule Top(go: in bool) -> (s: out S) {\n    reg st: S = S::Idle;\n    st.next = st;\n    s = st;\n}\n",
+            ),
+        ],
+    );
+    let path = root.join("src/root.wire");
+    let text = fs::read_to_string(&path).unwrap();
+    let analysis = Analysis::new(Root::of(&path), &HashMap::new());
+    let model = analysis.model.as_ref().expect("the spool resolves");
+    let source = analysis.ids[&path];
+    let labels = |typed: &str| {
+        let (before, after) = typed.split_once('|').expect("a cursor");
+        let typing = text.replacen("st.next = st;", &format!("{before}{after}"), 1);
+        let cursor = find(&text, "st.next = st;", 0) as usize + before.len();
+        completion::complete(model, source, &text, &typing, cursor, true)
+            .found
+            .into_iter()
+            .map(|completion| completion.label)
+            .take(2)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(labels("st.next = |"), ["S::Busy", "S::Idle"]);
+    assert_eq!(labels("match st { |"), ["S::Busy", "S::Idle"]);
+}
+
+#[test]
+fn members_paths_fields_and_inputs() {
+    let fixture = Fixture::new(PLACES);
+    let assigned = "let p = Pair { a: c, b: c };";
+    assert_eq!(at(&fixture, assigned, "let q = p.|"), ["a", "b", "bits"]);
+    assert_eq!(
+        at(&fixture, assigned, "let q = c.|"),
+        [
+            "all", "any", "bits", "next", "parity", "reverse", "sat_add", "sat_mul", "sat_sub",
+            "to_index", "trunc"
+        ]
+    );
+    assert_eq!(at(&fixture, assigned, "let q = Op::|"), ["Add", "Sub"]);
+    assert_eq!(at(&fixture, assigned, "let q = alu.|"), ["op", "x", "y"]);
+    assert_eq!(
+        at(&fixture, assigned, "let q = std::|"),
+        [
+            "Sys", "cdc", "delay", "fell", "fsm", "math", "past", "prelude", "reduce", "reset",
+            "rose", "stable", "stream", "test"
+        ]
+    );
+
+    assert_eq!(at(&fixture, assigned, "let p = Pair { a: c, |"), ["b:"]);
+    assert_eq!(at(&fixture, assigned, "let p = Pair { |, b: c };"), ["a:"]);
+    assert_eq!(at(&fixture, assigned, "let p = Pair {|"), ["a:", "b:"]);
+    assert_eq!(
+        at(&fixture, "match op {", "match Pair { |"),
+        ["LIMIT", "Op", "Pair", "root", "std"]
+    );
+
+    let call = "let alu = Alu(op: op, x: c);";
+    let mut inputs = vec!["op:".to_owned()];
+    inputs.extend(list(&TOP_LOCALS, &EXPRESSION));
+    assert_eq!(at(&fixture, call, "let alu = Alu(x: c, |"), inputs);
+    assert_eq!(at(&fixture, call, "let alu = Alu(|, x: c);"), inputs);
+    assert_eq!(
+        at(&fixture, call, "let alu = twice(|"),
+        list(&TOP_LOCALS, &EXPRESSION)
+    );
+
+    let generic = "\
+module Delay<const N: uint, T>(x: in T, en: in bool) -> (y: out T) {
+    y = x;
+}
+
+#[top]
+module Top(go: in bool) -> (y: out bool) {
+    let d = Delay::<2, bool>(x: go, en: go);
+    y = d.y;
+}
+";
+    let fixture = Fixture::new(generic);
+    let typing = generic.replace("(x: go, en: go)", "(x: go, ");
+    let cursor = find(&typing, "(x: go, ", 0) as usize + 8;
+    let found = fixture.complete_at(&typing, cursor, true);
+    assert_eq!(found[0].label, "en:");
+    assert!(found.iter().all(|completion| completion.label != "x:"));
+}
+
+#[test]
+fn attributes_offer_what_their_place_defines() {
+    let fixture = Fixture::new(PLACES);
+    assert_eq!(
+        at(&fixture, "#[top]", "#[|"),
+        [
+            "crossing", "encoding", "formal", "name", "params", "sim", "test", "top"
+        ]
+    );
+    assert_eq!(
+        at(&fixture, "    reg c", "    #[re|]\n    reg c"),
+        [
+            "allow",
+            "init_file",
+            "name",
+            "read",
+            "read_during_write",
+            "reset",
+            "trace"
+        ]
+    );
+    assert_eq!(
+        at(&fixture, "(go: in bool)", "(#[|] go: in bool)"),
+        ["allow", "name"]
+    );
+    assert!(at(&fixture, "    a: u<8>,", "    #[|] a: u<8>,").is_empty());
+
+    assert_eq!(
+        at(&fixture, "#[top]", "#[test(|"),
+        ["cycles =", "reset_cycles ="]
+    );
+    assert_eq!(
+        at(&fixture, "#[top]", "#[test(cycles = 8, |"),
+        ["reset_cycles ="]
+    );
+    assert_eq!(
+        at(&fixture, "#[top]", "#[test(|, cycles = 8)]"),
+        ["reset_cycles ="]
+    );
+    assert_eq!(at(&fixture, "#[top]", "#[formal(|"), ["reset_cycles ="]);
+    assert_eq!(at(&fixture, "#[top]", "#[encoding(|"), ["gray", "one_hot"]);
+    assert_eq!(
+        at(&fixture, "    reg c", "    #[read(|)]\n    reg c"),
+        ["async", "sync"]
+    );
+    assert_eq!(
+        at(
+            &fixture,
+            "    reg c",
+            "    #[read_during_write(|)]\n    reg c"
+        ),
+        ["new", "old"]
+    );
+    assert_eq!(
+        at(&fixture, "    reg c", "    #[allow(|)]\n    reg c"),
+        ["unused"]
+    );
+    assert!(at(&fixture, "#[top]", "#[name(|").is_empty());
+    assert_eq!(
+        at(&fixture, "    reg c", "    #[reset(|)]\n    reg c"),
+        list(&TOP_LOCALS, &EXPRESSION)
+    );
+}
+
+#[test]
+fn use_paths_and_lists_offer_package_members() {
+    let fixture = Fixture::new(PLACES);
+    let first = "/// The operation.";
+    let mut scope = SCOPE.to_vec();
+    scope.sort_unstable();
+    assert_eq!(at(&fixture, first, &format!("use |\n{first}")), scope);
+    let library = [
+        "Sys", "cdc", "delay", "fell", "fsm", "math", "past", "prelude", "reduce", "reset", "rose",
+        "stable", "stream", "test",
+    ];
+    assert_eq!(
+        at(&fixture, first, &format!("use std::|\n{first}")),
+        library
+    );
+    assert_eq!(
+        at(&fixture, first, &format!("use std::{{|\n{first}")),
+        library
+    );
+    assert_eq!(
+        at(&fixture, first, &format!("use std::{{math, |}};\n{first}")),
+        library
+    );
+    assert_eq!(
+        at(&fixture, first, &format!("use std::{{math::|}};\n{first}")),
+        ["clog2", "max", "min", "pow", "pow2"]
+    );
+}
+
+#[test]
+fn keywords_insert_templates_where_the_client_takes_them() {
+    let fixture = Fixture::new(PLACES);
+    let inserted = |written: &str, typed: &str, label: &str, snippets: bool| {
+        let (before, after) = typed.split_once('|').expect("a cursor");
+        let typing = PLACES.replacen(written, &format!("{before}{after}"), 1);
+        let cursor = find(PLACES, written, 0) as usize + before.len();
+        let found = fixture.complete_at(&typing, cursor, snippets);
+        let completion = found
+            .into_iter()
+            .find(|completion| completion.label == label)
+            .unwrap_or_else(|| panic!("`{label}` is offered at {typed}"));
+        (completion.insert, completion.template, completion.kind)
+    };
+    let statement = ("c.next = c;", "c.next = c;\n    |");
+    let value = ("c.next = c;", "c.next = |");
+    let template = |name: &str| {
+        completion::TEMPLATES
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .body
+            .to_owned()
+    };
+
+    assert_eq!(
+        inserted(statement.0, statement.1, "if", true),
+        (Some(template("if")), true, Completed::Keyword)
+    );
+    assert_eq!(
+        inserted(value.0, value.1, "if", true),
+        (
+            Some(completion::IF_ELSE.body.to_owned()),
+            true,
+            Completed::Keyword
+        )
+    );
+    assert_eq!(
+        inserted(value.0, value.1, "if", false),
+        (Some("if ".to_owned()), false, Completed::Keyword)
+    );
+    assert_eq!(
+        inserted(value.0, value.1, "true", true),
+        (None, false, Completed::Keyword)
+    );
+    assert_eq!(
+        inserted(statement.0, statement.1, "let", true),
+        (Some("let ".to_owned()), false, Completed::Keyword)
+    );
+    assert_eq!(
+        inserted("  stage;", "  |", "stage", true),
+        (Some("stage;".to_owned()), false, Completed::Keyword)
+    );
+    let end = PLACES.trim_end();
+    assert_eq!(
+        inserted(end, &format!("{end}\nextern |"), "module", true),
+        (Some("module ".to_owned()), false, Completed::Keyword)
+    );
+    assert_eq!(
+        inserted(
+            "    match op {",
+            "    if go {} |\n    match op {",
+            "else",
+            true
+        ),
+        (Some(template("else")), true, Completed::Keyword)
+    );
+
+    // Where a block's tail may be its value, `if` comes with both templates.
+    let ifs = |written: &str, typed: &str| {
+        let mut found: Vec<String> = completions_at(&fixture, written, typed)
+            .into_iter()
+            .filter(|completion| completion.label == "if")
+            .filter_map(|completion| completion.insert)
+            .collect();
+        found.sort_unstable();
+        found
+    };
+    let plain = template("if");
+    let with_else = completion::IF_ELSE.body.to_owned();
+    let mut both = vec![plain.clone(), with_else.clone()];
+    both.sort_unstable();
+    assert_eq!(ifs(statement.0, statement.1), std::slice::from_ref(&plain));
+    assert_eq!(ifs(value.0, value.1), [with_else]);
+    assert_eq!(ifs("    x + x\n", "    |\n    x + x\n"), both);
+    assert_eq!(ifs("  stage;", "  |"), both);
+    assert_eq!(ifs("c.next = c;", "let v = {\n        |"), both);
+    assert_eq!(ifs("    x + x\n", "    if true {\n        |"), both);
+    assert_eq!(
+        ifs("c.next = c;", "if go {\n        |"),
+        std::slice::from_ref(&plain)
+    );
+    assert_eq!(
+        ifs("    x + x\n", "    for i in 0..2 {\n        |"),
+        std::slice::from_ref(&plain)
+    );
+    assert_eq!(ifs("        count = c;", "        |"), [plain]);
+
+    let typing = format!("{end}\nmo");
     let found = fixture.complete_at(&typing, typing.len(), false);
     assert!(
         found
             .iter()
-            .all(|completion| completion.kind != features::Completed::Snippet)
+            .all(|completion| completion.kind != Completed::Snippet && !completion.template)
     );
-    assert!(found.iter().any(|completion| completion.label == "Top"));
+    assert!(found.iter().any(|completion| completion.label == "module"));
+}
+
+#[test]
+fn names_carry_their_documentation() {
+    let fixture = Fixture::new(PLACES);
+    let found = completions_at(&fixture, "c.next = c;", "c.next = |");
+    let docs = |label: &str| {
+        found
+            .iter()
+            .find(|completion| completion.label == label)
+            .unwrap()
+            .documentation
+            .clone()
+    };
+    assert_eq!(docs("Op").as_deref(), Some("The operation."));
+    assert_eq!(docs("Alu").as_deref(), Some("Adds or subtracts."));
+    assert_eq!(docs("Pair"), None);
+
+    let fields = completions_at(
+        &fixture,
+        "let p = Pair { a: c, b: c };",
+        "let p = Pair { a: c, |",
+    );
+    assert_eq!(fields[0].documentation.as_deref(), Some("The second."));
 }
 
 /// `body` with each tab stop replaced by its default.
@@ -483,26 +937,35 @@ fn expand(body: &str) -> String {
 }
 
 #[test]
-fn snippets_parse_with_their_defaults() {
+fn templates_parse_with_their_defaults() {
     assert_eq!(
         expand("reg ${1:r}: ${2:u<8>} = ${3:0};\n${1:r}.next = ${1:r}$0;"),
         "reg r: u<8> = 0;\nr.next = r;"
     );
-    for snippet in &features::SNIPPETS {
-        let body = expand(snippet.body);
-        let texts = match snippet.place {
-            features::Place::Item if body.starts_with('#') => vec![format!("{body}\n")],
-            features::Place::Item => vec![format!("{body}\n"), format!("pub {body}\n")],
-            features::Place::ModuleBlock | features::Place::Block => {
+    let templates = completion::TEMPLATES
+        .iter()
+        .chain([&completion::IF_ELSE])
+        .chain(&completion::SNIPPETS);
+    for template in templates {
+        let body = expand(template.body);
+        let texts = match template.name {
+            "top" | "test" => vec![format!("{body}\n")],
+            "reg" | "comb" | "if" | "match" | "for" => {
                 vec![format!("module M() {{\n{body}\n}}\n")]
             }
+            "else" => vec![format!("module M() {{\nif c {{}} {body}\n}}\n")],
+            _ => vec![format!("{body}\n"), format!("pub {body}\n")],
+        };
+        let texts = match template.detail {
+            "if with else" => vec![format!("module M() {{\nlet x = {body};\n}}\n")],
+            _ => texts,
         };
         for text in texts {
             let source = SourceId::new(0);
             let tokens = crate::lexer::lex(source, &text)
-                .unwrap_or_else(|error| panic!("`{}` lexes: {error:?}\n{text}", snippet.name));
+                .unwrap_or_else(|error| panic!("`{}` lexes: {error:?}\n{text}", template.name));
             crate::parser::parse_source_file(source, tokens)
-                .unwrap_or_else(|error| panic!("`{}` parses: {error:?}\n{text}", snippet.name));
+                .unwrap_or_else(|error| panic!("`{}` parses: {error:?}\n{text}", template.name));
             crate::grammar::record(&text);
         }
     }
@@ -637,7 +1100,9 @@ fn serve() -> (Connection, std::thread::JoinHandle<()>) {
     let (server, client) = Connection::memory();
     let serving = std::thread::spawn(move || {
         crate::compile::on_compiler_thread(|| {
-            Server::new(&server, Encoding::Utf16, true).serve().unwrap()
+            Server::new(&server, Encoding::Utf16, CLIENT)
+                .serve()
+                .unwrap()
         })
     });
     (client, serving)
@@ -871,15 +1336,21 @@ fn position_after(text: &str, needle: &str, nth: usize) -> serde_json::Value {
 }
 
 #[test]
-fn the_server_sends_snippets_in_the_snippet_format() {
+fn the_server_sends_templates_edits_and_documentation() {
     let (server, client) = Connection::memory();
     let serving = std::thread::spawn(move || {
+        let client = Completing {
+            snippets: true,
+            insert_replace: true,
+        };
         crate::compile::on_compiler_thread(|| {
-            Server::new(&server, Encoding::Utf16, true).serve().unwrap()
+            Server::new(&server, Encoding::Utf16, client)
+                .serve()
+                .unwrap()
         })
     });
     let uri = Url::from_file_path("/virtual/top.wire").unwrap();
-    let typing = format!("{}\nre", PLACES.trim_end());
+    let typing = PLACES.replace("    c.next = c;", "    c.next = c;\n    re");
     notify(
         &client,
         "textDocument/didOpen",
@@ -910,19 +1381,65 @@ fn the_server_sends_snippets_in_the_snippet_format() {
         "textDocument/completion",
         serde_json::json!({
             "textDocument": { "uri": uri },
-            "position": position_after(&typing, "\nre", 0),
+            "position": position_after(&typing, "c;\n    re", 0),
         }),
     );
     let items = completion.as_array().unwrap();
-    let module = items.iter().find(|item| item["label"] == "module").unwrap();
-    assert_eq!(module["kind"], 15);
-    assert_eq!(module["insertTextFormat"], 2);
-    assert_eq!(module["insertTextMode"], 2);
-    assert_eq!(module["sortText"], "3module");
-    let top = items.iter().find(|item| item["label"] == "Top").unwrap();
-    assert_eq!(top["sortText"], "2Top");
+    let line = position_after(&typing, "c;\n    re", 0)["line"].clone();
+    let range = |start: usize, end: usize| {
+        serde_json::json!({
+            "start": { "line": line, "character": start },
+            "end": { "line": line, "character": end },
+        })
+    };
+    let reg = items.iter().find(|item| item["label"] == "reg").unwrap();
+    assert_eq!(reg["kind"], 14);
+    assert_eq!(reg["insertTextFormat"], 2);
+    assert_eq!(reg["insertTextMode"], 2);
+    assert_eq!(reg["sortText"], "3reg");
+    assert_eq!(reg["textEdit"]["insert"], range(4, 6));
+    assert_eq!(reg["textEdit"]["replace"], range(4, 6));
+    assert!(
+        reg["textEdit"]["newText"]
+            .as_str()
+            .unwrap()
+            .starts_with("reg ${1:r}")
+    );
+    let op = items.iter().find(|item| item["label"] == "Op").unwrap();
+    assert_eq!(op["sortText"], "2Op");
+    assert_eq!(op["textEdit"]["newText"], "Op");
+    assert_eq!(
+        op["documentation"],
+        serde_json::json!({ "kind": "markdown", "value": "The operation." })
+    );
 
-    request(&client, 3, "shutdown", serde_json::Value::Null);
+    let (completion, _) = request(
+        &client,
+        3,
+        "textDocument/completion",
+        serde_json::json!({
+            "textDocument": { "uri": uri },
+            "position": position_after(&typing, "c.ne", 0),
+        }),
+    );
+    let next = completion
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["label"] == "next")
+        .unwrap()
+        .clone();
+    let line = position_after(&typing, "c.ne", 0)["line"].clone();
+    let range = |start: usize, end: usize| {
+        serde_json::json!({
+            "start": { "line": line, "character": start },
+            "end": { "line": line, "character": end },
+        })
+    };
+    assert_eq!(next["textEdit"]["insert"], range(6, 8));
+    assert_eq!(next["textEdit"]["replace"], range(6, 10));
+
+    request(&client, 4, "shutdown", serde_json::Value::Null);
     notify(&client, "exit", serde_json::Value::Null);
     serving.join().unwrap();
 }
@@ -932,7 +1449,9 @@ fn the_server_answers_from_the_last_analysis_that_parsed() {
     let (server, client) = Connection::memory();
     let serving = std::thread::spawn(move || {
         crate::compile::on_compiler_thread(|| {
-            Server::new(&server, Encoding::Utf16, true).serve().unwrap()
+            Server::new(&server, Encoding::Utf16, CLIENT)
+                .serve()
+                .unwrap()
         })
     });
     let uri = Url::from_file_path("/virtual/top.wire").unwrap();
@@ -983,7 +1502,7 @@ fn the_server_answers_from_the_last_analysis_that_parsed() {
         .iter()
         .map(|item| item["label"].as_str().unwrap())
         .collect();
-    assert_eq!(labels, ["en", "count", "wrap"]);
+    assert_eq!(labels, ["count", "en", "wrap"]);
     assert_eq!(published.len(), 1);
     assert_eq!(published[0].uri, uri);
     assert_eq!(published[0].diagnostics.len(), 1);
@@ -1065,8 +1584,7 @@ fn query_every_name(model: &Model, source: SourceId, text: &str) {
         let at = token.span.start;
         let _ = features::hover(model, source, at);
         let _ = features::definition(model, source, at);
-        let (start, context) = features::context(text, token.span.end as usize);
-        let _ = features::complete(model, source, at, text, start, &context, true);
+        let _ = completion::complete(model, source, text, text, token.span.end as usize, true);
     }
     for declaration in model.index.declarations.values() {
         let span = declaration.span;
@@ -1164,7 +1682,7 @@ module Top(src: Stream<Point>) -> (sum: u<8>) {
     let typing = text.replace("src.ready = true", "src. = true");
     assert_eq!(
         fixture.complete(&typing, "src.", 0),
-        ["valid", "ready", "data"]
+        ["data", "ready", "valid"]
     );
 }
 
@@ -1192,6 +1710,27 @@ module Top(a: in u<8> @Sys) -> (b: out u<8> @Sys) @Sys {
         let library = &crate::stdlib::file(index).text;
         assert_eq!(&library[span.start as usize..span.end as usize], needle);
     }
+}
+
+#[test]
+fn edits_map_offsets_around_each_change() {
+    let unchanged = Edit::new("abc", "abc");
+    assert_eq!((unchanged.to_old(2), unchanged.to_new(2)), (2, Some(2)));
+
+    // Two insertions, with kept lines between them.
+    let edit = Edit::new("a\nb\nc\nd\ne\n", "aX\nb\nc\nd\neY\n");
+    assert_eq!(edit.to_old(5), 4);
+    assert_eq!(edit.to_old(10), 9);
+    assert_eq!(edit.to_old(11), 9);
+    assert_eq!(edit.to_new(4), Some(5));
+    assert_eq!(edit.to_new(9), Some(10));
+
+    let replaced = Edit::new("x\nfoo\ny\nz\n", "x\nbar\ny\nzz\n");
+    assert_eq!(replaced.to_new(2), Some(2));
+    assert_eq!(replaced.to_new(3), None);
+    assert_eq!(replaced.to_new(6), Some(6));
+    assert_eq!(replaced.to_old(3), 2);
+    assert_eq!(replaced.to_old(8), 8);
 }
 
 #[test]
@@ -1249,4 +1788,60 @@ fn formatting_replaces_only_what_changes() {
     assert_eq!(edits, serde_json::Value::Null);
 
     stop(&client, 4, serving);
+}
+
+/// The lines of `text` where completion at the end of a name that refers
+/// to a declaration does not offer that name.
+fn names_not_offered(model: &Model, source: SourceId, text: &str) -> Vec<String> {
+    let mut missed = Vec::new();
+    for token in crate::lexer::lex(source, text).unwrap() {
+        let crate::lexer::Token::Ident(name) = &token.value else {
+            continue;
+        };
+        match features::definition(model, source, token.span.start) {
+            Some(declaration) if declaration != token.span => {}
+            _ => continue,
+        }
+        let found = completion::complete(model, source, text, text, token.span.end as usize, true);
+        let offered = found.found.iter().any(|completion| {
+            completion.label.trim_end_matches([':', ' ', '=']) == name.as_str()
+                || completion.label.ends_with(&format!("::{name}"))
+        });
+        if !offered {
+            missed.push(format!("{name} in `{}`", line_of(text, token.span.start)));
+        }
+    }
+    missed
+}
+
+#[test]
+fn every_name_of_the_corpus_is_offered_where_it_is_written() {
+    let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut files: Vec<PathBuf> = fs::read_dir(crate_root.join("tests/golden"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "wire")
+        })
+        .collect();
+    files.push(crate_root.join("examples/demo.wire"));
+    files.sort();
+    let mut missed = Vec::new();
+    for path in files {
+        let text = fs::read_to_string(&path).unwrap();
+        let open = HashMap::from([(path.clone(), text.clone())]);
+        let analysis = Analysis::new(Root::File(path.clone()), &open);
+        if let Some(model) = &analysis.model {
+            missed.extend(names_not_offered(model, analysis.ids[&path], &text));
+        }
+    }
+
+    let fixture = Fixture::new(COUNTERS);
+    for index in 0..crate::stdlib::FILE_COUNT {
+        let text = &crate::stdlib::file(index).text;
+        let source = SourceId::std_file(index as u32);
+        missed.extend(names_not_offered(fixture.model(), source, text));
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
 }
