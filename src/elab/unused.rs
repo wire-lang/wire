@@ -18,10 +18,11 @@ pub struct Warning {
     pub labels: Vec<(Span, String)>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::IntoStaticStr)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr)]
 pub enum WarningKind {
     UnusedSignal,
     UnusedAssignment,
+    UnreachableArm,
 }
 
 /// What an unused declaration is, as its warning names it.
@@ -82,6 +83,41 @@ pub(super) fn unused_assignment(name: &Symbol, span: Span, replaced: Span) -> Wa
     }
 }
 
+/// What keeps every value from an arm of a `match`, or from an alternative of its pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Cover {
+    /// The earlier arm or alternative written here matches all it matches.
+    By(Span),
+    /// The earlier ones match all it matches, but no single one does.
+    Together,
+    /// Its pattern matches no value.
+    Empty,
+}
+
+/// The warning for the arm whose pattern is at `span`, or for the
+/// `alternative` of a pattern there, which `cover` keeps every value from.
+/// Without a cover a value reaches it, and the warning is never reported.
+pub(super) fn unreachable_arm(alternative: bool, span: Span, cover: Option<Cover>) -> Warning {
+    let message = match (cover, alternative) {
+        (None, _) => "",
+        (Some(Cover::By(_)), false) => "no value reaches this arm",
+        (Some(Cover::By(_)), true) => "no value reaches this alternative",
+        (Some(Cover::Together), false) => "earlier arms match every value of this arm",
+        (Some(Cover::Together), true) => "earlier patterns match every value of this alternative",
+        (Some(Cover::Empty), _) => "this pattern matches no value",
+    };
+    let labels = match cover {
+        Some(Cover::By(at)) => vec![(at, "already matched here".to_string())],
+        _ => Vec::new(),
+    };
+    Warning {
+        kind: WarningKind::UnreachableArm,
+        message: message.to_string(),
+        span,
+        labels,
+    }
+}
+
 /// What tells whether a declaration of a module instance is read.
 #[derive(Debug, Clone)]
 pub(super) enum Reads {
@@ -119,8 +155,8 @@ struct Checked {
 pub struct Usage {
     /// Each warning, in the order first checked.
     checked: Vec<Checked>,
-    /// The index in `checked` of each warning, by its span.
-    at: HashMap<Span, usize>,
+    /// The index in `checked` of each warning, by its kind and span.
+    at: HashMap<(WarningKind, Span), usize>,
     /// The candidates of the module instances being lowered, innermost last.
     pending: Vec<Candidate>,
 }
@@ -166,14 +202,15 @@ impl Usage {
                     (read.memories[index].is_some(), conditions.memories[index])
                 }
             };
-            match self.at.get(&candidate.warning.span) {
+            let key = (candidate.warning.kind, candidate.warning.span);
+            match self.at.get(&key) {
                 Some(&index) => {
                     let checked = &mut self.checked[index];
                     checked.read |= read;
                     checked.condition = checked.condition.or(condition);
                 }
                 None => {
-                    self.at.insert(candidate.warning.span, self.checked.len());
+                    self.at.insert(key, self.checked.len());
                     self.checked.push(Checked {
                         warning: candidate.warning,
                         ineffective: candidate.ineffective,

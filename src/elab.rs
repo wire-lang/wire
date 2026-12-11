@@ -3953,6 +3953,7 @@ mod tests {
     mod statements;
     mod stdlib;
     mod type_parameters;
+    mod unreachable;
     mod unused;
     mod wide;
 

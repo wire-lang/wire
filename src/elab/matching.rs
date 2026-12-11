@@ -16,6 +16,7 @@ use super::comb::{Comb, Local};
 use super::comptime::{Budget, Comptime, Eval, Mode, Names, condition, evaluate};
 use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::types::{Form, Part, Ty};
+use super::unused::{Cover, Reads, unreachable_arm};
 use super::value;
 use super::{Lowerer, Value, duplicate};
 
@@ -635,19 +636,129 @@ impl<'a> Lowerer<'a, '_> {
                 span,
             ));
         }
+        self.check_reachable(arms, &checked, value.ty, span);
         Ok((value, checked))
+    }
+
+    /// Checks which arms of the hardware `match` at `span`, on a value of
+    /// `ty`, a value reaches. An arm with `p | q` that one reaches is checked
+    /// alternative by alternative. A `match` in `std` is not checked.
+    ///
+    /// The check takes no steps of the budget. If it would run out of them,
+    /// every arm counts as reached.
+    fn check_reachable(&mut self, arms: &[ast::MatchArm], checked: &[Checked], ty: Ty, span: Span) {
+        if span.source.std_index().is_some() {
+            return;
+        }
+        let steps = self.budget.steps();
+
+        // Each arm's alternatives, or its whole pattern, and where each is written.
+        let written: Vec<Vec<(&Pat, Span)>> = arms
+            .iter()
+            .zip(checked)
+            .map(|(arm, checked)| match (&checked.pat, &arm.pattern.kind) {
+                (Pat::Or(pats), PatternKind::Or(alternatives)) => pats
+                    .iter()
+                    .zip(alternatives)
+                    .map(|(pat, alternative)| (pat, alternative.span))
+                    .collect(),
+                _ => vec![(&checked.pat, arm.pattern.span)],
+            })
+            .collect();
+        let mut rows = Vec::new();
+        for (index, (arm, alternatives)) in arms.iter().zip(&written).enumerate() {
+            for &(pat, _) in alternatives {
+                rows.push(ArmRow {
+                    pats: vec![pat],
+                    arm: index,
+                    alternative: rows.len(),
+                    takes: arm.guard.is_none(),
+                });
+            }
+        }
+        let mut reached = vec![false; rows.len()];
+        if self
+            .coverage(span)
+            .reach(rows, &[ty], &mut reached)
+            .is_err()
+        {
+            reached.fill(true);
+        }
+
+        // The patterns of the arms without guards so far, and where each is written.
+        let mut earlier: Vec<(&Pat, Span)> = Vec::new();
+        let mut first = 0;
+        for ((arm, checked), alternatives) in arms.iter().zip(checked).zip(&written) {
+            let at = arm.pattern.span;
+            let reached = &reached[first..first + alternatives.len()];
+            first += alternatives.len();
+
+            if !reached.contains(&true) {
+                let cover = self.cover(&earlier, &checked.pat, ty, span);
+                self.add_arm(false, at, Some(cover));
+            } else {
+                self.add_arm(false, at, None);
+            }
+            if reached.contains(&true) && alternatives.len() > 1 {
+                for (index, (&(pat, at), reached)) in alternatives.iter().zip(reached).enumerate() {
+                    let cover = (!reached).then(|| {
+                        let before = earlier.iter().chain(&alternatives[..index]);
+                        let rows: Vec<(&Pat, Span)> = before.copied().collect();
+                        self.cover(&rows, pat, ty, span)
+                    });
+                    self.add_arm(true, at, cover);
+                }
+            }
+
+            if arm.guard.is_none() {
+                earlier.push((&checked.pat, at));
+            }
+        }
+        self.budget.restore(steps);
+    }
+
+    /// Records whether a value reaches the arm whose pattern is at `span`,
+    /// or the `alternative` there: `cover` keeps every value from it.
+    fn add_arm(&mut self, alternative: bool, span: Span, cover: Option<Cover>) {
+        let reached = Reads::Known(cover.is_none());
+        let warning = unreachable_arm(alternative, span, cover);
+        self.elaborator.usage.add(warning, None, reached);
+    }
+
+    /// What keeps every value of `ty` from reaching `pat`, which none
+    /// reaches after the patterns in `earlier`. If finding the one earlier
+    /// pattern that covers it runs out of steps, they cover it together.
+    fn cover(&mut self, earlier: &[(&Pat, Span)], pat: &Pat, ty: Ty, span: Span) -> Cover {
+        let mut coverage = self.coverage(span);
+        let mut find = || {
+            if !coverage.useful(Vec::new(), vec![pat], &[ty])? {
+                return Ok(Cover::Empty);
+            }
+            for &(row, at) in earlier {
+                if !coverage.useful(vec![vec![row]], vec![pat], &[ty])? {
+                    return Ok(Cover::By(at));
+                }
+            }
+            Ok(Cover::Together)
+        };
+        let found: ElabResult<Cover> = find();
+        found.unwrap_or(Cover::Together)
+    }
+
+    /// The coverage check of the `match` or `let` at `span`.
+    fn coverage(&self, span: Span) -> Coverage<'_> {
+        Coverage {
+            budget: &self.budget,
+            owner: &self.written,
+            span: self.loop_span.unwrap_or(span),
+        }
     }
 
     /// Whether every value of `ty` matches one of `rows`. Each comparison of a
     /// region of integer values with a row is a step of elaboration.
     fn exhaustive(&mut self, rows: &[Pat], ty: Ty, span: Span) -> ElabResult<bool> {
         let matrix = rows.iter().map(|pat| vec![pat]).collect();
-        let mut coverage = Coverage {
-            budget: &self.budget,
-            owner: &self.written,
-            span: self.loop_span.unwrap_or(span),
-        };
-        Ok(!coverage.uncovered(matrix, &[ty])?)
+        Ok(!self.coverage(span).uncovered(matrix, &[ty])?)
     }
 
     /// The values `checked` binds in `scrutinee`. None may repeat a name of the module body.
@@ -1712,6 +1823,25 @@ struct Coverage<'s> {
     span: Span,
 }
 
+/// A row of the patterns of a `match`, for finding the arms a value reaches.
+#[derive(Clone)]
+struct ArmRow<'p> {
+    pats: Vec<&'p Pat>,
+    /// The arm it is of.
+    arm: usize,
+    /// Which of the alternatives of all arms it is of.
+    alternative: usize,
+    /// Whether its arm has no guard, so that it takes every value that matches it.
+    takes: bool,
+}
+
+impl ArmRow<'_> {
+    /// Whether it takes every value of the columns from `from` on.
+    fn takes_all(&self, from: usize) -> bool {
+        self.takes && self.pats[from..].iter().all(|pat| matches!(pat, Pat::Wild))
+    }
+}
+
 /// A row whose first column is an integer or `Index`.
 struct IntRow<'p> {
     /// The cubes of the first pattern, or `None` for `_`, which matches every value.
@@ -1728,22 +1858,40 @@ impl Coverage<'_> {
     /// Whether some value of `types`, one per column, matches no row of `rows`:
     /// Maranget's usefulness of a row of wildcards.
     fn uncovered(&mut self, rows: Vec<Vec<&Pat>>, types: &[Ty]) -> ElabResult<bool> {
+        self.useful(rows, vec![&WILD; types.len()], types)
+    }
+
+    /// Whether some value of `types`, one per column, matches `query` and no
+    /// row of `rows`: Maranget's usefulness of `query`.
+    fn useful(&mut self, rows: Vec<Vec<&Pat>>, query: Vec<&Pat>, types: &[Ty]) -> ElabResult<bool> {
         let Some((&ty, rest)) = types.split_first() else {
             return Ok(rows.is_empty());
         };
+        if let Pat::Or(alternatives) = query[0] {
+            for alternative in alternatives {
+                let mut one = query.clone();
+                one[0] = alternative;
+                if self.useful(rows.clone(), one, types)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         let rows = expand_or(rows);
-        if rows.is_empty() {
+        if rows.is_empty() && query.iter().all(|pat| matches!(pat, Pat::Wild)) {
             // No row is left, and every type has a value.
             return Ok(true);
         }
+        let query = [query];
 
         match ty {
             Ty::Bool => {
                 for value in [false, true] {
-                    let uncovered = self.specialized(&rows, &[], rest, &|pat| match pat {
-                        Pat::Bool(written) if *written == value => Some(Vec::new()),
-                        _ => None,
-                    })?;
+                    let uncovered =
+                        self.specialized(&rows, &query, &[], rest, &|pat| match pat {
+                            Pat::Bool(written) if *written == value => Some(Vec::new()),
+                            _ => None,
+                        })?;
                     if uncovered {
                         return Ok(true);
                     }
@@ -1755,12 +1903,13 @@ impl Coverage<'_> {
                 for index in 0..definition.variants.len() {
                     let parts: Vec<Ty> =
                         definition.parts(index).iter().map(|part| part.ty).collect();
-                    let uncovered = self.specialized(&rows, &parts, rest, &|pat| match pat {
-                        Pat::Variant(written, pats) if *written == index => {
-                            Some(pats.iter().collect())
-                        }
-                        _ => None,
-                    })?;
+                    let uncovered =
+                        self.specialized(&rows, &query, &parts, rest, &|pat| match pat {
+                            Pat::Variant(written, pats) if *written == index => {
+                                Some(pats.iter().collect())
+                            }
+                            _ => None,
+                        })?;
                     if uncovered {
                         return Ok(true);
                     }
@@ -1774,40 +1923,53 @@ impl Coverage<'_> {
                     .iter()
                     .map(|part| part.ty)
                     .collect();
-                self.specialized(&rows, &parts, rest, &|pat| match pat {
+                self.specialized(&rows, &query, &parts, rest, &|pat| match pat {
                     Pat::Parts(pats) => Some(pats.iter().collect()),
                     _ => None,
                 })
             }
-            Ty::U(_) | Ty::S(_) | Ty::Index(_) => self.uncovered_integers(&rows, ty, rest),
+            Ty::U(_) | Ty::S(_) | Ty::Index(_) => self.useful_integers(&rows, &query[0], ty, rest),
             // Arrays have no patterns of their own, so only a wildcard covers one.
-            Ty::Array { .. } => self.uncovered(specialize(&rows, 0, &|_| None), rest),
+            Ty::Array { .. } => self.specialized(&rows, &query, &[], rest, &|_| None),
             Ty::Interface { .. } => unreachable!("an interface is never matched"),
         }
     }
 
-    /// `uncovered` for the values of one constructor of the first column,
-    /// whose parts have the types `parts`. `head` is as for `specialize`.
+    /// `useful` for the values of one constructor of the first column,
+    /// whose parts have the types `parts`. `query` holds the one row asked
+    /// about. `head` is as for `specialize`.
     fn specialized<'p>(
         &mut self,
         rows: &[Vec<&'p Pat>],
+        query: &[Vec<&'p Pat>],
         parts: &[Ty],
         rest: &[Ty],
         head: &dyn Fn(&'p Pat) -> Option<Vec<&'p Pat>>,
     ) -> ElabResult<bool> {
+        // A query of another constructor matches none of these values.
+        let Some(query) = specialize(query, parts.len(), head).pop() else {
+            return Ok(false);
+        };
         let rows = specialize(rows, parts.len(), head);
         let types: Vec<Ty> = parts.iter().chain(rest).copied().collect();
-        self.uncovered(rows, &types)
+        self.useful(rows, query, &types)
     }
 
-    /// `uncovered` when the first column is an integer or `Index` of type `ty`.
+    /// `useful` when the first column is an integer or `Index` of type `ty`.
     ///
     /// The check looks at regions of the column's bit patterns, starting with
-    /// all of them. A region is covered when the rows that match all of it
-    /// cover the other columns. If they don't, and no row matches only part
-    /// of the region, it holds an uncovered value. Otherwise it is split in
-    /// two on the highest bit that such a row fixes and the region doesn't.
-    fn uncovered_integers(&mut self, rows: &[Vec<&Pat>], ty: Ty, rest: &[Ty]) -> ElabResult<bool> {
+    /// those the query's first pattern matches. A region is covered when the
+    /// rows that match all of it cover the other columns for the rest of the
+    /// query. If they don't, and no row matches only part of the region, it
+    /// holds an uncovered value. Otherwise it is split in two on the highest
+    /// bit that such a row fixes and the region doesn't.
+    fn useful_integers(
+        &mut self,
+        rows: &[Vec<&Pat>],
+        query: &[&Pat],
+        ty: Ty,
+        rest: &[Ty],
+    ) -> ElabResult<bool> {
         let width = ty.width();
         let full = (BigUint::from(1u8) << width) - 1u8;
         let rows: Vec<IntRow> = rows
@@ -1832,8 +1994,14 @@ impl Coverage<'_> {
         }
 
         // Each region with the rows that match some of it.
-        let all = Cube::new(BigUint::ZERO, BigUint::ZERO);
-        let mut pending: Vec<(Cube, Vec<&IntRow>)> = vec![(all, rows.iter().collect())];
+        let regions = match query[0] {
+            Pat::Int(pats) => pats.iter().flat_map(|pat| int_cubes(pat, ty)).collect(),
+            _ => vec![Cube::new(BigUint::ZERO, BigUint::ZERO)],
+        };
+        let mut pending: Vec<(Cube, Vec<&IntRow>)> = regions
+            .into_iter()
+            .map(|region| (region, rows.iter().collect()))
+            .collect();
         while let Some((region, rows)) = pending.pop() {
             if missing.iter().any(|cube| cube.contains(&region)) {
                 continue;
@@ -1855,7 +2023,7 @@ impl Coverage<'_> {
                 }
             }
             let covering = whole.iter().map(|row| row.rest.clone()).collect();
-            if !self.uncovered(covering, rest)? {
+            if !self.useful(covering, query[1..].to_vec(), rest)? {
                 continue;
             }
 
@@ -1879,6 +2047,197 @@ impl Coverage<'_> {
             pending.push((high, rows));
         }
         Ok(false)
+    }
+
+    /// Marks in `reached` the alternative of each row of `rows` that some
+    /// value of `types`, one per column, reaches. A value reaches the rows
+    /// that match it, in order, up to the first that takes it, except those
+    /// after another alternative of their own arm. Values that only reach
+    /// rows already marked are not looked at.
+    fn reach(&mut self, rows: Vec<ArmRow>, types: &[Ty], reached: &mut [bool]) -> ElabResult<()> {
+        let Some((&ty, rest)) = types.split_first() else {
+            let mut matched: Option<&ArmRow> = None;
+            for row in &rows {
+                if matched.is_none_or(|matched| matched.arm != row.arm) {
+                    matched = Some(row);
+                    reached[row.alternative] = true;
+                }
+                if row.takes {
+                    break;
+                }
+            }
+            return Ok(());
+        };
+        let mut rows: Vec<ArmRow> = rows
+            .into_iter()
+            .flat_map(|row| {
+                let expanded = expand_or(vec![row.pats.clone()]);
+                expanded.into_iter().map(move |pats| ArmRow {
+                    pats,
+                    ..row.clone()
+                })
+            })
+            .collect();
+        // No value gets past a row that takes them all.
+        if let Some(last) = rows.iter().position(|row| row.takes_all(0)) {
+            rows.truncate(last + 1);
+        }
+        if rows.iter().all(|row| reached[row.alternative]) {
+            return Ok(());
+        }
+
+        let mut constructor = |this: &mut Self,
+                               parts: &[Ty],
+                               head: &dyn Fn(&Pat) -> Option<Vec<&Pat>>|
+         -> ElabResult<()> {
+            let rows = rows
+                .iter()
+                .filter_map(|row| {
+                    let row_pats = std::slice::from_ref(&row.pats);
+                    let pats = specialize(row_pats, parts.len(), head).pop()?;
+                    Some(ArmRow {
+                        pats,
+                        ..row.clone()
+                    })
+                })
+                .collect();
+            let types: Vec<Ty> = parts.iter().chain(rest).copied().collect();
+            this.reach(rows, &types, reached)
+        };
+        match ty {
+            Ty::Bool => {
+                for value in [false, true] {
+                    constructor(self, &[], &|pat| match pat {
+                        Pat::Bool(written) if *written == value => Some(Vec::new()),
+                        _ => None,
+                    })?;
+                }
+                Ok(())
+            }
+            Ty::Enum { .. } => {
+                let definition = ty.as_enum().expect("an enum type");
+                for index in 0..definition.variants.len() {
+                    let parts: Vec<Ty> =
+                        definition.parts(index).iter().map(|part| part.ty).collect();
+                    constructor(self, &parts, &|pat| match pat {
+                        Pat::Variant(written, pats) if *written == index => {
+                            Some(pats.iter().collect())
+                        }
+                        _ => None,
+                    })?;
+                }
+                Ok(())
+            }
+            Ty::Tuple { .. } | Ty::Struct { .. } => {
+                let parts: Vec<Ty> = ty
+                    .parts()
+                    .expect("a tuple or struct")
+                    .iter()
+                    .map(|part| part.ty)
+                    .collect();
+                constructor(self, &parts, &|pat| match pat {
+                    Pat::Parts(pats) => Some(pats.iter().collect()),
+                    _ => None,
+                })
+            }
+            Ty::U(_) | Ty::S(_) | Ty::Index(_) => self.reach_integers(&rows, ty, rest, reached),
+            Ty::Array { .. } => constructor(self, &[], &|_| None),
+            Ty::Interface { .. } => unreachable!("an interface is never matched"),
+        }
+    }
+
+    /// `reach` when the first column is an integer or `Index` of type `ty`.
+    ///
+    /// It looks at regions of the column's bit patterns, starting with all of
+    /// them. The rows after one that takes all of a region are left out
+    /// there, and a region whose rows are all marked is skipped. A region
+    /// that every row left matches all of or none of is one value of the
+    /// column. Any other is split in two on the highest
+    /// bit that a row matching only part of it fixes and the region doesn't.
+    fn reach_integers(
+        &mut self,
+        rows: &[ArmRow],
+        ty: Ty,
+        rest: &[Ty],
+        reached: &mut [bool],
+    ) -> ElabResult<()> {
+        let width = ty.width();
+        let full = (BigUint::from(1u8) << width) - 1u8;
+        // The cubes of each row's first pattern, or `None` for `_`.
+        let cubes: Vec<Option<Vec<Cube>>> = rows
+            .iter()
+            .map(|row| match row.pats[0] {
+                Pat::Int(pats) => Some(pats.iter().flat_map(|pat| int_cubes(pat, ty)).collect()),
+                _ => None,
+            })
+            .collect();
+
+        // Values of an `Index<N>` from N up don't exist.
+        let mut missing = Vec::new();
+        if let Ty::Index(bound) = ty
+            && !bound.is_power_of_two()
+        {
+            range_cubes(BigUint::from(bound), &full, width, &mut missing);
+        }
+
+        // Each region with the rows that match some of it, in order.
+        let all = Cube::new(BigUint::ZERO, BigUint::ZERO);
+        let mut pending: Vec<(Cube, Vec<usize>)> = vec![(all, (0..rows.len()).collect())];
+        while let Some((region, indices)) = pending.pop() {
+            if missing.iter().any(|cube| cube.contains(&region)) {
+                continue;
+            }
+
+            let mut matching = Vec::new();
+            let mut partial = Vec::new();
+            for index in indices {
+                self.step()?;
+                let whole = match &cubes[index] {
+                    None => true,
+                    Some(cubes) if cubes.iter().any(|cube| cube.contains(&region)) => true,
+                    Some(cubes) if cubes.iter().any(|cube| !cube.disjoint(&region)) => false,
+                    Some(_) => continue,
+                };
+                matching.push(index);
+                if !whole {
+                    partial.push(index);
+                } else if rows[index].takes_all(1) {
+                    break;
+                }
+            }
+            if matching
+                .iter()
+                .all(|&index| reached[rows[index].alternative])
+            {
+                continue;
+            }
+            if partial.is_empty() {
+                let rows = matching
+                    .into_iter()
+                    .map(|index| ArmRow {
+                        pats: rows[index].pats[1..].to_vec(),
+                        ..rows[index].clone()
+                    })
+                    .collect();
+                self.reach(rows, rest, reached)?;
+                continue;
+            }
+
+            // A row that matches only part of the region fixes a bit the region doesn't.
+            let free = &full ^ &region.mask;
+            let split = partial
+                .iter()
+                .flat_map(|&index| cubes[index].iter().flatten())
+                .filter(|cube| !cube.disjoint(&region))
+                .fold(BigUint::ZERO, |split, cube| split | (&cube.mask & &free));
+            let bit = BigUint::from(1u8) << (split.bits() - 1);
+            let mask = &region.mask | &bit;
+            let low = Cube::new(region.value.clone(), mask.clone());
+            let high = Cube::new(&region.value | &bit, mask);
+            pending.push((low, matching.clone()));
+            pending.push((high, matching));
+        }
+        Ok(())
     }
 }
 

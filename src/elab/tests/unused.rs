@@ -525,11 +525,13 @@ module Top(a: in u<8>, op: in Op) -> (y: out u<8>) {
             ("UnusedSignal", "op".to_string()),
             ("UnusedSignal", "t".to_string()),
             ("UnusedAssignment", "y = a".to_string()),
+            ("UnreachableArm", "Op::Add".to_string()),
         ]
     );
     let warning = &check(source).warnings;
     let replaced = warning
         .iter()
+        .filter(|warning| <&str>::from(warning.kind) == "UnusedAssignment")
         .find_map(|warning| warning.labels.first())
         .unwrap()
         .0;

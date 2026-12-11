@@ -1002,6 +1002,18 @@ fn warnings_are_reported_as_warnings() {
 }
 
 #[test]
+fn an_unreachable_arm_is_reported_as_a_warning() {
+    let fixture = Fixture::new(
+        "#[top]\nmodule Top(f: in u<2>) -> (y: out u<2>) { y = match f { 0 => 1, 0 => 2, _ => 3, }; }\n",
+    );
+    let diagnostics = &fixture.analysis.diagnostics;
+    assert_eq!(diagnostics.len(), 1);
+    assert!(!diagnostics[0].is_error());
+    assert_eq!(diagnostics[0].code, "UnreachableArm");
+    assert_eq!(diagnostics[0].span.start, find(&fixture.text, "0 => 2", 0));
+}
+
+#[test]
 fn a_diagnostic_found_twice_is_reported_once() {
     let fixture = Fixture::new(
         "\
