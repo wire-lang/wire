@@ -1585,6 +1585,58 @@ fn the_server_answers_from_the_last_analysis_that_parsed() {
     serving.join().unwrap();
 }
 
+#[test]
+fn diagnostics_of_the_last_analysis_that_parsed_stay_while_typing() {
+    let uri = Url::from_file_path("/virtual/typing.wire").unwrap();
+    let parsed = "\
+#[top]
+module Top(a: in bool) -> (b: out bool) {
+    let spare = a;
+    b = a;
+}
+";
+    let (client, serving) = serve();
+    let codes = |published: &[PublishDiagnosticsParams]| -> Vec<(String, u32)> {
+        let last = published.last().expect("diagnostics are published");
+        last.diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let code = match &diagnostic.code {
+                    Some(NumberOrString::String(code)) => code.clone(),
+                    _ => String::new(),
+                };
+                (code, diagnostic.range.start.line)
+            })
+            .collect()
+    };
+
+    open(&client, &uri, parsed);
+    let (_, published) = hover_at(&client, 1, &uri, position_after(parsed, "b = ", 0));
+    assert_eq!(codes(&published), [("UnusedSignal".to_owned(), 2)]);
+
+    // Two lines typed above the warning, and a parse error below it.
+    let typing = parsed
+        .replace("#[top]\n", "// one\n// two\n#[top]\n")
+        .replace("    b = a;\n", "    b = a\n    b = ;\n");
+    change(&client, &uri, 2, &typing);
+    let (_, published) = hover_at(&client, 2, &uri, position_after(&typing, "b = ", 0));
+    let mut found = codes(&published);
+    found.sort();
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert_eq!(found[1], ("UnusedSignal".to_owned(), 4));
+    assert_eq!(published.last().unwrap().diagnostics.len(), 2);
+
+    // The warning's own text edited: it is left out until the file parses.
+    let edited = typing.replace("let spare", "let spar");
+    change(&client, &uri, 3, &edited);
+    let (_, published) = hover_at(&client, 3, &uri, position_after(&edited, "b = ", 0));
+    let found = codes(&published);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_ne!(found[0].0, "UnusedSignal");
+
+    stop(&client, 4, serving);
+}
+
 /// Asks for a hover, a definition and completions at each identifier of
 /// `text`, and checks that each declaration is its own definition and has
 /// a hover.

@@ -35,6 +35,7 @@ use lsp_types::{
     TextEdit, Url,
 };
 
+use crate::diagnostics::Diagnostic;
 use crate::source::{SourceId, Span};
 
 use analysis::{Analysis, Model, Root};
@@ -302,42 +303,12 @@ impl<'c> Server<'c> {
         }
     }
 
-    /// Analyzes each changed program and publishes its diagnostics.
+    /// Analyzes each changed program and publishes its diagnostics. While
+    /// the program does not parse or resolve, the diagnostics of its last
+    /// analysis that did are published too, where their text is unchanged.
     fn analyze(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
         for root in std::mem::take(&mut self.dirty) {
             let latest = Analysis::new(root.clone(), &self.documents);
-            let mut by_file: HashMap<PathBuf, Vec<LspDiagnostic>> = HashMap::new();
-            for diagnostic in &latest.diagnostics {
-                let Some(location) = self.location(&latest, diagnostic.span) else {
-                    continue;
-                };
-                let related = diagnostic
-                    .labels
-                    .iter()
-                    .filter_map(|(span, message)| {
-                        Some(DiagnosticRelatedInformation {
-                            location: self.location(&latest, *span)?,
-                            message: message.clone(),
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                let path = location.uri.to_file_path().unwrap_or_default();
-                by_file.entry(path).or_default().push(LspDiagnostic {
-                    range: location.range,
-                    severity: Some(match diagnostic.is_error() {
-                        true => DiagnosticSeverity::ERROR,
-                        false => DiagnosticSeverity::WARNING,
-                    }),
-                    code: (!diagnostic.code.is_empty())
-                        .then(|| NumberOrString::String(diagnostic.code.to_owned())),
-                    source: Some("wire".to_owned()),
-                    message: diagnostic.message.clone(),
-                    related_information: (!related.is_empty()).then_some(related),
-                    ..LspDiagnostic::default()
-                });
-            }
-            self.publish(&root, by_file.into_iter().collect());
-
             let previous = self.programs.remove(&root);
             let usable = match latest.model {
                 Some(_) => None,
@@ -346,9 +317,56 @@ impl<'c> Server<'c> {
                     None => state.usable,
                 }),
             };
+
+            let mut by_file: HashMap<PathBuf, Vec<LspDiagnostic>> = HashMap::new();
+            let found = std::iter::once(&latest).chain(&usable);
+            for analysis in found {
+                for diagnostic in &analysis.diagnostics {
+                    if let Some((path, diagnostic)) = self.diagnostic(analysis, diagnostic) {
+                        by_file.entry(path).or_default().push(diagnostic);
+                    }
+                }
+            }
+            self.publish(&root, by_file.into_iter().collect());
             self.programs.insert(root, State { latest, usable });
         }
         Ok(())
+    }
+
+    /// `diagnostic` of `analysis` as the client takes it, and the file it
+    /// is published for. `None` if the text at its primary span has been
+    /// edited since. A label on edited text is dropped.
+    fn diagnostic(
+        &self,
+        analysis: &Analysis,
+        diagnostic: &Diagnostic,
+    ) -> Option<(PathBuf, LspDiagnostic)> {
+        let location = self.kept_location(analysis, diagnostic.span)?;
+        let related = diagnostic
+            .labels
+            .iter()
+            .filter_map(|(span, message)| {
+                Some(DiagnosticRelatedInformation {
+                    location: self.kept_location(analysis, *span)?,
+                    message: message.clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let path = location.uri.to_file_path().unwrap_or_default();
+        let diagnostic = LspDiagnostic {
+            range: location.range,
+            severity: Some(match diagnostic.is_error() {
+                true => DiagnosticSeverity::ERROR,
+                false => DiagnosticSeverity::WARNING,
+            }),
+            code: (!diagnostic.code.is_empty())
+                .then(|| NumberOrString::String(diagnostic.code.to_owned())),
+            source: Some("wire".to_owned()),
+            message: diagnostic.message.clone(),
+            related_information: (!related.is_empty()).then_some(related),
+            ..LspDiagnostic::default()
+        };
+        Some((path, diagnostic))
     }
 
     /// Publishes `diagnostics` for `root`'s files, and clears them in the
@@ -563,17 +581,34 @@ impl<'c> Server<'c> {
     /// Where `span` of `analysis` is now: in the document's current text if
     /// it is open, mapped through the edits made since.
     fn location(&self, analysis: &Analysis, span: Span) -> Option<Location> {
-        let (path, analyzed) = match span.source.std_index() {
-            Some(index) => (
-                self.library.get(index)?.clone(),
-                &crate::stdlib::file(index).text,
-            ),
-            None => (
-                analysis.paths.get(&span.source)?.clone(),
-                &analysis.sources.file(span.source).text,
-            ),
+        let (path, current, start, end) = self.place(analysis, span)?;
+        self.located(&path, current, start, end)
+    }
+
+    /// Like `location`, but `None` if the text `span` covers has been edited.
+    fn kept_location(&self, analysis: &Analysis, span: Span) -> Option<Location> {
+        let (path, current, start, end) = self.place(analysis, span)?;
+        let analyzed = self.analyzed_text(analysis, span.source)?;
+        let before = analyzed.get(span.start as usize..span.end as usize);
+        let after = current.get(start as usize..end as usize);
+        if before != after {
+            return None;
+        }
+        self.located(&path, current, start, end)
+    }
+
+    /// The path of `span`'s file, its current text, and `span` mapped into it.
+    fn place<'a>(
+        &'a self,
+        analysis: &'a Analysis,
+        span: Span,
+    ) -> Option<(PathBuf, &'a str, u32, u32)> {
+        let path = match span.source.std_index() {
+            Some(index) => self.library.get(index)?.clone(),
+            None => analysis.paths.get(&span.source)?.clone(),
         };
-        let current = self.documents.get(&path).unwrap_or(analyzed);
+        let analyzed = self.analyzed_text(analysis, span.source)?;
+        let current = self.documents.get(&path).map_or(analyzed, String::as_str);
         let (start, end) = match current == analyzed {
             true => (span.start, span.end),
             false => {
@@ -581,9 +616,21 @@ impl<'c> Server<'c> {
                 (edit.to_new(span.start)?, edit.to_new(span.end)?)
             }
         };
+        Some((path, current, start, end))
+    }
+
+    /// The text `analysis` analyzed of `source`.
+    fn analyzed_text<'a>(&self, analysis: &'a Analysis, source: SourceId) -> Option<&'a str> {
+        match source.std_index() {
+            Some(index) => Some(&crate::stdlib::file(index).text),
+            None => Some(&analysis.sources.file(source).text),
+        }
+    }
+
+    fn located(&self, path: &Path, current: &str, start: u32, end: u32) -> Option<Location> {
         let lines = Lines::new(current);
         Some(Location {
-            uri: Url::from_file_path(&path).ok()?,
+            uri: Url::from_file_path(path).ok()?,
             range: Range::new(
                 lines.position(start, self.encoding),
                 lines.position(end, self.encoding),
