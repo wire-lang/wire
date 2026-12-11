@@ -208,13 +208,25 @@ pub fn level(reset: &Reset, asserted: bool) -> bool {
     asserted == (reset.polarity == ResetPolarity::High)
 }
 
-/// A fresh directory per run, so parallel tests don't share files.
+/// An empty directory per run, so parallel tests don't share files. A
+/// directory left by an earlier process with the same id is emptied first.
 pub fn scratch_directory() -> PathBuf {
     static RUNS: AtomicUsize = AtomicUsize::new(0);
     let run = RUNS.fetch_add(1, Ordering::Relaxed);
     let directory = env::temp_dir().join(format!("wire-verilator-{}-{run}", process::id()));
-    fs::create_dir_all(&directory).expect("create a scratch directory");
+    empty_directory(&directory);
     directory
+}
+
+/// Creates `directory`, or deletes everything in it if it exists.
+fn empty_directory(directory: &Path) {
+    match fs::remove_dir_all(directory) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            panic!("cannot empty `{}`: {error}", directory.display())
+        }
+        _ => {}
+    }
+    fs::create_dir_all(directory).expect("create a scratch directory");
 }
 
 /// Whether an executable file `name` is in a directory of `PATH`.
@@ -534,6 +546,21 @@ pub(crate) mod tests {
             Ok(output) => Err(format!("{output}\nfiles kept in {}", directory.display())),
             Err(error) => Err(format!("{error}\nfiles kept in {}", directory.display())),
         }
+    }
+
+    #[test]
+    fn a_scratch_directory_starts_empty() {
+        let directory = env::temp_dir().join(format!("wire-empty-{}", process::id()));
+        fs::create_dir_all(directory.join("old")).unwrap();
+        fs::write(directory.join("formal.btor2"), "stale").unwrap();
+
+        empty_directory(&directory);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+
+        fs::remove_dir(&directory).unwrap();
+        empty_directory(&directory);
+        assert!(directory.is_dir());
+        fs::remove_dir(&directory).unwrap();
     }
 
     #[test]
