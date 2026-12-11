@@ -231,6 +231,14 @@ fn formal(source: &str, depth: u64, vcd: bool) -> (Vec<String>, bool, std::path:
         .map(|line| match line {
             Line::Text(text) | Line::At(_, text) => text.clone(),
             Line::Diagnostic(diagnostic) => format!("{}: {}", diagnostic.code, diagnostic.message),
+            Line::Result {
+                passed: true,
+                summary,
+            } => format!("formal result: ok. {summary}"),
+            Line::Result {
+                passed: false,
+                summary,
+            } => format!("formal result: FAILED. {summary}"),
         })
         .collect();
     (lines, report.passed, trace)

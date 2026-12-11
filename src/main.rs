@@ -1,5 +1,6 @@
 mod ast;
 mod bits;
+mod color;
 mod compile;
 mod diagnostics;
 mod elab;
@@ -36,8 +37,9 @@ use bpaf::{Args, Bpaf, ShellComp};
 use num_bigint::BigInt;
 
 use crate::bits::Bits;
+use crate::color::{Palette, When};
 use crate::compile::{CompileError, check_sources, compile_spool, source_tests, spool_sources};
-use crate::diagnostics::{Diagnostic, located, sorted};
+use crate::diagnostics::{Diagnostic, error_line, located, sorted, warning};
 use crate::ir::{Design, Port};
 use crate::sim::{SimError, Value, shown};
 use crate::source::{SourceMap, Span};
@@ -86,6 +88,9 @@ enum Command {
         #[bpaf(external(sources))]
         sources: Sources,
 
+        #[bpaf(external(color_option))]
+        color: When,
+
         /// The target to check, instead of the spool's default
         #[bpaf(long, argument("NAME"), complete(complete_target))]
         target: Option<String>,
@@ -100,6 +105,9 @@ enum Command {
 
         #[bpaf(external(sources))]
         sources: Sources,
+
+        #[bpaf(external(color_option))]
+        color: When,
     },
 
     /// Emit Verilog for the top module and everything it instantiates
@@ -120,6 +128,9 @@ enum Command {
 
         #[bpaf(external(sources))]
         sources: Sources,
+
+        #[bpaf(external(color_option))]
+        color: When,
 
         /// The target to build, instead of the spool's default
         #[bpaf(long, argument("NAME"), complete(complete_target))]
@@ -144,6 +155,9 @@ enum Command {
 
         #[bpaf(external(sources))]
         sources: Sources,
+
+        #[bpaf(external(color_option))]
+        color: When,
 
         /// The target to build, instead of the spool's default
         #[bpaf(long, argument("NAME"), complete(complete_target))]
@@ -171,6 +185,9 @@ enum Command {
         #[bpaf(external(sources))]
         sources: Sources,
 
+        #[bpaf(external(color_option))]
+        color: When,
+
         /// The target to check, instead of the spool's default
         #[bpaf(long, argument("NAME"), complete(complete_target))]
         target: Option<String>,
@@ -189,6 +206,9 @@ enum Command {
 
         #[bpaf(external(sources))]
         sources: Sources,
+
+        #[bpaf(external(color_option))]
+        color: When,
 
         /// Run only the tests whose names contain FILTER
         #[bpaf(positional("FILTER"))]
@@ -329,12 +349,13 @@ fn main() -> ExitCode {
         1 => Command::Help { command: None },
         _ => command().run(),
     };
+    color::init(parsed.color());
     match run(parsed) {
         Ok(code) => code,
         Err(error) => {
             match error.downcast_ref::<Rendered>() {
                 Some(Rendered(text)) => eprint!("{text}"),
-                None => eprintln!("error: {error}"),
+                None => eprintln!("{}", error_line(&error.to_string(), color::stderr())),
             }
             ExitCode::FAILURE
         }
@@ -354,8 +375,10 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             println!("Created spool `{name}`");
             Ok(ExitCode::SUCCESS)
         }
-        Command::Check { sources, target } => check(&sources, target.as_deref()),
-        Command::Fmt { check, sources } => fmt(&sources, check),
+        Command::Check {
+            sources, target, ..
+        } => check(&sources, target.as_deref()),
+        Command::Fmt { check, sources, .. } => fmt(&sources, check),
         Command::Help { command } => Ok(help(command.as_deref())),
         Command::Version | Command::VersionFlag => {
             println!("wire {}", env!("CARGO_PKG_VERSION"));
@@ -370,6 +393,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             top_name,
             sources,
             target,
+            ..
         } => {
             let loaded = load_named(&sources, target.as_deref(), top_name.as_deref())?;
             emit(&loaded.design, out.as_deref(), loaded.build.as_deref())?;
@@ -381,6 +405,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             vcd,
             sources,
             target,
+            ..
         } => {
             let loaded = load(&sources, target.as_deref())?;
             let trace = match vcd {
@@ -399,6 +424,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             vcd,
             sources,
             target,
+            ..
         } => {
             let loaded = load(&sources, target.as_deref())?;
             formal(&loaded, &sources, depth, vcd)
@@ -407,9 +433,38 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
             verilator,
             sources,
             filter,
+            ..
         } => test(&sources, filter.as_deref().unwrap_or(""), verilator),
         Command::Completions { shell } => completions(shell),
     }
+}
+
+impl Command {
+    /// The `--color` of a command that takes it, and `never` for the others.
+    fn color(&self) -> When {
+        match self {
+            Command::Check { color, .. }
+            | Command::Fmt { color, .. }
+            | Command::Verilog { color, .. }
+            | Command::Sim { color, .. }
+            | Command::Formal { color, .. }
+            | Command::Test { color, .. } => *color,
+            _ => When::Never,
+        }
+    }
+}
+
+/// `--color WHEN`, for the commands that print diagnostics.
+fn color_option() -> impl bpaf::Parser<When> {
+    use bpaf::Parser;
+
+    bpaf::long("color")
+        .help("When to color the output: auto, always or never")
+        .argument::<String>("WHEN")
+        .complete(complete_color_name)
+        .parse(|name| name.parse::<When>())
+        .fallback(When::Auto)
+        .display_fallback()
 }
 
 /// Checks that `name` is one of the commands.
@@ -524,6 +579,15 @@ fn target_names(words: &[String], current: &Path) -> Vec<String> {
 /// The candidates for the `SHELL` of `wire completions`.
 fn complete_shell_name<T: AsRef<str>>(typed: &T) -> Vec<(&'static str, Option<&'static str>)> {
     ["bash", "zsh", "fish"]
+        .into_iter()
+        .filter(|name| name.starts_with(typed.as_ref()))
+        .map(|name| (name, None))
+        .collect()
+}
+
+/// The candidates for `--color`.
+fn complete_color_name<T: AsRef<str>>(typed: &T) -> Vec<(&'static str, Option<&'static str>)> {
+    ["auto", "always", "never"]
         .into_iter()
         .filter(|name| name.starts_with(typed.as_ref()))
         .map(|name| (name, None))
@@ -663,7 +727,8 @@ fn fmt(from: &Sources, check: bool) -> Result<ExitCode, Box<dyn Error>> {
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(error) => {
-                eprintln!("error: cannot read `{}`: {error}", path.display());
+                let text = format!("cannot read `{}`: {error}", path.display());
+                eprintln!("{}", error_line(&text, color::stderr()));
                 failed = true;
                 continue;
             }
@@ -672,7 +737,8 @@ fn fmt(from: &Sources, check: bool) -> Result<ExitCode, Box<dyn Error>> {
         let text = &sources.file(id).text;
         match format::format_source(id, text) {
             Err(error) => {
-                eprint!("{}", Diagnostic::from(error).render(&sources));
+                let diagnostic = Diagnostic::from(error);
+                eprint!("{}", diagnostic.render(&sources, color::stderr()));
                 failed = true;
             }
             Ok(formatted) if formatted == *text => {}
@@ -682,7 +748,8 @@ fn fmt(from: &Sources, check: bool) -> Result<ExitCode, Box<dyn Error>> {
             }
             Ok(formatted) => {
                 if let Err(error) = fs::write(&path, formatted) {
-                    eprintln!("error: cannot write `{}`: {error}", path.display());
+                    let text = format!("cannot write `{}`: {error}", path.display());
+                    eprintln!("{}", error_line(&text, color::stderr()));
                     failed = true;
                 }
             }
@@ -778,7 +845,7 @@ fn rendered(errors: Vec<CompileError>, sources: &SourceMap) -> Box<dyn Error> {
     let diagnostics = sorted(errors, sources);
     let text = diagnostics
         .iter()
-        .map(|diagnostic| diagnostic.render(sources));
+        .map(|diagnostic| diagnostic.render(sources, color::stderr()));
     Box::new(Rendered(text.collect()))
 }
 
@@ -805,7 +872,7 @@ fn check_diagnostics(from: &Sources, target: Option<&str>) -> Result<Vec<String>
     let diagnostics = sorted(errors, &sources);
     Ok(diagnostics
         .iter()
-        .map(|diagnostic| diagnostic.render(&sources))
+        .map(|diagnostic| diagnostic.render(&sources, color::stderr()))
         .collect())
 }
 
@@ -826,24 +893,29 @@ fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<d
                 diagnostics.map(TestFailure::Diagnostic).collect()
             }
         };
+        let palette = color::stdout();
         if failures.is_empty() {
-            println!("test {} ... ok", test.name);
+            println!("test {} ... {}", test.name, palette.paint(color::OK, "ok"));
             passed += 1;
             continue;
         }
-        println!("test {} ... FAILED", test.name);
+        let failed_word = palette.paint(color::FAILED, "FAILED");
+        println!("test {} ... {failed_word}", test.name);
         for failure in failures {
             match failure {
-                TestFailure::Diagnostic(diagnostic) => print!("{}", diagnostic.render(&sources)),
+                TestFailure::Diagnostic(diagnostic) => {
+                    print!("{}", diagnostic.render(&sources, palette))
+                }
                 TestFailure::Verilator(output) => println!("{}", output.trim_end()),
             }
         }
         failed += 1;
     }
 
+    let palette = color::stdout();
     let (result, code) = match failed {
-        0 => ("ok", ExitCode::SUCCESS),
-        _ => ("FAILED", ExitCode::FAILURE),
+        0 => (palette.paint(color::OK, "ok"), ExitCode::SUCCESS),
+        _ => (palette.paint(color::FAILED, "FAILED"), ExitCode::FAILURE),
     };
     println!("test result: {result}. {passed} passed; {failed} failed");
     Ok(code)
@@ -933,18 +1005,34 @@ fn formal(
         vcd: vcd.then_some(trace.as_path()),
     };
     let report = formal::check(&loaded.design, &settings)
-        .map_err(|diagnostic| Rendered(diagnostic.render(sources)))?;
+        .map_err(|diagnostic| Rendered(diagnostic.render(sources, color::stderr())))?;
+    let palette = color::stdout();
     for line in &report.lines {
         match line {
             formal::Line::Text(text) => println!("{text}"),
-            formal::Line::Diagnostic(diagnostic) => print!("{}", diagnostic.render(sources)),
+            formal::Line::Diagnostic(diagnostic) => {
+                print!("{}", diagnostic.render(sources, palette))
+            }
             formal::Line::At(span, text) => println!("{}", located(sources, *span, text)),
+            formal::Line::Result { passed, summary } => {
+                println!("{}", formal_result(*passed, summary, palette))
+            }
         }
     }
     match report.passed {
         true => Ok(ExitCode::SUCCESS),
         false => Ok(ExitCode::FAILURE),
     }
+}
+
+/// `formal result: ok. <summary>` or `formal result: FAILED. <summary>`,
+/// with the verdict colored.
+fn formal_result(passed: bool, summary: &str, palette: Palette) -> String {
+    let verdict = match passed {
+        true => palette.paint(color::OK, "ok"),
+        false => palette.paint(color::FAILED, "FAILED"),
+    };
+    format!("formal result: {verdict}. {summary}")
 }
 
 /// Where `wire formal` writes its model and its trace: `formal.btor2` and
@@ -985,11 +1073,14 @@ fn run_sim(
     let design = loaded
         .design
         .simulation()
-        .map_err(|missing| Rendered(missing_model(&missing).render(sources)))?;
+        .map_err(|missing| Rendered(missing_model(&missing).render(sources, color::stderr())))?;
     simulate(&design, cycles, set, vcd, print).map_err(|error| match error {
         Failure::Sim(
             error @ (SimError::PoisonObserved { .. } | SimError::AssertionFailed { .. }),
-        ) => Box::new(Rendered(sim_diagnostic(&error).render(sources))) as Box<dyn Error>,
+        ) => {
+            let rendered = sim_diagnostic(&error).render(sources, color::stderr());
+            Box::new(Rendered(rendered)) as Box<dyn Error>
+        }
         error => error.into(),
     })
 }
@@ -1042,13 +1133,11 @@ fn simulate(
 
         if !fits {
             let shown = shown(&Value::defined(bits.clone()), port.signed);
-            print(
-                Stream::Err,
-                format!(
-                    "warning: `{name}={value}` does not fit in {}, using {shown}",
-                    port_type(port),
-                ),
+            let text = format!(
+                "`{name}={value}` does not fit in {}, using {shown}",
+                port_type(port),
             );
+            print(Stream::Err, warning(&text, color::stderr()));
         }
         simulator.set(name, bits)?;
     }
@@ -1070,7 +1159,10 @@ fn simulate(
     };
     // A failed run returns its own failure, so a write error is printed.
     if let (Err(_), Err(failure)) = (&ran, &closed) {
-        print(Stream::Err, format!("error: {failure}"));
+        print(
+            Stream::Err,
+            error_line(&failure.to_string(), color::stderr()),
+        );
     }
     ran.and(closed)
 }
@@ -1094,10 +1186,8 @@ fn run_cycles(
         for (index, output) in module.outputs.iter().enumerate() {
             let value = simulator.peek(output.name.as_str())?;
             if !value.is_defined() && !warned[index] {
-                print(
-                    Stream::Err,
-                    format!("warning: output `{}` holds poison", output.name),
-                );
+                let text = format!("output `{}` holds poison", output.name);
+                print(Stream::Err, warning(&text, color::stderr()));
                 warned[index] = true;
             }
             values.push(format!("{}={}", output.name, shown(&value, output.signed)));
@@ -1721,6 +1811,53 @@ module bad() { let t: u<4> = 400; }
         assert_eq!(
             error.unwrap_stderr(),
             "couldn't parse `elvish`: `elvish` is not bash, zsh or fish"
+        );
+    }
+
+    #[test]
+    fn commands_that_print_diagnostics_take_color() {
+        for name in ["check", "fmt", "verilog", "sim", "formal", "test"] {
+            let parsed = command().run_inner(Args::from(&[name][..])).unwrap();
+            assert_eq!(parsed.color(), When::Auto, "{name}");
+            let words = [name, "--color", "never"];
+            let parsed = command().run_inner(Args::from(&words[..])).unwrap();
+            assert_eq!(parsed.color(), When::Never, "{name}");
+        }
+        let parsed = command()
+            .run_inner(&["check", "--color", "always"])
+            .unwrap();
+        assert_eq!(parsed.color(), When::Always);
+        assert_eq!(command().run_inner(&["lsp"]).unwrap().color(), When::Never);
+        assert!(command().run_inner(&["lsp", "--color", "always"]).is_err());
+
+        let error = command()
+            .run_inner(&["check", "--color", "sometimes"])
+            .unwrap_err();
+        assert_eq!(
+            error.unwrap_stderr(),
+            "couldn't parse `sometimes`: `sometimes` is not auto, always or never"
+        );
+
+        let names = candidates(&["check", "--color", "a"]);
+        assert!(names.contains("\nauto"), "{names}");
+        assert!(names.contains("\nalways"), "{names}");
+        assert!(!names.contains("\nnever"), "{names}");
+    }
+
+    #[test]
+    fn colors_formal_results() {
+        let on = Palette { on: true };
+        assert_eq!(
+            formal_result(true, "nothing to check", on),
+            "formal result: \x1b[32mok\x1b[0m. nothing to check"
+        );
+        assert_eq!(
+            formal_result(false, "counterexample in cycle 3", on),
+            "formal result: \x1b[31mFAILED\x1b[0m. counterexample in cycle 3"
+        );
+        assert_eq!(
+            formal_result(true, "nothing to check", Palette::default()),
+            "formal result: ok. nothing to check"
         );
     }
 

@@ -131,7 +131,9 @@ mod tests {
         for (name, failures) in runs {
             for failure in failures {
                 let text = match failure {
-                    Failure::Diagnostic(diagnostic) => diagnostic.render(&sources),
+                    Failure::Diagnostic(diagnostic) => {
+                        diagnostic.render(&sources, crate::color::Palette::default())
+                    }
                     Failure::Verilator(output) => output,
                 };
                 failed.push(format!("{name}:\n{text}"));
@@ -160,9 +162,10 @@ mod tests {
         run_test(&design, settings, false)
             .into_iter()
             .map(|failure| match failure {
-                Failure::Diagnostic(diagnostic) => {
-                    (diagnostic.code.to_string(), diagnostic.render(&sources))
-                }
+                Failure::Diagnostic(diagnostic) => (
+                    diagnostic.code.to_string(),
+                    diagnostic.render(&sources, crate::color::Palette::default()),
+                ),
                 Failure::Verilator(output) => ("Verilator".to_owned(), output),
             })
             .collect()
@@ -226,7 +229,7 @@ mod tests {
         let [Failure::Diagnostic(diagnostic)] = failures.as_slice() else {
             panic!("one diagnostic");
         };
-        let rendered = diagnostic.render(&sources);
+        let rendered = diagnostic.render(&sources, crate::color::Palette::default());
         assert_eq!(diagnostic.code, "AssertionFailed");
         assert!(
             rendered.starts_with("<std>/test.wire:"),

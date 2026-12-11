@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
+use crate::color::{self, Palette, Style};
 use crate::compile::CompileError;
 use crate::elab::ElabError;
 use crate::lexer::LexError;
@@ -32,18 +33,45 @@ impl Diagnostic {
         Self::new("", message, Span::command_line())
     }
 
-    pub fn render(&self, sources: &SourceMap) -> String {
+    /// The diagnostic as it prints, with its source lines, colored with
+    /// `palette`.
+    pub fn render(&self, sources: &SourceMap, palette: Palette) -> String {
         let mut out = String::new();
-        let header = match self.code {
-            "" => format!("error: {}", self.message),
-            code => format!("error[{code}]: {}", self.message),
+        let level = match self.code {
+            "" => "error".to_string(),
+            code => format!("error[{code}]"),
         };
-        write_snippet(&mut out, sources, self.span, &header);
+        let header = format!(
+            "{}{}",
+            palette.paint(color::ERROR, level),
+            palette.paint(color::BOLD, format!(": {}", self.message))
+        );
+        write_snippet(&mut out, sources, self.span, &header, palette, color::ERROR);
         for (span, label) in &self.labels {
-            write_snippet(&mut out, sources, *span, &format!("note: {label}"));
+            let header = format!("{}: {label}", palette.paint(color::NOTE, "note"));
+            write_snippet(&mut out, sources, *span, &header, palette, color::NOTE);
         }
         out
     }
+}
+
+/// `error: text`, colored with `palette`, as a diagnostic without a kind or
+/// a location prints.
+pub fn error_line(text: &str, palette: Palette) -> String {
+    let rendered = Diagnostic::plain(text).render(&SourceMap::default(), palette);
+    match rendered.strip_suffix('\n') {
+        Some(line) => line.to_string(),
+        None => rendered,
+    }
+}
+
+/// `warning: text`, colored with `palette`.
+pub fn warning(text: &str, palette: Palette) -> String {
+    format!(
+        "{}{}",
+        palette.paint(color::WARNING, "warning"),
+        palette.paint(color::BOLD, format!(": {text}"))
+    )
 }
 
 /// The diagnostics of `errors`, each with the same primary location and
@@ -81,10 +109,17 @@ pub fn located(sources: &SourceMap, span: Span, text: &str) -> String {
     format!("{}:{line}:{column}: {text}", file.name)
 }
 
-/// `file:line:column: header`, then the source line with the span underlined.
-/// A span that runs past its first line is underlined to the end of that line.
-/// A span on the command line is the header alone.
-fn write_snippet(out: &mut String, sources: &SourceMap, span: Span, header: &str) {
+/// `file:line:column: header`, then the source line with the span underlined
+/// in `underline`. A span that runs past its first line is underlined to the
+/// end of that line. A span on the command line is the header alone.
+fn write_snippet(
+    out: &mut String,
+    sources: &SourceMap,
+    span: Span,
+    header: &str,
+    palette: Palette,
+    underline: Style,
+) {
     if span.source == SourceId::COMMAND_LINE {
         writeln!(out, "{header}").unwrap();
         return;
@@ -101,15 +136,23 @@ fn write_snippet(out: &mut String, sources: &SourceMap, span: Span, header: &str
 
     let number = line.to_string();
     let gutter = " ".repeat(number.len());
+    let bar = palette.paint(color::GUTTER, "|");
 
-    writeln!(out, "{}:{line}:{column}: {header}", file.name).unwrap();
-    writeln!(out, "{gutter} |").unwrap();
-    writeln!(out, "{number} | {}", text.replace('\t', "    ")).unwrap();
+    let location = format!("{}:{line}:{column}:", file.name);
+    writeln!(out, "{} {header}", palette.paint(color::BOLD, location)).unwrap();
+    writeln!(out, "{gutter} {bar}").unwrap();
     writeln!(
         out,
-        "{gutter} | {}{}",
+        "{} {bar} {}",
+        palette.paint(color::GUTTER, number),
+        text.replace('\t', "    ")
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "{gutter} {bar} {}{}",
         " ".repeat(indent),
-        "^".repeat(carets)
+        palette.paint(underline, "^".repeat(carets))
     )
     .unwrap();
 }
@@ -167,7 +210,7 @@ mod tests {
         let mut sources = SourceMap::default();
         let id = sources.add("test.wire", source.to_string());
         let errors = compile(id, &sources.file(id).text).expect_err("source should fail");
-        Diagnostic::from(crate::compile::first_error(errors)).render(&sources)
+        Diagnostic::from(crate::compile::first_error(errors)).render(&sources, Palette::default())
     }
 
     #[test]
@@ -188,7 +231,7 @@ mod tests {
         let sources = SourceMap::default();
         let plain = Diagnostic::plain("no module can be the top module");
         assert_eq!(
-            plain.render(&sources),
+            plain.render(&sources, Palette::default()),
             "error: no module can be the top module\n"
         );
 
@@ -196,7 +239,7 @@ mod tests {
         top.labels
             .push((Span::command_line(), "a label".to_owned()));
         assert_eq!(
-            top.render(&sources),
+            top.render(&sources, Palette::default()),
             "error[UnknownName]: unknown name `Nope`\nnote: a label\n"
         );
     }
@@ -216,6 +259,73 @@ test.wire:2:5: note: first driven here
   |     ^
 "
         );
+    }
+
+    #[test]
+    fn colors_only_around_parts_of_the_plain_text() {
+        let mut sources = SourceMap::default();
+        let source = "module M(a: in bool) -> (y: out bool) {\n    y = a;\n    y = !a;\n}\n";
+        let id = sources.add("test.wire", source.to_string());
+        let errors = compile(id, &sources.file(id).text).expect_err("source should fail");
+        let diagnostic = Diagnostic::from(crate::compile::first_error(errors));
+        let colored = diagnostic.render(&sources, Palette { on: true });
+        assert_eq!(
+            colored,
+            "\
+\x1b[1mtest.wire:3:5:\x1b[0m \x1b[1;31merror[MultipleDrivers]\x1b[0m\x1b[1m: `y` is assigned more than once\x1b[0m
+  \x1b[1;34m|\x1b[0m
+\x1b[1;34m3\x1b[0m \x1b[1;34m|\x1b[0m     y = !a;
+  \x1b[1;34m|\x1b[0m     \x1b[1;31m^\x1b[0m
+\x1b[1mtest.wire:2:5:\x1b[0m \x1b[1;34mnote\x1b[0m: first driven here
+  \x1b[1;34m|\x1b[0m
+\x1b[1;34m2\x1b[0m \x1b[1;34m|\x1b[0m     y = a;
+  \x1b[1;34m|\x1b[0m     \x1b[1;34m^\x1b[0m
+"
+        );
+        assert_eq!(
+            strip_escapes(&colored),
+            diagnostic.render(&sources, Palette::default())
+        );
+    }
+
+    #[test]
+    fn colors_errors_without_a_location() {
+        assert_eq!(
+            error_line("cannot read `a.wire`", Palette { on: true }),
+            "\x1b[1;31merror\x1b[0m\x1b[1m: cannot read `a.wire`\x1b[0m"
+        );
+        assert_eq!(
+            error_line("cannot read `a.wire`", Palette::default()),
+            "error: cannot read `a.wire`"
+        );
+        assert_eq!(error_line("two\n", Palette::default()), "error: two\n");
+    }
+
+    #[test]
+    fn colors_warnings() {
+        assert_eq!(
+            warning("output `y` holds poison", Palette { on: true }),
+            "\x1b[1;33mwarning\x1b[0m\x1b[1m: output `y` holds poison\x1b[0m"
+        );
+        assert_eq!(
+            warning("output `y` holds poison", Palette::default()),
+            "warning: output `y` holds poison"
+        );
+    }
+
+    /// `text` without its SGR escape sequences.
+    fn strip_escapes(text: &str) -> String {
+        let mut plain = String::new();
+        let mut rest = text;
+        while let Some(start) = rest.find("\x1b[") {
+            plain.push_str(&rest[..start]);
+            let end = rest[start..]
+                .find('m')
+                .expect("an SGR sequence ends in `m`");
+            rest = &rest[start + end + 1..];
+        }
+        plain.push_str(rest);
+        plain
     }
 
     #[test]

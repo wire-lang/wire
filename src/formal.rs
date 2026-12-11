@@ -46,6 +46,12 @@ pub enum Line {
     Diagnostic(Diagnostic),
     /// Text that follows the location of the span.
     At(Span, String),
+    /// The last line, `formal result: ok. <summary>` or
+    /// `formal result: FAILED. <summary>`.
+    Result {
+        passed: bool,
+        summary: String,
+    },
 }
 
 pub struct Report {
@@ -63,9 +69,10 @@ pub fn check(design: &Design, settings: &Settings) -> Result<Report, Diagnostic>
     let domain = match used_domains(&module)[..] {
         [] => {
             return Ok(Report {
-                lines: vec![Line::Text(
-                    "formal result: ok. nothing to check".to_string(),
-                )],
+                lines: vec![Line::Result {
+                    passed: true,
+                    summary: "nothing to check".to_string(),
+                }],
                 passed: true,
             });
         }
@@ -288,9 +295,10 @@ impl Check<'_> {
         for failure in failures {
             lines.push(Line::Diagnostic(self.diagnostic(failure, last)));
         }
-        lines.push(Line::Text(format!(
-            "formal result: FAILED. counterexample in cycle {last}"
-        )));
+        lines.push(Line::Result {
+            passed: false,
+            summary: format!("counterexample in cycle {last}"),
+        });
         Ok(Report {
             lines,
             passed: false,
@@ -460,12 +468,14 @@ impl Check<'_> {
 
         let total = self.model.covers.len();
         let summary = format!("no failure within {depth} cycles");
-        let text = match (total, hit == total) {
-            (0, _) => format!("formal result: ok. {summary}"),
-            (_, true) => format!("formal result: ok. {summary}; {hit} of {total} covers hit"),
-            (_, false) => format!("formal result: FAILED. {summary}; {hit} of {total} covers hit"),
+        let summary = match total {
+            0 => summary,
+            _ => format!("{summary}; {hit} of {total} covers hit"),
         };
-        lines.push(Line::Text(text));
+        lines.push(Line::Result {
+            passed: hit == total,
+            summary,
+        });
         Ok(Report {
             lines,
             passed: hit == total,
