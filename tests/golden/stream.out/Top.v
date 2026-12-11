@@ -21,7 +21,7 @@ module Top (
     wire Skid_1_src_ready;
     wire Skid_0_dst_valid;
     wire [7:0] Skid_0_dst_data;
-    Skid__T_u8 Skid_0 (
+    Skid Skid_0 (
         .clk(clk),
         .rst(rst),
         .src_valid(Counter_0_out_valid),
@@ -33,7 +33,7 @@ module Top (
     );
     wire Skid_1_dst_valid;
     wire [7:0] Skid_1_dst_data;
-    Skid__T_u8 Skid_1 (
+    Skid Skid_1 (
         .clk(clk),
         .rst(rst),
         .src_valid(Skid_0_dst_valid),

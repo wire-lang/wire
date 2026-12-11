@@ -1,6 +1,6 @@
 // FifoMem::<8, 4>  (src/root.wire)
 `timescale 1ns / 1ns
-module FifoMem__DSIZE_8__ASIZE_4 (
+module FifoMem (
     /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     input wire we,

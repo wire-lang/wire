@@ -288,10 +288,11 @@ fn typed_aggregate_constants_at_compile_time() {
 #[test]
 fn hardware_typed_const_parameters() {
     let module = "module Add<const K: u<4>>(a: in u<8>) -> (y: out u<8>) { y = a +% (K as u<8>); }";
-    let fits =
-        format!("{module}\n#[top] module M(a: in u<8>) -> (y: out u<8>) {{ y = Add::<15>(a); }}");
-    assert_eq!(simulate(&fits, &[1]), [16]);
-    assert_eq!(module_names(&fits)[0], "Add__K_15");
+    let fits = format!(
+        "{module}\n#[top] module M(a: in u<8>) -> (y: out u<8>) {{ y = Add::<15>(Add::<1>(a)); }}"
+    );
+    assert_eq!(simulate(&fits, &[1]), [17]);
+    assert!(module_names(&fits).contains(&"Add__K_15".to_string()));
 
     let wide =
         format!("{module}\n#[top] module M(a: in u<8>) -> (y: out u<8>) {{ y = Add::<16>(a); }}");
@@ -317,18 +318,18 @@ fn hardware_typed_const_parameters() {
     let point = "struct P { a: u<4>, b: u<4> }
         module Pt<const K: P>(x: in u<8>) -> (y: out u<8>) { y = x +% (K.b as u<8>); }
         #[top]
-        module M(a: in u<8>) -> (y: out u<8>) { y = Pt::<{P { a: 1, b: 15 }}>(a); }";
-    assert_eq!(simulate(point, &[5]), [20]);
-    assert_eq!(module_names(point)[0], "Pt__K_x1f");
+        module M(a: in u<8>) -> (y: out u<8>) { y = Pt::<{P { a: 1, b: 15 }}>(Pt::<{P { a: 0, b: 1 }}>(a)); }";
+    assert_eq!(simulate(point, &[5]), [21]);
+    assert!(module_names(point).contains(&"Pt__K_x1f".to_string()));
 
     // Without braces, as an argument and as a default, it is the same instance.
     let bare = point.replace("Pt::<{P { a: 1, b: 15 }}>", "Pt::<P { a: 1, b: 15 }>");
-    assert_eq!(simulate(&bare, &[5]), [20]);
-    assert_eq!(module_names(&bare)[0], "Pt__K_x1f");
+    assert_eq!(simulate(&bare, &[5]), [21]);
+    assert!(module_names(&bare).contains(&"Pt__K_x1f".to_string()));
     let default = point
         .replace("const K: P>", "const K: P = P { a: 1, b: 15 }>")
         .replace("Pt::<{P { a: 1, b: 15 }}>", "Pt");
-    assert_eq!(simulate(&default, &[5]), [20]);
+    assert_eq!(simulate(&default, &[5]), [21]);
     let unknown = point.replace("Pt::<{P { a: 1, b: 15 }}>", "Pt::<P { a: 1, c: 15 }>");
     assert_eq!(
         lower_error(&unknown),
@@ -433,12 +434,13 @@ fn mangled_names() {
     let source = format!(
         "{items}
         #[top]
-        module Top(a: in u<8>) -> (y0: out u<8>, y1: out u<8>, y2: out u<8>, y3: out u<8>, y4: out u<8>) {{
+        module Top(a: in u<8>) -> (y0: out u<8>, y1: out u<8>, y2: out u<8>, y3: out u<8>, y4: out u<8>, y5: out u<8>) {{
             y0 = Map::<inc>(a);
             y1 = Map::<id>(a);
             y2 = Tag::<\"hi\", {{(1, true)}}, {{[1, 2, 3]}}>(a);
             y3 = Tag::<\"\", {{(0, false)}}, {{[0, 0, 0]}}>(a);
             y4 = Long::<\"a string argument long enough that the mangled name hashes it\">(a);
+            y5 = Long::<\"x\">(a);
         }}"
     );
     let names = module_names(&source);
@@ -454,7 +456,7 @@ fn mangled_names() {
     let hashed = names[4].strip_prefix("Long__NAME_h").unwrap();
     assert_eq!(hashed.len(), 16);
     assert!(hashed.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_eq!(simulate(&source, &[5]), [6, 5, 7, 5, 5 + 61]);
+    assert_eq!(simulate(&source, &[5]), [6, 5, 7, 5, 5 + 61, 6]);
 }
 
 #[test]

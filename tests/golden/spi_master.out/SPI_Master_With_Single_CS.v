@@ -26,7 +26,7 @@ module SPI_Master_With_Single_CS (
     wire [7:0] master_o_RX_Byte;
     wire master_o_SPI_Clk;
     wire master_o_SPI_MOSI;
-    SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 master (
+    SPI_Master master (
         .i_Clk(i_Clk),
         .i_Rst_L(i_Rst_L),
         .i_TX_Byte(i_TX_Byte),

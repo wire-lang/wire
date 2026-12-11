@@ -20,7 +20,7 @@ module Top (
     wire Fifo_0_src_ready;
     wire Fifo_0_dst_valid;
     wire [7:0] Fifo_0_dst_data;
-    Fifo__T_u8__DEPTH_3__D_Sys Fifo_0 (
+    Fifo Fifo_0 (
         .clk(clk),
         .rst(rst),
         .src_valid(source_out_valid),
@@ -33,7 +33,7 @@ module Top (
     wire AsyncFifo_0_src_ready;
     wire Skid_0_dst_valid;
     wire [7:0] Skid_0_dst_data;
-    Skid__T_u8__D_Sys Skid_0 (
+    Skid Skid_0 (
         .clk(clk),
         .rst(rst),
         .src_valid(Fifo_0_dst_valid),
@@ -45,7 +45,7 @@ module Top (
     );
     wire AsyncFifo_0_dst_valid;
     wire [7:0] AsyncFifo_0_dst_data;
-    AsyncFifo__T_u8__DEPTH_4__W_Sys__R_Pix AsyncFifo_0 (
+    AsyncFifo AsyncFifo_0 (
         .clk(clk),
         .rst(rst),
         .pclk(pclk),
@@ -69,12 +69,7 @@ module Top (
     wire source_last;
     wire [1:0] sending_t0 = {go, source_last};
     wire sending_y;
-    Mealy__S_4Mode__I_t2_bool_bool__O_bool__step_9mode_step__init_x0__D_Sys sending (
-        .clk(clk),
-        .rst(rst),
-        .x(sending_t0),
-        .y(sending_y)
-    );
+    Mealy sending (.clk(clk), .rst(rst), .x(sending_t0), .y(sending_y));
     Counter source (
         .clk(clk),
         .rst(rst),
@@ -86,7 +81,7 @@ module Top (
     );
     wire PulseSync_0_t0 = go & (n == 4'd0);
     wire PulseSync_0_y;
-    PulseSync__S_Sys__D_Pix PulseSync_0 (
+    PulseSync PulseSync_0 (
         .clk(clk),
         .rst(rst),
         .pclk(pclk),

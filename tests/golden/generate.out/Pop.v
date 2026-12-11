@@ -1,6 +1,6 @@
 // Pop::<8>  (generate.wire)
 `timescale 1ns / 1ns
-module Pop__N_8 (
+module Pop (
     input wire [7:0] a,
     output wire [7:0] count
 );

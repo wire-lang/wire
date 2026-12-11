@@ -1,6 +1,6 @@
 // Synchronizer::<Fast, Sys, 2>  (<std>/reset.wire)
 `timescale 1ns / 1ns
-module Synchronizer__D_Fast__S_Sys__STAGES_2 (
+module Synchronizer (
     /* verilator lint_off SYNCASYNCNET */
     input wire fclk,
     input wire raw,

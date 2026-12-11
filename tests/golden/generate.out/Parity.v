@@ -1,6 +1,6 @@
 // Parity::<8>  (generate.wire)
 `timescale 1ns / 1ns
-module Parity__N_8 (
+module Parity (
     input wire [7:0] a,
     output wire odd
 );

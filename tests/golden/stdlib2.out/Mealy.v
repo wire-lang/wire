@@ -1,6 +1,6 @@
 // Mealy::<Mode, (bool, bool), bool, mode_step, Mode::Idle, Sys>  (<std>/fsm.wire)
 `timescale 1ns / 1ns
-module Mealy__S_4Mode__I_t2_bool_bool__O_bool__step_9mode_step__init_x0__D_Sys (
+module Mealy (
     input wire clk,
     input wire rst,
     input wire [1:0] x,

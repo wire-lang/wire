@@ -10,7 +10,7 @@ module Top (
     output wire [7:0] d
 );
     wire [7:0] delay_0_out;
-    delay__N_2 delay_0 (.clk(clk), .x(a), .out(delay_0_out));
+    delay delay_0 (.clk(clk), .x(a), .out(delay_0_out));
     wire [3:0] c_u = $unsigned(c);
     wire signed [3:0] mul_add_0_c = $signed(c_u);
     wire [17:0] mul_add_0_out;

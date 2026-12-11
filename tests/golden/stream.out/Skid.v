@@ -1,6 +1,6 @@
 // Skid::<u<8>>  (stream.wire)
 `timescale 1ns / 1ns
-module Skid__T_u8 (
+module Skid (
     input wire clk,
     input wire rst,
     input wire src_valid,

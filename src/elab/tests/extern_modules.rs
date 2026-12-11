@@ -324,13 +324,17 @@ fn an_external_name_may_not_be_an_emitted_modules() {
         )]
     );
 
-    // A generic module is named as written.
+    // A generic module with two instances is named by its mangled name.
     let source = "
         module Delay<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
         #[name(\"Delay__W_8\")]
         extern module Ip(a: in u<8>) -> (y: out u<8>);
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) { y = Ip(a); z = Delay(a); }";
+        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>, w: out u<4>) {
+            y = Ip(a);
+            z = Delay(a);
+            w = Delay::<4>(a[3:0]);
+        }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::DuplicateName("Delay__W_8".into())

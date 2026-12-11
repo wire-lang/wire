@@ -18,9 +18,9 @@ module Top (
     reg [7:0] p;
     initial p = 8'd0;
     wire [3:0] Pick_0_y;
-    Pick__K_0 Pick_0 (.a(a), .y(Pick_0_y));
+    Pick Pick_0 (.a(a), .y(Pick_0_y));
     wire [3:0] picked_y;
-    Pass__W_4 picked (.a(Pick_0_y), .y(picked_y));
+    Pass picked (.a(Pick_0_y), .y(picked_y));
     wire held = ~b;
     wire Slow_0_y;
     Slow Slow_0 (.clk_half(clk_half), .rst_half(rst_half), .a(held), .y(Slow_0_y));

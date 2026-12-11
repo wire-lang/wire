@@ -1,6 +1,6 @@
 // rgb_to_ycbcr::<Pixel>  (rgb_to_ycbcr.wire)
 `timescale 1ns / 1ns
-module rgb_to_ycbcr__D_Pixel (
+module rgb_to_ycbcr (
     input wire pix_clk,
     input wire [23:0] p,
     output wire [23:0] out

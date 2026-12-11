@@ -18,7 +18,7 @@ module Top (
     initial phase = 2'd0;
     reg [3:0] h;
     initial h = 4'd0;
-    Synchronizer__D_Fast__S_Sys__STAGES_2 sync (.fclk(fclk), .raw(raw), .rst(frst));
+    Synchronizer sync (.fclk(fclk), .raw(raw), .rst(frst));
     Watchdog dog (.sclk(sclk), .kick(kick), .expired(srst_n));
     wire [3:0] f_count;
     wire f_async_reset;

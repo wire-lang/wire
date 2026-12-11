@@ -1,6 +1,6 @@
 // WindowSum::<4>  (stdlib.wire)
 `timescale 1ns / 1ns
-module WindowSum__N_4 (
+module WindowSum (
     input wire clk,
     input wire [7:0] x,
     output wire [9:0] sum

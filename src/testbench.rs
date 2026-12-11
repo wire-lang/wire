@@ -686,6 +686,55 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn generic_modules_named_as_declared_match_verilator() {
+        // `b::Acc` takes `Acc`, so `Acc::<2>` keeps its mangled name though
+        // it has one instance. `Ram` has one instance and takes `Ram`.
+        let root = "module Acc<const K: uint>(x: in u<4>) -> (y: out u<4>) {
+                reg r: u<4> = 0;
+                r.next = r +% x +% K;
+                y = r;
+            }
+            module Ram<const IMAGE: str>(x: in u<4>) -> (y: out u<4>) {
+                reg r: u<4> = IMAGE.len();
+                r.next = r ^ x;
+                y = r;
+            }
+            #[top]
+            module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>, s: out u<4>) {
+                p = Acc::<2>(x: x);
+                q = b::Acc(x: x);
+                s = Ram::<\"fib\">(x: x);
+            }";
+        let b = "pub module Acc(x: in u<4>) -> (y: out u<4>) {
+            reg r: u<4> = 1;
+            r.next = r ^ x;
+            y = r;
+        }";
+        let source = |index: u32, package: &str, text| Source {
+            package: package
+                .split("::")
+                .filter(|s| !s.is_empty())
+                .map(Symbol::from)
+                .collect(),
+            id: SourceId::new(index),
+            text,
+            directory: std::path::PathBuf::new(),
+            file: Symbol::from(""),
+        };
+        let sources = [source(0, "", root), source(1, "b", b)];
+        let design = compile_sources(&sources, None, None).expect("the program compiles");
+        let mut names: Vec<&str> = design
+            .modules
+            .iter()
+            .map(|module| module.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Acc", "Acc__K_2", "Ram", "Top"]);
+        differential_design(design, 200);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn a_top_module_with_generic_arguments_matches_verilator() {
         let root = "const STEP: uint = 3;
             struct Pair<const N: uint> { a: u<N>, b: u<N> }

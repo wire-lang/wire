@@ -1,6 +1,6 @@
 // UartTx::<8>  (src/root.wire)
 `timescale 1ns / 1ns
-module UartTx__W_8 (
+module UartTx (
     input wire clk,
     input wire rst,
     input wire src_valid,

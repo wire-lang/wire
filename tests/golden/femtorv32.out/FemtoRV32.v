@@ -108,11 +108,7 @@ module FemtoRV32 (
     wire is_shift = op_is_Sll | (op == AluOp_Shr);
     wire state_1_t0 = class_is_Load | class_is_Store | (is_alu & is_shift);
     wire [4:0] state_1_t1 = {{{{reset, mem_rbusy}, mem_wbusy}, alu_busy}, state_1_t0};
-    Moore__S_5State__I_7Control__O_5State__step_10next_state__out_7current__init_x8__D_Fpga state_1 (
-        .clk(clk),
-        .x(state_1_t1),
-        .y(state_1_y)
-    );
+    Moore state_1 (.clk(clk), .x(state_1_t1), .y(state_1_y));
     wire write_back_t0 = (\class != Class_Branch) & (\class != Class_Store);
     wire write_back = write_back_t0 & (mem_wmask_t0 | (state_1_y == State_WaitAluOrMem));
     wire [4:0] write_back_data_t0 = instr[17:13];

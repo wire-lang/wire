@@ -1,6 +1,6 @@
 // PulseSync::<Sys, Pix>  (<std>/cdc.wire)
 `timescale 1ns / 1ns
-module PulseSync__S_Sys__D_Pix (
+module PulseSync (
     input wire clk,
     input wire rst,
     input wire pclk,
@@ -13,7 +13,7 @@ module PulseSync__S_Sys__D_Pix (
     reg last;
     initial last = 1'b0;
     wire seen_y;
-    Sync2__S_Sys__D_Pix seen (.pclk(pclk), .prst(prst), .x(toggle), .y(seen_y));
+    Sync2 seen (.pclk(pclk), .prst(prst), .x(toggle), .y(seen_y));
     always @(posedge clk) begin
         if (rst) begin
             toggle <= 1'b0;

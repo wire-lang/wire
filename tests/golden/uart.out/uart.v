@@ -22,7 +22,7 @@ module uart (
     wire rx_busy_1;
     wire rx_overrun_error_1;
     wire rx_frame_error_1;
-    UartRx__W_8 rx (
+    UartRx rx (
         .clk(clk),
         .rst(rst),
         .rxd(rxd),
@@ -37,7 +37,7 @@ module uart (
     wire tx_src_ready;
     wire tx_txd;
     wire tx_busy_1;
-    UartTx__W_8 tx (
+    UartTx tx (
         .clk(clk),
         .rst(rst),
         .src_valid(s_axis_tvalid),

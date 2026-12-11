@@ -11,15 +11,15 @@ module Top (
     output wire [23:0] spread
 );
     wire [7:0] Shift_0_q;
-    Shift__N_3 Shift_0 (.clk(clk), .rst(rst), .d(d), .q(Shift_0_q));
+    Shift Shift_0 (.clk(clk), .rst(rst), .d(d), .q(Shift_0_q));
     wire [7:0] Chain_0_q;
     Chain__N_2 Chain_0 (.clk(clk), .rst(rst), .d(d), .q(Chain_0_q));
     wire [7:0] Pop_0_count;
-    Pop__N_8 Pop_0 (.a(d), .count(Pop_0_count));
+    Pop Pop_0 (.a(d), .count(Pop_0_count));
     wire Parity_0_odd;
-    Parity__N_8 Parity_0 (.a(d), .odd(Parity_0_odd));
+    Parity Parity_0 (.a(d), .odd(Parity_0_odd));
     wire [23:0] Spread_0_y;
-    Spread__N_3 Spread_0 (.a(d), .y(Spread_0_y));
+    Spread Spread_0 (.a(d), .y(Spread_0_y));
     assign shifted = Shift_0_q;
     assign chained = Chain_0_q;
     assign ones = Pop_0_count;

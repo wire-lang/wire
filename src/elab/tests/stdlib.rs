@@ -108,7 +108,7 @@ fn a_std_domain_that_nothing_determines_is_an_error() {
 }
 
 #[test]
-fn std_modules_take_generated_names() {
+fn std_modules_are_named_like_other_modules() {
     let source = "module T(a: in u<8>) -> (y: out u<8>) { y = past::<2>(a); }";
     let design = lower_source(source).unwrap();
     let names: Vec<&str> = design
@@ -116,10 +116,7 @@ fn std_modules_take_generated_names() {
         .iter()
         .map(|module| module.name.as_str())
         .collect();
-    assert_eq!(
-        names,
-        ["delay__N_2__T_u8__D_Sys", "past__N_2__T_u8__D_Sys", "T"]
-    );
+    assert_eq!(names, ["delay", "past", "T"]);
 }
 
 #[test]

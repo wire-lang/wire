@@ -1,6 +1,6 @@
 // Shift::<3>  (generate.wire)
 `timescale 1ns / 1ns
-module Shift__N_3 (
+module Shift (
     input wire clk,
     input wire rst,
     input wire [7:0] d,

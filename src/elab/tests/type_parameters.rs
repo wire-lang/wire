@@ -29,6 +29,15 @@ fn names(design: &Design) -> Vec<&str> {
         .collect()
 }
 
+/// How messages name each module: `Delay::<8>`.
+fn written(design: &Design) -> Vec<&str> {
+    design
+        .modules
+        .iter()
+        .map(|module| module.written.as_str())
+        .collect()
+}
+
 fn invalid(problem: GenericProblem) -> ElabErrorKind {
     ElabErrorKind::InvalidGenericArgument(problem)
 }
@@ -362,7 +371,7 @@ fn module_type_parameters() {
             "Delay__N_1__T_u8",
             "Delay__N_2__T_u8",
             "Delay__N_1__T_bool",
-            "Hold__T_u8",
+            "Hold",
             "Top"
         ]
     );
@@ -381,7 +390,10 @@ fn module_type_parameters() {
         "y: out u<8>",
         "y = Zero();",
     );
-    assert_eq!(names(&lower_source(&expected).unwrap())[0], "Zero__T_u8");
+    assert_eq!(
+        written(&lower_source(&expected).unwrap())[0],
+        "Zero::<u<8>>"
+    );
 }
 
 #[test]

@@ -184,7 +184,7 @@ fn generic_pipelines() {
     assert_eq!(ys, [None, None, Some(7)]);
 
     let design = lower_source(&source).unwrap();
-    let delay = module(&design, "delay__N_2__T_u8");
+    let delay = module(&design, "delay");
     assert_eq!(registers(delay), [Some("x_s1".into()), Some("x_s2".into())]);
     // Each iteration's `let` is a signal of its own.
     let names: Vec<(String, Vec<BigInt>)> = delay
@@ -268,7 +268,7 @@ fn pipelines_contain_generate_constructs_assertions_and_constants() {
     assert_eq!(trace(&source, &[&[1, 9], &[5, 0]]), [None, Some(9)]);
 
     let design = lower_source(&source).unwrap();
-    assert_eq!(module(&design, "p__UP_true").assertions.len(), 1);
+    assert_eq!(module(&design, "p").assertions.len(), 1);
 
     // A generate `if` at the end of the body runs the branch it takes.
     let items = "pipeline p<const N: uint>(a: u<8>) -> u<8> latency N {
@@ -303,7 +303,7 @@ fn domains() {
         module M(a: in u<8> @Fast) -> (y: out u<8> @Fast) {{ y = p(a); }}"
     );
     let design = lower_source(&source).unwrap();
-    let pipeline = module(&design, "p__D_Fast");
+    let pipeline = module(&design, "p");
     let NodeKind::Reg { domain, .. } = pipeline.nodes[pipeline.nodes.len() - 1].kind else {
         panic!("the last node is the stage register");
     };

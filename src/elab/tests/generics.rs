@@ -18,6 +18,15 @@ fn names(design: &Design) -> Vec<&str> {
         .collect()
 }
 
+/// How messages name each module: `Delay::<8>`.
+fn written(design: &Design) -> Vec<&str> {
+    design
+        .modules
+        .iter()
+        .map(|module| module.written.as_str())
+        .collect()
+}
+
 fn invalid(problem: GenericProblem) -> ElabErrorKind {
     ElabErrorKind::InvalidGenericArgument(problem)
 }
@@ -88,8 +97,8 @@ fn parameters_in_types_indices_and_reset_values() {
         }";
     let design = lower_source(source).unwrap();
     assert_eq!(
-        names(&design),
-        ["Bit__K_3", "Pick__N_3", "Wrap__N_3", "Top"]
+        written(&design),
+        ["Bit::<3>", "Pick::<3>", "Wrap::<3>", "Top"]
     );
     assert_eq!(simulate(source, &[0x321, 2, 0b1000]), [3, 1, 3]);
     assert_eq!(simulate(source, &[0x321, 0, 0]), [1, 0, 3]);
@@ -114,7 +123,7 @@ fn domain_parameters() {
     let design = lower_source(&source).unwrap();
     assert_eq!(
         names(&design),
-        ["Flop__D_Board", "Inv__D_Board", "Inv__D_Sys", "Top"]
+        ["Flop", "Inv__D_Board", "Inv__D_Sys", "Top"]
     );
     assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
     assert!(design.top().reset_domains().is_empty());
@@ -324,7 +333,7 @@ fn domain_parameters_on_registers_and_passed_through() {
         #[top]
         module Top(a: in bool @Board) -> (y: out bool @Board) { y = Pass::<Board>(a); }";
     let design = lower_source(source).unwrap();
-    assert_eq!(names(&design), ["Flop__D_Board", "Pass__E_Board", "Top"]);
+    assert_eq!(written(&design), ["Flop::<Board>", "Pass::<Board>", "Top"]);
 
     let flop = &design.modules[0];
     assert!(
@@ -350,7 +359,7 @@ fn every_spelling_of_the_same_arguments_is_one_module() {
             w = D::<0x08>(a);
         }";
     let design = lower_source(source).unwrap();
-    assert_eq!(names(&design), ["D__W_8", "P__W_8", "Top"]);
+    assert_eq!(written(&design), ["D::<8>", "P::<8>", "Top"]);
 }
 
 #[test]
@@ -360,17 +369,17 @@ fn defaults_see_earlier_parameters() {
         #[top]
         module Top(a: in u<5>) -> (y: out u<5>) { y = R::<5>(a); }";
     let design = lower_source(source).unwrap();
-    assert_eq!(names(&design), ["R__A_5__B_5", "Top"]);
+    assert_eq!(written(&design), ["R::<5, 5>", "Top"]);
 }
 
 #[test]
 fn negative_explicit_arguments() {
     let source = "module Add<const K: int>(a: in s<8>) -> (y: out s<8>) { y = a +% K; }
         #[top]
-        module Top(a: in s<8>) -> (y: out s<8>) { y = Add::<-2>(a); }";
+        module Top(a: in s<8>) -> (y: out s<8>) { y = Add::<-2>(Add::<3>(a)); }";
     let design = lower_source(source).unwrap();
-    assert_eq!(names(&design), ["Add__K_n2", "Top"]);
-    assert_eq!(simulate(source, &[10]), [8]);
+    assert!(names(&design).contains(&"Add__K_n2"));
+    assert_eq!(simulate(source, &[10]), [11]);
 }
 
 #[test]

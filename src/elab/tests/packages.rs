@@ -1028,6 +1028,164 @@ fn the_top_module_takes_its_declared_name() {
     assert_eq!(module_names(&design), ["Top__2", "Top"]);
 }
 
+/// The emitted modules' names, sorted.
+fn sorted_names(design: &Design) -> Vec<&str> {
+    let mut names = module_names(design);
+    names.sort_unstable();
+    names
+}
+
+#[test]
+fn a_generic_module_with_one_instance_takes_its_declared_name() {
+    // An argument of the top module that only reaches its RAM's contents.
+    let root = "module Ram<const IMAGE: str>(x: in u<8>) -> (y: out u<8>) { y = x +% IMAGE.len(); }
+        module Soc<const IMAGE: str>(x: in u<8>) -> (y: out u<8>) { y = Ram::<IMAGE>(x); }";
+    for top in ["Soc::<\"../build/fib\">", "Soc::<\"../build/sum\">"] {
+        let design = compile_top(&[("", root)], Some(top)).unwrap();
+        assert_eq!(module_names(&design), ["Ram", "Soc"]);
+        assert_eq!(outputs(&design, &[1]), [13]);
+    }
+
+    // A second instance with other arguments gives both their mangled names.
+    let two = root.replace("Ram::<IMAGE>(x)", "Ram::<IMAGE>(Ram::<\"boot\">(x))");
+    let design = compile_top(&[("", &two)], Some("Soc::<\"fib\">")).unwrap();
+    assert_eq!(
+        sorted_names(&design),
+        ["Ram__IMAGE_s3_666962", "Ram__IMAGE_s4_626f6f74", "Soc"]
+    );
+
+    // Two instances with the same arguments are one module.
+    let same = root.replace("Ram::<IMAGE>(x)", "Ram::<IMAGE>(Ram::<IMAGE>(x))");
+    let design = compile_top(&[("", &same)], Some("Soc::<\"fib\">")).unwrap();
+    assert_eq!(module_names(&design), ["Ram", "Soc"]);
+
+    // The top module is not counted, and takes the name first.
+    let chain = "module Chain<const N: uint>(x: in u<4>) -> (y: out u<4>) {
+            if N > 0 { y = Chain::<N - 1>(x) +% 1; } else { y = x; }
+        }";
+    let design = compile_top(&[("", chain)], Some("Chain::<1>")).unwrap();
+    assert_eq!(module_names(&design), ["Chain__N_0", "Chain"]);
+}
+
+#[test]
+fn a_declared_name_another_module_wants_is_mangled() {
+    // A non-generic module of another package.
+    let root = "module Counter<const S: uint>(x: in u<4>) -> (y: out u<4>) { y = x +% S; }
+        #[top]
+        module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>) {
+            p = Counter::<3>(x);
+            q = b::Counter(x);
+        }";
+    let other = "pub module Counter(x: in u<4>) -> (y: out u<4>) { y = x +% 1; }";
+    let design = compile_top(&[("", root), ("b", other)], None).unwrap();
+    assert_eq!(sorted_names(&design), ["Counter", "Counter__S_3", "Top"]);
+    assert_eq!(outputs(&design, &[1]), [4, 2]);
+
+    // Two generic modules of the same name with one instance each.
+    let a = "pub module Inc<const K: uint>(x: in u<4>) -> (y: out u<4>) { y = x +% K; }";
+    let root = "#[top]
+        module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>) {
+            p = a::Inc::<1>(x);
+            q = b::Inc::<2>(x);
+        }";
+    let design = compile_top(&[("", root), ("a", a), ("b", a)], None).unwrap();
+    assert_eq!(sorted_names(&design), ["Inc__K_1", "Inc__K_2", "Top"]);
+
+    // The top module's declared name.
+    let inner = "pub module Top<const K: uint>(x: in u<4>) -> (y: out u<4>) { y = x +% K; }";
+    let outer = "#[top]\nmodule Top(x: in u<4>) -> (y: out u<4>) { y = inner::Top::<1>(x); }";
+    let design = compile_top(&[("", outer), ("inner", inner)], None).unwrap();
+    assert_eq!(module_names(&design), ["Top__K_1", "Top"]);
+
+    // The top module's given name, which is then no duplicate.
+    let root = "module Leaf<const W: uint>(x: in u<W>) -> (y: out u<W>) { y = x; }
+        #[top]
+        module Top(x: in u<4>) -> (y: out u<4>) { y = Leaf::<4>(x); }";
+    let (design, _) = compile_named(&[("", root)], None, "\"Leaf\"");
+    assert_eq!(module_names(&design.unwrap()), ["Leaf__W_4", "Leaf"]);
+
+    // An extern module's external name.
+    let root = "module Delay<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+        #[name(\"Delay\")]
+        extern module Ip(a: in u<8>) -> (y: out u<8>);
+        #[top]
+        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) { y = Ip(a); z = Delay(a); }";
+    let design = compile_top(&[("", root)], None).unwrap();
+    assert_eq!(module_names(&design), ["Delay__W_8", "Top"]);
+}
+
+#[test]
+fn emitted_names_that_differ_only_in_case_clash() {
+    // std's `delay` would be `delay.v` next to `Delay.v`.
+    let root = "module Delay(x: in u<8>) -> (y: out u<8>) {
+            reg r: u<8> = 0;
+            r.next = x;
+            y = r;
+        }
+        #[top]
+        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            y = Delay(a);
+            z = past::<2>(a);
+        }";
+    let design = compile_top(&[("", root)], None).unwrap();
+    assert_eq!(
+        sorted_names(&design),
+        ["Delay", "Top", "delay__N_2__T_u8__D_Sys", "past"]
+    );
+
+    // Two non-generic modules take a suffix.
+    let a = "pub module Inc(x: in u<4>) -> (y: out u<4>) { y = x +% 1; }";
+    let b = "pub module inc(x: in u<4>) -> (y: out u<4>) { y = x +% 2; }";
+    let root = "#[top]
+        module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>) {
+            p = a::Inc(x);
+            q = b::inc(x);
+        }";
+    let design = compile_top(&[("", root), ("a", a), ("b", b)], None).unwrap();
+    assert_eq!(module_names(&design), ["Inc", "inc__2", "Top"]);
+    assert_eq!(outputs(&design, &[1]), [2, 3]);
+
+    // A given top module name.
+    let (result, at) = compile_named(&[("", root), ("a", a), ("b", b)], None, "\"INC\"");
+    let Err(CompileError::Elab(error)) = result else {
+        panic!("the program should fail to elaborate: {result:?}");
+    };
+    assert_eq!(error.kind, ElabErrorKind::DuplicateName(name("INC")));
+    assert_eq!(at.as_deref(), Some("\"INC\""));
+    assert_eq!(
+        error.labels[0].1,
+        "module `Inc` is emitted as `Inc`, a name that differs only in case"
+    );
+
+    // An external name names no emitted file and is compared as written.
+    let root = "module Delay<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+        #[name(\"delay\")]
+        extern module Ip(a: in u<8>) -> (y: out u<8>);
+        #[top]
+        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) { y = Ip(a); z = Delay(a); }";
+    let design = compile_top(&[("", root)], None).unwrap();
+    assert_eq!(module_names(&design), ["Delay", "Top"]);
+}
+
+#[test]
+fn a_module_that_is_not_emitted_takes_no_name() {
+    // The model elaborates before `Model`, but only `Model` is emitted.
+    let a = "pub module Model(x: in u<4>) -> (y: out u<4>) { y = x; }
+        #[sim(Model)]
+        pub extern module Ip(x: in u<4>) -> (y: out u<4>);";
+    let root = "module Model(x: in u<4>) -> (y: out u<4>) { y = x +% 1; }
+        #[top]
+        module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>) {
+            p = a::Ip(x);
+            q = Model(x);
+        }";
+    let design = compile_top(&[("", root), ("a", a)], None).unwrap();
+    let emitted = crate::verilog::emit_verilog(&design);
+    let mut names: Vec<&str> = emitted.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Model", "Top"]);
+}
+
 #[test]
 fn a_given_name_names_the_top_module() {
     let files = [("", "use a::Core;"), ("a", CORE)];
@@ -1051,9 +1209,10 @@ fn a_given_name_names_the_top_module() {
 fn a_given_name_another_module_takes_is_a_duplicate() {
     let root = "module Leaf<const W: uint>(x: in u<W>) -> (y: out u<W>) { y = x; }
         #[top]
-        module Top(x: in u<4>) -> (y: out u<4>) {
+        module Top(x: in u<4>) -> (y: out u<4>, z: out u<8>) {
             let a = Leaf::<4>(x);
             y = Leaf::<4>(a);
+            z = Leaf::<8>(0);
         }";
     let (result, at) = compile_named(&[("", root)], None, "\"Leaf__W_4\"");
     let Err(CompileError::Elab(error)) = result else {

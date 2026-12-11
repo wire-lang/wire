@@ -1,6 +1,6 @@
 // rose::<Sys>  (<std>/root.wire)
 `timescale 1ns / 1ns
-module rose__D_Sys (
+module rose (
     input wire clk,
     input wire rst,
     input wire x,

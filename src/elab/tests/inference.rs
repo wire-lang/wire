@@ -19,6 +19,15 @@ fn names(design: &Design) -> Vec<&str> {
         .collect()
 }
 
+/// How messages name each module: `Delay::<8>`.
+fn written(design: &Design) -> Vec<&str> {
+    design
+        .modules
+        .iter()
+        .map(|module| module.written.as_str())
+        .collect()
+}
+
 fn text(source: &str, span: Span) -> &str {
     &source[span.start as usize..span.end as usize]
 }
@@ -41,13 +50,13 @@ fn infers_domains_from_inputs() {
         #[top] module Top(x: in bool @Board) -> (y: out bool @Board) {{ y = Inv(x); }}"
     );
     assert_eq!(
-        names(&lower_source(&board).unwrap()),
-        ["Inv__D_Board", "Top"]
+        written(&lower_source(&board).unwrap()),
+        ["Inv::<Board>", "Top"]
     );
     assert_eq!(simulate(&board, &[1]), [0]);
 
     let sys = format!("{INV} #[top] module Top(b: in bool) -> (z: out bool) {{ z = Inv(b); }}");
-    assert_eq!(names(&lower_source(&sys).unwrap()), ["Inv__D_Sys", "Top"]);
+    assert_eq!(written(&lower_source(&sys).unwrap()), ["Inv::<Sys>", "Top"]);
 
     let both = format!(
         "{BOARD} {INV}
@@ -67,7 +76,7 @@ fn infers_domains_from_inputs() {
         #[top] module Top(x: in bool @Board) -> (y: out bool @Board) {{ y = Inv(Inv(x)); }}"
     );
     let design = lower_source(&nested).unwrap();
-    assert_eq!(names(&design), ["Inv__D_Board", "Top"]);
+    assert_eq!(written(&design), ["Inv::<Board>", "Top"]);
     assert_eq!(design.top().instances.len(), 2);
     assert_eq!(simulate(&nested, &[1]), [1]);
 }
@@ -84,7 +93,7 @@ fn infers_domains_from_outside_the_instance() {
         #[top] module Top() -> (state: out u<8> @Board) {{ state = Lfsr(); }}"
     );
     let design = lower_source(&output).unwrap();
-    assert_eq!(names(&design), ["Lfsr__D_Board", "Top"]);
+    assert_eq!(written(&design), ["Lfsr::<Board>", "Top"]);
     assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
     assert!(design.top().reset_domains().is_empty());
 
@@ -93,8 +102,8 @@ fn infers_domains_from_outside_the_instance() {
         #[top] module Top(b: in bool @Board) -> (y: out bool @Board) {{ y = Inv(true) & b; }}"
     );
     assert_eq!(
-        names(&lower_source(&operation).unwrap()),
-        ["Inv__D_Board", "Top"]
+        written(&lower_source(&operation).unwrap()),
+        ["Inv::<Board>", "Top"]
     );
 }
 
@@ -119,7 +128,7 @@ fn instances_feeding_each_other() {
 
     let read = source("z: out bool @Board", "z = f.y;");
     let design = lower_source(&read).unwrap();
-    assert_eq!(names(&design), ["Flop__D_Board", "Top"]);
+    assert_eq!(written(&design), ["Flop::<Board>", "Top"]);
     assert_eq!(design.top().instances.len(), 2);
 }
 
@@ -304,15 +313,15 @@ fn underscores() {
         #[top] module Top(x: in u<8> @Board) -> (y: out u<8> @Board) {{ y = M::<_, 8>(x); }}"
     );
     assert_eq!(
-        names(&lower_source(&domain).unwrap()),
-        ["M__D_Board__W_8", "Top"]
+        written(&lower_source(&domain).unwrap()),
+        ["M::<Board, 8>", "Top"]
     );
 
     let constant = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) { q = d; }
         #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay::<_>(a); }";
     assert_eq!(
-        names(&lower_source(constant).unwrap()),
-        ["Delay__W_8", "Top"]
+        written(&lower_source(constant).unwrap()),
+        ["Delay::<8>", "Top"]
     );
     let unbound = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) { q = d; }
         #[top] module Top(a: in u<8>) -> (y: out u<8>) { let d = Delay::<_>(3); y = d; }";
@@ -359,10 +368,7 @@ fn crossing_modules_infer_both_domains() {
             seen = Sync2(ctr.wrap);
         }";
     let design = lower_source(source).unwrap();
-    assert_eq!(
-        names(&design),
-        ["Counter", "Sync2__Src_Sys__Dst_Fast", "Top"]
-    );
+    assert_eq!(written(&design), ["Counter", "Sync2::<Sys, Fast>", "Top"]);
     assert_eq!(design.top().clocked_domains(), [SYS, DomainId(1)]);
     assert_eq!(design.top().reset_domains(), [SYS, DomainId(1)]);
 }

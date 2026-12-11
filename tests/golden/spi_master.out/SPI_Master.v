@@ -1,6 +1,6 @@
 // SPI_Master::<0, 2>  (src/master.wire)
 `timescale 1ns / 1ns
-module SPI_Master__SPI_MODE_0__CLKS_PER_HALF_BIT_2 (
+module SPI_Master (
     input wire i_Clk,
     input wire i_Rst_L,
     input wire [7:0] i_TX_Byte,

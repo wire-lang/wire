@@ -355,14 +355,12 @@ struct Elaborator<'a> {
     errors: Vec<ElabError>,
     /// Whether anything reads each declaration and assignment checked.
     usage: Usage,
-    /// The Verilog names modules have taken, elaborated or still being elaborated.
-    taken: HashSet<Symbol>,
+    /// What naming each module in `modules` needs.
+    naming: Vec<Naming>,
+    /// How many instances have started elaborating.
+    started: u32,
     /// The name a target's `name` or `--top-name` gives the top module.
     top_name: Option<TopName>,
-    /// The modules that would have taken the given top module name: the
-    /// name each took instead, where it is instantiated, and how messages
-    /// name it.
-    displaced: Vec<(Symbol, Span, Symbol)>,
     /// The instances being elaborated, outermost first.
     active: Vec<(Symbol, Params)>,
     /// The enums that node labels name, and each one's id by type.
@@ -1015,12 +1013,12 @@ fn elaborate(
         sourced: Vec::new(),
         glitches: reset::Glitches::default(),
         ids: HashMap::new(),
-        taken: HashSet::new(),
+        naming: Vec::new(),
+        started: 0,
         top_name: match choice {
             Choice::Top(_, name) => name.cloned(),
             Choice::Test(_) | Choice::Unreached(_) => None,
         },
-        displaced: Vec::new(),
         active: Vec::new(),
         enums: Vec::new(),
         enum_ids: HashMap::new(),
@@ -1063,7 +1061,7 @@ fn elaborate(
     if let (Choice::Top(..) | Choice::Test(_), Some(top)) = (choice, top)
         && elaborator.errors.is_empty()
     {
-        let checked = elaborator.check_emitted_names(top);
+        let checked = elaborator.name_modules(top);
         note(&mut elaborator.errors, checked);
     }
     errors.append(&mut elaborator.errors);
@@ -1529,18 +1527,13 @@ impl<'a> Elaborator<'a> {
             ));
         }
 
-        // Modules with a body take names as their elaboration starts, the
-        // top module first, under its given name or its declared one. Hashed
-        // arguments and items of the same name in different packages can
-        // collide, and a later module then gets `__2`, `__3`, ... A given
-        // name is never displaced. An extern module emits no module, so it
-        // takes no name.
-        let external = self.externs.contains_key(&key.0);
-        let top = self.active.is_empty();
-        let name = match external {
-            true => None,
-            false => Some(self.module_name(&key.1, item, top, &written, site)),
+        let naming = Naming {
+            item: key.0.clone(),
+            generic: key.1 != NO_PARAMS,
+            start: self.started,
+            site: site.unwrap_or(item.signature.name.span),
         };
+        self.started += 1;
 
         let start = self.errors.len();
         let mark = self.usage.mark();
@@ -1581,7 +1574,7 @@ impl<'a> Elaborator<'a> {
         };
         self.errors[start..].iter_mut().for_each(&trace);
         let Lowered {
-            mut module,
+            module,
             signature,
             sourced,
             broken,
@@ -1599,64 +1592,36 @@ impl<'a> Elaborator<'a> {
             }
         };
 
-        if let Some(name) = name {
-            module.name = name;
-        }
-
         let id = ModuleId(self.modules.len() as u32);
         self.modules.push(module);
         self.signatures.push(signature);
         self.written.push(written);
         self.spans.push(item.signature.name.span);
+        self.naming.push(naming);
         self.sourced.push(sourced);
         self.broken.push(broken);
         self.ids.insert(key, id);
         Ok(id)
     }
 
-    /// The name module `item` with `params` takes, `top` if it is the top
-    /// module, and claims it. A module that would take the given top module
-    /// name is recorded in `displaced`.
-    fn module_name(
-        &mut self,
-        params: &Params,
-        item: &ast::ModuleItem,
-        top: bool,
-        written: &Symbol,
-        site: Option<Span>,
-    ) -> Symbol {
-        let declared = &item.signature.name.value;
-        let base = match (top, &self.top_name) {
-            (true, Some(given)) => given.name.clone(),
-            (true, None) => declared.clone(),
-            (false, _) => params.mangled(declared, &self.domains),
-        };
-        let displaced = !top
-            && self
-                .top_name
-                .as_ref()
-                .is_some_and(|given| given.name == base);
-        let name = match self.taken.contains(&base) {
-            false => base,
-            true => (2..)
-                .map(|count| Symbol::from(format!("{base}__{count}").as_str()))
-                .find(|name| !self.taken.contains(name))
-                .expect("some suffix is free"),
-        };
-        self.taken.insert(name.clone());
-        if displaced {
-            let at = site.unwrap_or(item.signature.name.span);
-            self.displaced.push((name.clone(), at, written.clone()));
-        }
-        name
-    }
-
-    /// `DuplicateName` if an emitted module would have taken the given top
-    /// module name, or if an extern module that `top` reaches has the
-    /// external name of an emitted module. A module is emitted if `top`
-    /// reaches it through instances of modules other than extern modules.
-    fn check_emitted_names(&self, top: ModuleId) -> ElabResult<()> {
-        let mut emitted: HashMap<&Symbol, ModuleId> = HashMap::new();
+    /// Names the modules that `top` reaches through instances of modules
+    /// other than extern modules, which are the emitted modules. The top
+    /// module takes its given name or its declared one. A non-generic module
+    /// takes its declared name. A generic module with one emitted instance,
+    /// the top module aside, takes its declared name too, unless the top
+    /// module, a non-generic module or an extern module's external name
+    /// claims it, or another such generic module wants it. Every other
+    /// module takes its mangled name. Modules claim names in the order their
+    /// elaboration started, and a module whose name an earlier one took gets
+    /// `__2`, `__3`, ... Each emitted name is a file name, so emitted names
+    /// are compared ignoring ASCII case. External names are compared as
+    /// written.
+    ///
+    /// `DuplicateName` if another module would take the given top module
+    /// name, or if an extern module that `top` reaches has the external name
+    /// of an emitted module.
+    fn name_modules(&mut self, top: ModuleId) -> ElabResult<()> {
+        let mut emitted = vec![false; self.modules.len()];
         let mut externs = Vec::new();
         let mut stack = vec![top];
         while let Some(id) = stack.pop() {
@@ -1665,22 +1630,85 @@ impl<'a> Elaborator<'a> {
                 externs.push(id);
                 continue;
             }
-            if emitted.insert(&module.name, id).is_none() {
+            if !std::mem::replace(&mut emitted[id.0 as usize], true) {
                 stack.extend(module.instances.iter().map(|instance| instance.module));
             }
         }
+        let mut order: Vec<ModuleId> = (0..self.modules.len() as u32)
+            .map(ModuleId)
+            .filter(|id| emitted[id.0 as usize])
+            .collect();
+        order.sort_unstable_by_key(|id| self.naming[id.0 as usize].start);
+
+        let top_base = match &self.top_name {
+            Some(given) => given.name.clone(),
+            None => self.modules[top.0 as usize].declared.clone(),
+        };
+        let mut instances: HashMap<&Symbol, usize> = HashMap::new();
+        for &id in order.iter().filter(|&&id| id != top) {
+            let naming = &self.naming[id.0 as usize];
+            if naming.generic {
+                *instances.entry(&naming.item).or_default() += 1;
+            }
+        }
+        let folded = |name: &Symbol| name.as_str().to_ascii_lowercase();
+        let mut claimed: HashSet<String> = HashSet::from([folded(&top_base)]);
+        let mut wanted: HashMap<String, usize> = HashMap::new();
+        for &id in order.iter().filter(|&&id| id != top) {
+            let naming = &self.naming[id.0 as usize];
+            let declared = &self.modules[id.0 as usize].declared;
+            match naming.generic {
+                false => {
+                    claimed.insert(folded(declared));
+                }
+                true if instances[&naming.item] == 1 => {
+                    *wanted.entry(folded(declared)).or_default() += 1;
+                }
+                true => {}
+            }
+        }
+        let external: HashSet<&Symbol> = externs
+            .iter()
+            .map(|id| {
+                let definition = self.modules[id.0 as usize].as_extern();
+                &definition.expect("collected as an extern module").name
+            })
+            .collect();
+
+        let mut bases = Vec::with_capacity(order.len());
+        for &id in &order {
+            let naming = &self.naming[id.0 as usize];
+            let declared = &self.modules[id.0 as usize].declared;
+            let base = if id == top {
+                top_base.clone()
+            } else if !naming.generic
+                || (instances[&naming.item] == 1
+                    && wanted[&folded(declared)] == 1
+                    && !claimed.contains(&folded(declared))
+                    && !external.contains(declared))
+            {
+                declared.clone()
+            } else {
+                self.modules[id.0 as usize].name.clone()
+            };
+            bases.push(base);
+        }
 
         if let Some(given) = &self.top_name
-            && let Some((_, at, written)) = self
-                .displaced
+            && let Some((&id, base)) = order
                 .iter()
-                .find(|(name, ..)| emitted.contains_key(name))
+                .zip(&bases)
+                .find(|&(&id, base)| id != top && folded(base) == folded(&given.name))
         {
+            let written = &self.written[id.0 as usize];
+            let label = match *base == given.name {
+                true => format!("module `{written}` is emitted under the same name"),
+                false => format!(
+                    "module `{written}` is emitted as `{base}`, a name that differs only in case"
+                ),
+            };
             let mut duplicate = error(ElabErrorKind::DuplicateName(given.name.clone()), given.span)
-                .with_label(
-                    *at,
-                    format!("module `{written}` is emitted under the same name"),
-                );
+                .with_label(self.naming[id.0 as usize].site, label);
             // A name from the command line has no location to show.
             if given.span.source == crate::source::SourceId::COMMAND_LINE {
                 duplicate =
@@ -1689,6 +1717,23 @@ impl<'a> Elaborator<'a> {
             return Err(duplicate);
         }
 
+        let mut taken: HashSet<String> = HashSet::new();
+        for (&id, base) in order.iter().zip(bases) {
+            let name = match taken.contains(&folded(&base)) {
+                false => base,
+                true => (2..)
+                    .map(|count| Symbol::from(format!("{base}__{count}").as_str()))
+                    .find(|name| !taken.contains(&folded(name)))
+                    .expect("some suffix is free"),
+            };
+            taken.insert(folded(&name));
+            self.modules[id.0 as usize].name = name;
+        }
+
+        let emitted: HashMap<&Symbol, ModuleId> = order
+            .iter()
+            .map(|&id| (&self.modules[id.0 as usize].name, id))
+            .collect();
         externs.sort_unstable_by_key(|id| id.0);
         externs.dedup();
         for id in externs {
@@ -2237,6 +2282,18 @@ fn lower<'a>(
         sourced,
         broken: false,
     })
+}
+
+/// What naming a module in Verilog needs to know about it.
+struct Naming {
+    /// Its item's key.
+    item: Symbol,
+    /// Whether its item has generic parameters.
+    generic: bool,
+    /// Its place among the instances in the order their elaboration started.
+    start: u32,
+    /// Where it is first instantiated, or its item's name for the top module.
+    site: Span,
 }
 
 /// A module instance, lowered.

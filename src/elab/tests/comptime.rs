@@ -38,11 +38,12 @@ fn error_at(source: &str) -> usize {
     lower_source(source).unwrap_err().span.start as usize
 }
 
-fn names(design: &Design) -> Vec<&str> {
+/// How messages name each module: `Delay::<8>`.
+fn written(design: &Design) -> Vec<&str> {
     design
         .modules
         .iter()
-        .map(|module| module.name.as_str())
+        .map(|module| module.written.as_str())
         .collect()
 }
 
@@ -168,7 +169,7 @@ fn every_spelling_of_eight_is_one_module() {
             z = Delay(a);
         }";
     let design = lower_source(source).unwrap();
-    assert_eq!(names(&design), ["Delay__W_8", "Pass__W_4", "Top"]);
+    assert_eq!(written(&design), ["Delay::<8>", "Pass::<4>", "Top"]);
 }
 
 #[test]

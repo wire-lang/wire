@@ -64,7 +64,7 @@ module AsyncFifo (
     );
     wire FifoMem_0_t0 = winc & ~w_stop;
     wire [7:0] FifoMem_0_rdata;
-    FifoMem__DSIZE_8__ASIZE_4 FifoMem_0 (
+    FifoMem FifoMem_0 (
         .wclk(wclk),
         .we(FifoMem_0_t0),
         .waddr(w_addr),
