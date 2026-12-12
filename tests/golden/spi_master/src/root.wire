@@ -37,19 +37,19 @@ pub module SPI_Master_With_Single_CS<
     const CS_INACTIVE_CLKS: uint = 1,
 >(
     /// The number of bytes of the transfer, read when it starts.
-    i_TX_Count: in ByteCount<MAX_BYTES_PER_CS>,
-    i_TX_Byte: in u<8>,
-    i_TX_DV: in bool,
-    i_SPI_MISO: in bool,
+    i_TX_Count: ByteCount<MAX_BYTES_PER_CS>,
+    i_TX_Byte: u<8>,
+    i_TX_DV: bool,
+    i_SPI_MISO: bool,
 ) -> (
-    o_TX_Ready: out bool,
+    o_TX_Ready: bool,
     /// The index of the byte `o_RX_DV` announces next.
-    o_RX_Count: out ByteCount<MAX_BYTES_PER_CS>,
-    o_RX_DV: out bool,
-    o_RX_Byte: out u<8>,
-    o_SPI_Clk: out bool,
-    o_SPI_MOSI: out bool,
-    o_SPI_CS_n: out bool,
+    o_RX_Count: ByteCount<MAX_BYTES_PER_CS>,
+    o_RX_DV: bool,
+    o_RX_Byte: u<8>,
+    o_SPI_Clk: bool,
+    o_SPI_MOSI: bool,
+    o_SPI_CS_n: bool,
 ) @Fpga {
     assert MAX_BYTES_PER_CS >= 1, "MAX_BYTES_PER_CS is at least 1";
 

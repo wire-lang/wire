@@ -58,7 +58,7 @@ module edges_of_a_bool() {
     expect(stable(b), [true, false, true, false, true, false]);
 }
 
-module Counter(en: in bool) -> (count: out u<8>) {
+module Counter(en: bool) -> (count: u<8>) {
     reg c: u<8> = 0;
     c.next = if en { c +% 1 } else { c };
     count = c;

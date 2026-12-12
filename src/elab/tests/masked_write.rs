@@ -8,7 +8,7 @@ fn program(body: &str) -> String {
     format!(
         "type W = [u<4>; 2];
         type K = [bool; 2];
-        module M(we: in bool, wa: in u<2>, wd: in u<8>, wm: in u<2>, ra: in u<2>) -> (y: out u<8>) {{
+        module M(we: bool, wa: u<2>, wd: u<8>, wm: u<2>, ra: u<2>) -> (y: u<8>) {{
             {body}
         }}"
     )
@@ -126,7 +126,7 @@ fn elements_may_be_arrays_and_structs() {
     let nested = "type E = [u<2>; 2];
         type EE = [E; 2];
         type K = [bool; 2];
-        module M(wd: in u<8>, wm: in u<2>, ra: in u<1>) -> (y: out u<8>) {
+        module M(wd: u<8>, wm: u<2>, ra: u<1>) -> (y: u<8>) {
             #[read(async)] mem m: [[E; 2]; 2] = [[[0, 0], [0, 0]], [[0, 0], [0, 0]]];
             m.write(0, EE::from_bits(wd), K::from_bits(wm));
             y = m.read(ra).bits();
@@ -141,7 +141,7 @@ fn elements_may_be_arrays_and_structs() {
     let structs = "struct P { a: u<3>, b: bool }
         type Two = [P; 2];
         type K = [bool; 2];
-        module M(we: in bool, wm: in u<2>) -> (y: out u<8>) {
+        module M(we: bool, wm: u<2>) -> (y: u<8>) {
             #[read(async)] mem m: [Two; 1] = [[P { a: 1, b: false }, P { a: 2, b: true }]];
             m.write(0, [P { a: 7, b: true }, P { a: 5, b: false }], K::from_bits(wm));
             y = m.read(0).bits();
@@ -239,7 +239,7 @@ fn a_poisoned_mask_bit_is_a_poisoned_enable_where_the_write_runs() {
 fn a_poisoned_mask_bit_in_reset_poisons_its_element() {
     let source = "type W = [u<4>; 2];
         domain D { clock: clk, reset: rst sync high }
-        module M(wd: in u<8>) -> (y: out u<8>) @D {
+        module M(wd: u<8>) -> (y: u<8>) @D {
             reg r: bool; r.next = r;
             #[read(async)] mem m: [W; 1] = [[1, 2]];
             m.write(0, W::from_bits(wd), [r, true]);
@@ -256,7 +256,7 @@ fn a_poisoned_mask_bit_in_reset_poisons_its_element() {
 
 #[test]
 fn masked_writes_are_checked() {
-    let scalar = "module M(wd: in u<8>, wm: in u<2>) -> (y: out u<8>) {
+    let scalar = "module M(wd: u<8>, wm: u<2>) -> (y: u<8>) {
             mem m: [u<8>; 4];
             m.write(0, wd, [true, false]);
             y = m.read(0);
@@ -321,7 +321,7 @@ fn masked_writes_are_checked() {
     let domain = "type W = [u<4>; 2];
         domain A { clock: a }
         domain B { clock: b }
-        module M(wd: in u<8> @A, wm: in [bool; 2] @B) -> (y: out u<8> @A) @A {
+        module M(wd: u<8> @A, wm: [bool; 2] @B) -> (y: u<8> @A) @A {
             #[read(async)] mem m: [W; 1];
             m.write(0, W::from_bits(wd), wm);
             y = m.read(0).bits();

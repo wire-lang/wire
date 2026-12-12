@@ -1,5 +1,5 @@
 #[top]
-module Top(a: in u<8>, lo: in u<8>, hi: in u<8>) -> (y: out bool) {
+module Top(a: u<8>, lo: u<8>, hi: u<8>) -> (y: bool) {
     a +% 1;
     y = lo < a && a < hi;
 }

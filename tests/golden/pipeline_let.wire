@@ -3,4 +3,4 @@ pipeline p(a: u<8>) -> u<8> latency 0 {
     a
 }
 
-module Top(a: in u<8>) -> (y: out u<8>) { y = p(a); }
+module Top(a: u<8>) -> (y: u<8>) { y = p(a); }

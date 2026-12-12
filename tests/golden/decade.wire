@@ -1,5 +1,5 @@
 // sim: --cycles 12 --set en=1
-module Decade(en: in bool) -> (count: out u<8>, done: out bool) {
+module Decade(en: bool) -> (count: u<8>, done: bool) {
     done = count == 9;
     count = c;
     c.next = if done { 0 } else if en { c +% 1 } else { c };

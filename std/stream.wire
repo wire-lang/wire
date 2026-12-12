@@ -9,7 +9,7 @@ pub interface Stream<T> {
 /// A first-in first-out buffer of up to `DEPTH` words. Every output comes
 /// from a register or the memory, so no combinational path connects `src`
 /// and `dst`.
-pub module Fifo<T, const DEPTH: uint, domain D>(src: in Stream<T>) -> (dst: out Stream<T>) @D {
+pub module Fifo<T, const DEPTH: uint, domain D>(src: Stream<T>) -> (dst: Stream<T>) @D {
     assert DEPTH >= 1, "a `Fifo` holds at least one word";
     if DEPTH == 1 {
         reg full: bool = false;
@@ -59,7 +59,7 @@ pub module Fifo<T, const DEPTH: uint, domain D>(src: in Stream<T>) -> (dst: out 
 /// A registered stage of up to two words. It passes a word at every edge
 /// where `dst` takes one, and every output comes from a register, so no
 /// combinational path connects `src` and `dst`.
-pub module Skid<T, domain D>(src: in Stream<T>) -> (dst: out Stream<T>) @D {
+pub module Skid<T, domain D>(src: Stream<T>) -> (dst: Stream<T>) @D {
     // `out` is offered on `dst`. `spare` holds the word accepted while `dst` stalled.
     reg out_full: bool = false;
     reg out_word: T;

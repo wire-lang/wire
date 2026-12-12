@@ -112,7 +112,7 @@ const COUNTERS: &str = "\
 const LIMIT: u<4> = 9;
 
 /// Counts enabled cycles.
-module Counter<const W: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) {
+module Counter<const W: uint>(en: bool) -> (count: u<W>, wrap: bool) {
     /// The count so far.
     reg c: u<W> = 0;
     c.next = if en { c +% 1 } else { c };
@@ -121,7 +121,7 @@ module Counter<const W: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) 
 }
 
 #[top]
-module Top(go: in bool) -> (small: out u<4>, big: out u<8>) {
+module Top(go: bool) -> (small: u<4>, big: u<8>) {
     let a = Counter::<4>(en: go);
     let b = Counter::<8>(en: a.wrap);
     small = if go { a.count } else { LIMIT };
@@ -136,7 +136,7 @@ fn definitions_follow_the_scopes() {
     assert_eq!(fixture.definition("c.next", 0), "reg c: u<W> = 0;");
     assert_eq!(
         fixture.definition("en {", 0),
-        "module Counter<const W: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) {"
+        "module Counter<const W: uint>(en: bool) -> (count: u<W>, wrap: bool) {"
     );
     assert_eq!(
         fixture.definition("W> = 0", 0),
@@ -154,7 +154,7 @@ fn definitions_follow_the_scopes() {
 
     let named = features::definition(fixture.model(), fixture.source, fixture.find("en: go", 0));
     assert_eq!(fixture.written(named.unwrap()), "en");
-    assert_eq!(named.unwrap().start, fixture.find("en: in", 0));
+    assert_eq!(named.unwrap().start, fixture.find("en: ", 0));
 }
 
 #[test]
@@ -164,8 +164,8 @@ fn field_reads_go_to_the_port_of_the_instance() {
         let at = fixture.find(needle, 0) + 2;
         features::definition(fixture.model(), fixture.source, at).map(|span| span.start)
     };
-    assert_eq!(read("a.wrap"), Some(fixture.find("wrap: out", 0)));
-    assert_eq!(read("b.count"), Some(fixture.find("count: out", 0)));
+    assert_eq!(read("a.wrap"), Some(fixture.find("wrap: ", 0)));
+    assert_eq!(read("b.count"), Some(fixture.find("count: ", 0)));
 }
 
 #[test]
@@ -191,7 +191,7 @@ fn references_list_every_use() {
     let ports = features::references(
         fixture.model(),
         fixture.source,
-        fixture.find("count: out", 0),
+        fixture.find("count: ", 0),
         true,
     );
     // The declaration, `count = c`, and the reads `a.count` and `b.count`.
@@ -225,7 +225,7 @@ fn hover_shows_each_instance_and_the_docs() {
     assert_eq!(
         fixture.hover("Counter::<8>", 0),
         "```wire\n\
-         module Counter<const W: uint>(en: in bool) -> (count: out u<W>, wrap: out bool)\n\
+         module Counter<const W: uint>(en: bool) -> (count: u<W>, wrap: bool)\n\
          ```\n\
          \n---\n\nCounts enabled cycles.\n"
     );
@@ -235,13 +235,13 @@ fn hover_shows_each_instance_and_the_docs() {
 fn hover_shows_the_written_type_where_nothing_elaborates() {
     let fixture = Fixture::new(
         "\
-module Unused<T>(x: in T) -> (y: out T) {
+module Unused<T>(x: T) -> (y: T) {
     let z: T = x;
     y = z;
 }
 
 #[top]
-module Top(a: in bool) -> (b: out bool) {
+module Top(a: bool) -> (b: bool) {
     b = a;
 }
 ",
@@ -250,7 +250,7 @@ module Top(a: in bool) -> (b: out bool) {
     assert_eq!(fixture.hover("z;", 0), "```wire\nlet z: T\n```\n");
     assert_eq!(
         fixture.definition("x;", 0),
-        "module Unused<T>(x: in T) -> (y: out T) {"
+        "module Unused<T>(x: T) -> (y: T) {"
     );
 }
 
@@ -265,20 +265,20 @@ fn hover_on_built_in_methods_shows_the_form_and_each_result() {
         "\
 enum Op: u<3> { Add = 2, Sub, Neg = 7 }
 
-module Pick<const W: uint>(x: in u<W>) -> (y: out u<W>, h: out u<2>) {
+module Pick<const W: uint>(x: u<W>) -> (y: u<W>, h: u<2>) {
     reg r: u<W> = 0;
     r.next = x;
     y = r.next;
     h = x.trunc::<2>();
 }
 
-module Kind<domain D>() -> (k: out bool) {
+module Kind<domain D>() -> (k: bool) {
     k = D.has_reset;
 }
 
 #[top]
-module Top(b: in u<3>, a: in u<2>, d: in u<8>, we: in bool)
-    -> (op: out Op, p: out u<2>, q: out u<2>, v: out u<4>, w: out u<8>, m: out u<8>, k: out bool) {
+module Top(b: u<3>, a: u<2>, d: u<8>, we: bool)
+    -> (op: Op, p: u<2>, q: u<2>, v: u<4>, w: u<8>, m: u<8>, k: bool) {
     op = Op::from_bits(b);
     let one = Pick::<4>(x: 0);
     let two = Pick::<8>(x: 0);
@@ -341,7 +341,7 @@ fn hover_on_in_reset_shows_a_value_of_the_domain() {
     let fixture = Fixture::new(
         "\
 #[top]
-module Top() -> (y: out bool) {
+module Top() -> (y: bool) {
     y = Sys.in_reset;
 }
 ",
@@ -358,7 +358,7 @@ fn hover_describes_sign_extend_signed_and_reinterpret() {
     let fixture = Fixture::new(
         "\
 #[top]
-module Top(a: in u<8>) -> (w: out u<32>, n: out s<8>, e: out [u<2>; 4]) {
+module Top(a: u<8>) -> (w: u<32>, n: s<8>, e: [u<2>; 4]) {
     w = a.sign_extend();
     n = a.signed();
     e = a.reinterpret();
@@ -391,7 +391,7 @@ fn a_field_named_like_a_method_hovers_as_the_field() {
 struct Packet { bits: u<4> }
 
 #[top]
-module Top(p: in Packet) -> (y: out u<4>) {
+module Top(p: Packet) -> (y: u<4>) {
     y = p.bits;
 }
 ",
@@ -413,7 +413,7 @@ fn flags(x: u<3>) -> Flags {
 }
 
 #[top]
-module Top(a: in u<3>, each: in [Flags; 2]) -> (y: out bool, z: out bool) {
+module Top(a: u<3>, each: [Flags; 2]) -> (y: bool, z: bool) {
     y = flags(a).signed;
     z = each[0].signed;
 }
@@ -434,13 +434,13 @@ module Top(a: in u<3>, each: in [Flags; 2]) -> (y: out bool, z: out bool) {
 fn hover_on_built_in_types_shows_each_lowered_type_and_its_range() {
     let fixture = Fixture::new(
         "\
-module Wide<const W: uint>(x: in u<W>) -> (y: out u<W>) {
+module Wide<const W: uint>(x: u<W>) -> (y: u<W>) {
     y = x;
 }
 
 #[top]
-module Top(a: in s<8>, b: in s<70>, c: in u<64>, i: in Index<5>)
-    -> (p: out u<4>, q: out u<8>, r: out bool) {
+module Top(a: s<8>, b: s<70>, c: u<64>, i: Index<5>)
+    -> (p: u<4>, q: u<8>, r: bool) {
     const N: uint = 3;
     p = Wide::<4>(x: 0);
     q = Wide::<8>(x: 0);
@@ -490,7 +490,7 @@ fn a_local_does_not_hide_a_built_in_type() {
     let fixture = Fixture::new(
         "\
 #[top]
-module Top(a: in s<8>) -> (y: out s<4>) {
+module Top(a: s<8>) -> (y: s<4>) {
     let s = a;
     let t: s<4> = s.trunc();
     y = t;
@@ -515,12 +515,12 @@ fn built_in_types_in_a_generic_struct_are_labelled_with_its_instances() {
         "\
 struct Pair<const W: uint> { a: u<W>, b: bool }
 
-module Make<const W: uint>(x: in u<W>) -> (y: out Pair<W>) {
+module Make<const W: uint>(x: u<W>) -> (y: Pair<W>) {
     y = Pair { a: x, b: true };
 }
 
 #[top]
-module Top() -> (p: out Pair<4>, q: out Pair<8>) {
+module Top() -> (p: Pair<4>, q: Pair<8>) {
     p = Make::<4>(x: 0);
     q = Make::<8>(x: 0);
 }
@@ -545,12 +545,12 @@ struct Pair { a: u<4> }
 
 struct Box<const W: uint> { v: u<W> }
 
-module Wide<const W: uint>(x: in u<W>) -> (y: out u<W>) {
+module Wide<const W: uint>(x: u<W>) -> (y: u<W>) {
     y = x;
 }
 
 #[top]
-module Top(x: in u<4>) -> (y: out u<4>, z: out u<4>) {
+module Top(x: u<4>) -> (y: u<4>, z: u<4>) {
     let Pair = x;
     let p: Pair = Pair { a: Pair };
     let Pair { a: q } = p;
@@ -599,12 +599,12 @@ enum Maybe<T> {
 
 enum Unused { A, B = 3 }
 
-module Wrap<const W: uint>(x: in u<W>) -> (y: out Maybe<u<W>>) {
+module Wrap<const W: uint>(x: u<W>) -> (y: Maybe<u<W>>) {
     y = if x == 0 { Maybe::None } else { Maybe::Pair { a: x, b: true } };
 }
 
 #[top]
-module Top(x: in u<4>) -> (op: out Op, st: out State, z: out Signed, m: out Maybe<u<4>>, n: out Maybe<u<8>>) {
+module Top(x: u<4>) -> (op: Op, st: State, z: Signed, m: Maybe<u<4>>, n: Maybe<u<8>>) {
     op = Op::Sub;
     st = State::Busy;
     z = Signed::Low;
@@ -657,7 +657,7 @@ fn twice(v: u<8>) -> u<8> {
     v
 }
 
-module Top(a: in u<8>) -> (b: out u<8>) {
+module Top(a: u<8>) -> (b: u<8>) {
     b = twice(a);
 }
 ",
@@ -676,7 +676,7 @@ fn match_arms_bind_names_but_not_constants() {
         "\
 const ZERO: u<2> = 0;
 
-module Top(a: in u<2>) -> (b: out u<2>) {
+module Top(a: u<2>) -> (b: u<2>) {
     b = match a {
         ZERO => 1,
         other => other,
@@ -705,7 +705,7 @@ fn twice(x: u<8>) -> u<9> {
 }
 
 /// Adds or subtracts.
-module Alu(op: in Op, x: in u<8>) -> (y: out u<8>) {
+module Alu(op: Op, x: u<8>) -> (y: u<8>) {
     y = x;
 }
 
@@ -715,7 +715,7 @@ pipeline double(v: u<8>) -> u<9> latency 1 {
 }
 
 #[top]
-module Top(go: in bool) -> (count: out u<8>) {
+module Top(go: bool) -> (count: u<8>) {
     reg c: u<8> = 0;
     reg op: Op = Op::Add;
     c.next = c;
@@ -902,10 +902,15 @@ fn expressions_types_and_domains_take_their_own_names() {
     let mut types = TYPES.map(str::to_owned).to_vec();
     types.push("flip".to_owned());
     assert_eq!(at(&fixture, "reg c: u<8> = 0;", "reg c: |"), types);
-    let mut port = types.clone();
-    port.extend(["in", "inout", "out"].map(str::to_owned));
-    assert_eq!(at(&fixture, "go: in bool", "go: |"), port);
-    assert_eq!(at(&fixture, "go: in bool", "go: in |"), types);
+    let mut input = types.clone();
+    input.push("inout".to_owned());
+    assert_eq!(at(&fixture, "go: bool", "go: |"), input);
+    assert_eq!(at(&fixture, "go: bool", "go: inout |"), types);
+    assert_eq!(at(&fixture, "count: u<8>", "count: |"), types);
+    let mut field = types.clone();
+    field.extend(["in", "out"].map(str::to_owned));
+    let alu = "module Alu(op: Op, x: u<8>) -> (y: u<8>) {";
+    assert_eq!(at(&fixture, alu, "interface Bus { ready: |"), field);
     assert_eq!(at(&fixture, "reg c: u<8> = 0;", "reg c: u<8> @|"), ["Sys"]);
     assert_eq!(at(&fixture, "-> u<9> latency", "-> u<9> |"), ["latency"]);
     assert_eq!(
@@ -922,7 +927,7 @@ fn names_being_declared_numbers_and_broken_text_get_nothing() {
         ("reg c: u<8> = 0;", "for |"),
         ("reg c: u<8> = 0;", "let x = 1|"),
         ("reg c: u<8> = 0;", "let x = c |"),
-        ("go: in bool", "g|: in bool"),
+        ("go: bool", "g|: bool"),
         ("enum Op { Add, Sub }", "enum Op { Add, | }"),
         ("/// The operation.", "use root:|\n/// The operation."),
         ("reg c: u<8> = 0;", "reg c: u<8> = ;\n    re|"),
@@ -981,8 +986,8 @@ fn patterns_and_expected_enums_offer_variants_first() {
     );
 
     let renamed = PLACES.replace(
-        "module Alu(op: in Op,",
-        "use Op as Operation;\nmodule Alu(op: in Op,",
+        "module Alu(op: Op,",
+        "use Op as Operation;\nmodule Alu(op: Op,",
     );
     let fixture = Fixture::new(&renamed);
     let typing = renamed.replace("op.next = op;", "op.next = ");
@@ -1001,7 +1006,7 @@ fn variants_take_the_name_the_enum_has_in_the_file() {
             ("src/states.wire", "pub enum State { Idle, Busy }\n"),
             (
                 "src/root.wire",
-                "use states::State as S;\n\n#[top]\nmodule Top(go: in bool) -> (s: out S) {\n    reg st: S = S::Idle;\n    st.next = st;\n    s = st;\n}\n",
+                "use states::State as S;\n\n#[top]\nmodule Top(go: bool) -> (s: S) {\n    reg st: S = S::Idle;\n    st.next = st;\n    s = st;\n}\n",
             ),
         ],
     );
@@ -1078,12 +1083,12 @@ fn members_paths_fields_and_inputs() {
     );
 
     let generic = "\
-module Delay<const N: uint, T>(x: in T, en: in bool) -> (y: out T) {
+module Delay<const N: uint, T>(x: T, en: bool) -> (y: T) {
     y = x;
 }
 
 #[top]
-module Top(go: in bool) -> (y: out bool) {
+module Top(go: bool) -> (y: bool) {
     let d = Delay::<2, bool>(x: go, en: go);
     y = d.y;
 }
@@ -1118,7 +1123,7 @@ fn attributes_offer_what_their_place_defines() {
         ]
     );
     assert_eq!(
-        at(&fixture, "(go: in bool)", "(#[|] go: in bool)"),
+        at(&fixture, "(go: bool)", "(#[|] go: bool)"),
         ["allow", "name"]
     );
     assert!(at(&fixture, "    a: u<8>,", "    #[|] a: u<8>,").is_empty());
@@ -1379,8 +1384,7 @@ fn templates_parse_with_their_defaults() {
 
 #[test]
 fn each_file_reports_its_first_parse_error() {
-    let fixture =
-        Fixture::new("module M(a: in bool) -> (b: out bool) {\n    b = ;\n    c = ;\n}\n");
+    let fixture = Fixture::new("module M(a: bool) -> (b: bool) {\n    b = ;\n    c = ;\n}\n");
     assert!(fixture.analysis.model.is_none());
     let diagnostics = &fixture.analysis.diagnostics;
     assert_eq!(diagnostics.len(), 1);
@@ -1398,8 +1402,7 @@ fn errors_without_a_location_go_at_the_start_of_the_file() {
 
 #[test]
 fn warnings_are_reported_as_warnings() {
-    let fixture =
-        Fixture::new("#[top]\nmodule Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a; }\n");
+    let fixture = Fixture::new("#[top]\nmodule Top(a: u<8>, b: u<8>) -> (y: u<8>) { y = a; }\n");
     let diagnostics = &fixture.analysis.diagnostics;
     assert_eq!(diagnostics.len(), 1);
     assert!(!diagnostics[0].is_error());
@@ -1410,7 +1413,7 @@ fn warnings_are_reported_as_warnings() {
 #[test]
 fn an_unreachable_arm_is_reported_as_a_warning() {
     let fixture = Fixture::new(
-        "#[top]\nmodule Top(f: in u<2>) -> (y: out u<2>) { y = match f { 0 => 1, 0 => 2, _ => 3, }; }\n",
+        "#[top]\nmodule Top(f: u<2>) -> (y: u<2>) { y = match f { 0 => 1, 0 => 2, _ => 3, }; }\n",
     );
     let diagnostics = &fixture.analysis.diagnostics;
     assert_eq!(diagnostics.len(), 1);
@@ -1423,12 +1426,12 @@ fn an_unreachable_arm_is_reported_as_a_warning() {
 fn a_diagnostic_found_twice_is_reported_once() {
     let fixture = Fixture::new(
         "\
-module Broken(a: in bool) -> (b: out bool) {
+module Broken(a: bool) -> (b: bool) {
     b = a + 1;
 }
 
 #[top]
-module Top(a: in bool) -> (b: out bool) {
+module Top(a: bool) -> (b: bool) {
     let x = Broken(a: a);
     b = x.b;
 }
@@ -1447,12 +1450,12 @@ module Checks() -> () {
 fn every_error_is_reported_including_modules_nothing_instantiates() {
     let fixture = Fixture::new(
         "\
-module Unused(a: in bool) -> (b: out bool) {
+module Unused(a: bool) -> (b: bool) {
     b = missing;
 }
 
 #[top]
-module Top(a: in bool) -> (b: out bool, c: out u<4>) {
+module Top(a: bool) -> (b: bool, c: u<4>) {
     b = a + 1;
     c = 300;
 }
@@ -1494,14 +1497,14 @@ fn open_documents_are_spool_files_before_they_are_saved() {
             ("wire.toml", "[spool]\nname = \"chip\"\n"),
             (
                 "src/root.wire",
-                "use blocks::inv::Inverter;\n\n#[top]\nmodule Top(a: in bool) -> (b: out bool) {\n    let i = Inverter(x: a);\n    b = i.y;\n}\n",
+                "use blocks::inv::Inverter;\n\n#[top]\nmodule Top(a: bool) -> (b: bool) {\n    let i = Inverter(x: a);\n    b = i.y;\n}\n",
             ),
         ],
     );
     let unsaved = root.join("src/blocks/inv.wire");
     let open = HashMap::from([(
         unsaved.clone(),
-        "pub module Inverter(x: in bool) -> (y: out bool) {\n    y = !x;\n}\n".to_owned(),
+        "pub module Inverter(x: bool) -> (y: bool) {\n    y = !x;\n}\n".to_owned(),
     )]);
     let analysis = Analysis::new(Root::Spool(root.clone()), &open);
     assert!(
@@ -1576,7 +1579,7 @@ fn stop(client: &Connection, id: i32, serving: std::thread::JoinHandle<()>) {
 fn a_document_that_moves_into_a_spool_leaves_no_diagnostics_behind() {
     let root = scratch("moves");
     let uri = Url::from_file_path(root.join("src/root.wire")).unwrap();
-    let broken = "#[top]\nmodule Top(a: in bool) -> (b: out bool) {\n    b = c;\n}\n";
+    let broken = "#[top]\nmodule Top(a: bool) -> (b: bool) {\n    b = c;\n}\n";
     let (client, serving) = serve();
 
     open(&client, &uri, broken);
@@ -1608,7 +1611,7 @@ fn requests_in_std_follow_the_program_changed_last() {
     let wide = Url::from_file_path(root.join("wide.wire")).unwrap();
     let top = |width: u32| {
         format!(
-            "#[top]\nmodule Top(a: in u<{width}>) -> (b: out u<{width}>) {{\n    b = delay::<1>(a);\n}}\n"
+            "#[top]\nmodule Top(a: u<{width}>) -> (b: u<{width}>) {{\n    b = delay::<1>(a);\n}}\n"
         )
     };
     let (client, serving) = serve();
@@ -1653,11 +1656,11 @@ fn spool_files_resolve_across_packages() {
             ),
             (
                 "src/root.wire",
-                "use util::Inverter;\n\nmodule Top(a: in bool) -> (b: out bool) {\n    let i = Inverter(x: a);\n    b = i.y;\n}\n",
+                "use util::Inverter;\n\nmodule Top(a: bool) -> (b: bool) {\n    let i = Inverter(x: a);\n    b = i.y;\n}\n",
             ),
             (
                 "src/util.wire",
-                "pub module Inverter(x: in bool) -> (y: out bool) {\n    y = !x;\n}\n",
+                "pub module Inverter(x: bool) -> (y: bool) {\n    y = !x;\n}\n",
             ),
         ],
     );
@@ -1686,7 +1689,7 @@ fn spool_files_resolve_across_packages() {
     let port = features::definition(model, source, find(&text, "i.y", 0) + 2).unwrap();
     assert_eq!(
         (port.source, port.start),
-        (util, find("pub module Inverter(x: in bool) -> (y", "y", 0))
+        (util, find("pub module Inverter(x: bool) -> (y", "y", 0))
     );
 
     let uses = features::references(model, util, 11, true);
@@ -1702,14 +1705,14 @@ fn open_documents_replace_their_files() {
             ("wire.toml", "[spool]\nname = \"chip\"\n"),
             (
                 "src/root.wire",
-                "module Top(a: in bool) -> (b: out bool) {\n    b = a;\n}\n",
+                "module Top(a: bool) -> (b: bool) {\n    b = a;\n}\n",
             ),
         ],
     );
     let main = root.join("src/root.wire");
     let open = HashMap::from([(
         main.clone(),
-        "module Top(a: in bool) -> (b: out bool) {\n    b = c;\n}\n".to_owned(),
+        "module Top(a: bool) -> (b: bool) {\n    b = c;\n}\n".to_owned(),
     )]);
     let analysis = Analysis::new(Root::of(&main), &open);
     assert_eq!(analysis.diagnostics.len(), 1);
@@ -1996,7 +1999,7 @@ fn diagnostics_of_the_last_analysis_that_parsed_stay_while_typing() {
     let uri = Url::from_file_path("/virtual/typing.wire").unwrap();
     let parsed = "\
 #[top]
-module Top(a: in bool) -> (b: out bool) {
+module Top(a: bool) -> (b: bool) {
     let spare = a;
     b = a;
 }
@@ -2160,7 +2163,7 @@ module Top(src: Stream<Point>) -> (sum: u<8>) {
 fn domains_and_prelude_names_go_to_the_standard_library() {
     let text = "\
 #[top]
-module Top(a: in u<8> @Sys) -> (b: out u<8> @Sys) @Sys {
+module Top(a: u<8> @Sys) -> (b: u<8> @Sys) @Sys {
     b = delay::<1>(a);
 }
 ";

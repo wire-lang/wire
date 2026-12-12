@@ -1,4 +1,4 @@
 // sim: --set a=5
-module Top(a: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>) {
     y = a ^ secret::KEY;
 }

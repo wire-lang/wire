@@ -278,7 +278,7 @@ mod tests {
     #[test]
     fn renders_secondary_spans() {
         assert_eq!(
-            render("module M(a: in bool) -> (y: out bool) {\n    y = a;\n    y = !a;\n}\n"),
+            render("module M(a: bool) -> (y: bool) {\n    y = a;\n    y = !a;\n}\n"),
             "\
 test.wire:3:5: error[MultipleDrivers]: `y` is assigned more than once
   |
@@ -295,7 +295,7 @@ test.wire:2:5: note: first driven here
     #[test]
     fn colors_only_around_parts_of_the_plain_text() {
         let mut sources = SourceMap::default();
-        let source = "module M(a: in bool) -> (y: out bool) {\n    y = a;\n    y = !a;\n}\n";
+        let source = "module M(a: bool) -> (y: bool) {\n    y = a;\n    y = !a;\n}\n";
         let id = sources.add("test.wire", source.to_string());
         let errors = compile(id, &sources.file(id).text).expect_err("source should fail");
         let diagnostic = Diagnostic::from(crate::compile::first_error(errors));
@@ -410,9 +410,8 @@ test.wire:1:16: error[ExpectedToken]: expected `;`, found identifier
 
     #[test]
     fn labels_every_step_of_a_loop() {
-        let rendered = render(
-            "module L(a: in bool) -> (x: out bool, y: out bool) {\n    x = y ^ a;\n    y = !x;\n}\n",
-        );
+        let rendered =
+            render("module L(a: bool) -> (x: bool, y: bool) {\n    x = y ^ a;\n    y = !x;\n}\n");
         assert!(rendered.starts_with("test.wire:"));
         assert!(rendered.contains("error[CombinationalLoop]: combinational loop through 4 nodes"));
         assert_eq!(rendered.matches(": note: step ").count(), 3);
@@ -420,8 +419,8 @@ test.wire:1:16: error[ExpectedToken]: expected `;`, found identifier
 
     #[test]
     fn points_at_the_first_definition() {
-        let rendered = render("module M(a: in bool) -> (a: out bool) { a = a; }");
-        assert!(rendered.contains("1:26: error[DuplicateName]"));
+        let rendered = render("module M(a: bool) -> (a: bool) { a = a; }");
+        assert!(rendered.contains("1:23: error[DuplicateName]"));
         assert!(rendered.contains("1:10: note: first defined here"));
     }
 }

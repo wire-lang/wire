@@ -4,7 +4,7 @@ use super::*;
 fn program(items: &str, body: &str) -> String {
     format!(
         "{items}
-        module Top(c: in bool, s: in u<2>, x: in u<8>) -> (y: out u<8>) {{ {body} }}"
+        module Top(c: bool, s: u<2>, x: u<8>) -> (y: u<8>) {{ {body} }}"
     )
 }
 

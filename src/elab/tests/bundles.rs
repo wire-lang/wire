@@ -3,7 +3,7 @@ use crate::elab::error::DirectionProblem;
 
 const STREAM: &str = "interface Stream<T> { valid: out bool, ready: in bool, data: out T }";
 
-const SINK: &str = "module Sink(src: in Stream<u<8>>) -> (y: out u<8>) {
+const SINK: &str = "module Sink(src: Stream<u<8>>) -> (y: u<8>) {
     src.ready = true;
     y = if src.valid { src.data } else { 0 };
 }";
@@ -39,7 +39,7 @@ fn signal_names(design: &Design) -> Vec<String> {
 fn a_bundle_is_the_argument_of_an_interface_input() {
     let source = program(
         "",
-        "(a: in u<8>, en: in bool) -> (y: out u<8>, taken: out bool)",
+        "(a: u<8>, en: bool) -> (y: u<8>, taken: bool)",
         "let s: Stream<u<8>>;
         s.valid = en;
         s.data = a;
@@ -63,7 +63,7 @@ fn a_bundle_connects_to_ports_on_either_side() {
     // An input port drives the bundle, the bundle drives an output port.
     let source = program(
         "",
-        "(src: in Stream<u<8>>) -> (dst: out Stream<u<8>>)",
+        "(src: Stream<u<8>>) -> (dst: Stream<u<8>>)",
         "let mid: Stream<u<8>>; mid <> src; dst <> mid;",
     );
     // Inputs: src.valid, src.data, dst.ready. Outputs: src.ready, dst.valid, dst.data.
@@ -71,7 +71,7 @@ fn a_bundle_connects_to_ports_on_either_side() {
 
     let source = program(
         "",
-        "(src: in Stream<u<8>>) -> (dst: out Stream<u<8>>)",
+        "(src: Stream<u<8>>) -> (dst: Stream<u<8>>)",
         "let mid: flip Stream<u<8>>; src <> mid; mid <> dst;",
     );
     assert_eq!(simulate(&source, &[0, 3, 1]), [1, 0, 3]);
@@ -80,8 +80,8 @@ fn a_bundle_connects_to_ports_on_either_side() {
 #[test]
 fn a_bundle_connects_to_an_instance_output() {
     let source = program(
-        "module Gen(x: in u<8>) -> (dst: out Stream<u<8>>) { dst.valid = true; dst.data = x; }",
-        "(a: in u<8>) -> (y: out u<8>)",
+        "module Gen(x: u<8>) -> (dst: Stream<u<8>>) { dst.valid = true; dst.data = x; }",
+        "(a: u<8>) -> (y: u<8>)",
         "let s: Stream<u<8>>; s <> Gen(a); y = Sink(s);",
     );
     assert_eq!(simulate(&source, &[4]), [4]);
@@ -91,7 +91,7 @@ fn a_bundle_connects_to_an_instance_output() {
 fn bundle_fields_are_driven_in_comb_blocks() {
     let source = program(
         "",
-        "(a: in u<8>) -> (y: out u<8>)",
+        "(a: u<8>) -> (y: u<8>)",
         "let s: Stream<u<8>>;
         comb { s.valid = a != 0; s.data = a; }
         y = Sink(s);",
@@ -104,7 +104,7 @@ fn nested_bundles_and_domain_arguments() {
     let source = program(
         "domain Fast { clock: fclk }
         interface Bus<domain D> { req: Stream<u<4>> @D, ack: in bool }",
-        "(a: in u<4> @Fast) -> (y: out u<4> @Fast, ack: out bool)",
+        "(a: u<4> @Fast) -> (y: u<4> @Fast, ack: bool)",
         "let b: Bus<Fast>;
         b.req.valid = true;
         b.req.data = a;
@@ -127,7 +127,7 @@ fn nested_bundles_and_domain_arguments() {
 fn a_bundle_annotated_with_a_domain_puts_its_fields_there() {
     let source = program(
         "domain Fast { clock: fclk }",
-        "(a: in u<8>) -> (y: out bool @Fast)",
+        "(a: u<8>) -> (y: bool @Fast)",
         "let s: Stream<u<8>> @Fast; s.valid = true; s.data = a; s.ready = true; y = s.valid;",
     );
     assert!(matches!(
@@ -141,7 +141,7 @@ fn a_bundle_annotated_with_a_domain_puts_its_fields_there() {
 fn a_pinned_bundle_names_its_fields_from_the_pin() {
     let source = program(
         "",
-        "(a: in u<8>) -> (y: out u<8>)",
+        "(a: u<8>) -> (y: u<8>)",
         r#"#[name("rx")] let s: Stream<u<8>>; s.valid = true; s.data = a; y = Sink(s);"#,
     );
     let design = lower_source(&source).unwrap();
@@ -157,7 +157,7 @@ fn a_pinned_bundle_names_its_fields_from_the_pin() {
 
     let source = program(
         "",
-        "(a: in u<8>, rx_data: in bool) -> (y: out u<8>)",
+        "(a: u<8>, rx_data: bool) -> (y: u<8>)",
         r#"#[name("rx")] let s: Stream<u<8>>; s.valid = rx_data; s.data = a; y = Sink(s);"#,
     );
     assert_eq!(
@@ -170,7 +170,7 @@ fn a_pinned_bundle_names_its_fields_from_the_pin() {
 fn an_undriven_field_is_undriven() {
     let source = program(
         "",
-        "(a: in u<8>) -> (y: out u<8>)",
+        "(a: u<8>) -> (y: u<8>)",
         "let s: Stream<u<8>>; s.data = a; y = Sink(s);",
     );
     assert_eq!(
@@ -183,7 +183,7 @@ fn an_undriven_field_is_undriven() {
 fn a_field_driven_twice_has_multiple_drivers() {
     let source = program(
         "",
-        "(a: in u<8>) -> (y: out u<8>)",
+        "(a: u<8>) -> (y: u<8>)",
         "let s: Stream<u<8>>; s.valid = true; s.data = a; s.ready = true; y = Sink(s);",
     );
     assert_eq!(
@@ -196,7 +196,7 @@ fn a_field_driven_twice_has_multiple_drivers() {
 fn a_field_is_driven_whole() {
     let source = program(
         "",
-        "(a: in u<8>) -> (y: out u<8>)",
+        "(a: u<8>) -> (y: u<8>)",
         "let s: Stream<u<8>>; s.valid = true; s.data[0] = true; y = Sink(s);",
     );
     assert!(matches!(
@@ -226,7 +226,7 @@ fn two_bundles_do_not_connect() {
 fn a_bundle_of_another_type_is_a_mismatch() {
     let source = program(
         "",
-        "(a: in u<4>) -> (y: out u<8>)",
+        "(a: u<4>) -> (y: u<8>)",
         "let s: Stream<u<4>>; s.valid = true; s.data = a; y = Sink(s);",
     );
     assert!(matches!(
@@ -239,7 +239,7 @@ fn a_bundle_of_another_type_is_a_mismatch() {
 #[test]
 fn a_bundle_is_not_a_value() {
     let not_packable = |body: &str| {
-        let source = program("", "(a: in u<8>) -> ()", body);
+        let source = program("", "(a: u<8>) -> ()", body);
         lower_error(&source)
     };
     let stream = || ElabErrorKind::NotPackable("Stream<u<8>>".into());
@@ -249,7 +249,7 @@ fn a_bundle_is_not_a_value() {
     );
     let source = program(
         "",
-        "(src: in Stream<u<8>>) -> ()",
+        "(src: Stream<u<8>>) -> ()",
         "src.ready = true; let s: flip Stream<u<8>> = src;",
     );
     assert_eq!(

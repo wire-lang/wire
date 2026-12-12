@@ -10,8 +10,8 @@ fn error_text(source: &str) -> String {
 
 #[test]
 fn the_prelude_names_std_items_in_every_file() {
-    let source = "module T(a: in u<8>) -> (
-            d: out u<8>, e: out u<8>, w: out u<clog2(5)>, x: out u<std::math::clog2(17)>, m: out u<{max(2, 4)}>
+    let source = "module T(a: u<8>) -> (
+            d: u<8>, e: u<8>, w: u<clog2(5)>, x: u<std::math::clog2(17)>, m: u<{max(2, 4)}>
         ) {
             d = delay::<0>(a);
             e = std::delay::<0>(a);
@@ -25,13 +25,13 @@ fn the_prelude_names_std_items_in_every_file() {
 #[test]
 fn sys_is_the_std_domain() {
     let source = "use std::Sys as Base;
-        module T(a: in bool @Base) -> (y: out bool @Sys) { y = a; }";
+        module T(a: bool @Base) -> (y: bool @Sys) { y = a; }";
     let design = lower_source(source).unwrap();
     assert_eq!(design.domains.len(), 1);
     assert_eq!(design.domains[0].name.as_str(), "Sys");
 
     let import = "use std::Sys;
-        module T(a: in bool @Sys) -> (y: out bool) { y = a; }";
+        module T(a: bool @Sys) -> (y: bool) { y = a; }";
     lower_source(import).unwrap();
 }
 
@@ -39,15 +39,15 @@ fn sys_is_the_std_domain() {
 fn sys_names_only_std_sys() {
     for (source, text) in [
         (
-            "domain Sys { clock: c } module T(a: in bool) -> (y: out bool) { y = a; }",
+            "domain Sys { clock: c } module T(a: bool) -> (y: bool) { y = a; }",
             "Sys",
         ),
         (
-            "use std::delay as Sys; module T(a: in bool) -> (y: out bool) { y = a; }",
+            "use std::delay as Sys; module T(a: bool) -> (y: bool) { y = a; }",
             "Sys",
         ),
         (
-            "fn Sys() -> u<2> { 1 } module T(a: in bool) -> (y: out bool) { y = a; }",
+            "fn Sys() -> u<2> { 1 } module T(a: bool) -> (y: bool) { y = a; }",
             "Sys",
         ),
     ] {
@@ -64,9 +64,9 @@ fn sys_names_only_std_sys() {
 #[test]
 fn items_hide_prelude_names() {
     let source = "fn max(a: u<8>, b: u<8>) -> u<8> { if a < b { a } else { b } }
-        module delay(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }
+        module delay(x: u<8>) -> (y: u<8>) { y = x +% 1; }
         #[top]
-        module T(a: in u<8>, b: in u<8>) -> (m: out u<8>, d: out u<8>, s: out u<8>) {
+        module T(a: u<8>, b: u<8>) -> (m: u<8>, d: u<8>, s: u<8>) {
             m = max(a, b);
             d = delay(a);
             s = std::delay::<0>(a);
@@ -76,7 +76,7 @@ fn items_hide_prelude_names() {
 
 #[test]
 fn std_items_follow_visibility() {
-    let private = "module T(a: in u<8>) -> (y: out u<8>) {
+    let private = "module T(a: u<8>) -> (y: u<8>) {
             y = std::reduce::tree_part([a, a], add, 0, 2);
         }
         fn add(a: u<8>, b: u<8>) -> u<8> { a +% b }";
@@ -86,7 +86,7 @@ fn std_items_follow_visibility() {
     );
     assert_eq!(error_text(private), "tree_part");
 
-    let unknown = "module T(a: in u<8>) -> (y: out u<8>) { y = std::nope(a); }";
+    let unknown = "module T(a: u<8>) -> (y: u<8>) { y = std::nope(a); }";
     assert_eq!(
         lower_error(unknown),
         ElabErrorKind::UnknownName(Symbol::from("nope"))
@@ -96,7 +96,7 @@ fn std_items_follow_visibility() {
 
 #[test]
 fn a_std_domain_that_nothing_determines_is_an_error() {
-    let source = "module T(a: in u<4>) -> (y: out u<4>) {
+    let source = "module T(a: u<4>) -> (y: u<4>) {
             let unused: u<4> = std::test::stimuli([1, 2]);
             y = a;
         }";
@@ -109,7 +109,7 @@ fn a_std_domain_that_nothing_determines_is_an_error() {
 
 #[test]
 fn std_modules_are_named_like_other_modules() {
-    let source = "module T(a: in u<8>) -> (y: out u<8>) { y = past::<2>(a); }";
+    let source = "module T(a: u<8>) -> (y: u<8>) { y = past::<2>(a); }";
     let design = lower_source(source).unwrap();
     let names: Vec<&str> = design
         .modules
@@ -122,7 +122,7 @@ fn std_modules_are_named_like_other_modules() {
 #[test]
 fn reductions_group_as_documented() {
     let source = "fn mix(a: u<16>, b: u<16>) -> u<16> { a *% 3 +% b }
-        module T(a: in u<16>) -> (t: out u<16>, c: out u<16>, one: out u<16>) {
+        module T(a: u<16>) -> (t: u<16>, c: u<16>, one: u<16>) {
             t = std::reduce::tree([a, 2, 3, 4, 5], mix);
             c = std::reduce::chain([a, 2, 3, 4, 5], mix);
             one = std::reduce::chain([a], mix);
@@ -132,7 +132,7 @@ fn reductions_group_as_documented() {
 
 #[test]
 fn names_std_lacks_are_unknown() {
-    let unknown = "module T(a: in bool) -> (y: out bool) { y = std::other::X(a); }";
+    let unknown = "module T(a: bool) -> (y: bool) { y = std::other::X(a); }";
     assert_eq!(
         lower_error(unknown),
         ElabErrorKind::UnknownName(Symbol::from("other"))
@@ -142,7 +142,7 @@ fn names_std_lacks_are_unknown() {
 #[test]
 fn the_prelude_is_a_package_of_re_exports() {
     let source = "use std::prelude::delay as later;
-        module T(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module T(a: u<8>) -> (y: u<8>, z: u<8>) {
             y = later::<0>(a);
             z = std::prelude::delay::<0>(a);
         }";
@@ -161,7 +161,7 @@ fn static_assert(source: &str) -> String {
 
 #[test]
 fn a_fifo_holds_at_least_one_word() {
-    let source = "module T(a: in std::stream::Stream<u<8>>) -> (y: out std::stream::Stream<u<8>>) {
+    let source = "module T(a: std::stream::Stream<u<8>>) -> (y: std::stream::Stream<u<8>>) {
             y <> std::stream::Fifo::<_, 0>(a);
         }";
     assert!(static_assert(source).contains("a `Fifo` holds at least one word"));
@@ -172,7 +172,7 @@ fn an_async_fifo_holds_a_power_of_two_words() {
     for depth in [0, 1, 3, 6] {
         let source = format!(
             "domain F {{ clock: fclk }}
-            module T(a: in std::stream::Stream<u<8>>) -> (y: out std::stream::Stream<u<8>> @F) {{
+            module T(a: std::stream::Stream<u<8>>) -> (y: std::stream::Stream<u<8>> @F) {{
                 y <> std::cdc::AsyncFifo::<_, {depth}, Sys, F>(a);
             }}"
         );
@@ -188,7 +188,7 @@ fn an_interface_port_resolves_in_its_module_s_file() {
             out.data = 5;
         }
         #[top]
-        module T() -> (valid: out bool, data: out u<8>) {
+        module T() -> (valid: bool, data: u<8>) {
             let fifo = std::stream::Fifo::<_, 2>(Src());
             fifo.dst.ready = true;
             valid = fifo.dst.valid;
@@ -203,7 +203,7 @@ fn synchronized(domain: &str, arguments: &str) -> String {
     format!(
         "domain D {{ clock: dclk, reset: drst {domain}, period_ps: 5_000 }}
         #[top]
-        module T(raw: in bool) -> (count: out u<4> @D) {{
+        module T(raw: bool) -> (count: u<4> @D) {{
             let sync = std::reset::Synchronizer::<{arguments}>(raw);
             reg c: u<4> @D = 0;
             c.next = c +% 1;
@@ -280,10 +280,7 @@ fn an_unknown_init_synchronizer_is_poison_until_raw_resets_it() {
         "count = c;",
         "count = c; reg z: bool @D = true; z.next = false; zero = z;",
     );
-    let source = source.replace(
-        "(count: out u<4> @D)",
-        "(count: out u<4> @D, zero: out bool @D)",
-    );
+    let source = source.replace("(count: u<4> @D)", "(count: u<4> @D, zero: bool @D)");
     let design = lower_source(&source).unwrap();
     let mut simulator = crate::sim::Simulator::new(&design);
     simulator.set("raw", Bits::from_bool(false)).unwrap();
@@ -319,7 +316,7 @@ fn two_domains(ports: &str, body: &str) -> crate::sim::Simulator {
         domain A {{ clock: aclk, reset: arst_n async low }}
         domain B {{ clock: bclk, reset: brst_n async low, period_ps: 14_000 }}
         #[top]
-        module Top({ports}) -> (y: out u<4> @B) {{ {body} }}"
+        module Top({ports}) -> (y: u<4> @B) {{ {body} }}"
     );
     let design = lower_source(&source).unwrap();
     let mut simulator = crate::sim::Simulator::new(&design);
@@ -357,7 +354,7 @@ fn gray_count_ignores_a_reset_of_its_source() {
 fn gray_count_catches_a_jump_right_after_a_reset() {
     // `skip` steps the count by two.
     let mut simulator = two_domains(
-        "skip: in bool @A",
+        "skip: bool @A",
         "reg n: u<4> @A = 0;
         n.next = if skip { n +% 2 } else { n +% 1 };
         y = GrayCount::<4, A, B>(n);",
@@ -387,7 +384,7 @@ fn gray_count_catches_a_jump_right_after_a_reset() {
 /// Steps `A` once with each of `values` on `v`, then runs `B` until `y`
 /// has passed on the last one.
 fn sync_bits(values: &[u64]) -> Result<u32, crate::sim::SimError> {
-    let mut simulator = two_domains("v: in u<4> @A", "y = SyncBits::<4, A, B>(v);");
+    let mut simulator = two_domains("v: u<4> @A", "y = SyncBits::<4, A, B>(v);");
     for &value in values {
         simulator.set("v", Bits::from_u64(value, 4))?;
         simulator.step(A)?;
@@ -421,7 +418,7 @@ fn sync_bits_catches_two_bits_changing() {
 /// asserted for the first `reset` edges and the edges in `again`.
 fn steps(reset: u64, again: &[u64], edges: u64) -> Result<(), crate::sim::SimError> {
     let design = lower_source(
-        "module Top() -> (y: out u<4>) {
+        "module Top() -> (y: u<4>) {
             reg n: u<4> = 0;
             n.next = n +% 1;
             assert !elapsed() || n == past(n) +% 1, \"steps by one\";
@@ -454,7 +451,7 @@ fn past_is_poison_for_n_edges_after_a_reset() {
     let design = lower_source(
         "domain A { clock: aclk, reset: arst_n async low }
         #[top]
-        module Top(x: in u<4> @A) -> (one: out u<4> @A, two: out u<4> @A) {
+        module Top(x: u<4> @A) -> (one: u<4> @A, two: u<4> @A) {
             one = past(x);
             two = past::<2>(x);
         }",
@@ -494,7 +491,7 @@ fn past_is_poison_for_n_edges_after_a_reset() {
 fn past_ignores_power_on_in_a_domain_without_a_reset() {
     let source = "domain F { clock: fclk, init: unknown }
         #[top]
-        module Top(x: in u<4> @F) -> (y: out u<4> @F, s: out bool @F) {
+        module Top(x: u<4> @F) -> (y: u<4> @F, s: bool @F) {
             y = past(x);
             s = stable(x);
         }";
@@ -520,7 +517,7 @@ fn edges_of_a_bool_are_defined_right_after_a_reset() {
     let design = lower_source(
         "domain A { clock: aclk, reset: arst_n async low }
         #[top]
-        module Top(x: in bool @A) -> (r: out bool @A, f: out bool @A, s: out bool @A) {
+        module Top(x: bool @A) -> (r: bool @A, f: bool @A, s: bool @A) {
             r = rose(x);
             f = fell(x);
             s = stable(x);
@@ -564,7 +561,7 @@ fn edges_of_a_bool_are_defined_right_after_a_reset() {
 fn a_fifo_may_hold_more_bits_than_a_type() {
     let fifo = |depth: u64| {
         format!(
-            "module T(a: in std::stream::Stream<u<8>>) -> (y: out std::stream::Stream<u<8>>) {{
+            "module T(a: std::stream::Stream<u<8>>) -> (y: std::stream::Stream<u<8>>) {{
                 y <> std::stream::Fifo::<_, {depth}>(a);
             }}"
         )
@@ -590,8 +587,7 @@ fn a_fifo_may_hold_more_bits_than_a_type() {
 #[test]
 fn a_fifo_reads_its_words_at_the_edge() {
     // A sync read port is what lets synthesis put the words in block RAM.
-    let source =
-        "module T(a: in std::stream::Stream<u<32>>) -> (y: out std::stream::Stream<u<32>>) {
+    let source = "module T(a: std::stream::Stream<u<32>>) -> (y: std::stream::Stream<u<32>>) {
             y <> std::stream::Fifo::<_, 512>(a);
         }";
     let design = lower_source(source).unwrap();
@@ -622,7 +618,7 @@ fn an_async_fifo_reads_its_words_at_the_edge_of_the_read_domain() {
     // A sync read port in `R` is what lets synthesis put the words in block
     // RAM with two clocks.
     let source = "domain F { clock: fclk }
-        module T(a: in std::stream::Stream<u<32>>) -> (y: out std::stream::Stream<u<32>> @F) {
+        module T(a: std::stream::Stream<u<32>>) -> (y: std::stream::Stream<u<32>> @F) {
             y <> std::cdc::AsyncFifo::<_, 512, Sys, F>(a);
         }";
     let design = lower_source(source).unwrap();

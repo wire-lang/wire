@@ -1,6 +1,6 @@
 // sim: --cycles 3 --set we=0 --set a=3083 --set r=50 --set f=39
-module Top(we: in bool, a: in u<12>, d: in u<2>, r: in u<7>, f: in u<6>) -> (
-    q: out u<2>, rom_q: out u<8>, file_q: out u<8>, end_q: out u<8>,
+module Top(we: bool, a: u<12>, d: u<2>, r: u<7>, f: u<6>) -> (
+    q: u<2>, rom_q: u<8>, file_q: u<8>, end_q: u<8>,
 ) {
     // Five single words, a nest of two loops from address 5, three words
     // left after it, two other words and one loop.

@@ -1,8 +1,7 @@
 use super::*;
 use crate::elab::error::{GenericProblem, Limit};
 
-const COUNTER: &str =
-    "module Counter<const W: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) {
+const COUNTER: &str = "module Counter<const W: uint>(en: bool) -> (count: u<W>, wrap: bool) {
     reg c: u<W> = 0;
     let at_max = c == (1 << W) - 1;
     c.next = if en { c +% 1 } else { c };
@@ -12,14 +11,14 @@ const COUNTER: &str =
 
 /// The value of comptime `expr`, read through an `s<32>` output.
 fn evaluate(expr: &str) -> u64 {
-    let source = format!("const Q: int = {expr}; module M() -> (y: out s<32>) {{ y = Q; }}");
+    let source = format!("const Q: int = {expr}; module M() -> (y: s<32>) {{ y = Q; }}");
     simulate(&source, &[])[0]
 }
 
 /// The error of a file `const` holding `expr`.
 fn const_error(expr: &str) -> ElabErrorKind {
     lower_error(&format!(
-        "const Q = {expr}; module M() -> (y: out bool) {{ y = true; }}"
+        "const Q = {expr}; module M() -> (y: bool) {{ y = true; }}"
     ))
 }
 
@@ -66,13 +65,13 @@ fn integer_semantics() {
 
 #[test]
 fn comparisons_give_bools() {
-    let source = "const B: bool = 3 < 4; module M() -> (y: out bool) { y = B; }";
+    let source = "const B: bool = 3 < 4; module M() -> (y: bool) { y = B; }";
     assert_eq!(simulate(source, &[]), [1]);
 }
 
 #[test]
 fn logical_operators_evaluate_both_operands() {
-    let module = |item: &str| format!("{item} module M() -> (y: out bool) {{ y = true; }}");
+    let module = |item: &str| format!("{item} module M() -> (y: bool) {{ y = true; }}");
     assert_eq!(
         lower_error(&module("const B: bool = false && 5;")),
         ElabErrorKind::IntegerAsBool
@@ -110,7 +109,7 @@ fn evaluation_errors() {
         assert_eq!(const_error(expr), expected, "{expr}");
     }
 
-    let source = "const Q = 1 / (2 - 2); module M() -> (y: out bool) { y = true; }";
+    let source = "const Q = 1 / (2 - 2); module M() -> (y: bool) { y = true; }";
     let error = lower_source(source).unwrap_err();
     let divisor = &source[error.span.start as usize..error.span.end as usize];
     assert_eq!(divisor, "(2 - 2)");
@@ -121,7 +120,7 @@ fn the_spec_counter_wraps() {
     let source = format!(
         "{COUNTER}
         #[top]
-        module Top(en: in bool) -> (count: out u<3>, wrap: out bool) {{
+        module Top(en: bool) -> (count: u<3>, wrap: bool) {{
             let ctr = Counter::<3>(en);
             count = ctr.count;
             wrap = ctr.wrap;
@@ -140,12 +139,12 @@ fn the_spec_counter_wraps() {
 
 #[test]
 fn arithmetic_in_port_types() {
-    let source = "module Wide<const W: uint>(a: in u<W>) -> (y: out u<W + 1>, z: out u<{W << 1}>) {
+    let source = "module Wide<const W: uint>(a: u<W>) -> (y: u<W + 1>, z: u<{W << 1}>) {
             y = a as u<W + 1>;
             z = a as u<{W << 1}>;
         }
         #[top]
-        module Top(a: in u<4>) -> (y: out u<5>, z: out u<8>) {
+        module Top(a: u<4>) -> (y: u<5>, z: u<8>) {
             let wide = Wide::<4>(a);
             y = wide.y;
             z = wide.z;
@@ -155,14 +154,14 @@ fn arithmetic_in_port_types() {
 
 #[test]
 fn every_spelling_of_eight_is_one_module() {
-    let source = "module Delay<const W: uint = 2 * 4>(d: in u<W>) -> (q: out u<W>) {
+    let source = "module Delay<const W: uint = 2 * 4>(d: u<W>) -> (q: u<W>) {
             reg r: u<W> = 0;
             r.next = d;
             q = r;
         }
-        module Pass<const W: uint>(d: in u<8>) -> (q: out u<8>) { q = Delay::<W * 2>(d); }
+        module Pass<const W: uint>(d: u<8>) -> (q: u<8>) { q = Delay::<W * 2>(d); }
         #[top]
-        module Top(a: in u<8>) -> (w: out u<8>, x: out u<8>, y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>) -> (w: u<8>, x: u<8>, y: u<8>, z: u<8>) {
             w = Delay::<8>(a);
             x = Delay::<{4 * 2}>(a);
             y = Pass::<4>(a);
@@ -176,11 +175,11 @@ fn every_spelling_of_eight_is_one_module() {
 fn file_constants_in_any_order() {
     let source = "const A: uint = B + 1;
         const B: uint = 2;
-        module M(a: in u<A>) -> (y: out u<A>) { y = a; }";
+        module M(a: u<A>) -> (y: u<A>) { y = a; }";
     let design = lower_source(source).unwrap();
     assert_eq!(design.top().inputs[0].width, 3);
 
-    let cycle = lower_error("const A = B; const B = A; module M() -> (y: out bool) { y = true; }");
+    let cycle = lower_error("const A = B; const B = A; module M() -> (y: bool) { y = true; }");
     assert_eq!(
         cycle,
         ElabErrorKind::ElaborationLimit(Limit::Constant(Symbol::from("A")))
@@ -194,7 +193,7 @@ fn chain(length: usize) -> String {
         .map(|index| format!("const C{index}: uint = C{} + 1;\n", index + 1))
         .collect();
     source += &format!(
-        "const C{}: uint = 0;\nmodule M() -> (y: out u<8>) {{ y = C0; }}",
+        "const C{}: uint = 0;\nmodule M() -> (y: u<8>) {{ y = C0; }}",
         length - 1
     );
     source
@@ -226,11 +225,11 @@ fn constants_nest_at_most_256_deep() {
 
 #[test]
 fn module_constants_in_port_types() {
-    let source = "module M(a: in u<N>) -> (y: out u<N>) { const N: uint = 4; y = a; }";
+    let source = "module M(a: u<N>) -> (y: u<N>) { const N: uint = 4; y = a; }";
     let design = lower_source(source).unwrap();
     assert_eq!(design.top().inputs[0].width, 4);
 
-    let cycle = "module M() -> (y: out bool) { const P: uint = Q; const Q: uint = P; y = true; }";
+    let cycle = "module M() -> (y: bool) { const P: uint = Q; const Q: uint = P; y = true; }";
     assert_eq!(
         lower_error(cycle),
         ElabErrorKind::ElaborationLimit(Limit::Constant(Symbol::from("P")))
@@ -242,10 +241,10 @@ fn typed_constants() {
     let mask =
         |body: &str, ports: &str| format!("const MASK: u<8> = 0xf0; module M{ports} {{ {body} }}");
 
-    let and = mask("y = a & MASK;", "(a: in u<8>) -> (y: out u<8>)");
+    let and = mask("y = a & MASK;", "(a: u<8>) -> (y: u<8>)");
     assert_eq!(simulate(&and, &[0x3c]), [0x30]);
 
-    let narrow = mask("y = c & MASK;", "(c: in u<4>) -> (y: out u<4>)");
+    let narrow = mask("y = c & MASK;", "(c: u<4>) -> (y: u<4>)");
     assert_eq!(
         lower_error(&narrow),
         ElabErrorKind::TypeMismatch {
@@ -255,24 +254,24 @@ fn typed_constants() {
     );
 
     // MASK keeps its type, so the comparison sees all of 0xf0.
-    let compare = mask("y = c == MASK;", "(c: in u<4>) -> (y: out bool)");
+    let compare = mask("y = c == MASK;", "(c: u<4>) -> (y: bool)");
     assert_eq!(simulate(&compare, &[0]), [0]);
 
-    let not = mask("y = a & !MASK;", "(a: in u<8>) -> (y: out u<8>)");
+    let not = mask("y = a & !MASK;", "(a: u<8>) -> (y: u<8>)");
     assert_eq!(simulate(&not, &[0xff]), [0x0f]);
 
-    let sum = mask("let x = MASK + 1; y = x;", "() -> (y: out u<9>)");
+    let sum = mask("let x = MASK + 1; y = x;", "() -> (y: u<9>)");
     assert_eq!(simulate(&sum, &[]), [241]);
 
-    let width = mask("y = a;", "(a: in u<{MASK / 16}>) -> (y: out u<15>)");
+    let width = mask("y = a;", "(a: u<{MASK / 16}>) -> (y: u<15>)");
     assert_eq!(lower_source(&width).unwrap().top().inputs[0].width, 15);
 
     let constant = "const MASK: u<8> = 0xf0;
         const B: u<9> = MASK + 1;
-        module M() -> (y: out u<9>) { y = B; }";
+        module M() -> (y: u<9>) { y = B; }";
     assert_eq!(simulate(constant, &[]), [241]);
 
-    let module = |item: &str| format!("{item} module M() -> (y: out bool) {{ y = true; }}");
+    let module = |item: &str| format!("{item} module M() -> (y: bool) {{ y = true; }}");
     assert_eq!(
         lower_error(&module("const M4: u<4> = 16;")),
         ElabErrorKind::ValueOutOfRange { ty: Ty::U(4) }
@@ -299,8 +298,8 @@ fn typed_constants() {
 fn compile_time_positions_reject_signals() {
     let signal = [("a", "`a` is a signal".to_string())];
     for source in [
-        "module M(a: in u<8>) -> (y: out u<a>) { y = a; }",
-        "module M(a: in u<8>) -> (y: out u<8>) { const X: uint = a; y = a; }",
+        "module M(a: u<8>) -> (y: u<a>) { y = a; }",
+        "module M(a: u<8>) -> (y: u<8>) { const X: uint = a; y = a; }",
     ] {
         assert_eq!(
             lower_error(source),
@@ -311,14 +310,14 @@ fn compile_time_positions_reject_signals() {
     }
 
     assert_eq!(
-        lower_error("module M(a: in u<8>) -> (y: out u<Sys>) { y = a; }"),
+        lower_error("module M(a: u<8>) -> (y: u<Sys>) { y = a; }"),
         ElabErrorKind::InvalidGenericArgument(GenericProblem::WrongKind {
             parameter: Symbol::from("u"),
             expected: "a `uint`"
         })
     );
 
-    let unknown = "module M(a: in u<8>) -> (y: out u<nope>) { y = a; }";
+    let unknown = "module M(a: u<8>) -> (y: u<nope>) { y = a; }";
     assert_eq!(
         lower_error(unknown),
         ElabErrorKind::UnknownName(Symbol::from("nope"))
@@ -328,15 +327,15 @@ fn compile_time_positions_reject_signals() {
 
 #[test]
 fn signals_hide_file_constants() {
-    let port = "const a: uint = 3; module M(a: in u<8>) -> (y: out u<8>) { y = a; }";
+    let port = "const a: uint = 3; module M(a: u<8>) -> (y: u<8>) { y = a; }";
     assert_eq!(simulate(port, &[5]), [5]);
 
     let local = "const N: uint = 3;
-        module M(a: in u<8>) -> (y: out u<8>) { comb { let N = a; y = N; } }";
+        module M(a: u<8>) -> (y: u<8>) { comb { let N = a; y = N; } }";
     assert_eq!(simulate(local, &[5]), [5]);
 
     let register = "const r: uint = 1;
-        module M(d: in bool) -> (q: out bool) { reg r: bool = false; r.next = d; q = r; }";
+        module M(d: bool) -> (q: bool) { reg r: bool = false; r.next = d; q = r; }";
     let design = lower_source(register).unwrap();
     let mut simulator = crate::sim::Simulator::new(&design);
     assert_eq!(step_u64(&mut simulator, &[1]), [0]);
@@ -346,9 +345,8 @@ fn signals_hide_file_constants() {
 #[test]
 fn constants_cannot_be_assigned() {
     for body in ["N = 3; y = true;", "F = 3; y = true;"] {
-        let source = format!(
-            "const F: uint = 1; module M() -> (y: out bool) {{ const N: uint = 2; {body} }}"
-        );
+        let source =
+            format!("const F: uint = 1; module M() -> (y: bool) {{ const N: uint = 2; {body} }}");
         assert!(
             matches!(lower_error(&source), ElabErrorKind::NotAssignable(_)),
             "{body}"
@@ -360,29 +358,29 @@ fn constants_cannot_be_assigned() {
 fn constant_names_may_not_clash() {
     for (source, name) in [
         (
-            "module M(a: in bool) -> (y: out bool) { const a: uint = 1; y = a; }",
+            "module M(a: bool) -> (y: bool) { const a: uint = 1; y = a; }",
             "a",
         ),
         (
-            "const N: uint = 1; module M() -> (y: out bool) { const N: uint = 2; y = true; }",
+            "const N: uint = 1; module M() -> (y: bool) { const N: uint = 2; y = true; }",
             "N",
         ),
         (
-            "module Other() -> (y: out bool) { y = true; }
-            #[top] module M() -> (y: out bool) { const Other: uint = 2; y = true; }",
+            "module Other() -> (y: bool) { y = true; }
+            #[top] module M() -> (y: bool) { const Other: uint = 2; y = true; }",
             "Other",
         ),
         (
-            "const A: uint = 1; const A: uint = 2; module M() -> (y: out bool) { y = true; }",
+            "const A: uint = 1; const A: uint = 2; module M() -> (y: bool) { y = true; }",
             "A",
         ),
         (
-            "const M: uint = 1; module M() -> (y: out bool) { y = true; }",
+            "const M: uint = 1; module M() -> (y: bool) { y = true; }",
             "M",
         ),
         (
             "domain D { clock: dclk, reset: none } const D: uint = 1;
-            module M() -> (y: out bool) { y = true; }",
+            module M() -> (y: bool) { y = true; }",
             "D",
         ),
     ] {
@@ -396,23 +394,23 @@ fn constant_names_may_not_clash() {
 
 #[test]
 fn duplicates_point_at_the_later_definition() {
-    let port = "module M(a: in bool) -> (y: out bool) { const a: uint = 1; y = a; }";
+    let port = "module M(a: bool) -> (y: bool) { const a: uint = 1; y = a; }";
     assert_eq!(error_at(port), port.find("a: uint").unwrap());
     assert_eq!(labels(port), [("a", "first defined here".to_string())]);
 
     let domain = "const D: uint = 1; domain D { clock: dclk, reset: none }
-        module M() -> (y: out bool) { y = true; }";
+        module M() -> (y: bool) { y = true; }";
     assert_eq!(error_at(domain), domain.find("D {").unwrap());
     assert_eq!(labels(domain), [("D", "first defined here".to_string())]);
 
-    let module_first = "module M() -> (y: out bool) { y = true; } domain M { clock: dclk }";
+    let module_first = "module M() -> (y: bool) { y = true; } domain M { clock: dclk }";
     assert_eq!(error_at(module_first), module_first.find("M {").unwrap());
     assert_eq!(
         labels(module_first),
         [("M", "first defined here".to_string())]
     );
 
-    let domain_first = "domain M { clock: dclk } module M() -> (y: out bool) { y = true; }";
+    let domain_first = "domain M { clock: dclk } module M() -> (y: bool) { y = true; }";
     assert_eq!(error_at(domain_first), domain_first.find("M()").unwrap());
     assert_eq!(
         labels(domain_first),
@@ -422,8 +420,7 @@ fn duplicates_point_at_the_later_definition() {
 
 #[test]
 fn bit_range_bounds_are_integers() {
-    let range =
-        |bounds: &str| format!("module M(a: in u<8>) -> (y: out u<1>) {{ y = a[{bounds}]; }}");
+    let range = |bounds: &str| format!("module M(a: u<8>) -> (y: u<1>) {{ y = a[{bounds}]; }}");
     assert_eq!(
         lower_error(&range("true:0")),
         ElabErrorKind::NotInteger(Ty::Bool)
@@ -446,17 +443,17 @@ fn compile_time_conditions_take_one_branch() {
         format!(
             "{module}
             #[top]
-            module Top(a: in u<4>, b: in u<16>) -> (x: out bool, z: out bool) {{
+            module Top(a: u<4>, b: u<16>) -> (x: bool, z: bool) {{
                 x = M::<4>(a);
                 z = M::<16>(b);
             }}"
         )
     };
     for module in [
-        "module M<const W: uint>(a: in u<W>) -> (y: out bool) {
+        "module M<const W: uint>(a: u<W>) -> (y: bool) {
             comb { if W > 8 { y = a[8]; } else { y = a[0]; } }
         }",
-        "module M<const W: uint>(a: in u<W>) -> (y: out bool) {
+        "module M<const W: uint>(a: u<W>) -> (y: bool) {
             y = if W > 8 { a[8] } else { a[0] };
         }",
     ] {
@@ -466,7 +463,7 @@ fn compile_time_conditions_take_one_branch() {
     }
 
     // The untaken branch neither assigns nor claims `z`.
-    let no_else = "module M<const W: uint = 4>(a: in u<W>) -> (y: out bool, z: out bool) {
+    let no_else = "module M<const W: uint = 4>(a: u<W>) -> (y: bool, z: bool) {
             comb { y = a[0]; if W > 8 { y = a[8]; z = true; } }
             z = false;
         }";
@@ -477,7 +474,7 @@ fn compile_time_conditions_take_one_branch() {
 fn typed_constants_in_conditions_are_hardware() {
     let module = |ty: &str, body: &str| {
         format!(
-            "module T(a: in u<4>) -> (y: out bool) {{
+            "module T(a: u<4>) -> (y: bool) {{
                 const M: {ty} = 3;
                 {body}
             }}"
@@ -514,7 +511,7 @@ fn typed_constants_in_conditions_are_hardware() {
 #[test]
 fn comb_locals_hide_constants_in_conditions() {
     let flag = "const FLAG: bool = true;
-        module M(a: in bool) -> (y: out u<8>) {
+        module M(a: bool) -> (y: u<8>) {
             comb { let FLAG = a; if FLAG { y = 1; } else { y = 0; } }
         }";
     let design = lower_source(flag).unwrap();
@@ -531,7 +528,7 @@ fn comb_locals_hide_constants_in_conditions() {
 
     // If claiming read `FLAG` as the constant, it would skip the else branch and miss `r.next`.
     let next = "const FLAG: bool = true;
-        module M(a: in bool) -> (y: out u<8>, q: out bool) {
+        module M(a: bool) -> (y: u<8>, q: bool) {
             reg r: bool = false;
             comb { let FLAG = a; if FLAG { y = 1; } else { y = 0; r.next = true; } }
             q = r;
@@ -545,9 +542,9 @@ fn comb_locals_hide_constants_in_conditions() {
 
 #[test]
 fn errors_in_defaults_carry_the_trace() {
-    let source = "module D<const W: uint = 8 / 0>(d: in u<8>) -> (q: out u<8>) { q = d; }
+    let source = "module D<const W: uint = 8 / 0>(d: u<8>) -> (q: u<8>) { q = d; }
         #[top]
-        module T(a: in u<8>) -> (y: out u<8>) { y = D(a); }";
+        module T(a: u<8>) -> (y: u<8>) { y = D(a); }";
     assert_eq!(lower_error(source), ElabErrorKind::DivisionByZero);
     assert_eq!(
         labels(source),
@@ -558,7 +555,7 @@ fn errors_in_defaults_carry_the_trace() {
 #[test]
 fn dontcare_is_not_compile_time() {
     assert_eq!(
-        lower_error("module M(a: in u<4>) -> (y: out u<dontcare>) { y = a; }"),
+        lower_error("module M(a: u<4>) -> (y: u<dontcare>) { y = a; }"),
         ElabErrorKind::NotComptime(Symbol::from("`dontcare`"))
     );
 }

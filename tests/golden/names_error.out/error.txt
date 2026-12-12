@@ -1,4 +1,4 @@
 tests/golden/names_error.wire:1:8: error[ReservedName]: `Delay__W_8` contains `__` or ends in `_`, which generated Verilog names reserve
   |
-1 | module Delay__W_8(d: in u<8>) -> (q: out u<8>) { q = d; }
+1 | module Delay__W_8(d: u<8>) -> (q: u<8>) { q = d; }
   |        ^^^^^^^^^^

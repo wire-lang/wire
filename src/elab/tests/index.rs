@@ -11,8 +11,8 @@ fn an_index_has_the_width_of_its_largest_value() {
 fn index_arithmetic_wraps_at_its_bound() {
     for bound in [2_u64, 3, 8, 10, 17] {
         let module = lower_source(&format!(
-            "module M(a: in Index<{bound}>, b: in Index<{bound}>)
-                -> (sum: out Index<{bound}>, difference: out Index<{bound}>) {{
+            "module M(a: Index<{bound}>, b: Index<{bound}>)
+                -> (sum: Index<{bound}>, difference: Index<{bound}>) {{
                 sum = a +% b;
                 difference = a -% b;
             }}"
@@ -35,7 +35,7 @@ fn index_arithmetic_wraps_at_its_bound() {
 #[test]
 fn an_index_register_counts_modulo_its_bound() {
     let module = lower_source(
-        "module Decade(en: in bool) -> (count: out u<4>, done: out bool) {
+        "module Decade(en: bool) -> (count: u<4>, done: bool) {
             reg c: Index<10> = 0;
             c.next = if en { c +% 1 } else { c };
             count = c as u<4>;
@@ -60,7 +60,7 @@ fn an_index_selects_bits_of_any_width() {
     let word = 0b10_1100_1010_u64;
     for at in 0..10 {
         let outputs = simulate(
-            "module M(word: in u<10>, at: in Index<10>) -> (bit: out bool) {
+            "module M(word: u<10>, at: Index<10>) -> (bit: bool) {
                 bit = word[at];
             }",
             &[word, at],
@@ -73,8 +73,8 @@ fn an_index_selects_bits_of_any_width() {
 fn rejects_operations_that_could_leave_an_index_range() {
     let module = |body: &str| {
         format!(
-            "module M(i: in Index<10>, j: in Index<12>, n: in u<4>)
-                -> (y: out Index<10>, b: out bool, w: out u<4>) {{ {body} }}"
+            "module M(i: Index<10>, j: Index<12>, n: u<4>)
+                -> (y: Index<10>, b: bool, w: u<4>) {{ {body} }}"
         )
     };
     let index = Ty::Index(10);
@@ -129,7 +129,7 @@ fn rejects_operations_that_could_leave_an_index_range() {
         assert_eq!(lower_error(&source), expected, "{source}");
     }
 
-    let error = lower_error("module M(i: in Index<1>) -> (y: out bool) { y = false; }");
+    let error = lower_error("module M(i: Index<1>) -> (y: bool) { y = false; }");
     assert_eq!(error, ElabErrorKind::InvalidIndexBound(1));
 }
 
@@ -137,7 +137,7 @@ fn rejects_operations_that_could_leave_an_index_range() {
 fn inputs_reject_values_outside_their_type() {
     let source = "enum E { A(Index<3>), B, C }
         struct P { e: E, i: Index<5>, w: Index<4> }
-        module M(p: in P, a: in [Index<6>; 2]) -> (y: out bool) { y = true; }";
+        module M(p: P, a: [Index<6>; 2]) -> (y: bool) { y = true; }";
     let design = lower_source(source).unwrap();
     let mut simulator = crate::sim::Simulator::new(&design);
 

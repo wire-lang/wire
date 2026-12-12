@@ -124,14 +124,14 @@ module async_fifo_from_fast_to_slow() {
 }
 
 /// The words of `src`, each paired with its lowest bit.
-module Pairs<domain D>(src: in Stream<u<8>>) -> (dst: out Stream<(u<8>, bool)>) @D {
+module Pairs<domain D>(src: Stream<u<8>>) -> (dst: Stream<(u<8>, bool)>) @D {
     dst.valid = src.valid;
     dst.data = (src.data, src.data[0]);
     src.ready = dst.ready;
 }
 
 /// The words of `src`, each asserted to carry its lowest bit.
-module Unpairs<domain D>(src: in Stream<(u<8>, bool)>) -> (dst: out Stream<u<8>>) @D {
+module Unpairs<domain D>(src: Stream<(u<8>, bool)>) -> (dst: Stream<u<8>>) @D {
     dst.valid = src.valid;
     dst.data = src.data.0;
     src.ready = dst.ready;
@@ -157,8 +157,8 @@ module async_fifo_carries_any_type() {
 /// The `AsyncFifo` of a register array, read through a choice into a
 /// register in `R`: the model `AsyncFifo` is held to.
 #[crossing]
-module RefAsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: in Stream<T> @W) -> (
-    dst: out Stream<T> @R,
+module RefAsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: Stream<T> @W) -> (
+    dst: Stream<T> @R,
 ) {
     const A: uint = clog2(DEPTH);
     reg written: u<A + 1> @W = 0;
@@ -184,14 +184,14 @@ module RefAsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: in Stream<T> 
 
 /// Pseudo-random bits from a 16-bit LFSR started at `seed`, each true with
 /// a chance of `(16 - below) / 16`.
-module Coin<const SEED: u<16>, domain D>(below: in u<4>) -> (y: out bool) @D {
+module Coin<const SEED: u<16>, domain D>(below: u<4>) -> (y: bool) @D {
     reg s: u<16> = SEED | 1;
     s.next = if s[0] { (s >> 1) ^ 0xB400 } else { s >> 1 };
     y = s.trunc::<4>() >= below;
 }
 
 /// Offers 0, 1, 2, ... while `en`. `ready` is whether its stream is ready.
-module Feed<domain D>(en: in bool) -> (out: out Stream<u<8>>, ready: out bool) @D {
+module Feed<domain D>(en: bool) -> (out: Stream<u<8>>, ready: bool) @D {
     reg n: u<8> = 0;
     out.valid = en;
     out.data = n;
@@ -205,10 +205,10 @@ module Feed<domain D>(en: in bool) -> (out: out Stream<u<8>>, ready: out bool) @
 /// coin of `W` falls below `offer_below`, and taken unless that of `R` falls
 /// below `take_below`. `full` is whether the `AsyncFifo` is full, and `got`
 /// counts the words it passed on.
-module Agree<const DEPTH: uint, domain W, domain R>(
-    offer_below: in u<4> @W,
-    take_below: in u<4> @R,
-) -> (full: out bool @W, got: out u<8> @R) {
+module Agree<const DEPTH: uint, domain W, domain R>(offer_below: u<4> @W, take_below: u<4> @R) -> (
+    full: bool @W,
+    got: u<8> @R,
+) {
     let offer = Coin::<0x1234, W>(offer_below);
     let take = Coin::<0x8765, R>(take_below);
     let a = Feed::<W>(offer);

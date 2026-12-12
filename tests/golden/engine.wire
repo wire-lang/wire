@@ -3,12 +3,12 @@
 // xorshift, a 72-bit multiply-accumulate, a memory of 100-bit words, and
 // a register without a reset value, poison until its first edge.
 #[top]
-module Engine(k: in u<72>) -> (
-    count: out u<8>,
-    noise: out u<128>,
-    mac: out u<72>,
-    word: out u<100>,
-    late: out u<8>,
+module Engine(k: u<72>) -> (
+    count: u<8>,
+    noise: u<128>,
+    mac: u<72>,
+    word: u<100>,
+    late: u<8>,
 ) {
     reg c: u<8> = 0;
     c.next = c +% 1;

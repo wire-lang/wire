@@ -8,7 +8,7 @@ const OP: &str = "enum Op: u<2> { Add = 0, Sub = 1, Shl = 2 }";
 fn enum_tags(declaration: &str, name: &str, variants: &[&str]) -> (Vec<u64>, u32) {
     let outputs: Vec<String> = variants
         .iter()
-        .map(|variant| format!("{}: out {name}", variant.to_lowercase()))
+        .map(|variant| format!("{}: {name}", variant.to_lowercase()))
         .collect();
     let body: String = variants
         .iter()
@@ -25,7 +25,7 @@ fn enum_tags(declaration: &str, name: &str, variants: &[&str]) -> (Vec<u64>, u32
 /// The error of lowering a module whose input has the type `E` that `declaration` declares.
 fn enum_error(declaration: &str) -> ElabErrorKind {
     lower_error(&format!(
-        "{declaration} module M(e: in E) -> (y: out bool) {{ y = true; }}"
+        "{declaration} module M(e: E) -> (y: bool) {{ y = true; }}"
     ))
 }
 
@@ -33,8 +33,8 @@ fn enum_error(declaration: &str) -> ElabErrorKind {
 fn enum_layout() {
     let source = format!(
         "{STATE} module M() -> (
-            idle: out State, run: out State, done: out State,
-            b0: out u<6>, b1: out u<6>, b2: out u<6>
+            idle: State, run: State, done: State,
+            b0: u<6>, b1: u<6>, b2: u<6>
         ) {{
             idle = State::Idle; run = State::Run(5); done = State::Done;
             b0 = idle.bits(); b1 = run.bits(); b2 = done.bits();
@@ -117,7 +117,7 @@ fn encodings() {
 
     // Checked even when nothing uses the enum.
     assert_eq!(
-        lower_error("#[encoding(sideways)] enum E { A } module M() -> (y: out bool) { y = true; }"),
+        lower_error("#[encoding(sideways)] enum E { A } module M() -> (y: bool) { y = true; }"),
         ElabErrorKind::UnknownName(Symbol::from("sideways"))
     );
 }
@@ -126,7 +126,7 @@ fn encodings() {
 fn variant_forms() {
     let value = |value: &str| {
         lower_error(&format!(
-            "{STATE} module M(a: in u<4>) -> (s: out State) {{ s = {value}; }}"
+            "{STATE} module M(a: u<4>) -> (s: State) {{ s = {value}; }}"
         ))
     };
     let form = |variant: &str, form| ElabErrorKind::VariantForm {
@@ -152,7 +152,7 @@ fn variant_forms() {
     let point = |value: &str| {
         format!(
             "enum M {{ Pt {{ x: u<4>, y: u<4> }} }}
-            module Top() -> (p: out M) {{ p = {value}; }}"
+            module Top() -> (p: M) {{ p = {value}; }}"
         )
     };
     assert_eq!(
@@ -168,7 +168,7 @@ fn variant_forms() {
 #[test]
 fn enum_reset_value_and_equality() {
     let source = format!(
-        "{STATE} module M() -> (state: out State, same: out bool) {{
+        "{STATE} module M() -> (state: State, same: bool) {{
             reg s: State = State::Run(3);
             state = s;
             same = s == State::Run(3);
@@ -178,7 +178,7 @@ fn enum_reset_value_and_equality() {
 
     assert!(matches!(
         lower_error(&format!(
-            "{STATE} {OP} module M() -> (state: out State) {{ reg s: State = Op::Add; state = s; }}"
+            "{STATE} {OP} module M() -> (state: State) {{ reg s: State = Op::Add; state = s; }}"
         )),
         ElabErrorKind::TypeMismatch { .. }
     ));
@@ -188,11 +188,11 @@ fn enum_reset_value_and_equality() {
 fn integer_as_aggregate() {
     for (source, message) in [
         (
-            "struct P { x: u<4>, y: bool } module M() -> (p: out P) { p = 5; }".to_string(),
+            "struct P { x: u<4>, y: bool } module M() -> (p: P) { p = 5; }".to_string(),
             "an integer cannot be a `P`",
         ),
         (
-            format!("{STATE} module M() -> (s: out State) {{ s = 2; }}"),
+            format!("{STATE} module M() -> (s: State) {{ s = 2; }}"),
             "an integer cannot be a `State`",
         ),
     ] {
@@ -208,7 +208,7 @@ fn integer_as_aggregate() {
 #[test]
 fn from_bits_on_enums() {
     let design = lower_source(&format!(
-        "{OP} module M(x: in u<2>) -> (o: out Op) {{ o = Op::from_bits(x); }}"
+        "{OP} module M(x: u<2>) -> (o: Op) {{ o = Op::from_bits(x); }}"
     ))
     .unwrap();
     let mut simulator = Simulator::new(&design);
@@ -224,7 +224,7 @@ fn from_bits_on_enums() {
     assert_eq!(simulator.peek("o").unwrap(), Value::poison(2));
 
     let design = lower_source(&format!(
-        "{STATE} module M(x: in u<6>) -> (s: out State) {{ s = State::from_bits(x); }}"
+        "{STATE} module M(x: u<6>) -> (s: State) {{ s = State::from_bits(x); }}"
     ))
     .unwrap();
     let mut simulator = Simulator::new(&design);
@@ -241,7 +241,7 @@ fn from_bits_on_enums() {
 #[test]
 fn match_expressions() {
     let alu = format!(
-        "{OP} module M(op: in Op, a: in u<8>, b: in u<8>) -> (y: out u<8>) {{
+        "{OP} module M(op: Op, a: u<8>, b: u<8>) -> (y: u<8>) {{
             y = match op {{ Op::Add => a +% b, Op::Sub => a -% b, Op::Shl => a << 1 }};
         }}"
     );
@@ -249,14 +249,14 @@ fn match_expressions() {
     assert_eq!(results, [0, 144, 144]);
 
     let left = format!(
-        "{STATE} module M(s: in State) -> (left: out u<4>) {{
+        "{STATE} module M(s: State) -> (left: u<4>) {{
             left = match s {{ State::Run(n) => n, _ => 0 }};
         }}"
     );
     assert_eq!(simulate(&left, &[0b01_0111]), [7]);
     assert_eq!(simulate(&left, &[0b10_0000]), [0]);
 
-    let kind = "module M(a: in u<8>) -> (kind: out u<2>) {
+    let kind = "module M(a: u<8>) -> (kind: u<2>) {
             kind = match a { 0 => 0, 1..=15 => 1, 0b1???_???? => 3, _ => 2 };
         }";
     let kinds: Vec<u64> = [0, 9, 100, 200]
@@ -268,7 +268,7 @@ fn match_expressions() {
 
 #[test]
 fn guards_and_or_patterns() {
-    let guarded = "module M(a: in u<4>) -> (y: out u<2>) {
+    let guarded = "module M(a: u<4>) -> (y: u<2>) {
             y = match a { 0 | 1 => 1, n if n > 0 => 2, _ => 3 };
         }";
     let results: Vec<u64> = [0, 1, 5]
@@ -278,7 +278,7 @@ fn guards_and_or_patterns() {
     assert_eq!(results, [1, 1, 2]);
 
     assert_eq!(
-        lower_error("module M(a: in u<4>) -> (y: out u<2>) { y = match a { 0 | n => 1 }; }"),
+        lower_error("module M(a: u<4>) -> (y: u<2>) { y = match a { 0 | n => 1 }; }"),
         ElabErrorKind::UnknownName(Symbol::from("n"))
     );
 }
@@ -287,9 +287,9 @@ fn guards_and_or_patterns() {
 fn matching(value: &str) -> String {
     format!(
         "{STATE} module M(
-            c: in u<2>, i: in Index<10>, t: in (bool, bool), s: in State,
-            x: in s<4>, f: in bool, w: in u<4>
-        ) -> (y: out u<4>) {{ y = {value}; }}"
+            c: u<2>, i: Index<10>, t: (bool, bool), s: State,
+            x: s<4>, f: bool, w: u<4>
+        ) -> (y: u<4>) {{ y = {value}; }}"
     )
 }
 
@@ -367,7 +367,7 @@ fn exhaustiveness_stays_fast() {
                 format!("0b{pattern} => 1, ")
             })
             .collect();
-        format!("module M(a: in u<32>) -> (y: out u<1>) {{ y = match a {{ {arms}{last} }}; }}")
+        format!("module M(a: u<32>) -> (y: u<1>) {{ y = match a {{ {arms}{last} }}; }}")
     };
     for last in ["_ => 0", "0 => 0"] {
         if let Err(failure) = lower_source(&per_bit(last)) {
@@ -378,7 +378,7 @@ fn exhaustiveness_stays_fast() {
     let arms: String = (0..4096)
         .map(|value| format!("{value} => {}, ", value % 7))
         .collect();
-    let table = format!("module M(a: in u<12>) -> (y: out u<3>) {{ y = match a {{ {arms} }}; }}");
+    let table = format!("module M(a: u<12>) -> (y: u<3>) {{ y = match a {{ {arms} }}; }}");
     assert_eq!(simulate(&table, &[1234]), [1234 % 7]);
 }
 
@@ -407,7 +407,7 @@ fn exhaustiveness_has_a_step_limit() {
             format!("0b{} => 1, ", bits.iter().collect::<String>())
         })
         .collect();
-    let source = format!("module M(a: in u<50>) -> (y: out u<1>) {{ y = match a {{ {arms}}}; }}");
+    let source = format!("module M(a: u<50>) -> (y: u<1>) {{ y = match a {{ {arms}}}; }}");
     assert_eq!(
         lower_error(&source),
         ElabErrorKind::ElaborationLimit(Limit::Steps(Symbol::from("M")))
@@ -459,7 +459,7 @@ fn pattern_errors() {
 /// A state machine that counts down from 3 once started.
 const FSM: &str = "enum State { Idle, Run(u<4>), Done }
 
-    module Fsm(start: in bool) -> (busy: out bool, left: out u<4>) {
+    module Fsm(start: bool) -> (busy: bool, left: u<4>) {
         reg state: State = State::Idle;
         comb {
             match state {
@@ -485,14 +485,14 @@ fn match_in_comb() {
     );
 
     // The last arm has a guard, so the chain ends in a default that no value reaches.
-    let guarded = "module M(a: in u<2>, f: in bool) -> (y: out u<2>) {
+    let guarded = "module M(a: u<2>, f: bool) -> (y: u<2>) {
             comb { match a { 0 | 1 => { y = 1; } 2 | 3 => { y = 2; } _ if f => { y = 3; } } }
         }";
     assert_eq!(simulate(guarded, &[0, 1]), [1]);
     assert_eq!(simulate(guarded, &[3, 1]), [2]);
 
     // Arms after one that takes every value are never reached, but still checked.
-    let unreachable = "module M(a: in u<2>) -> (y: out u<2>) {
+    let unreachable = "module M(a: u<2>) -> (y: u<2>) {
             comb { match a { _ => { y = a; } 0 => { y = missing; } } }
         }";
     assert_eq!(
@@ -500,7 +500,7 @@ fn match_in_comb() {
         ElabErrorKind::UnknownName(Symbol::from("missing"))
     );
 
-    let incomplete = "module M(a: in u<2>) -> (y: out u<2>) {
+    let incomplete = "module M(a: u<2>) -> (y: u<2>) {
             comb { match a { 0 => { y = 1; } _ => {} } }
         }";
     assert_eq!(
@@ -511,9 +511,8 @@ fn match_in_comb() {
 
 #[test]
 fn generate_match() {
-    let module = |body: &str| {
-        format!("module M(a: in u<4>) -> (y: out u<4>) {{ const W: uint = 8; {body} }}")
-    };
+    let module =
+        |body: &str| format!("module M(a: u<4>) -> (y: u<4>) {{ const W: uint = 8; {body} }}");
 
     // The other arm names nothing that exists, so it must not be elaborated.
     let first = module("match W { 8 => { y = a; } _ => { y = missing; } }");
@@ -547,7 +546,7 @@ fn generate_match() {
     let as_value = module("y = match W { n => n };");
     assert_eq!(simulate(&as_value, &[0]), [8]);
 
-    let flag = "const F: bool = true; module M() -> (y: out u<4>) { y = match F { false => 1 }; }";
+    let flag = "const F: bool = true; module M() -> (y: u<4>) { y = match F { false => 1 }; }";
     assert_eq!(
         lower_error(flag),
         ElabErrorKind::NonExhaustiveMatch {
@@ -560,7 +559,7 @@ fn generate_match() {
 fn generate_match_guards() {
     let module = |body: &str| {
         format!(
-            "module M(a: in u<4>, en: in bool) -> (y: out u<4>) {{
+            "module M(a: u<4>, en: bool) -> (y: u<4>) {{
                 const N: uint = 0;
                 const W: uint = 8;
                 {body}
@@ -601,7 +600,7 @@ fn comptime_bit_patterns() {
     for (n, y) in [("3", 5), ("6", 10), ("-1", 10)] {
         let source = format!(
             "const N: int = {n};
-            module M(a: in u<4>) -> (y: out u<4>) {{
+            module M(a: u<4>) -> (y: u<4>) {{
                 match N {{ 0b1? => {{ y = a; }} _ => {{ y = !a; }} }}
             }}"
         );
@@ -612,7 +611,7 @@ fn comptime_bit_patterns() {
 #[test]
 fn let_patterns() {
     let wrap = "enum Wrap { V(u<4>, bool) }
-        module M(w: in Wrap) -> (x_out: out u<4>, f_out: out bool) {
+        module M(w: Wrap) -> (x_out: u<4>, f_out: bool) {
             let Wrap::V(x, f) = w;
             x_out = x;
             f_out = f;
@@ -622,7 +621,7 @@ fn let_patterns() {
 
     let refutable = |body: &str| {
         lower_error(&format!(
-            "{STATE} module M(s: in State, t: in (u<4>, bool)) -> (y: out bool) {{ {body} y = true; }}"
+            "{STATE} module M(s: State, t: (u<4>, bool)) -> (y: bool) {{ {body} y = true; }}"
         ))
     };
     for body in ["let State::Run(n) = s;", "let (0, b) = t;"] {
@@ -634,7 +633,7 @@ fn let_patterns() {
     }
 
     let in_comb = format!(
-        "{STATE} module M(t: in (u<4>, bool)) -> (y: out u<4>) {{
+        "{STATE} module M(t: (u<4>, bool)) -> (y: u<4>) {{
             comb {{ let (n, _) = t; y = n; }}
         }}"
     );
@@ -648,7 +647,7 @@ fn names_in_patterns_and_constants() {
         format!(
             "struct P {{ x: u<4>, y: bool }}
             {constant}
-            module M(p: in P) -> (y: out u<4>) {{ {body} }}"
+            module M(p: P) -> (y: u<4>) {{ {body} }}"
         )
     };
     let file = "const x: uint = 3;";
@@ -696,14 +695,14 @@ fn names_in_patterns_and_constants() {
 
 #[test]
 fn alternatives_bind_no_names_and_strings_match_no_hardware() {
-    let source = "module M(a: in u<4>) -> (y: out u<2>) { y = match a { 0 | n => 1 }; }";
+    let source = "module M(a: u<4>) -> (y: u<2>) { y = match a { 0 | n => 1 }; }";
     let error = lower_source(source).unwrap_err();
     assert_eq!(error.kind, ElabErrorKind::UnknownName(Symbol::from("n")));
     assert_eq!(error.labels[0].1, "alternatives of `|` bind no names");
 
     assert!(matches!(
         lower_error(
-            "module M(a: in u<4>) -> (y: out bool) { y = match a { \"x\" => true, _ => false }; }"
+            "module M(a: u<4>) -> (y: bool) { y = match a { \"x\" => true, _ => false }; }"
         ),
         ElabErrorKind::PatternMismatch { .. }
     ));
@@ -713,7 +712,7 @@ fn alternatives_bind_no_names_and_strings_match_no_hardware() {
 fn variant_tests_and_values_are_labelled() {
     use crate::ir::{EnumId, Label};
     let design = lower_source(&format!(
-        "{STATE} module M(s: in State) -> (y: out bool, n: out State) {{
+        "{STATE} module M(s: State) -> (y: bool, n: State) {{
             y = match s {{ State::Run(_) => true, _ => false }};
             n = State::Done;
         }}"
@@ -761,7 +760,7 @@ fn variant_tests_and_values_are_labelled() {
 fn a_generic_enum_records_its_arguments() {
     let design = lower_source(
         "enum Slot<T> { Empty, Full(T) }
-        module M(a: in u<8>) -> (y: out Slot<u<8>>) { y = Slot::Full(a); }",
+        module M(a: u<8>) -> (y: Slot<u<8>>) { y = Slot::Full(a); }",
     )
     .unwrap();
     let enumeration = &design.enums[0];

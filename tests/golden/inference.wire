@@ -1,21 +1,21 @@
 domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
 
-module Inv<domain D>(a: in bool @D) -> (y: out bool @D) { y = !a; }
+module Inv<domain D>(a: bool @D) -> (y: bool @D) { y = !a; }
 
-module Delay<const W: uint, domain D>(d: in u<W>) -> (q: out u<W>) @D {
+module Delay<const W: uint, domain D>(d: u<W>) -> (q: u<W>) @D {
     reg r: u<W> = 0;
     r.next = d;
     q = r;
 }
 
-module Lfsr<domain D>() -> (state: out u<8>) @D {
+module Lfsr<domain D>() -> (state: u<8>) @D {
     reg s: u<8> = 1;
     s.next = (s << 1) | ((s[7] ^ s[5] ^ s[4] ^ s[3]) as u<8>);
     state = s;
 }
 
 #[crossing]
-module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {
+module Sync2<domain Src, domain Dst>(a: bool @Src) -> (y: bool @Dst) {
     reg s1: bool @Dst = false;
     reg s2: bool @Dst = false;
     s1.next = a;
@@ -24,11 +24,11 @@ module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {
 }
 
 #[top]
-module Top(go: in bool, x: in u<4> @Fast) -> (
-    noise: out u<8> @Fast,
-    late: out u<4> @Fast,
-    stop: out bool,
-    seen: out bool @Fast,
+module Top(go: bool, x: u<4> @Fast) -> (
+    noise: u<8> @Fast,
+    late: u<4> @Fast,
+    stop: bool,
+    seen: bool @Fast,
 ) {
     noise = Lfsr();
     late = Delay::<4>(x);

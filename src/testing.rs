@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn a_cover_never_hit_fails_the_test() {
-        let source = "module Count(en: in bool) -> (n: out u<4>) {
+        let source = "module Count(en: bool) -> (n: u<4>) {
                 reg c: u<4> = 0;
                 c.next = if en { c +% 1 } else { c };
                 n = c;
@@ -419,7 +419,7 @@ mod tests {
 
     #[test]
     fn a_message_names_an_unnamed_instance_as_the_verilog_does() {
-        let source = "module Count(en: in bool) -> (n: out u<4>) {
+        let source = "module Count(en: bool) -> (n: u<4>) {
                 reg c: u<4> = 0;
                 c.next = if en { c +% 1 } else { c };
                 n = c;
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn a_poisoned_assertion_fails_the_test() {
         // `r` holds poison for the whole run.
-        let source = "module Check(x: in bool) { assert x, \"x holds\"; }
+        let source = "module Check(x: bool) { assert x, \"x holds\"; }
             #[test(cycles = 3)]
             module t() {
                 reg r: bool;
@@ -538,7 +538,7 @@ mod tests {
     #[test]
     fn an_assertion_only_skipped_for_poison_fails_the_test() {
         // `r` holds poison for the whole run, so the assertion never runs.
-        let source = "module Check(r: in bool, n: in u<4>) -> (y: out u<4>) {
+        let source = "module Check(r: bool, n: u<4>) -> (y: u<4>) {
                 y = if r { assert n == 0, \"n holds\"; 1 } else { 2 };
             }
             #[test(cycles = 3)]
@@ -605,7 +605,7 @@ mod tests {
 
     #[test]
     fn a_driven_reset_must_be_released_at_an_edge() {
-        let held = "module Hold() -> (r: out reset @Sys) { r = true; }
+        let held = "module Hold() -> (r: reset @Sys) { r = true; }
             #[test(cycles = 3)]
             module t() {
                 let hold = Hold();
@@ -626,7 +626,7 @@ mod tests {
         assert_eq!(&held[span.start as usize..span.end as usize], "Hold()");
 
         // Released at the third edge, where `n` is checked and fails.
-        let released = "module Hold() -> (r: out reset @Sys) {
+        let released = "module Hold() -> (r: reset @Sys) {
                 #[reset(false)]
                 reg k: u<2> = 0;
                 k.next = if k == 2 { 2 } else { k +% 1 };
@@ -647,7 +647,7 @@ mod tests {
         let source = "#[test(cycles = 1)] module alpha() {}
             #[test(cycles = 1)] module beta() {}
             #[test(cycles = 1)] module alphabet() {}
-            module Top() -> (y: out bool) { y = true; }";
+            module Top() -> (y: bool) { y = true; }";
         let tests = compile_tests(SourceId::new(0), source, Path::new(""), "alpha").unwrap();
         let names: Vec<&str> = tests.iter().map(|test| test.name.as_str()).collect();
         assert_eq!(names, ["alpha", "alphabet"]);
@@ -657,7 +657,7 @@ mod tests {
     #[ignore = "needs Verilator 5"]
     fn verilator_agrees_on_passing_and_failing_tests() {
         let passing = "domain Fast { clock: fclk, reset: frst sync low, period_ps: 3000 }
-            module Count(en: in bool) -> (n: out u<4>) {
+            module Count(en: bool) -> (n: u<4>) {
                 reg c: u<4> = 0;
                 c.next = if en { c +% 1 } else { c };
                 n = c;

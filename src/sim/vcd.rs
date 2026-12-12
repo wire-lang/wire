@@ -541,7 +541,7 @@ mod tests {
     fn a_counter_traces_its_ports_registers_and_clock() {
         let text = trace(
             "domain Fast { clock: clk, reset: rst sync high, period_ps: 10 }
-            module Top(en: in bool) -> (count: out u<2>) @Fast {
+            module Top(en: bool) -> (count: u<2>) @Fast {
                 reg c: u<2> = 0;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
@@ -590,13 +590,13 @@ b10 %
     #[test]
     fn instances_are_nested_scopes_named_as_in_verilog() {
         let text = trace(
-            "module Leaf(x: in u<4>) -> (y: out u<4>) {
+            "module Leaf(x: u<4>) -> (y: u<4>) {
                 reg r: u<4> = 0;
                 r.next = x;
                 y = r;
             }
             #[top]
-            module Top(a: in u<4>) -> (b: out u<4>) {
+            module Top(a: u<4>) -> (b: u<4>) {
                 for i in 0..2 {
                     let leaf = Leaf(a);
                 }
@@ -631,17 +631,17 @@ b10 %
     fn unnamed_instances_and_models_are_scopes_named_as_in_verilog() {
         // The extern instance without outputs is left out of the simulation.
         let text = trace(
-            "module Leaf(x: in u<4>) -> (y: out u<4>) {
+            "module Leaf(x: u<4>) -> (y: u<4>) {
                 reg r: u<4> = 0;
                 r.next = x;
                 y = r;
             }
-            module Model(a: in u<4>) -> (y: out u<4>) { y = a; }
-            extern module Probe(a: in u<4>) -> ();
+            module Model(a: u<4>) -> (y: u<4>) { y = a; }
+            extern module Probe(a: u<4>) -> ();
             #[sim(Model)]
-            extern module Ip(a: in u<4>) -> (y: out u<4>);
+            extern module Ip(a: u<4>) -> (y: u<4>);
             #[top]
-            module Top(a: in u<4>) -> (b: out u<4>, c: out u<4>) {
+            module Top(a: u<4>) -> (b: u<4>, c: u<4>) {
                 let probe = Probe(a);
                 b = Leaf(a);
                 c = Ip(a);
@@ -665,14 +665,14 @@ b10 %
     #[test]
     fn a_model_keeps_its_names_when_its_extern_instance_shares_one() {
         let text = trace(
-            "module Model(a: in u<4>) -> (y: out u<4>) {
+            "module Model(a: u<4>) -> (y: u<4>) {
                 let m = a +% 1;
                 y = m;
             }
             #[sim(Model)]
-            extern module Ip(a: in u<4>) -> (y: out u<4>);
+            extern module Ip(a: u<4>) -> (y: u<4>);
             #[top]
-            module Top(a: in u<4>) -> (b: out u<4>, c: out u<4>) {
+            module Top(a: u<4>) -> (b: u<4>, c: u<4>) {
                 let m = Ip(a);
                 b = m;
                 let direct = Model(a);
@@ -692,7 +692,7 @@ b10 %
     fn the_tag_of_a_named_value_is_traced_under_its_verilog_name() {
         let text = trace(
             "enum State { Idle, Run(u<4>) }
-            module Top(go: in bool) -> (busy: out bool) {
+            module Top(go: bool) -> (busy: bool) {
                 reg state: State = State::Idle;
                 state.next = match state { State::Idle => if go { State::Run(2) } else { state }, State::Run(_) => State::Idle };
                 busy = match state { State::Run(_) => true, _ => false };
@@ -707,7 +707,7 @@ b10 %
     fn poison_is_x_and_inputs_change_when_set() {
         let text = trace(
             "domain Slow { clock: clk, period_ps: 100 }
-            module Top(a: in u<2>) -> (b: out u<2>, p: out bool, q: out u<2>) @Slow {
+            module Top(a: u<2>) -> (b: u<2>, p: bool, q: u<2>) @Slow {
                 reg r: u<2> = 0;
                 reg never: u<2>;
                 r.next = a;
@@ -735,7 +735,7 @@ b10 %
     fn falling_edge_clocks_and_low_resets_show_their_levels() {
         let text = trace(
             "domain Neg { clock: clk_n, reset: rst_n async low, edge: falling, period_ps: 4 }
-            module Top() -> (q: out bool) @Neg {
+            module Top() -> (q: bool) @Neg {
                 reg r: bool = false;
                 r.next = !r;
                 q = r;
@@ -757,7 +757,7 @@ b10 %
     fn memory_words_are_registers_that_change_when_written() {
         let text = trace(
             "domain Fast { clock: clk, period_ps: 10 }
-            module Top(we: in bool, wa: in u<1>, wd: in u<4>) -> (q: out u<4>) @Fast {
+            module Top(we: bool, wa: u<1>, wd: u<4>) -> (q: u<4>) @Fast {
                 #[read(async)] mem ram: [u<4>; 2];
                 comb { if we { ram.write(wa, wd); } }
                 q = ram.read(wa);
@@ -811,13 +811,13 @@ b0110 '
     fn memories_are_traced_per_instance_after_the_other_signals() {
         let text = trace(
             "struct Pair { a: u<2>, b: bool }
-            module Leaf(x: in u<2>) -> (y: out u<2>) {
+            module Leaf(x: u<2>) -> (y: u<2>) {
                 #[read(async)] mem store: [u<2>; 2];
                 store.write(0, x);
                 y = store.read(0);
             }
             #[top]
-            module Top(a: in u<2>) -> (b: out u<2>, c: out u<2>, busy: out bool) {
+            module Top(a: u<2>) -> (b: u<2>, c: u<2>, busy: bool) {
                 reg r: bool = false;
                 r.next = !r;
                 busy = r;
@@ -876,7 +876,7 @@ b0110 '
     #[test]
     fn memories_keep_their_verilog_names_without_the_escape() {
         let text = trace(
-            "module Top(d: in u<8>) -> (q: out u<8>) {
+            "module Top(d: u<8>) -> (q: u<8>) {
                 #[read(async)] mem table: [u<8>; 1];
                 table.write(0, d);
                 q = table.read(0);

@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn lets_work_in_any_order() {
     let outputs = simulate(
-        "module Mask(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+        "module Mask(a: u<4>, b: u<4>) -> (y: u<4>) {
             y = sum ^ mask;
             let sum = a +% b;
             let mask: u<4> = 0b1010;
@@ -16,7 +16,7 @@ fn lets_work_in_any_order() {
 #[test]
 fn a_let_takes_its_width_from_its_definition() {
     let error = lower_error(
-        "module M() -> (y: out u<4>) {
+        "module M() -> (y: u<4>) {
             let unused = 5;
             y = 0;
         }",
@@ -28,7 +28,7 @@ fn a_let_takes_its_width_from_its_definition() {
 fn rejects_loops_through_lets() {
     // Unannotated: caught while lowering, because neither width is known.
     let error = lower_error(
-        "module M() -> (y: out bool) {
+        "module M() -> (y: bool) {
             let p = !q;
             let q = !p;
             y = p;
@@ -40,7 +40,7 @@ fn rejects_loops_through_lets() {
     ));
 
     let error = lower_error(
-        "module M() -> (y: out bool) {
+        "module M() -> (y: bool) {
             let p: bool = !q;
             let q: bool = !p;
             y = p;
@@ -55,7 +55,7 @@ fn rejects_loops_through_lets() {
 #[test]
 fn lets_cannot_shadow() {
     let error = lower_error(
-        "module M(a: in bool) -> (y: out bool) {
+        "module M(a: bool) -> (y: bool) {
             let x = a;
             let x = !a;
             y = x;
@@ -66,7 +66,7 @@ fn lets_cannot_shadow() {
 
 #[test]
 fn a_value_less_let_is_read_before_its_driver() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>) {
             y = t +% 1;
             let t: u<4>;
             t = a;
@@ -76,7 +76,7 @@ fn a_value_less_let_is_read_before_its_driver() {
 
 #[test]
 fn a_comb_block_can_drive_a_value_less_let() {
-    let source = "module M(a: in bool, b: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: bool, b: u<4>) -> (y: u<4>) {
             let t: u<4>;
             y = t;
             comb { if a { t = b; } else { t = 0; } t = t +% 1; }
@@ -84,7 +84,7 @@ fn a_comb_block_can_drive_a_value_less_let() {
     assert_eq!(simulate(source, &[1, 6]), [7]);
     assert_eq!(simulate(source, &[0, 6]), [1]);
 
-    let incomplete = "module M(a: in bool, b: in u<4>) -> (y: out u<4>) {
+    let incomplete = "module M(a: bool, b: u<4>) -> (y: u<4>) {
             let t: u<4>;
             y = t;
             comb { if a { t = b; } }
@@ -97,9 +97,8 @@ fn a_comb_block_can_drive_a_value_less_let() {
 
 #[test]
 fn a_value_less_let_needs_exactly_one_driver() {
-    let module = |body: &str| {
-        format!("module M(a: in u<4>) -> (y: out u<4>) {{ let t: u<4>; y = t; {body} }}")
-    };
+    let module =
+        |body: &str| format!("module M(a: u<4>) -> (y: u<4>) {{ let t: u<4>; y = t; {body} }}");
     assert_eq!(
         lower_error(&module("")),
         ElabErrorKind::UndrivenSignal(Symbol::from("t"))

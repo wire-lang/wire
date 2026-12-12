@@ -80,12 +80,12 @@ pub const TEMPLATES: [Template; 14] = [
     Template {
         name: "module",
         detail: "module",
-        body: "module ${1:Name}(${2:a: in bool}) -> (${3:y: out bool}) {\n    $0\n}",
+        body: "module ${1:Name}(${2:a: bool}) -> (${3:y: bool}) {\n    $0\n}",
     },
     Template {
         name: "extern",
         detail: "extern module",
-        body: "extern module ${1:Name}(${2:a: in bool}) -> (${3:y: out bool});",
+        body: "extern module ${1:Name}(${2:a: bool}) -> (${3:y: bool});",
     },
     Template {
         name: "domain",
@@ -162,7 +162,7 @@ pub const SNIPPETS: [Template; 2] = [
     Template {
         name: "top",
         detail: "#[top] module",
-        body: "#[top]\nmodule ${1:Top}(${2:a: in bool}) -> (${3:y: out bool}) {\n    $0\n}",
+        body: "#[top]\nmodule ${1:Top}(${2:a: bool}) -> (${3:y: bool}) {\n    $0\n}",
     },
     Template {
         name: "test",

@@ -1,9 +1,9 @@
 // sim: --set word=513 --set at=3 --set step=2
-module Ring(word: in u<10>, at: in Index<10>, step: in Index<10>) -> (
-    bit: out bool,
-    ahead: out Index<10>,
-    behind: out Index<10>,
-    wide: out u<4>
+module Ring(word: u<10>, at: Index<10>, step: Index<10>) -> (
+    bit: bool,
+    ahead: Index<10>,
+    behind: Index<10>,
+    wide: u<4>
 ) {
     bit = word[at];
     ahead = at +% step;

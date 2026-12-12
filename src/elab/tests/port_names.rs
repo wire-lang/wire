@@ -40,7 +40,7 @@ fn outputs(design: &Design) -> Vec<String> {
 
 #[test]
 fn field_names_replace_their_part_of_the_flattened_names() {
-    let ports = format!("({AXIS} s_axis: in Stream<u<8>>) -> ({AXIS} m_axis: out Stream<u<8>>)");
+    let ports = format!("({AXIS} s_axis: Stream<u<8>>) -> ({AXIS} m_axis: Stream<u<8>>)");
     let source = program("", &ports, "m_axis <> s_axis;");
     let design = lower_source(&source).unwrap();
     assert_eq!(
@@ -57,11 +57,11 @@ fn field_names_replace_their_part_of_the_flattened_names() {
 fn a_name_replaces_the_port_name() {
     let source = program(
         "interface Bus { addr: out u<4>, rdata: in u<8> }",
-        r#"(#[name("mem")] bus: out Bus, #[name("mem_x")] x: in u<8>) -> (#[name("out")] y: out u<8>)"#,
+        r#"(#[name("mem_x")] x: u<8>) -> (#[name("mem")] bus: Bus, #[name("out")] y: u<8>)"#,
         "bus.addr = 1; y = bus.rdata +% x;",
     );
     let design = lower_source(&source).unwrap();
-    assert_eq!(inputs(&design), ["mem_rdata", "mem_x"]);
+    assert_eq!(inputs(&design), ["mem_x", "mem_rdata"]);
     assert_eq!(outputs(&design), ["mem_addr", "out"]);
 }
 
@@ -69,7 +69,7 @@ fn a_name_replaces_the_port_name() {
 fn a_name_and_field_names_combine() {
     let source = program(
         "",
-        r#"(#[name("s_axis", data = "tdata")] s: in Stream<u<8>>) -> (y: out u<8>)"#,
+        r#"(#[name("s_axis", data = "tdata")] s: Stream<u<8>>) -> (y: u<8>)"#,
         "s.ready = true; y = s.data;",
     );
     let design = lower_source(&source).unwrap();
@@ -81,7 +81,7 @@ fn a_name_and_field_names_combine() {
 fn a_renamed_field_of_interface_type_renames_a_prefix() {
     let source = program(
         "interface Bus { req: Stream<u<4>> }",
-        r#"(#[name(req = "rq")] bus: in Bus) -> (y: out u<4>)"#,
+        r#"(#[name(req = "rq")] bus: Bus) -> (y: u<4>)"#,
         "bus.req.ready = true; y = bus.req.data;",
     );
     let design = lower_source(&source).unwrap();
@@ -93,12 +93,12 @@ fn a_renamed_field_of_interface_type_renames_a_prefix() {
 fn renamed_ports_of_an_instance_connect() {
     let source = program(
         &format!(
-            "module Sink({AXIS} src: in Stream<u<8>>) -> (y: out u<8>) {{
+            "module Sink({AXIS} src: Stream<u<8>>) -> (y: u<8>) {{
                 src.ready = true;
                 y = if src.valid {{ src.data }} else {{ 0 }};
             }}"
         ),
-        "(s: in Stream<u<8>>) -> (y: out u<8>)",
+        "(s: Stream<u<8>>) -> (y: u<8>)",
         "y = Sink(s);",
     );
     // Inputs: s.valid, s.data. Outputs: s.ready, y.
@@ -110,7 +110,7 @@ fn renamed_ports_of_an_instance_connect() {
 
 #[test]
 fn messages_name_a_renamed_port_as_written() {
-    let source = program("", &format!("({AXIS} s: in Stream<u<8>>) -> ()"), "");
+    let source = program("", &format!("({AXIS} s: Stream<u<8>>) -> ()"), "");
     let error = lower_source(&source).unwrap_err();
     assert_eq!(error.kind, ElabErrorKind::UndrivenSignal("s.ready".into()));
 }
@@ -119,7 +119,7 @@ fn messages_name_a_renamed_port_as_written() {
 fn a_renamed_reset_output_and_inout_port() {
     let source = r#"use std::Sys;
         #[top]
-        module Top(#[name("pad")] p: inout u<4>) -> (#[name("rst_out")] r: out reset @Sys) {
+        module Top(#[name("pad")] p: inout u<4>) -> (#[name("rst_out")] r: reset @Sys) {
             r = false;
         }"#;
     let design = lower_source(source).unwrap();
@@ -132,7 +132,7 @@ fn port_names_are_identifiers_after_at_most_one_name() {
     let invalid = |attribute: &str| {
         let source = program(
             "",
-            &format!("({attribute} s: in Stream<u<8>>) -> ()"),
+            &format!("({attribute} s: Stream<u<8>>) -> ()"),
             "s.ready = true;",
         );
         match lower_error(&source) {
@@ -152,7 +152,7 @@ fn port_names_are_identifiers_after_at_most_one_name() {
         assert!(invalid(attribute), "{attribute}");
     }
 
-    let source = program("", r#"(#[name(v = "w")] x: in u<8>) -> ()"#, "");
+    let source = program("", r#"(#[name(v = "w")] x: u<8>) -> ()"#, "");
     assert!(matches!(
         lower_error(&source),
         ElabErrorKind::InvalidAttributeArguments { .. }
@@ -162,12 +162,9 @@ fn port_names_are_identifiers_after_at_most_one_name() {
 #[test]
 fn a_reserved_port_name_is_reserved() {
     for (attribute, name) in [
-        (r#"#[name("super")] x: in u<8>"#, "super"),
-        (r#"#[name("process")] s: in Stream<u<8>>"#, "process"),
-        (
-            r#"#[name(valid = "mailbox")] s: in Stream<u<8>>"#,
-            "mailbox",
-        ),
+        (r#"#[name("super")] x: u<8>"#, "super"),
+        (r#"#[name("process")] s: Stream<u<8>>"#, "process"),
+        (r#"#[name(valid = "mailbox")] s: Stream<u<8>>"#, "mailbox"),
     ] {
         let source = program("", &format!("({attribute}) -> ()"), "");
         assert_eq!(
@@ -183,7 +180,7 @@ fn a_reserved_port_name_is_reserved() {
 fn a_field_the_interface_lacks_is_unknown() {
     let source = program(
         "",
-        r#"(#[name(tvalid = "v")] s: in Stream<u<8>>) -> ()"#,
+        r#"(#[name(tvalid = "v")] s: Stream<u<8>>) -> ()"#,
         "s.ready = true;",
     );
     assert_eq!(
@@ -197,7 +194,7 @@ fn a_field_the_interface_lacks_is_unknown() {
 fn a_field_named_twice_is_a_duplicate() {
     let source = program(
         "",
-        r#"(#[name(valid = "a", valid = "b")] s: in Stream<u<8>>) -> ()"#,
+        r#"(#[name(valid = "a", valid = "b")] s: Stream<u<8>>) -> ()"#,
         "s.ready = true;",
     );
     assert_eq!(
@@ -211,7 +208,7 @@ fn a_field_named_twice_is_a_duplicate() {
 fn flattened_names_stay_unique() {
     let source = program(
         "",
-        r#"(#[name(valid = "data")] s: in Stream<u<8>>) -> ()"#,
+        r#"(#[name(valid = "data")] s: Stream<u<8>>) -> ()"#,
         "s.ready = true;",
     );
     assert_eq!(
@@ -221,7 +218,7 @@ fn flattened_names_stay_unique() {
 
     let source = program(
         "",
-        r#"(#[name("x_valid")] a: in bool, x: in Stream<u<8>>) -> ()"#,
+        r#"(#[name("x_valid")] a: bool, x: Stream<u<8>>) -> ()"#,
         "x.ready = a;",
     );
     assert_eq!(
@@ -235,7 +232,7 @@ fn flattened_names_stay_unique() {
 fn a_pinned_name_may_not_take_a_renamed_port() {
     let source = program(
         "",
-        r#"(#[name("p")] a: in u<8>) -> (y: out u<8>)"#,
+        r#"(#[name("p")] a: u<8>) -> (y: u<8>)"#,
         r#"#[name("p")] let w = a; y = w;"#,
     );
     assert_eq!(
@@ -248,7 +245,7 @@ fn a_pinned_name_may_not_take_a_renamed_port() {
 fn a_domain_error_names_a_renamed_output_as_written() {
     let source = r#"domain Fast { clock: fclk }
         #[top]
-        module Top(a: in u<8> @Fast) -> (#[name("arr")] y: out [u<8>; 2]) {
+        module Top(a: u<8> @Fast) -> (#[name("arr")] y: [u<8>; 2]) {
             y[0] = a;
             y[1] = 0;
         }"#;
@@ -266,7 +263,7 @@ fn a_domain_error_names_a_renamed_output_as_written() {
 fn a_renamed_port_may_not_take_a_clock_name() {
     let source = r#"domain D { clock: c2 }
         #[top]
-        module Top(#[name("c2")] x: in bool) -> (y: out bool @D) {
+        module Top(#[name("c2")] x: bool) -> (y: bool @D) {
             reg r: bool @D = false;
             r.next = !r;
             y = r;
@@ -281,7 +278,7 @@ fn a_renamed_port_may_not_take_a_clock_name() {
 #[test]
 fn a_pinned_name_may_not_take_a_renamed_inout_port() {
     let source = r#"#[top]
-        module Top(#[name("pad")] p: inout u<4>) -> (y: out bool) {
+        module Top(#[name("pad")] p: inout u<4>) -> (y: bool) {
             #[name("pad")] let w = true;
             y = w;
         }"#;

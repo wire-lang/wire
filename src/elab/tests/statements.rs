@@ -4,7 +4,7 @@ fn module(body: &str) -> String {
     format!(
         "fn id(const n: uint) -> uint {{ n }}
         #[top]
-        module M(a: in u<4>, c: in bool, v: in [u<4>; 2]) -> (y: out u<4>) {{ {body} }}"
+        module M(a: u<4>, c: bool, v: [u<4>; 2]) -> (y: u<4>) {{ {body} }}"
     )
 }
 
@@ -38,13 +38,13 @@ fn only_calls_and_valueless_expressions_are_statements() {
 
     let function = "fn f(x: u<4>) -> u<4> { x; x }
         #[top]
-        module M(a: in u<4>) -> (y: out u<4>) { y = f(a); }";
+        module M(a: u<4>) -> (y: u<4>) { y = f(a); }";
     assert_eq!(lower_error(function), ElabErrorKind::UnusedValue);
     assert_eq!(error_text(function), "x");
 
     let constant = "fn f(const n: uint) -> uint { n + 1; n }
         #[top]
-        module M() -> (y: out u<4>) { y = f(2); }";
+        module M() -> (y: u<4>) { y = f(2); }";
     assert_eq!(lower_error(constant), ElabErrorKind::UnusedValue);
     assert_eq!(error_text(constant), "n + 1");
 }
@@ -108,7 +108,7 @@ fn only_modules_and_comb_blocks_declare_valueless_lets() {
 
     let function = "fn f(x: u<4>) -> u<4> { let t: u<4>; t = x; t }
         #[top]
-        module M(a: in u<4>) -> (y: out u<4>) { y = f(a); }";
+        module M(a: u<4>) -> (y: u<4>) { y = f(a); }";
     assert_eq!(
         lower_error(function),
         ElabErrorKind::NotInFunction("declare a `let` without a value")

@@ -2,7 +2,7 @@ use super::*;
 use crate::elab::error::DomainClash;
 use crate::verilog::emit_verilog;
 
-const SHIFT: &str = "module Shift<const N: uint>(d: in u<8>) -> (q: out u<8>) {
+const SHIFT: &str = "module Shift<const N: uint>(d: u<8>) -> (q: u<8>) {
     let taps: [u<8>; N + 1];
     taps[0] = d;
     for i in 0..N {
@@ -13,7 +13,7 @@ const SHIFT: &str = "module Shift<const N: uint>(d: in u<8>) -> (q: out u<8>) {
     q = taps[N];
 }";
 
-const CHAIN: &str = "module Chain<const N: uint>(d: in u<8>) -> (q: out u<8>) {
+const CHAIN: &str = "module Chain<const N: uint>(d: u<8>) -> (q: u<8>) {
     if N == 0 { q = d; } else { reg r: u<8> = 0; r.next = d; q = Chain::<N - 1>(r); }
 }";
 
@@ -22,7 +22,7 @@ fn delay(module: &str, instance: &str) -> String {
     format!(
         "{module}
         #[top]
-        module Top(d: in u<8>) -> (q: out u<8>) {{ q = {instance}(d); }}"
+        module Top(d: u<8>) -> (q: u<8>) {{ q = {instance}(d); }}"
     )
 }
 
@@ -98,7 +98,7 @@ fn recursion_ends_through_a_compile_time_if() {
 #[test]
 fn a_compile_time_if_elaborates_only_the_taken_branch() {
     // The untaken branches read bit 8 of a `u<4>`.
-    let source = "module M<const W: uint = 4>(a: in u<W>) -> (y: out bool, z: out bool) {
+    let source = "module M<const W: uint = 4>(a: u<W>) -> (y: bool, z: bool) {
             if W > 8 { y = a[8]; } else { y = a[0]; }
             if W > 8 { z = a[8]; }
             z = a[3];
@@ -109,11 +109,11 @@ fn a_compile_time_if_elaborates_only_the_taken_branch() {
 
 #[test]
 fn an_array_output_can_be_driven_element_by_element() {
-    let source = "module Spread<const N: uint>(a: in u<8>) -> (y: out [u<8>; N]) {
+    let source = "module Spread<const N: uint>(a: u<8>) -> (y: [u<8>; N]) {
             for i in 0..N { y[i] = a +% i; }
         }
         #[top]
-        module Top(a: in u<8>) -> (y: out [u<8>; 3]) { y = Spread::<3>(a); }";
+        module Top(a: u<8>) -> (y: [u<8>; 3]) { y = Spread::<3>(a); }";
     let [y] = simulate(source, &[10])[..] else {
         panic!("one output");
     };
@@ -122,11 +122,11 @@ fn an_array_output_can_be_driven_element_by_element() {
 
 #[test]
 fn a_comb_loop_sees_earlier_iterations() {
-    let source = "module Pop<const N: uint>(a: in u<N>) -> (count: out u<8>) {
+    let source = "module Pop<const N: uint>(a: u<N>) -> (count: u<8>) {
             comb { count = 0; for i in 0..N { count = count +% (a[i] as u<8>); } }
         }
         #[top]
-        module Top(a: in u<8>) -> (count: out u<8>) { count = Pop::<8>(a); }";
+        module Top(a: u<8>) -> (count: u<8>) { count = Pop::<8>(a); }";
     assert_eq!(simulate(source, &[0b1011_0010]), [4]);
     assert_eq!(simulate(source, &[0xff]), [8]);
 }
@@ -134,7 +134,7 @@ fn a_comb_loop_sees_earlier_iterations() {
 #[test]
 fn a_comb_loop_claims_with_its_loop_variable() {
     // Claiming `z` in the untaken branch would clash with its other driver.
-    let source = "module M(a: in u<4>) -> (y: out u<4>, z: out bool) {
+    let source = "module M(a: u<4>) -> (y: u<4>, z: bool) {
             comb {
                 y = 0;
                 for i in 0..4 {
@@ -164,7 +164,7 @@ fn register_names(source: &str) -> Vec<String> {
 #[test]
 fn loops_run_once_per_value_of_their_range() {
     let module = |body: &str| {
-        format!("module M(a: in u<8>) -> (y: out u<8>) {{ let s: [u<8>; 3]; {body} y = a; }}")
+        format!("module M(a: u<8>) -> (y: u<8>) {{ let s: [u<8>; 3]; {body} y = a; }}")
     };
 
     for empty in ["for i in 3..3 { s[i] = a; }", "for i in 5..0 { s[i] = a; }"] {
@@ -175,7 +175,7 @@ fn loops_run_once_per_value_of_their_range() {
     let inclusive = module("for i in 0..=2 { s[i] = a; }");
     lower_source(&inclusive).unwrap();
 
-    let nested = "module M(a: in bool) -> (y: out bool) {
+    let nested = "module M(a: bool) -> (y: bool) {
             for i in 0..2 { for j in 0..3 { reg r: bool = false; r.next = a; } }
             y = a;
         }";
@@ -186,7 +186,7 @@ fn loops_run_once_per_value_of_their_range() {
         "{nested}"
     );
 
-    let negative = "module M(a: in bool) -> (y: out bool) {
+    let negative = "module M(a: bool) -> (y: bool) {
             for i in -2..0 { reg r: bool = false; r.next = a; }
             for _ in 0..1 { reg w: bool = false; w.next = a; }
             y = a;
@@ -196,7 +196,7 @@ fn loops_run_once_per_value_of_their_range() {
 
 #[test]
 fn written_names_keep_their_names_next_to_loops() {
-    let source = "module M(a: in bool) -> (y: out bool) {
+    let source = "module M(a: bool) -> (y: bool) {
             let r_0 = !a;
             for i in 0..2 { reg r: bool = false; r.next = r_0; }
             y = r_0;
@@ -208,9 +208,9 @@ fn written_names_keep_their_names_next_to_loops() {
 
 #[test]
 fn named_instances_in_loops_are_suffixed() {
-    let source = "module Inv(a: in bool) -> (y: out bool) { y = !a; }
+    let source = "module Inv(a: bool) -> (y: bool) { y = !a; }
         #[top]
-        module Top(a: in bool) -> (y: out bool) {
+        module Top(a: bool) -> (y: bool) {
             let s: [bool; 3];
             s[0] = a;
             for i in 0..2 { let inv = Inv(s[i]); s[i + 1] = inv; }
@@ -225,14 +225,14 @@ fn named_instances_in_loops_are_suffixed() {
 #[test]
 fn a_ripple_chain_reads_each_element_alone() {
     // Each element reads the one before it, so reading the whole array would be a loop.
-    let source = "module Parity<const N: uint>(a: in u<N>) -> (odd: out bool) {
+    let source = "module Parity<const N: uint>(a: u<N>) -> (odd: bool) {
             let ripple: [bool; N + 1];
             ripple[0] = false;
             for i in 0..N { ripple[i + 1] = ripple[i] ^ a[i]; }
             odd = ripple[N];
         }
         #[top]
-        module Top(a: in u<5>) -> (odd: out bool) { odd = Parity::<5>(a); }";
+        module Top(a: u<5>) -> (odd: bool) { odd = Parity::<5>(a); }";
     assert_eq!(simulate(source, &[0b10110]), [1]);
     assert_eq!(simulate(source, &[0b10010]), [0]);
 }
@@ -241,7 +241,7 @@ fn a_ripple_chain_reads_each_element_alone() {
 fn every_element_is_driven_exactly_once() {
     let module = |body: &str| {
         format!(
-            "module M(a: in u<8>) -> (q: out u<8>) {{
+            "module M(a: u<8>) -> (q: u<8>) {{
                 let taps: [u<8>; 3];
                 {body}
                 q = taps[2];
@@ -287,7 +287,7 @@ fn every_element_is_driven_exactly_once() {
 
 #[test]
 fn names_in_branches_and_iterations_stay_there() {
-    let module = |body: &str| format!("module M(a: in bool) -> (y: out bool) {{ {body} }}");
+    let module = |body: &str| format!("module M(a: bool) -> (y: bool) {{ {body} }}");
 
     let after = module("for i in 0..2 { let t = a; } y = t;");
     assert_eq!(
@@ -318,7 +318,7 @@ fn names_in_branches_and_iterations_stay_there() {
 
 #[test]
 fn constants_in_scopes_see_their_loop_variables() {
-    let source = "module M(a: in u<8>) -> (y: out [u<8>; 3]) {
+    let source = "module M(a: u<8>) -> (y: [u<8>; 3]) {
             for i in 0..3 {
                 y[i] = a +% STEP;
                 const STEP: uint = i * 2;
@@ -332,7 +332,7 @@ fn constants_in_scopes_see_their_loop_variables() {
 
 #[test]
 fn generate_conditions_and_ranges_are_compile_time() {
-    let module = |body: &str| format!("module M(a: in bool) -> (y: out bool) {{ {body} }}");
+    let module = |body: &str| format!("module M(a: bool) -> (y: bool) {{ {body} }}");
 
     assert_eq!(
         lower_error(&module("if a { y = a; } else { y = true; }")),
@@ -354,7 +354,7 @@ fn generate_conditions_and_ranges_are_compile_time() {
 
 #[test]
 fn a_huge_loop_hits_the_step_limit() {
-    let source = "module M(a: in bool) -> (y: out bool) {
+    let source = "module M(a: bool) -> (y: bool) {
             for i in 0..1_000_000_000 {}
             y = a;
         }";
@@ -368,13 +368,13 @@ fn a_huge_loop_hits_the_step_limit() {
 
 #[test]
 fn errors_in_iterations_keep_the_instantiation_trace() {
-    let source = "module Bad<const N: uint>(a: in u<4>) -> (y: out bool) {
+    let source = "module Bad<const N: uint>(a: u<4>) -> (y: bool) {
             let s: [bool; N];
             for i in 0..N { s[i] = a[i + 2]; }
             y = s[0];
         }
         #[top]
-        module Top(a: in u<4>) -> (y: out bool) { y = Bad::<3>(a); }";
+        module Top(a: u<4>) -> (y: bool) { y = Bad::<3>(a); }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::IndexOutOfRange { index: 4, .. }
@@ -387,7 +387,7 @@ fn errors_in_iterations_keep_the_instantiation_trace() {
 
 #[test]
 fn a_huge_loop_fails_before_expanding() {
-    let source = "module M(a: in bool) -> (y: out bool) {
+    let source = "module M(a: bool) -> (y: bool) {
             for i in 0..1_000_000_000 { reg r: bool = false; r.next = a; }
             y = a;
         }";
@@ -402,7 +402,7 @@ fn a_huge_loop_fails_before_expanding() {
 #[test]
 fn comb_loops_shadow_like_block_locals() {
     // The inner `t` and `i` shadow the outer ones, so `y` gains 1 + 0 + 1 per outer iteration.
-    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>) {
             comb {
                 let t = a;
                 y = t;
@@ -420,7 +420,7 @@ fn comb_loops_shadow_like_block_locals() {
 fn typed_constants_make_module_control_hardware() {
     let module = |body: &str| {
         format!(
-            "module M(a: in u<8>) -> (q: out u<8>) {{
+            "module M(a: u<8>) -> (q: u<8>) {{
                 const K: u<2> = 1;
                 {body}
             }}"
@@ -465,7 +465,7 @@ fn instances_nest_at_most_256_deep() {
     );
 
     let endless = delay(
-        "module Grow<const N: uint>(d: in u<8>) -> (q: out u<8>) { q = Grow::<N + 1>(d); }",
+        "module Grow<const N: uint>(d: u<8>) -> (q: u<8>) { q = Grow::<N + 1>(d); }",
         "Grow::<0>",
     );
     assert_eq!(
@@ -479,12 +479,12 @@ fn domain_errors_point_at_the_element_assignment() {
     let module = |outputs: &str, body: &str| {
         format!(
             "domain Fast {{ clock: fclk, reset: frst_n async low, edge: falling, init: defined, period_ps: 2_500 }}
-            module M(a: in u<8>, f: in u<8> @Fast) -> ({outputs}) {{ {body} }}"
+            module M(a: u<8>, f: u<8> @Fast) -> ({outputs}) {{ {body} }}"
         )
     };
 
     // An element in a different domain from its output is a driver mismatch at that element's assignment.
-    let mixed = module("y: out [u<8>; 3]", "y[0] = a; y[1] = a; y[2] = f;");
+    let mixed = module("y: [u<8>; 3]", "y[0] = a; y[1] = a; y[2] = f;");
     let error = lower_source(&mixed).unwrap_err();
     assert_eq!(
         error.kind,
@@ -496,10 +496,7 @@ fn domain_errors_point_at_the_element_assignment() {
     assert_eq!(error.span.start as usize, mixed.find("y[2]").unwrap());
 
     // A value-less `let` has no domain of its own, so its elements clash with each other.
-    let combined = module(
-        "y: out u<8>",
-        "let s: [u<8>; 2]; s[0] = a; s[1] = f; y = s[0];",
-    );
+    let combined = module("y: u<8>", "let s: [u<8>; 2]; s[0] = a; s[1] = f; y = s[0];");
     assert!(
         matches!(
             lower_error(&combined),
@@ -518,7 +515,7 @@ fn domain_errors_point_at_the_element_assignment() {
 
 #[test]
 fn a_signal_index_outside_comb_is_hardware_control() {
-    let source = "module M(a: in u<1>, d: in u<8>) -> (q: out [u<8>; 2]) { q[0] = d; q[a] = d; }";
+    let source = "module M(a: u<1>, d: u<8>) -> (q: [u<8>; 2]) { q[0] = d; q[a] = d; }";
     let error = lower_source(source).unwrap_err();
     assert_eq!(error.kind, ElabErrorKind::HardwareControlOutsideComb);
     assert_eq!(error.span.start as usize, source.find("a]").unwrap());
@@ -527,7 +524,7 @@ fn a_signal_index_outside_comb_is_hardware_control() {
 
 #[test]
 fn the_first_driver_is_the_earliest_assignment() {
-    let source = "module M(a: in u<8>) -> (q: out u<8>) {
+    let source = "module M(a: u<8>) -> (q: u<8>) {
             let taps: [u<8>; 3];
             taps[2] = a;
             taps[0] = a;
@@ -547,7 +544,7 @@ fn the_first_driver_is_the_earliest_assignment() {
 #[test]
 fn assigning_an_element_of_an_unknown_name_is_unknown() {
     for body in ["s[0] = a;", "for i in 0..1 { let s: [bool; 2]; } s[0] = a;"] {
-        let source = format!("module M(a: in bool) -> (y: out bool) {{ {body} y = a; }}");
+        let source = format!("module M(a: bool) -> (y: bool) {{ {body} y = a; }}");
         assert_eq!(
             lower_error(&source),
             ElabErrorKind::UnknownName(Symbol::from("s")),
@@ -564,7 +561,7 @@ fn assigning_part_of_an_input_register_or_let_is_not_assignable() {
         ("reg r: u<4> = 0; r[0] = true;", "r"),
         ("let t = a; t[0] = true;", "t"),
     ] {
-        let source = format!("module M(a: in u<4>) -> (y: out u<4>) {{ {body} y = a; }}");
+        let source = format!("module M(a: u<4>) -> (y: u<4>) {{ {body} y = a; }}");
         let error = lower_source(&source).unwrap_err();
         assert_eq!(
             error.kind,
@@ -581,18 +578,18 @@ fn assigning_part_of_an_input_register_or_let_is_not_assignable() {
 
 #[test]
 fn a_generate_arm_body_can_be_an_expression() {
-    let source = "module M<const K: uint>(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M<const K: uint>(a: u<4>) -> (y: u<4>) {
             match K { 0 => if K == 0 { y = a; }, _ => { y = 0; } }
         }
         #[top]
-        module T(a: in u<4>) -> (y: out u<4>) { y = M::<0>(a); }";
+        module T(a: u<4>) -> (y: u<4>) { y = M::<0>(a); }";
     assert_eq!(simulate(source, &[6]), [6]);
 
-    let unused = "module M<const K: uint>(a: in u<4>) -> (y: out u<4>) {
+    let unused = "module M<const K: uint>(a: u<4>) -> (y: u<4>) {
             match K { 0 => a, _ => {} }
             y = a;
         }
         #[top]
-        module T(a: in u<4>) -> (y: out u<4>) { y = M::<0>(a); }";
+        module T(a: u<4>) -> (y: u<4>) { y = M::<0>(a); }";
     assert_eq!(lower_error(unused), ElabErrorKind::UnusedValue);
 }

@@ -1,4 +1,4 @@
-module Loop(a: in bool) -> (x: out bool, y: out bool) {
+module Loop(a: bool) -> (x: bool, y: bool) {
     x = y ^ a;
     y = !x;
 }

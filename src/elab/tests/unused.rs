@@ -51,7 +51,7 @@ fn unused(texts: &[&str]) -> Vec<(&'static str, String)> {
 #[test]
 fn signals_nothing_reads_are_reported() {
     let source = "#[top]
-module Top(a: in u<8>, en: in bool) -> (y: out u<4>) {
+module Top(a: u<8>, en: bool) -> (y: u<4>) {
     let t = a +% 1;
     reg r: u<8> = 0;
     r.next = r +% 1;
@@ -80,9 +80,9 @@ module Top(a: in u<8>, en: in bool) -> (y: out u<4>) {
 
 #[test]
 fn reads_lead_to_an_output_an_instance_input_or_an_assertion() {
-    let source = "module Inc(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }
+    let source = "module Inc(x: u<8>) -> (y: u<8>) { y = x +% 1; }
 #[top]
-module Top(a: in u<8>, b: in u<8>, c: in u<8>) -> (y: out u<8>, z: out u<8>) {
+module Top(a: u<8>, b: u<8>, c: u<8>) -> (y: u<8>, z: u<8>) {
     reg count: u<8> = 0;
     count.next = count +% b;
     let checked = c ^ 1;
@@ -97,7 +97,7 @@ module Top(a: in u<8>, b: in u<8>, c: in u<8>) -> (y: out u<8>, z: out u<8>) {
 #[test]
 fn a_value_read_only_by_what_nothing_reads_is_not_read() {
     let source = "#[top]
-module Top(a: in u<8>, ra: in u<2>) -> (y: out u<8>) {
+module Top(a: u<8>, ra: u<2>) -> (y: u<8>) {
     #[read(async)] mem ram: [u<8>; 4];
     ram.write(ra, a);
     let word = ram.read(ra);
@@ -115,7 +115,7 @@ module Top(a: in u<8>, ra: in u<2>) -> (y: out u<8>) {
 #[test]
 fn a_memory_is_read_when_a_read_of_it_is() {
     let source = "#[top]
-module Top(a: in u<8>, wa: in u<2>, ra: in u<2>) -> (y: out u<8>) {
+module Top(a: u<8>, wa: u<2>, ra: u<2>) -> (y: u<8>) {
     mem ram: [u<8>; 4];
     ram.write(wa, a);
     y = ram.read(ra);
@@ -127,7 +127,7 @@ module Top(a: in u<8>, wa: in u<2>, ra: in u<2>) -> (y: out u<8>) {
 fn reading_part_of_a_signal_reads_it() {
     let source = "struct Pair { a: u<4>, b: u<4> }
 #[top]
-module Top(p: in Pair, x: in u<8>) -> (y: out u<4>, z: out bool) {
+module Top(p: Pair, x: u<8>) -> (y: u<4>, z: bool) {
     y = p.a;
     z = x[0];
 }";
@@ -137,7 +137,7 @@ module Top(p: in Pair, x: in u<8>) -> (y: out u<4>, z: out bool) {
 #[test]
 fn a_let_driven_one_element_at_a_time_is_read_through_its_elements() {
     let source = "#[top]
-module Top(a: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>) {
     let v: [u<8>; 2];
     v[0] = a;
     v[1] = a +% 1;
@@ -155,7 +155,7 @@ fn an_interface_port_or_bundle_is_read_when_one_field_is() {
     let read = format!(
         "{stream}
 #[top]
-module Top(src: in Stream) -> (y: out bool) {{
+module Top(src: Stream) -> (y: bool) {{
     src.ready = true;
     y = src.valid;
 }}"
@@ -164,7 +164,7 @@ module Top(src: in Stream) -> (y: out bool) {{
     let unread = format!(
         "{stream}
 #[top]
-module Top(src: in Stream, dst: out Stream) -> (y: out bool) {{
+module Top(src: Stream) -> (dst: Stream, y: bool) {{
     src.ready = true;
     dst.valid = false;
     dst.data = 0;
@@ -189,9 +189,9 @@ module Top(src: in Stream, dst: out Stream) -> (y: out bool) {{
 
 #[test]
 fn an_instance_output_that_nothing_reads_is_not_reported() {
-    let source = "module Two(x: in u<8>) -> (a: out u<8>, b: out u<8>) { a = x; b = x +% 1; }
+    let source = "module Two(x: u<8>) -> (a: u<8>, b: u<8>) { a = x; b = x +% 1; }
 #[top]
-module Top(x: in u<8>) -> (y: out u<8>) {
+module Top(x: u<8>) -> (y: u<8>) {
     let t = Two(x: x);
     y = t.a;
 }";
@@ -201,7 +201,7 @@ module Top(x: in u<8>) -> (y: out u<8>) {
 #[test]
 fn names_starting_with_an_underscore_and_allow_unused_are_not_reported() {
     let source = "#[top]
-module Top(a: in u<8>, _b: in u<8>, #[allow(unused)] c: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>, _b: u<8>, #[allow(unused)] c: u<8>) -> (y: u<8>) {
     let _t = a +% 1;
     #[allow(unused)] let t = a +% 2;
     #[allow(unused)] reg r: u<8> = 0;
@@ -219,9 +219,8 @@ module Top(a: in u<8>, _b: in u<8>, #[allow(unused)] c: in u<8>) -> (y: out u<8>
 #[test]
 fn allow_takes_unused() {
     let invalid = |attribute: &str| {
-        let source = format!(
-            "#[top] module Top(a: in u<8>) -> (y: out u<8>) {{ {attribute} let t = a; y = t; }}"
-        );
+        let source =
+            format!("#[top] module Top(a: u<8>) -> (y: u<8>) {{ {attribute} let t = a; y = t; }}");
         lower_error(&source)
     };
     for attribute in ["#[allow(dead)]", "#[allow]", "#[allow(unused, dead)]"] {
@@ -233,7 +232,7 @@ fn allow_takes_unused() {
             "{attribute}"
         );
     }
-    let source = "#[top] module Top(a: in u<8>) -> (y: out u<8>) {
+    let source = "#[top] module Top(a: u<8>) -> (y: u<8>) {
         comb { #[allow(unused)] if a == 0 { y = 1; } else { y = 2; } }
     }";
     assert_eq!(
@@ -244,13 +243,13 @@ fn allow_takes_unused() {
 
 #[test]
 fn a_declaration_any_instance_reads_is_not_reported() {
-    let pick = "module Pick<const FIRST: bool>(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+    let pick = "module Pick<const FIRST: bool>(a: u<8>, b: u<8>) -> (y: u<8>) {
     if FIRST { y = a; } else { y = b; }
 }";
     let both = format!(
         "{pick}
 #[top]
-module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+module Top(a: u<8>, b: u<8>) -> (y: u<8>, z: u<8>) {{
     y = Pick::<true>(a: a, b: b);
     z = Pick::<false>(a: a, b: b);
 }}"
@@ -259,12 +258,12 @@ module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {{
     let one = format!(
         "{pick}
 #[top]
-module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+module Top(a: u<8>, b: u<8>) -> (y: u<8>, z: u<8>) {{
     y = Pick::<true>(a: a, b: b);
     z = Pick::<true>(a: b, b: a);
 }}"
     );
-    let b = one.find("b: in").unwrap();
+    let b = one.find("b: ").unwrap();
     assert_eq!(warnings(&one), unused(&["b"]));
     assert_eq!(check(&one).warnings[0].span.start as usize, b);
 }
@@ -272,7 +271,7 @@ module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {{
 #[test]
 fn a_declaration_any_iteration_reads_is_not_reported() {
     let source = "#[top]
-module Top(a: in [u<8>; 3]) -> (y: out u<8>) {
+module Top(a: [u<8>; 3]) -> (y: u<8>) {
     for i in 0..3 {
         let part = a[i];
         if i == 0 { y = part; }
@@ -283,10 +282,10 @@ module Top(a: in [u<8>; 3]) -> (y: out u<8>) {
 
 #[test]
 fn tests_and_modules_nothing_instantiates_are_checked() {
-    let source = "module Spare(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a; }
-module Used(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a; }
+    let source = "module Spare(a: u<8>, b: u<8>) -> (y: u<8>) { y = a; }
+module Used(a: u<8>, b: u<8>) -> (y: u<8>) { y = a; }
 #[top]
-module Top(a: in u<8>) -> (y: out u<8>) { y = a; }
+module Top(a: u<8>) -> (y: u<8>) { y = a; }
 #[test(cycles = 1)]
 module uses() { let u = Used(a: 1, b: 2); assert u.y == 1, \"one\"; }";
     assert_eq!(warnings(source), unused(&["b", "b"]));
@@ -295,7 +294,7 @@ module uses() { let u = Used(a: 1, b: 2); assert u.y == 1, \"one\"; }";
 #[test]
 fn a_module_with_an_error_reports_no_warnings() {
     let source = "#[top]
-module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>, b: u<8>) -> (y: u<8>) {
     let t = a +% 1;
     y = missing;
 }";
@@ -311,14 +310,14 @@ fn std_is_not_checked() {
 fn hold(s: u<8>, x: u<8>) -> u<8> { s }
 fn show(s: u<8>) -> u<8> { s }
 #[top]
-module Top(a: in u<8>) -> (y: out u<8>) { y = Moore::<u<8>, u<8>, u<8>, hold, show, 0>(a); }";
+module Top(a: u<8>) -> (y: u<8>) { y = Moore::<u<8>, u<8>, u<8>, hold, show, 0>(a); }";
     assert_eq!(warnings(source), []);
 }
 
 #[test]
 fn comb_locals_nothing_later_reads_are_reported() {
     let source = "#[top]
-module Top(a: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>) {
     comb {
         let read = a +% 1;
         let unread = a +% 2;
@@ -346,7 +345,7 @@ fn pipeline_lets_and_parameters_nothing_reads_are_reported() {
     sum
 }
 #[top]
-module Top(a: in u<8>) -> (y: out u<8>) { y = p(a, a); }";
+module Top(a: u<8>) -> (y: u<8>) { y = p(a, a); }";
     assert_eq!(warnings(source), unused(&["b", "spare"]));
     assert_eq!(
         messages(source),
@@ -358,14 +357,14 @@ module Top(a: in u<8>) -> (y: out u<8>) { y = p(a, a); }";
 fn function_lets_are_not_checked() {
     let source = "fn f(x: u<8>) -> u<8> { let t = x +% 1; x }
 #[top]
-module Top(a: in u<8>) -> (y: out u<8>) { y = f(a); }";
+module Top(a: u<8>) -> (y: u<8>) { y = f(a); }";
     assert_eq!(warnings(source), []);
 }
 
 #[test]
 fn an_assignment_replaced_before_any_read_is_reported() {
     let source = "#[top]
-module Top(a: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>) {
     comb {
         y = a;
         y = a +% 1;
@@ -388,7 +387,7 @@ module Top(a: in u<8>) -> (y: out u<8>) {
 #[test]
 fn an_assignment_read_on_some_path_is_not_reported() {
     let replaced_on_one_path = "#[top]
-module Top(a: in u<8>, c: in bool) -> (y: out u<8>) {
+module Top(a: u<8>, c: bool) -> (y: u<8>) {
     comb {
         y = a;
         if c { y = a +% 1; }
@@ -396,7 +395,7 @@ module Top(a: in u<8>, c: in bool) -> (y: out u<8>) {
 }";
     assert_eq!(warnings(replaced_on_one_path), []);
     let read_first = "#[top]
-module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>, z: u<8>) {
     comb {
         y = a;
         z = y;
@@ -405,7 +404,7 @@ module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
 }";
     assert_eq!(warnings(read_first), []);
     let replaced_on_both = "#[top]
-module Top(a: in u<8>, c: in bool) -> (y: out u<8>) {
+module Top(a: u<8>, c: bool) -> (y: u<8>) {
     comb {
         y = a;
         if c { y = a +% 1; } else { y = a +% 2; }
@@ -417,7 +416,7 @@ module Top(a: in u<8>, c: in bool) -> (y: out u<8>) {
     );
     let in_every_arm = "enum Op { Add, Sub }
 #[top]
-module Top(a: in u<8>, op: in Op) -> (y: out u<8>) {
+module Top(a: u<8>, op: Op) -> (y: u<8>) {
     comb {
         y = a;
         match op {
@@ -435,7 +434,7 @@ module Top(a: in u<8>, op: in Op) -> (y: out u<8>) {
 #[test]
 fn assigning_part_of_a_target_reads_it() {
     let source = "#[top]
-module Top(a: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>) {
     comb {
         y = a;
         y[0] = false;
@@ -447,7 +446,7 @@ module Top(a: in u<8>) -> (y: out u<8>) {
 #[test]
 fn a_loop_whose_last_iteration_survives_is_not_reported() {
     let source = "#[top]
-module Top(a: in [u<8>; 4]) -> (y: out u<8>) {
+module Top(a: [u<8>; 4]) -> (y: u<8>) {
     comb {
         for i in 0..4 { y = a[i]; }
     }
@@ -458,7 +457,7 @@ module Top(a: in [u<8>; 4]) -> (y: out u<8>) {
 #[test]
 fn next_and_locals_are_checked_too() {
     let source = "#[top]
-module Top(a: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>) {
     reg r: u<8> = 0;
     reg s: u<8> = 0;
     comb {
@@ -493,7 +492,7 @@ fn lets_of_value_blocks_in_a_comb_block_take_allow() {
     let source = |attribute: &str| {
         format!(
             "#[top]
-module Top(a: in u<8>) -> (y: out u<8>) {{
+module Top(a: u<8>) -> (y: u<8>) {{
     comb {{
         y = {{ {attribute} let t = a +% 1; a }};
     }}
@@ -508,7 +507,7 @@ module Top(a: in u<8>) -> (y: out u<8>) {{
 fn arms_after_one_that_takes_every_value_read_nothing() {
     let source = "enum Op { Add, Sub }
 #[top]
-module Top(a: in u<8>, op: in Op) -> (y: out u<8>) {
+module Top(a: u<8>, op: Op) -> (y: u<8>) {
     comb {
         let t = a +% 1;
         y = a;
@@ -546,7 +545,7 @@ fn an_output_interface_port_names_its_input_fields() {
     let source = "interface Chan { valid: out bool, ready: in bool }
 interface Pair { req: Chan, resp: Chan }
 #[top]
-module Top(a: in u<8>, dst: out Pair) -> (y: out u<8>) {
+module Top(a: u<8>) -> (dst: Pair, y: u<8>) {
     dst.req.valid = true;
     dst.resp.valid = false;
     y = a;
@@ -562,7 +561,7 @@ module Top(a: in u<8>, dst: out Pair) -> (y: out u<8>) {
 fn a_value_only_conditions_that_change_nothing_read_has_no_effect() {
     let source = "enum Op { Add, Sub }
 #[top]
-module Top(a: in u<8>, c: in bool, op: in Op, d: in bool) -> (y: out u<8>, z: out u<8>) {
+module Top(a: u<8>, c: bool, op: Op, d: bool) -> (y: u<8>, z: u<8>) {
     let t = if d { a } else { a +% 1 };
     comb {
         y = a;

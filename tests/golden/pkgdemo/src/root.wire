@@ -3,7 +3,7 @@ use alu::{Op, apply as run};
 use root::count::*;
 
 #[top]
-module Top(a: in u<8>, b: in u<8>) -> (sum: out u<8>, diff: out u<8>, fast: out u<4>, slow: out u<4>) {
+module Top(a: u<8>, b: u<8>) -> (sum: u<8>, diff: u<8>, fast: u<4>, slow: u<4>) {
     sum = run(Op::Add, a, b);
     let op = if a > b { alu::Op::Sub } else { Op::Xor };
     diff = match op {

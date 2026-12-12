@@ -4,16 +4,16 @@ enum State { Idle, Run(u<4>), Done }
 enum Op: u<2> { Add = 0, Sub = 1, Shl = 2 }
 
 module Top(
-    start: in bool,
-    code: in u<2>,
-    a: in u<8>,
-    b: in u<8>
+    start: bool,
+    code: u<2>,
+    a: u<8>,
+    b: u<8>
 ) -> (
-    busy: out bool,
-    left: out u<4>,
-    result: out u<8>,
-    kind: out u<2>,
-    op: out Op
+    busy: bool,
+    left: u<4>,
+    result: u<8>,
+    kind: u<2>,
+    op: Op
 ) {
     reg state: State = State::Idle;
     comb {

@@ -10,9 +10,7 @@ use crate::sim::{Observation, SimError, Simulator, Value};
 
 /// A module with inputs `we`, `wa`, `wd` and `ra`, output `y: u<8>`, and `body`.
 fn program(body: &str) -> String {
-    format!(
-        "module M(we: in bool, wa: in u<2>, wd: in u<8>, ra: in u<2>) -> (y: out u<8>) {{ {body} }}"
-    )
+    format!("module M(we: bool, wa: u<2>, wd: u<8>, ra: u<2>) -> (y: u<8>) {{ {body} }}")
 }
 
 /// `y` before each of the edges, with the inputs of each step held for its edge.
@@ -270,7 +268,7 @@ fn a_sync_read_of_a_poisoned_address_is_poison_until_a_defined_one_is_sampled() 
 fn after_reset(body: &str, [we, wa, wd, ra]: [u64; 4], reads: &[u64]) -> Vec<Value> {
     let source = format!(
         "domain D {{ clock: clk, reset: rst sync high }}
-        module M(we: in bool, wa: in u<2>, wd: in u<8>, ra: in u<2>) -> (y: out u<8>) @D {{ {body} }}"
+        module M(we: bool, wa: u<2>, wd: u<8>, ra: u<2>) -> (y: u<8>) @D {{ {body} }}"
     );
     let design = lower_source(&source).unwrap();
     let mut simulator = Simulator::new(&design);
@@ -324,23 +322,24 @@ fn words_without_contents_start_as_poison() {
 #[test]
 fn contents_come_from_constants() {
     let constant = "const TABLE: [u<8>; 4] = [5, 6, 7, 8];
-        module M(ra: in u<2>) -> (y: out u<8>) { #[read(async)] mem m: [u<8>; 4] = TABLE; y = m.read(ra); }";
+        module M(ra: u<2>) -> (y: u<8>) { #[read(async)] mem m: [u<8>; 4] = TABLE; y = m.read(ra); }";
     assert_eq!(simulate(constant, &[3]), [8]);
 
-    let computed = "module M(ra: in u<2>) -> (y: out u<8>) {
+    let computed = "module M(ra: u<2>) -> (y: u<8>) {
         #[read(async)] mem m: [u<8>; 4] = [1; 4] ++ [];
         y = m.read(ra);
     }";
     assert_eq!(simulate(computed, &[2]), [1]);
 
     let structs = "struct P { hi: u<4>, lo: u<4> }
-        module M(ra: in u<2>) -> (y: out u<8>) {
+        module M(ra: u<2>) -> (y: u<8>) {
             #[read(async)] mem m: [P; 2] = [P { hi: 1, lo: 2 }, P { hi: 3, lo: 4 }];
             y = m.read(1).bits();
         }";
     assert_eq!(simulate(structs, &[0]), [0x34]);
 
-    let short = "module M() -> (y: out u<8>) { #[read(async)] mem m: [u<8>; 4] = [1, 2, 3]; y = m.read(0); }";
+    let short =
+        "module M() -> (y: u<8>) { #[read(async)] mem m: [u<8>; 4] = [1, 2, 3]; y = m.read(0); }";
     assert!(matches!(
         lower_error(short),
         ElabErrorKind::TypeMismatch { .. }
@@ -350,7 +349,7 @@ fn contents_come_from_constants() {
 #[test]
 fn contents_ignore_init_unknown_and_reset() {
     let source = "domain Cold { clock: clk, reset: rst sync high, init: unknown }
-        module M(we: in bool, a: in u<2>) -> (y: out u<8>) @Cold {
+        module M(we: bool, a: u<2>) -> (y: u<8>) @Cold {
             mem m: [u<8>; 4] = [10, 20, 30, 40];
             comb { if we { m.write(a, 99); } }
             y = m.read(a);
@@ -383,7 +382,7 @@ fn init_files_hold_one_word_per_line() {
         "// header\n1f\n\n  a_0  // ten times sixteen\nFF\n",
     )
     .unwrap();
-    let source = "module M(ra: in u<2>) -> (y: out u<8>) {
+    let source = "module M(ra: u<2>) -> (y: u<8>) {
         #[read(async), init_file(\"words.hex\")] mem m: [u<8>; 4];
         y = m.read(ra);
     }";
@@ -403,7 +402,7 @@ fn init_files_hold_one_word_per_line() {
     // An absolute path ignores the directory.
     let absolute = directory.join("words.hex");
     let source = format!(
-        "module M() -> (y: out u<8>) {{
+        "module M() -> (y: u<8>) {{
             #[read(async), init_file(\"{}\")] mem m: [u<8>; 4];
             y = m.read(1);
         }}",
@@ -423,7 +422,7 @@ fn init_file_errors() {
 
     let error = |file: &str, contents: &str| {
         let source = format!(
-            "module M() -> (y: out u<8>) {{
+            "module M() -> (y: u<8>) {{
                 #[read(async), init_file({file})] mem m: [u<8>; 2]{contents};
                 y = m.read(0);
             }}"
@@ -481,24 +480,24 @@ fn init_file_errors() {
 
 #[test]
 fn addresses_follow_the_index_rules() {
-    let index = "module M(i: in Index<5>, d: in u<4>) -> (y: out u<4>) {
+    let index = "module M(i: Index<5>, d: u<4>) -> (y: u<4>) {
         #[read(async)] mem m: [u<4>; 5]; m.write(i, d); y = m.read(4);
     }";
     let design = lower_source(index).unwrap();
     let address = design.top().memories[0].writes[0].address;
     assert_eq!(design.top().node(address).width, 3);
 
-    let narrow = "module M(a: in u<2>) -> (y: out u<4>) { #[read(async)] mem m: [u<4>; 5] = [1, 2, 3, 4, 5]; y = m.read(a); }";
+    let narrow = "module M(a: u<2>) -> (y: u<4>) { #[read(async)] mem m: [u<4>; 5] = [1, 2, 3, 4, 5]; y = m.read(a); }";
     assert_eq!(simulate(narrow, &[3]), [4]);
 
-    let wide = "module M(a: in u<3>) -> (y: out u<4>) { mem m: [u<4>; 5]; y = m.read(a); }";
+    let wide = "module M(a: u<3>) -> (y: u<4>) { mem m: [u<4>; 5]; y = m.read(a); }";
     assert_eq!(error_text(wide), "a");
     assert!(matches!(
         lower_error(wide),
         ElabErrorKind::InvalidIndexType { width: 5, .. }
     ));
 
-    let outside = "module M() -> (y: out u<4>) { mem m: [u<4>; 5]; y = m.read(5); }";
+    let outside = "module M() -> (y: u<4>) { mem m: [u<4>; 5]; y = m.read(5); }";
     assert_eq!(error_text(outside), "5");
     assert!(matches!(
         lower_error(outside),
@@ -506,14 +505,14 @@ fn addresses_follow_the_index_rules() {
     ));
 
     let single =
-        "module M(d: in u<4>) -> (y: out u<4>) { mem m: [u<4>; 1]; m.write(0, d); y = m.read(0); }";
+        "module M(d: u<4>) -> (y: u<4>) { mem m: [u<4>; 1]; m.write(0, d); y = m.read(0); }";
     let design = lower_source(single).unwrap();
     assert_eq!(design.top().memories[0].address_width(), 1);
 }
 
 #[test]
 fn memories_in_generate_loops_are_separate() {
-    let source = "module M(a: in u<2>) -> (y: out u<8>) {
+    let source = "module M(a: u<2>) -> (y: u<8>) {
         for k in 0..2 {
             #[read(async)] mem m: [u<4>; 4] = [k, k + 1, k + 2, k + 3];
             let v = m.read(a);
@@ -529,12 +528,12 @@ fn memories_in_generate_loops_are_separate() {
 
 #[test]
 fn memories_in_instances_are_flattened() {
-    let source = "module Rom(a: in u<2>) -> (y: out u<8>) {
+    let source = "module Rom(a: u<2>) -> (y: u<8>) {
             #[read(async)] mem m: [u<8>; 4] = [3, 5, 7, 9];
             y = m.read(a);
         }
         #[top]
-        module Top(a: in u<2>) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<2>) -> (y: u<8>, z: u<8>) {
             y = Rom(a);
             z = Rom(a: 0);
         }";
@@ -680,7 +679,7 @@ fn attribute_arguments_are_checked() {
         assert_eq!(error_text(&source), &attributes[2..attributes.len() - 1]);
     }
 
-    let encoding = "#[encoding] enum E { A, B } module M() -> (y: out bool) { y = E::A == E::B; }";
+    let encoding = "#[encoding] enum E { A, B } module M() -> (y: bool) { y = E::A == E::B; }";
     let error = lower_source(encoding).unwrap_err();
     assert_eq!(
         error.kind,
@@ -736,7 +735,7 @@ fn memory_declarations_are_checked() {
     );
 
     let in_function = "fn f() -> u<8> { mem m: [u<8>; 4]; 0 }
-        module M() -> (y: out u<8>) { y = f(); }";
+        module M() -> (y: u<8>) { y = f(); }";
     assert_eq!(
         lower_error(in_function),
         ElabErrorKind::NotInFunction("declare a memory")
@@ -790,7 +789,7 @@ fn ports_are_in_the_memorys_domain() {
     let domains = "domain Fast { clock: fclk, reset: none }";
     let read = format!(
         "{domains}
-        module M(a: in u<2> @Fast) -> (y: out u<8>) {{ mem m: [u<8>; 4] = [1, 2, 3, 4]; y = m.read(a); }}"
+        module M(a: u<2> @Fast) -> (y: u<8>) {{ mem m: [u<8>; 4] = [1, 2, 3, 4]; y = m.read(a); }}"
     );
     assert!(matches!(
         lower_error(&read),
@@ -801,7 +800,7 @@ fn ports_are_in_the_memorys_domain() {
     let write = format!(
         "{domains}
         #[crossing]
-        module M(a: in u<2>, d: in u<8> @Fast) -> (y: out u<8>) {{
+        module M(a: u<2>, d: u<8> @Fast) -> (y: u<8>) {{
             mem m: [u<8>; 4]; m.write(a, d); y = m.read(a);
         }}"
     );
@@ -813,7 +812,7 @@ fn ports_are_in_the_memorys_domain() {
 
     let placed = format!(
         "{domains}
-        module M(a: in u<2> @Fast) -> (y: out u<8> @Fast) {{ mem m: [u<8>; 4] @Fast = [1, 2, 3, 4]; y = m.read(a); }}"
+        module M(a: u<2> @Fast) -> (y: u<8> @Fast) {{ mem m: [u<8>; 4] @Fast = [1, 2, 3, 4]; y = m.read(a); }}"
     );
     let design = lower_source(&placed).unwrap();
     assert_eq!(
@@ -827,7 +826,7 @@ fn ports_are_in_the_memorys_domain() {
 /// `wa` when `we` holds and read at `ra` into `y`.
 fn deep(ty: &str, init: &str) -> String {
     format!(
-        "module M(we: in bool, wa: in u<14>, wd: in u<8>, ra: in u<14>) -> (y: out u<8>) {{
+        "module M(we: bool, wa: u<14>, wd: u<8>, ra: u<14>) -> (y: u<8>) {{
             #[read(async)]
             mem ram: {ty}{init};
             comb {{ if we {{ ram.write(wa, wd); }} }}
@@ -879,7 +878,7 @@ fn the_largest_memories_lower() {
         ("bool", 1 << 24, 24),
     ] {
         let source = format!(
-            "module M(a: in u<{address}>) -> (y: out {word}) {{
+            "module M(a: u<{address}>) -> (y: {word}) {{
                 mem ram: [{word}; {depth}];
                 y = ram.read(a);
             }}"
@@ -888,7 +887,7 @@ fn the_largest_memories_lower() {
     }
     // Contents of a million words lower in linear time.
     let source = format!(
-        "module M(a: in u<20>) -> (y: out u<8>) {{
+        "module M(a: u<20>) -> (y: u<8>) {{
             #[read(async)]
             mem ram: [u<8>; {n}] = [5; {n}];
             y = ram.read(a);
@@ -941,7 +940,7 @@ fn a_memory_holds_at_most_2_to_the_24_words_and_2_to_the_30_bits() {
 #[test]
 fn a_memory_type_through_an_alias_is_a_type() {
     let source = "type Bytes = [u<8>; 8192];
-        module M(a: in u<13>) -> (y: out u<8>) {
+        module M(a: u<13>) -> (y: u<8>) {
             mem ram: Bytes;
             y = ram.read(a);
         }";

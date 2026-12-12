@@ -1,5 +1,5 @@
 // sim: --cycles 6 --set up=1
-module Updown(up: in bool, down: in bool, clear: in bool) -> (count: out u<4>, at_limit: out bool) {
+module Updown(up: bool, down: bool, clear: bool) -> (count: u<4>, at_limit: bool) {
     reg c: u<4> = 0;
     count = c;
     comb {

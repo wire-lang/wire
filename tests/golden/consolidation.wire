@@ -3,15 +3,15 @@ const HALF_PS: uint = 10_000;
 
 domain Half { clock: clk_half, reset: rst_half sync high, period_ps: 2 * HALF_PS }
 
-module Pass<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+module Pass<const W: uint>(a: u<W>) -> (y: u<W>) { y = a; }
 
-module Slow(a: in bool) -> (y: out bool) @Half {
+module Slow(a: bool) -> (y: bool) @Half {
     reg r: bool = false;
     r.next = a;
     y = r;
 }
 
-module Pick<const K: uint>(a: in u<8>) -> (y: out u<4>) {
+module Pick<const K: uint>(a: u<8>) -> (y: u<4>) {
     match K {
         0 => if K == 0 { y = a.trunc(); },
         _ => { y = 0; }
@@ -19,12 +19,12 @@ module Pick<const K: uint>(a: in u<8>) -> (y: out u<4>) {
 }
 
 #[top]
-module Top(a: in u<8>, b: in bool @Half) -> (
-    now: out u<4>,
-    soon: out u<4>,
-    pair: out [u<4>; 2],
-    low: out u<4>,
-    slow: out bool @Half,
+module Top(a: u<8>, b: bool @Half) -> (
+    now: u<4>,
+    soon: u<4>,
+    pair: [u<4>; 2],
+    low: u<4>,
+    slow: bool @Half,
 ) {
     reg c: u<4> = 0;
     c.next = c +% 1;

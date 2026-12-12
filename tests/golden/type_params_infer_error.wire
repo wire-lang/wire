@@ -1,7 +1,7 @@
 // Nothing determines `T`: the variant has no payload and the `let` no type.
 enum Maybe<T> { None, Some(T) }
 
-module Top(a: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>) {
     let m = Maybe::None;
     y = a;
 }

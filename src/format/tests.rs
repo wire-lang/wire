@@ -240,19 +240,19 @@ fn an_empty_file_stays_empty() {
 #[test]
 fn layout_depends_only_on_the_tree() {
     formats(
-        "module   Top ( a : in u< 8 >,b:in u<8> )->( y :out u<8> ) {y=a+%b;}",
-        "module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) {\n    y = a +% b;\n}\n",
+        "module   Top ( a : u< 8 >,b:u<8> )->( y :u<8> ) {y=a+%b;}",
+        "module Top(a: u<8>, b: u<8>) -> (y: u<8>) {\n    y = a +% b;\n}\n",
     );
     formats(
-        "module Top(\n    a: in u<8>,\n) {\n}",
-        "module Top(a: in u<8>) {}\n",
+        "module Top(\n    a: u<8>,\n) {\n}",
+        "module Top(a: u<8>) {}\n",
     );
 }
 
 #[test]
 fn long_lists_break_one_entry_per_line() {
     kept(
-        "module Top(\n    first_input: in u<8>,\n    second_input: in u<8>,\n    third_input: in u<8>,\n    fourth_input: in u<8>,\n) -> (y: out u<8>) {\n    y = first_input;\n}\n",
+        "module Top(\n    first_input: u<8>,\n    second_input: u<8>,\n    third_input: u<8>,\n    fourth_input: u<8>,\n    fifth_input: u<8>,\n) -> (y: u<8>) {\n    y = first_input;\n}\n",
     );
     kept(
         "fn f() -> u<8> {\n    g(\n        first_argument_name_long,\n        second_argument_name_long,\n        third_argument_name_long,\n        fourth_argument_name_long,\n    )\n}\n",
@@ -262,7 +262,7 @@ fn long_lists_break_one_entry_per_line() {
 #[test]
 fn side_by_side_lists_break_in_order() {
     kept(
-        "module Top(a: in u<8>) -> (\n    first_output: out u<8>,\n    second_output: out u<8>,\n    third_output: out u<8>,\n) {}\n",
+        "module Top(a: u<8>) -> (\n    first_output: u<8>,\n    second_output: u<8>,\n    third_output: u<8>,\n    fourth_output: u<8>,\n) {}\n",
     );
 }
 
@@ -295,10 +295,10 @@ fn trailing_commas_follow_the_layout() {
 #[test]
 fn blocks_that_hold_a_value_stay_on_one_line() {
     kept("fn max(a: u<8>, b: u<8>) -> u<8> {\n    if a > b { a } else { b }\n}\n");
-    kept("module Top(en: in bool) -> (y: out u<8>) {\n    y = if en { 1 } else { 0 };\n}\n");
+    kept("module Top(en: bool) -> (y: u<8>) {\n    y = if en { 1 } else { 0 };\n}\n");
     formats(
-        "module Top(en: in bool) -> (y: out u<8>) { if en { y = 1; } else { y = 0; } }",
-        "module Top(en: in bool) -> (y: out u<8>) {\n    if en {\n        y = 1;\n    } else {\n        y = 0;\n    }\n}\n",
+        "module Top(en: bool) -> (y: u<8>) { if en { y = 1; } else { y = 0; } }",
+        "module Top(en: bool) -> (y: u<8>) {\n    if en {\n        y = 1;\n    } else {\n        y = 0;\n    }\n}\n",
     );
     formats(
         "fn f() -> u<8> { let x = { let y = 1; y }; x }",
@@ -338,7 +338,7 @@ fn spacing_follows_the_operators() {
     );
     kept("fn f() {\n    let y = a >> 1 >= b;\n}\n");
     kept("type Wide = u<{ W << 1 }>;\n");
-    kept("module Top(x: in u<8> @D) -> (y: out Stream<u<8>> @D) @D {}\n");
+    kept("module Top(x: u<8> @D) -> (y: Stream<u<8>> @D) @D {}\n");
     kept(
         "fn f() {\n    let p = P { a: 1, b: Q {} };\n    let x = Counter::<8>(en);\n    let a = [0; N];\n}\n",
     );
@@ -378,8 +378,8 @@ fn declarations_put_docs_then_attributes() {
         "/// Doc\n///\n///  more\n#[top]\n#[a]\n#[b(x = 1)]\npub module Top() {\n    #[read(sync)]\n    mem m: [u<8>; 4];\n}\n",
     );
     formats(
-        "extern module P(\n#[name(\"CLK\")]\nclk: in clock,\n/// The lock.\nlocked: out bool);",
-        "extern module P(\n    #[name(\"CLK\")] clk: in clock,\n    /// The lock.\n    locked: out bool,\n);\n",
+        "extern module P(\n#[name(\"CLK\")]\nclk: clock,\n/// The lock.\nlocked: bool);",
+        "extern module P(\n    #[name(\"CLK\")] clk: clock,\n    /// The lock.\n    locked: bool,\n);\n",
     );
 }
 

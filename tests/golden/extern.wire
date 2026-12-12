@@ -4,32 +4,32 @@
 domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }
 domain Fb { clock: clk_fb, period_ps: 10_000 }
 
-module PllModel() -> (locked: out bool) { locked = true; }
+module PllModel() -> (locked: bool) { locked = true; }
 
 #[name("PLLE2_BASE"), params(CLKFBOUT_MULT = 10, CLKOUT0_DIVIDE = 40, BANDWIDTH = "OPTIMIZED")]
 #[sim(PllModel)]
 extern module Pll(
-    #[name("CLKIN1")] clk_in: in clock @Sys,
-    #[name("CLKFBIN")] fb_in: in clock @Fb,
+    #[name("CLKIN1")] clk_in: clock @Sys,
+    #[name("CLKFBIN")] fb_in: clock @Fb,
 ) -> (
-    #[name("CLKOUT0")] clk_out: out clock @Pix,
-    #[name("CLKFBOUT")] fb_out: out clock @Fb,
-    #[name("LOCKED")] locked: out bool,
+    #[name("CLKOUT0")] clk_out: clock @Pix,
+    #[name("CLKFBOUT")] fb_out: clock @Fb,
+    #[name("LOCKED")] locked: bool,
 );
 
-module MacModel<const W: uint>(a: in s<W>, b: in s<W>) -> (p: out s<32>) {
+module MacModel<const W: uint>(a: s<W>, b: s<W>) -> (p: s<32>) {
     reg acc: s<32> = 0;
     acc.next = acc +% (a as s<32>) *% (b as s<32>);
     p = acc;
 }
 
 #[name("dsp_mac"), params(WIDTH = W), sim(MacModel::<W>)]
-extern module Mac<const W: uint>(clk: in clock, rst: in reset, a: in s<W>, b: in s<W>) -> (p: out s<32>);
+extern module Mac<const W: uint>(clk: clock, rst: reset, a: s<W>, b: s<W>) -> (p: s<32>);
 
-extern module Pad(o: in bool, io: inout bool) -> () @Pix;
+extern module Pad(o: bool, io: inout bool) -> () @Pix;
 
 #[top]
-module Top(a: in s<8>, b: in s<8>, led: inout bool) -> (p: out s<32>, locked: out bool, frame: out u<8> @Pix) {
+module Top(a: s<8>, b: s<8>, led: inout bool) -> (p: s<32>, locked: bool, frame: u<8> @Pix) {
     let pll = Pll();
     locked = pll.locked;
     p = Mac(a, b);

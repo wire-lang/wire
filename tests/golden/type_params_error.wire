@@ -1,4 +1,4 @@
 // A domain parameter on a struct.
 struct Tagged<domain D> { v: u<8> }
 
-module Top(a: in u<8>) -> (y: out u<8>) { y = a; }
+module Top(a: u<8>) -> (y: u<8>) { y = a; }

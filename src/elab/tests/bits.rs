@@ -4,9 +4,9 @@ use super::*;
 fn bit_access_concatenation_and_shifts() {
     // word = 0b1011_0010, sel = 4, sample = -7
     let outputs = simulate(
-        "module Bits(word: in u<8>, sel: in u<3>, sample: in s<8>)
-            -> (top: out bool, picked: out bool, nibble: out u<4>,
-                swapped: out u<8>, scaled: out u<8>, halved: out s<8>) {
+        "module Bits(word: u<8>, sel: u<3>, sample: s<8>)
+            -> (top: bool, picked: bool, nibble: u<4>,
+                swapped: u<8>, scaled: u<8>, halved: s<8>) {
             top = word[7];
             picked = word[sel];
             nibble = word[7:4];
@@ -23,8 +23,8 @@ fn bit_access_concatenation_and_shifts() {
 #[test]
 fn concatenated_literals_keep_their_written_width() {
     let outputs = simulate(
-        "module M(word: in u<8>, flag: in bool, raw: in s<4>)
-            -> (shifted: out u<12>, packed: out u<6>) {
+        "module M(word: u<8>, flag: bool, raw: s<4>)
+            -> (shifted: u<12>, packed: u<6>) {
             shifted = word ++ 0b0000;
             packed = flag ++ flag ++ raw.bits();
         }",
@@ -36,8 +36,8 @@ fn concatenated_literals_keep_their_written_width() {
 #[test]
 fn dynamic_shifts_saturate() {
     let outputs = simulate(
-        "module M(x: in u<8>, s: in s<8>, n: in u<4>, wide: in s<64>, far: in u<7>)
-            -> (left: out u<8>, right: out s<8>, wide_left: out s<64>, wide_right: out s<64>) {
+        "module M(x: u<8>, s: s<8>, n: u<4>, wide: s<64>, far: u<7>)
+            -> (left: u<8>, right: s<8>, wide_left: s<64>, wide_right: s<64>) {
             left = x << n;
             right = s >> n;
             wide_left = wide << far;
@@ -55,8 +55,8 @@ fn dynamic_shifts_saturate() {
 fn rejects_invalid_bit_access_concatenation_and_shifts() {
     let module = |body: &str| {
         format!(
-            "module M(word: in u<8>, wide: in u<4>, sample: in s<8>, odd: in u<6>, flag: in bool)
-                -> (y: out u<16>, b: out bool) {{ {body} }}"
+            "module M(word: u<8>, wide: u<4>, sample: s<8>, odd: u<6>, flag: bool)
+                -> (y: u<16>, b: bool) {{ {body} }}"
         )
     };
     let cases = [

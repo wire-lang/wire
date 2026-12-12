@@ -1,7 +1,7 @@
 use super::*;
 use crate::elab::error::Valueless;
 
-const COUNTER: &str = "module Counter(en: in bool) -> (count: out u<4>) {
+const COUNTER: &str = "module Counter(en: bool) -> (count: u<4>) {
     reg c: u<4> = 0;
     c.next = if en { c +% 1 } else { c };
     count = c;
@@ -9,11 +9,11 @@ const COUNTER: &str = "module Counter(en: in bool) -> (count: out u<4>) {
 
 #[test]
 fn instances_connect_by_name_and_position() {
-    let source = "module Add(a: in u<4>, b: in u<4>) -> (sum: out u<5>) { sum = a + b; }
-        module Pair(x: in u<4>, y: in u<4>) -> (lo: out u<4>, hi: out u<4>) { lo = x; hi = y; }
+    let source = "module Add(a: u<4>, b: u<4>) -> (sum: u<5>) { sum = a + b; }
+        module Pair(x: u<4>, y: u<4>) -> (lo: u<4>, hi: u<4>) { lo = x; hi = y; }
         #[top]
-        module Top(p: in u<4>, q: in u<4>)
-            -> (named: out u<5>, positional: out u<5>, high: out u<4>, low: out u<4>) {
+        module Top(p: u<4>, q: u<4>)
+            -> (named: u<5>, positional: u<5>, high: u<4>, low: u<4>) {
             let pair = Pair(y: q, x: p);
             named = Add(a: p, b: q);
             positional = Add(p, q);
@@ -25,9 +25,9 @@ fn instances_connect_by_name_and_position() {
 
 #[test]
 fn instances_can_be_read_before_they_are_declared() {
-    let source = "module Inv(a: in bool) -> (y: out bool) { y = !a; }
+    let source = "module Inv(a: bool) -> (y: bool) { y = !a; }
         #[top]
-        module Top(a: in bool) -> (y: out bool) {
+        module Top(a: bool) -> (y: bool) {
             y = inv;
             let inv = Inv(a);
         }";
@@ -40,7 +40,7 @@ fn instances_have_separate_state() {
     let source = format!(
         "{COUNTER}
         #[top]
-        module Top(en: in bool) -> (a: out u<4>, b: out u<4>) {{
+        module Top(en: bool) -> (a: u<4>, b: u<4>) {{
             a = Counter(en);
             let second = Counter(en: !en);
             b = second;
@@ -61,19 +61,18 @@ fn instances_have_separate_state() {
 #[test]
 fn loops_through_instances() {
     let error = lower_error(
-        "module Pass(a: in bool) -> (y: out bool) { y = a; }
+        "module Pass(a: bool) -> (y: bool) { y = a; }
         #[top]
-        module Top() -> (y: out bool) { let p = Pass(a: !p); y = p; }",
+        module Top() -> (y: bool) { let p = Pass(a: !p); y = p; }",
     );
     assert!(
         matches!(error, ElabErrorKind::CombinationalLoop { .. }),
         "{error:?}"
     );
 
-    let source =
-        "module Delay(a: in bool) -> (y: out bool) { reg r: bool = false; r.next = a; y = r; }
+    let source = "module Delay(a: bool) -> (y: bool) { reg r: bool = false; r.next = a; y = r; }
         #[top]
-        module Top() -> (y: out bool) { let d = Delay(a: !d); y = d; }";
+        module Top() -> (y: bool) { let d = Delay(a: !d); y = d; }";
     let design = lower_source(source).unwrap();
     assert_eq!(design.modules[0].summary, vec![Vec::<usize>::new()]);
 
@@ -84,10 +83,10 @@ fn loops_through_instances() {
 
 #[test]
 fn rejects_bad_connections_and_reads() {
-    let library = "module Add(a: in u<4>, b: in u<4>) -> (sum: out u<5>) { sum = a + b; }
-        module Pair(x: in u<4>) -> (lo: out u<4>, hi: out u<4>) { lo = x; hi = x; }";
+    let library = "module Add(a: u<4>, b: u<4>) -> (sum: u<5>) { sum = a + b; }
+        module Pair(x: u<4>) -> (lo: u<4>, hi: u<4>) { lo = x; hi = x; }";
     let source = |body: &str| {
-        format!("{library} #[top] module Top(p: in u<4>, q: in u<4>) -> (y: out u<5>) {{ {body} }}")
+        format!("{library} #[top] module Top(p: u<4>, q: u<4>) -> (y: u<5>) {{ {body} }}")
     };
     let cases = [
         (
@@ -170,26 +169,26 @@ fn rejects_bad_connections_and_reads() {
 
 #[test]
 fn chooses_the_top_module() {
-    let two = "module A() -> (y: out bool) { y = true; }
-        module B() -> (y: out bool) { y = false; }";
+    let two = "module A() -> (y: bool) { y = true; }
+        module B() -> (y: bool) { y = false; }";
     assert_eq!(lower_error(two), ElabErrorKind::AmbiguousTop(None));
 
-    let marked = "module A() -> (y: out bool) { y = true; }
-        #[top] module B() -> (y: out bool) { y = false; }";
+    let marked = "module A() -> (y: bool) { y = true; }
+        #[top] module B() -> (y: bool) { y = false; }";
     let design = lower_source(marked).unwrap();
     assert_eq!(design.top().name, Symbol::from("B"));
     assert_eq!(design.modules.len(), 1, "unused modules are not elaborated");
 
-    let both = "#[top] module A() -> (y: out bool) { y = true; }
-        #[top] module B() -> (y: out bool) { y = false; }";
+    let both = "#[top] module A() -> (y: bool) { y = true; }
+        #[top] module B() -> (y: bool) { y = false; }";
     assert_eq!(lower_error(both), ElabErrorKind::AmbiguousTop(None));
 }
 
 #[test]
 fn rejects_recursive_instances() {
-    let recursive = "module A() -> (y: out bool) { y = B(); }
-        module B() -> (y: out bool) { y = A(); }
-        #[top] module T() -> (y: out bool) { y = A(); }";
+    let recursive = "module A() -> (y: bool) { y = B(); }
+        module B() -> (y: bool) { y = A(); }
+        #[top] module T() -> (y: bool) { y = A(); }";
     assert_eq!(
         lower_error(recursive),
         ElabErrorKind::ElaborationLimit(Limit::Instantiation(Symbol::from("A")))
@@ -198,8 +197,8 @@ fn rejects_recursive_instances() {
 
 #[test]
 fn rejects_duplicate_modules() {
-    let duplicate = "module A() -> (y: out bool) { y = true; }
-        module A() -> (y: out bool) { y = false; }";
+    let duplicate = "module A() -> (y: bool) { y = true; }
+        module A() -> (y: bool) { y = false; }";
     assert_eq!(
         lower_error(duplicate),
         ElabErrorKind::DuplicateName(Symbol::from("A"))
@@ -208,9 +207,8 @@ fn rejects_duplicate_modules() {
 
 #[test]
 fn rejects_clock_port_names_from_instances() {
-    let clock = format!(
-        "{COUNTER} #[top] module Top(clk: in bool) -> (y: out u<4>) {{ y = Counter(clk); }}"
-    );
+    let clock =
+        format!("{COUNTER} #[top] module Top(clk: bool) -> (y: u<4>) {{ y = Counter(clk); }}");
     assert_eq!(
         lower_error(&clock),
         ElabErrorKind::DuplicateName(Symbol::from("clk"))
@@ -219,15 +217,15 @@ fn rejects_clock_port_names_from_instances() {
 
 #[test]
 fn output_named_next() {
-    let library = "module N(a: in bool) -> (next: out bool) { next = !a; }";
+    let library = "module N(a: bool) -> (next: bool) { next = !a; }";
     let read = format!(
-        "{library} #[top] module Top(a: in bool) -> (y: out bool) {{ let n = N(a); y = n.next; }}"
+        "{library} #[top] module Top(a: bool) -> (y: bool) {{ let n = N(a); y = n.next; }}"
     );
     assert_eq!(simulate(&read, &[1]), vec![0]);
     assert_eq!(simulate(&read, &[0]), vec![1]);
 
     let assigned = format!(
-        "{library} #[top] module Top(a: in bool) -> (y: out bool) {{ let n = N(a); n.next = a; y = a; }}"
+        "{library} #[top] module Top(a: bool) -> (y: bool) {{ let n = N(a); n.next = a; y = a; }}"
     );
     assert_eq!(
         lower_error(&assigned),
@@ -235,7 +233,7 @@ fn output_named_next() {
     );
 
     let in_comb = format!(
-        "{library} #[top] module Top(a: in bool) -> (y: out bool) {{ let n = N(a); comb {{ n.next = a; y = a; }} }}"
+        "{library} #[top] module Top(a: bool) -> (y: bool) {{ let n = N(a); comb {{ n.next = a; y = a; }} }}"
     );
     assert_eq!(
         lower_error(&in_comb),
@@ -247,8 +245,8 @@ fn output_named_next() {
 fn rejects_mixed_arguments() {
     let source = |call: &str| {
         format!(
-            "module Add(a: in u<4>, b: in u<4>) -> (sum: out u<5>) {{ sum = a + b; }}
-            #[top] module Top(p: in u<4>, q: in u<4>) -> (y: out u<5>) {{ y = {call}; }}"
+            "module Add(a: u<4>, b: u<4>) -> (sum: u<5>) {{ sum = a + b; }}
+            #[top] module Top(p: u<4>, q: u<4>) -> (y: u<5>) {{ y = {call}; }}"
         )
     };
     for (call, mixed) in [("Add(a: p, q)", "q"), ("Add(p, b: q)", "b: q")] {
@@ -266,14 +264,14 @@ fn rejects_mixed_arguments() {
 
 #[test]
 fn instances_without_outputs() {
-    let sink = "module Sink(a: in bool) -> () {}";
+    let sink = "module Sink(a: bool) -> () {}";
     for body in ["Sink(a); y = a;", "y = a; Sink(a)"] {
-        let source = format!("{sink} #[top] module Top(a: in bool) -> (y: out bool) {{ {body} }}");
+        let source = format!("{sink} #[top] module Top(a: bool) -> (y: bool) {{ {body} }}");
         let design = lower_source(&source).unwrap();
         assert_eq!(design.top().instances.len(), 1, "{source}");
     }
 
-    let read = format!("{sink} #[top] module Top(a: in bool) -> (y: out bool) {{ y = Sink(a); }}");
+    let read = format!("{sink} #[top] module Top(a: bool) -> (y: bool) {{ y = Sink(a); }}");
     let error = lower_source(&read).expect_err("an instance without outputs has no value");
     assert_eq!(
         error.kind.to_string(),
@@ -283,7 +281,7 @@ fn instances_without_outputs() {
 
 #[test]
 fn unnamed_instances_read_as_their_module() {
-    let undriven = format!("{COUNTER} #[top] module Top() -> (y: out u<4>) {{ y = Counter(); }}");
+    let undriven = format!("{COUNTER} #[top] module Top() -> (y: u<4>) {{ y = Counter(); }}");
     assert_eq!(
         lower_error(&undriven).to_string(),
         "input `en` of `Counter` has no argument"
@@ -291,7 +289,7 @@ fn unnamed_instances_read_as_their_module() {
 
     let other = format!(
         "domain Other {{ clock: clk2, reset: none }} {COUNTER}
-        #[top] module Top(en: in bool @Other) -> (y: out u<4>) {{ y = Counter(en); }}"
+        #[top] module Top(en: bool @Other) -> (y: u<4>) {{ y = Counter(en); }}"
     );
     let error = lower_source(&other).unwrap_err();
     let labels: Vec<&str> = error
@@ -306,7 +304,7 @@ fn unnamed_instances_read_as_their_module() {
 fn named_instances_read_as_their_name() {
     let source = format!(
         "domain Other {{ clock: clk2, reset: none }} {COUNTER}
-        #[top] module Top(en: in bool @Other) -> (y: out u<4>) {{ let ctr = Counter(en); y = ctr; }}"
+        #[top] module Top(en: bool @Other) -> (y: u<4>) {{ let ctr = Counter(en); y = ctr; }}"
     );
     let error = lower_source(&source).unwrap_err();
     let labels: Vec<&str> = error
@@ -319,17 +317,17 @@ fn named_instances_read_as_their_name() {
 
 #[test]
 fn input_counts_read_correctly() {
-    let one = "module Inc(a: in u<8>) -> (y: out u<8>) { y = a; }
+    let one = "module Inc(a: u<8>) -> (y: u<8>) { y = a; }
         #[top]
-        module T(p: in u<8>, q: in u<8>) -> (y: out u<8>) { y = Inc(p, q); }";
+        module T(p: u<8>, q: u<8>) -> (y: u<8>) { y = Inc(p, q); }";
     assert_eq!(
         lower_error(one).to_string(),
         "`Inc` takes 1 argument, found 2"
     );
 
-    let two = "module Add(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a +% b; }
+    let two = "module Add(a: u<8>, b: u<8>) -> (y: u<8>) { y = a +% b; }
         #[top]
-        module T(p: in u<8>) -> (y: out u<8>) { y = Add(p, p, p); }";
+        module T(p: u<8>) -> (y: u<8>) { y = Add(p, p, p); }";
     assert_eq!(
         lower_error(two).to_string(),
         "`Add` takes 2 arguments, found 3"
@@ -338,13 +336,13 @@ fn input_counts_read_correctly() {
 
 #[test]
 fn a_typed_instance_let_infers_from_its_type() {
-    let source = "module Pass<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+    let source = "module Pass<const W: uint>(a: u<W>) -> (y: u<W>) { y = a; }
         #[top]
-        module Top(p: in u<4>) -> (y: out u<4>) { let s: u<4> = Pass(p); y = s; }";
+        module Top(p: u<4>) -> (y: u<4>) { let s: u<4> = Pass(p); y = s; }";
     assert_eq!(simulate(source, &[3]), [3]);
 
-    let late = "module Pass<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+    let late = "module Pass<const W: uint>(a: u<W>) -> (y: u<W>) { y = a; }
         #[top]
-        module Top(p: in u<4>) -> (y: out u<4>) { y = s; let s: u<4> = Pass(p); }";
+        module Top(p: u<4>) -> (y: u<4>) { y = s; let s: u<4> = Pass(p); }";
     assert_eq!(simulate(late, &[5]), [5]);
 }

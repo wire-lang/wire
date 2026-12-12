@@ -14,8 +14,8 @@ fn popcount(x: u<8>, const lo: uint, const n: uint) -> u<4> {
     popcount(x, lo, half) +% popcount(x, lo + half, n - half)
 }
 
-module Functions(a: in u<8>, b: in u<8>) -> (
-    big: out u<8>, ones: out u<4>, bits: out u<clog2(WIDTH)>, mean: out u<8>
+module Functions(a: u<8>, b: u<8>) -> (
+    big: u<8>, ones: u<4>, bits: u<clog2(WIDTH)>, mean: u<8>
 ) {
     big = max(a, b);
     ones = popcount(a, 0, 8);

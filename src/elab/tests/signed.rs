@@ -3,12 +3,12 @@ use super::*;
 #[test]
 fn signed_arithmetic_grows_and_sign_extends() {
     let outputs = simulate(
-        "module M(a: in s<4>, b: in s<4>) -> (
-            sum: out s<5>,
-            difference: out s<5>,
-            product: out s<8>,
-            wide: out s<8>,
-            low: out s<2>,
+        "module M(a: s<4>, b: s<4>) -> (
+            sum: s<5>,
+            difference: s<5>,
+            product: s<8>,
+            wide: s<8>,
+            low: s<2>,
         ) {
             sum = a + b;
             difference = a - b;
@@ -33,8 +33,8 @@ fn signed_arithmetic_grows_and_sign_extends() {
 #[test]
 fn unsigned_subtraction_and_negation_are_signed() {
     let outputs = simulate(
-        "module M(a: in u<4>, b: in u<4>)
-            -> (difference: out s<5>, negated: out s<5>, widened: out s<5>) {
+        "module M(a: u<4>, b: u<4>)
+            -> (difference: s<5>, negated: s<5>, widened: s<5>) {
             difference = a - b;
             negated = -a;
             widened = b as s<5>;
@@ -48,12 +48,12 @@ fn unsigned_subtraction_and_negation_are_signed() {
 fn comparisons_follow_signedness() {
     // 0b1000 is 8 as a u<4> but -8 as an s<4>.
     let outputs = simulate(
-        "module M(ua: in u<4>, ub: in u<4>, sa: in s<4>, sb: in s<4>, wide: in s<8>) -> (
-            unsigned_less: out bool,
-            signed_less: out bool,
-            greater: out bool,
-            at_least: out bool,
-            extended: out bool,
+        "module M(ua: u<4>, ub: u<4>, sa: s<4>, sb: s<4>, wide: s<8>) -> (
+            unsigned_less: bool,
+            signed_less: bool,
+            greater: bool,
+            at_least: bool,
+            extended: bool,
         ) {
             unsigned_less = ua < ub;
             signed_less = sa < sb;
@@ -69,7 +69,7 @@ fn comparisons_follow_signedness() {
 #[test]
 fn signed_literals_are_range_checked() {
     let outputs = simulate(
-        "module M() -> (low: out s<4>, high: out s<4>, one: out s<1>, min: out s<64>) {
+        "module M() -> (low: s<4>, high: s<4>, one: s<1>, min: s<64>) {
             low = -8;
             high = 7;
             one = -1;
@@ -81,23 +81,23 @@ fn signed_literals_are_range_checked() {
 
     let cases = [
         (
-            "module M() -> (y: out s<4>) { y = -9; }",
+            "module M() -> (y: s<4>) { y = -9; }",
             ElabErrorKind::ValueOutOfRange { ty: Ty::S(4) },
         ),
         (
-            "module M() -> (y: out s<4>) { y = 8; }",
+            "module M() -> (y: s<4>) { y = 8; }",
             ElabErrorKind::ValueOutOfRange { ty: Ty::S(4) },
         ),
         (
-            "module M(a: in u<4>) -> (y: out u<4>) { y = a +% -1; }",
+            "module M(a: u<4>) -> (y: u<4>) { y = a +% -1; }",
             ElabErrorKind::ValueOutOfRange { ty: Ty::U(4) },
         ),
         (
-            "module M() -> (y: out bool) { let x = -1; y = true; }",
+            "module M() -> (y: bool) { let x = -1; y = true; }",
             ElabErrorKind::UnsizedValue,
         ),
         (
-            "module M() -> (y: out bool) { y = 99999999999999999999999; }",
+            "module M() -> (y: bool) { y = 99999999999999999999999; }",
             ElabErrorKind::IntegerAsBool,
         ),
     ];
@@ -111,19 +111,19 @@ fn signedness_errors_suggest_a_widening_cast() {
     let message = |source| lower_source(source).unwrap_err().to_string();
 
     assert_eq!(
-        message("module M(a: in u<4>, b: in s<4>) -> (y: out bool) { y = a < b; }"),
+        message("module M(a: u<4>, b: s<4>) -> (y: bool) { y = a < b; }"),
         "cannot mix u<4> and s<4>; widen the unsigned side with `as s<5>`"
     );
     assert_eq!(
-        message("module M(a: in s<8>, b: in u<4>) -> (y: out bool) { y = a < b; }"),
+        message("module M(a: s<8>, b: u<4>) -> (y: bool) { y = a < b; }"),
         "cannot mix s<8> and u<4>; widen the unsigned side with `as s<5>`"
     );
     assert_eq!(
-        message("module M(a: in u<64>, b: in s<4>) -> (y: out bool) { y = a < b; }"),
+        message("module M(a: u<64>, b: s<4>) -> (y: bool) { y = a < b; }"),
         "cannot mix u<64> and s<4>; widen the unsigned side with `as s<65>`"
     );
     assert_eq!(
-        message("module M(a: in u<65536>, b: in s<4>) -> (y: out bool) { y = a < b; }"),
+        message("module M(a: u<65536>, b: s<4>) -> (y: bool) { y = a < b; }"),
         "cannot mix u<65536> and s<4>"
     );
 }
@@ -132,35 +132,35 @@ fn signedness_errors_suggest_a_widening_cast() {
 fn rejects_mixed_signedness_and_lossy_signed_casts() {
     let cases = [
         (
-            "module M(a: in u<4>, b: in s<4>) -> (y: out bool) { y = a < b; }",
+            "module M(a: u<4>, b: s<4>) -> (y: bool) { y = a < b; }",
             ElabErrorKind::SignednessMismatch {
                 left: Ty::U(4),
                 right: Ty::S(4),
             },
         ),
         (
-            "module M(a: in s<4>, b: in u<4>) -> (y: out s<5>) { y = a + b; }",
+            "module M(a: s<4>, b: u<4>) -> (y: s<5>) { y = a + b; }",
             ElabErrorKind::SignednessMismatch {
                 left: Ty::S(4),
                 right: Ty::U(4),
             },
         ),
         (
-            "module M(a: in u<4>) -> (y: out s<4>) { y = a as s<4>; }",
+            "module M(a: u<4>) -> (y: s<4>) { y = a as s<4>; }",
             ElabErrorKind::InvalidCast {
                 from: Ty::U(4),
                 to: Ty::S(4),
             },
         ),
         (
-            "module M(a: in s<4>) -> (y: out u<8>) { y = a as u<8>; }",
+            "module M(a: s<4>) -> (y: u<8>) { y = a as u<8>; }",
             ElabErrorKind::InvalidCast {
                 from: Ty::S(4),
                 to: Ty::U(8),
             },
         ),
         (
-            "module M(a: in bool) -> (y: out bool) { y = a < a; }",
+            "module M(a: bool) -> (y: bool) { y = a < a; }",
             ElabErrorKind::NotInteger(Ty::Bool),
         ),
     ];

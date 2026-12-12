@@ -6,8 +6,8 @@ use crate::elab::error::TypeWidth;
 #[test]
 fn values_can_be_wider_than_64_bits() {
     let module = lower_source(
-        "module Wide(a: in u<64>, b: in u<64>)
-            -> (sum: out u<65>, product: out u<128>, big: out u<100>) {
+        "module Wide(a: u<64>, b: u<64>)
+            -> (sum: u<65>, product: u<128>, big: u<100>) {
             sum = a + b;
             product = a * b;
             big = 0x8000000000000000000000001;
@@ -36,7 +36,7 @@ fn values_can_be_wider_than_64_bits() {
 
 #[test]
 fn wide_literals_are_range_checked() {
-    let error = lower_error("module M() -> (y: out u<99>) { y = 0x8000000000000000000000001; }");
+    let error = lower_error("module M() -> (y: u<99>) { y = 0x8000000000000000000000001; }");
     assert_eq!(error, ElabErrorKind::ValueOutOfRange { ty: Ty::U(99) });
 }
 
@@ -56,10 +56,7 @@ fn invalid_width(ty: &str, width: u64) -> ElabErrorKind {
 
 #[test]
 fn a_type_has_1_to_65536_bits() {
-    lower_source(
-        "module M(a: in [u<8>; 8192], b: in s<65536>) -> (y: out [u<8>; 8192]) { y = a; }",
-    )
-    .unwrap();
+    lower_source("module M(a: [u<8>; 8192], b: s<65536>) -> (y: [u<8>; 8192]) { y = a; }").unwrap();
 
     for (ty, width, message) in [
         (
@@ -93,7 +90,7 @@ fn a_type_has_1_to_65536_bits() {
             "`(u<65536>, bool)` is 65537 bits wide; a hardware type is at most 65536 bits wide",
         ),
     ] {
-        let source = format!("module M(a: in {ty}) -> (y: out bool) {{ y = true; }}");
+        let source = format!("module M(a: {ty}) -> (y: bool) {{ y = true; }}");
         assert_eq!(
             width_error(&source),
             (invalid_width(ty, width), ty, message.to_string()),
@@ -105,7 +102,7 @@ fn a_type_has_1_to_65536_bits() {
 #[test]
 fn structs_and_enums_have_at_most_65536_bits() {
     let source = "struct Big { a: u<65536>, b: bool }
-        module M(a: in Big) -> (y: out bool) { y = a.b; }";
+        module M(a: Big) -> (y: bool) { y = a.b; }";
     assert_eq!(
         width_error(source),
         (
@@ -116,7 +113,7 @@ fn structs_and_enums_have_at_most_65536_bits() {
     );
 
     let source = "enum Wide<const W: uint> { Word(u<W>), Empty }
-        module M(a: in Wide<65536>) -> (y: out bool) { y = true; }";
+        module M(a: Wide<65536>) -> (y: bool) { y = true; }";
     assert_eq!(
         width_error(source),
         (
@@ -130,13 +127,13 @@ fn structs_and_enums_have_at_most_65536_bits() {
 
 #[test]
 fn a_wide_value_has_at_most_65536_bits() {
-    let source = "module M(a: in u<8>) -> (y: out bool) { let x = [a; 8193]; y = true; }";
+    let source = "module M(a: u<8>) -> (y: bool) { let x = [a; 8193]; y = true; }";
     let (kind, text, _) = width_error(source);
     assert_eq!(kind, invalid_width("[u<8>; 8193]", 65544));
     assert_eq!(text, "[a; 8193]");
 
     // The width counts the payload as well as a tag that alone is too wide.
     let source = "enum Big { Small = 1 << 65536, Word(u<8>) }
-        module M(a: in Big) -> (y: out bool) { y = true; }";
+        module M(a: Big) -> (y: bool) { y = true; }";
     assert_eq!(width_error(source).0, invalid_width("Big", 65545));
 }

@@ -11,8 +11,8 @@ fn program(crossing: bool, attributes: &str, body: &str) -> String {
     let crossing = if crossing { "#[crossing]" } else { "" };
     format!(
         "{RD} {crossing}
-        module M(we: in bool, wa: in u<2>, wd: in u<8>, ra: in u<2> @Rd, sa: in u<2>)
-            -> (y: out u<8> @Rd) {{
+        module M(we: bool, wa: u<2>, wd: u<8>, ra: u<2> @Rd, sa: u<2>)
+            -> (y: u<8> @Rd) {{
             {attributes}
             mem m: [u<8>; 4];
             comb {{ if we {{ m.write(wa, wd); }} }}
@@ -125,7 +125,7 @@ fn a_read_in_another_domain_is_not_in_the_memorys() {
 
 #[test]
 fn writes_stay_in_the_memorys_domain() {
-    let rd = "module M(we: in bool, wa: in u<2>, wd: in u<8> @Rd) -> (y: out u<8>) {
+    let rd = "module M(we: bool, wa: u<2>, wd: u<8> @Rd) -> (y: u<8>) {
         mem m: [u<8>; 4];
         comb { if we { m.write(wa, wd); } }
         y = m.read(wa);
@@ -139,8 +139,8 @@ fn writes_stay_in_the_memorys_domain() {
 
     let enable = format!(
         "{RD} #[crossing] {}",
-        rd.replace("wd: in u<8> @Rd", "wd: in u<8>")
-            .replace("we: in bool", "we: in bool @Rd")
+        rd.replace("wd: u<8> @Rd", "wd: u<8>")
+            .replace("we: bool", "we: bool @Rd")
     );
     assert!(matches!(
         lower_error(&enable),
@@ -152,7 +152,7 @@ fn writes_stay_in_the_memorys_domain() {
 fn a_rom_read_from_another_domain_uses_only_that_domain() {
     let source = format!(
         "{RD} #[crossing]
-        module M(ra: in u<2> @Rd) -> (y: out u<8> @Rd) {{
+        module M(ra: u<2> @Rd) -> (y: u<8> @Rd) {{
             mem m: [u<8>; 4] = [1, 2, 3, 4];
             y = m.read(ra);
         }}"
@@ -167,8 +167,8 @@ fn a_rom_read_from_another_domain_uses_only_that_domain() {
 /// the other there.
 const RACE: &str = "domain Rd { clock: rclk, period_ps: 15_000 }
 #[crossing]
-module M(we: in bool, wa: in u<2>, wd: in [u<4>; 2], mask: in [bool; 2], ra: in u<2> @Rd)
-    -> (s: out [u<4>; 2] @Rd, a: out [u<4>; 2] @Rd) {
+module M(we: bool, wa: u<2>, wd: [u<4>; 2], mask: [bool; 2], ra: u<2> @Rd)
+    -> (s: [u<4>; 2] @Rd, a: [u<4>; 2] @Rd) {
     mem m: [[u<4>; 2]; 4] = [[1, 1], [2, 2], [3, 3], [4, 4]];
     #[read(async)]
     mem n: [[u<4>; 2]; 4] = [[1, 1], [2, 2], [3, 3], [4, 4]];
@@ -245,7 +245,7 @@ fn a_read_whose_address_depends_on_it_is_in_the_addresses_domain() {
     let source = |address: &str| {
         format!(
             "{RD} #[crossing]
-            module M(we: in bool, wa: in u<2>, wd: in u<2>, k: in u<2> @Rd) -> (y: out u<2>) {{
+            module M(we: bool, wa: u<2>, wd: u<2>, k: u<2> @Rd) -> (y: u<2>) {{
                 mem m: [u<2>; 4] = [1, 2, 3, 0];
                 comb {{ if we {{ m.write(wa, wd); }} }}
                 let r: u<2>;

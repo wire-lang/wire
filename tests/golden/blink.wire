@@ -6,7 +6,7 @@ domain Board {
     period_ps: 20_000,
 }
 
-module Counter(en: in bool) -> (count: out u<4>, wrap: out bool) @Board {
+module Counter(en: bool) -> (count: u<4>, wrap: bool) @Board {
     reg c: u<4> = 0;
     comb {
         wrap = false;
@@ -19,7 +19,7 @@ module Counter(en: in bool) -> (count: out u<4>, wrap: out bool) @Board {
 }
 
 #[top]
-module Blink(en: in bool) -> (leds: out u<4>, tick: out bool) @Board {
+module Blink(en: bool) -> (leds: u<4>, tick: bool) @Board {
     let ctr = Counter(en);
     leds = ctr.count;
     tick = ctr.wrap;

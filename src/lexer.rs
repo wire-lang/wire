@@ -771,7 +771,7 @@ mod tests {
     fn lexes_a_counter_module() {
         assert_eq!(
             tokens(
-                "module Counter(en: in bool) -> (count: out u<8>) @Sys \
+                "module Counter(en: bool) -> (count: u<8>) @Sys \
                  { reg c: u<8> = 0; c.next = c +% 1; count = c; }"
             ),
             vec![
@@ -780,14 +780,12 @@ mod tests {
                 Token::LeftParen,
                 ident("en"),
                 Token::Colon,
-                ident("in"),
                 ident("bool"),
                 Token::RightParen,
                 Token::Arrow,
                 Token::LeftParen,
                 ident("count"),
                 Token::Colon,
-                ident("out"),
                 ident("u"),
                 Token::Less,
                 dec(8),

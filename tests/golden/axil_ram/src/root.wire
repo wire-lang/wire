@@ -58,7 +58,7 @@ pub module AxilRam<
     const STRB_WIDTH: uint = DATA_WIDTH / 8,
     const PIPELINE_OUTPUT: bool = false,
 >(
-    s_axil: in AxiLite<DATA_WIDTH, ADDR_WIDTH, STRB_WIDTH>,
+    s_axil: AxiLite<DATA_WIDTH, ADDR_WIDTH, STRB_WIDTH>,
 ) {
     /// The bits one write strobe covers.
     const LANE_WIDTH: uint = DATA_WIDTH / STRB_WIDTH;

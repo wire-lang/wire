@@ -3,9 +3,9 @@ use crate::elab::error::{DomainClash, GenericProblem};
 
 const BOARD: &str = "domain Board { clock: bclk, reset: none }";
 
-const INV: &str = "module Inv<domain D>(a: in bool @D) -> (y: out bool @D) { y = !a; }";
+const INV: &str = "module Inv<domain D>(a: bool @D) -> (y: bool @D) { y = !a; }";
 
-const FLOP: &str = "module Flop<domain D>(a: in bool) -> (y: out bool) @D {
+const FLOP: &str = "module Flop<domain D>(a: bool) -> (y: bool) @D {
     reg r: bool = false;
     r.next = a;
     y = r;
@@ -47,7 +47,7 @@ fn mismatch(expected: &str, actual: &str) -> ElabErrorKind {
 fn infers_domains_from_inputs() {
     let board = format!(
         "{BOARD} {INV}
-        #[top] module Top(x: in bool @Board) -> (y: out bool @Board) {{ y = Inv(x); }}"
+        #[top] module Top(x: bool @Board) -> (y: bool @Board) {{ y = Inv(x); }}"
     );
     assert_eq!(
         written(&lower_source(&board).unwrap()),
@@ -55,13 +55,13 @@ fn infers_domains_from_inputs() {
     );
     assert_eq!(simulate(&board, &[1]), [0]);
 
-    let sys = format!("{INV} #[top] module Top(b: in bool) -> (z: out bool) {{ z = Inv(b); }}");
+    let sys = format!("{INV} #[top] module Top(b: bool) -> (z: bool) {{ z = Inv(b); }}");
     assert_eq!(written(&lower_source(&sys).unwrap()), ["Inv::<Sys>", "Top"]);
 
     let both = format!(
         "{BOARD} {INV}
         #[top]
-        module Top(x: in bool @Board, b: in bool) -> (y: out bool @Board, z: out bool) {{
+        module Top(x: bool @Board, b: bool) -> (y: bool @Board, z: bool) {{
             y = Inv(x);
             z = Inv(b);
         }}"
@@ -73,7 +73,7 @@ fn infers_domains_from_inputs() {
 
     let nested = format!(
         "{BOARD} {INV}
-        #[top] module Top(x: in bool @Board) -> (y: out bool @Board) {{ y = Inv(Inv(x)); }}"
+        #[top] module Top(x: bool @Board) -> (y: bool @Board) {{ y = Inv(Inv(x)); }}"
     );
     let design = lower_source(&nested).unwrap();
     assert_eq!(written(&design), ["Inv::<Board>", "Top"]);
@@ -85,12 +85,12 @@ fn infers_domains_from_inputs() {
 fn infers_domains_from_outside_the_instance() {
     let output = format!(
         "{BOARD}
-        module Lfsr<domain D>() -> (state: out u<8>) @D {{
+        module Lfsr<domain D>() -> (state: u<8>) @D {{
             reg s: u<8> = 1;
             s.next = (s << 1) | ((s[7] ^ s[5] ^ s[4] ^ s[3]) as u<8>);
             state = s;
         }}
-        #[top] module Top() -> (state: out u<8> @Board) {{ state = Lfsr(); }}"
+        #[top] module Top() -> (state: u<8> @Board) {{ state = Lfsr(); }}"
     );
     let design = lower_source(&output).unwrap();
     assert_eq!(written(&design), ["Lfsr::<Board>", "Top"]);
@@ -99,7 +99,7 @@ fn infers_domains_from_outside_the_instance() {
 
     let operation = format!(
         "{BOARD} {INV}
-        #[top] module Top(b: in bool @Board) -> (y: out bool @Board) {{ y = Inv(true) & b; }}"
+        #[top] module Top(b: bool @Board) -> (y: bool @Board) {{ y = Inv(true) & b; }}"
     );
     assert_eq!(
         written(&lower_source(&operation).unwrap()),
@@ -126,7 +126,7 @@ fn instances_feeding_each_other() {
         (callee, callee + "Flop".len() as u32)
     );
 
-    let read = source("z: out bool @Board", "z = f.y;");
+    let read = source("z: bool @Board", "z = f.y;");
     let design = lower_source(&read).unwrap();
     assert_eq!(written(&design), ["Flop::<Board>", "Top"]);
     assert_eq!(design.top().instances.len(), 2);
@@ -136,9 +136,9 @@ fn instances_feeding_each_other() {
 fn conflicting_connections() {
     let source = format!(
         "{BOARD}
-        module Both<domain D>(a: in bool @D, b: in bool @D) -> (y: out bool @D) {{ y = a & b; }}
+        module Both<domain D>(a: bool @D, b: bool @D) -> (y: bool @D) {{ y = a & b; }}
         #[top]
-        module Top(xb: in bool @Board, ys: in bool) -> (y: out bool @Board) {{
+        module Top(xb: bool @Board, ys: bool) -> (y: bool @Board) {{
             let both = Both(xb, ys);
             y = xb;
         }}"
@@ -161,7 +161,7 @@ fn conflicting_connections() {
 
     let explicit = format!(
         "{BOARD} {INV}
-        #[top] module Top(xb: in bool @Board) -> (y: out bool) {{ y = Inv::<Sys>(xb); }}"
+        #[top] module Top(xb: bool @Board) -> (y: bool) {{ y = Inv::<Sys>(xb); }}"
     );
     let error = lower_source(&explicit).unwrap_err();
     assert_eq!(error.kind, mismatch("Sys", "Board"));
@@ -179,7 +179,7 @@ fn conflicting_connections() {
 fn operations_infer_before_instance_inputs() {
     let source = format!(
         "{BOARD} {INV}
-        #[top] module Top(xb: in bool @Board, ys: in bool) -> (y: out bool) {{ y = Inv(xb) & ys; }}"
+        #[top] module Top(xb: bool @Board, ys: bool) -> (y: bool) {{ y = Inv(xb) & ys; }}"
     );
     let error = lower_source(&source).unwrap_err();
     assert_eq!(error.kind, mismatch("Sys", "Board"));
@@ -204,7 +204,7 @@ fn explicit_instances_are_named_as_written() {
         "domain Fast {{ clock: fclk, reset: none }}
         {INV}
         #[crossing]
-        module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {{
+        module Sync2<domain Src, domain Dst>(a: bool @Src) -> (y: bool @Dst) {{
             reg s1: bool @Dst = false;
             reg s2: bool @Dst = false;
             s1.next = a;
@@ -212,7 +212,7 @@ fn explicit_instances_are_named_as_written() {
             y = s2;
         }}
         #[top]
-        module Top(go: in bool) -> (seen: out bool @Fast) {{ seen = Sync2(Inv::<Fast>(go)); }}"
+        module Top(go: bool) -> (seen: bool @Fast) {{ seen = Sync2(Inv::<Fast>(go)); }}"
     );
     let error = lower_source(&source).unwrap_err();
     assert_eq!(error.kind, mismatch("Fast", "Sys"));
@@ -232,7 +232,7 @@ fn explicit_instances_are_named_as_written() {
 fn inferred_instances_are_named_with_their_domains() {
     let source = format!(
         "{BOARD} {INV}
-        #[top] module Top(xs: in bool) -> (y: out bool @Board) {{ y = Inv(xs); }}"
+        #[top] module Top(xs: bool) -> (y: bool @Board) {{ y = Inv(xs); }}"
     );
     let error = lower_source(&source).unwrap_err();
     assert_eq!(error.kind, mismatch("Board", "Sys"));
@@ -253,9 +253,8 @@ fn inferred_instances_are_named_with_their_domains() {
 
 #[test]
 fn pending_instances_name_what_is_known() {
-    let source =
-        "module Delay<const W: uint, domain D>(d: in u<W> @D) -> (q: out u<W> @D) { q = d; }
-        #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay::<8>(x: a); }";
+    let source = "module Delay<const W: uint, domain D>(d: u<W> @D) -> (q: u<W> @D) { q = d; }
+        #[top] module Top(a: u<8>) -> (y: u<8>) { y = Delay::<8>(x: a); }";
     assert_eq!(
         lower_error(source).to_string(),
         "`Delay::<8>` has no input `x`"
@@ -268,7 +267,7 @@ fn constant_lets_have_no_domain() {
     let source = format!(
         "{BOARD}
         #[top]
-        module Top(a: in u<4>, b: in u<4> @Board) -> (y: out u<4>, z: out u<4> @Board) {{
+        module Top(a: u<4>, b: u<4> @Board) -> (y: u<4>, z: u<4> @Board) {{
             let k: u<4> = 3;
             y = a +% k;
             z = b +% k;
@@ -293,7 +292,7 @@ fn undetermined_domains_are_uninferred() {
     for callee in ["Inv", "Inv::<_>"] {
         let source = format!(
             "{INV}
-            #[top] module Top() -> (y: out bool) {{ let unused = {callee}(true); y = true; }}"
+            #[top] module Top() -> (y: bool) {{ let unused = {callee}(true); y = true; }}"
         );
         let error = lower_source(&source).unwrap_err();
         assert_eq!(error.kind, uninferred("D"), "{callee}");
@@ -309,26 +308,25 @@ fn undetermined_domains_are_uninferred() {
 fn underscores() {
     let domain = format!(
         "{BOARD}
-        module M<domain D, const W: uint>(a: in u<W> @D) -> (y: out u<W> @D) {{ y = a; }}
-        #[top] module Top(x: in u<8> @Board) -> (y: out u<8> @Board) {{ y = M::<_, 8>(x); }}"
+        module M<domain D, const W: uint>(a: u<W> @D) -> (y: u<W> @D) {{ y = a; }}
+        #[top] module Top(x: u<8> @Board) -> (y: u<8> @Board) {{ y = M::<_, 8>(x); }}"
     );
     assert_eq!(
         written(&lower_source(&domain).unwrap()),
         ["M::<Board, 8>", "Top"]
     );
 
-    let constant = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) { q = d; }
-        #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay::<_>(a); }";
+    let constant = "module Delay<const W: uint>(d: u<W>) -> (q: u<W>) { q = d; }
+        #[top] module Top(a: u<8>) -> (y: u<8>) { y = Delay::<_>(a); }";
     assert_eq!(
         written(&lower_source(constant).unwrap()),
         ["Delay::<8>", "Top"]
     );
-    let unbound = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) { q = d; }
-        #[top] module Top(a: in u<8>) -> (y: out u<8>) { let d = Delay::<_>(3); y = d; }";
+    let unbound = "module Delay<const W: uint>(d: u<W>) -> (q: u<W>) { q = d; }
+        #[top] module Top(a: u<8>) -> (y: u<8>) { let d = Delay::<_>(3); y = d; }";
     assert_eq!(lower_error(unbound), uninferred("W"));
 
-    let built_in =
-        |ty: &str, body: &str| format!("module M(a: in u<8>) -> (y: out {ty}) {{ {body} }}");
+    let built_in = |ty: &str, body: &str| format!("module M(a: u<8>) -> (y: {ty}) {{ {body} }}");
     for (source, parameter) in [
         (built_in("u<_>", "y = a;"), "u"),
         (built_in("s<_>", "y = a;"), "s"),
@@ -349,13 +347,13 @@ fn underscores() {
 #[test]
 fn crossing_modules_infer_both_domains() {
     let source = "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
-        module Counter(en: in bool) -> (wrap: out bool) {
+        module Counter(en: bool) -> (wrap: bool) {
             reg c: u<3> = 0;
             c.next = if en { c +% 1 } else { c };
             wrap = c == 7;
         }
         #[crossing]
-        module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {
+        module Sync2<domain Src, domain Dst>(a: bool @Src) -> (y: bool @Dst) {
             reg s1: bool @Dst = false;
             reg s2: bool @Dst = false;
             s1.next = a;
@@ -363,7 +361,7 @@ fn crossing_modules_infer_both_domains() {
             y = s2;
         }
         #[top]
-        module Top(en: in bool) -> (seen: out bool @Fast) {
+        module Top(en: bool) -> (seen: bool @Fast) {
             let ctr = Counter(en);
             seen = Sync2(ctr.wrap);
         }";
@@ -383,12 +381,12 @@ fn top_domain_parameters_are_still_missing() {
 
 #[test]
 fn comptime_array_arguments_bind_their_length() {
-    let module = "module Last<T, const N: uint>(values: in [T; N]) -> (y: out T) {
+    let module = "module Last<T, const N: uint>(values: [T; N]) -> (y: T) {
             y = values[N - 1];
         }
         fn first<T, const N: uint>(values: [T; N]) -> T { values[0] }
         #[top]
-        module Top() -> (a: out u<8>, b: out u<8>, c: out bool) {
+        module Top() -> (a: u<8>, b: u<8>, c: bool) {
             a = Last(values: [1, 2, 3]);
             b = first([4, 5]);
             c = Last([true, false]);
@@ -396,11 +394,11 @@ fn comptime_array_arguments_bind_their_length() {
     assert_eq!(simulate(module, &[]), [3, 4, 0]);
 
     // A comptime `bool` binds nothing, and nothing else gives `T`.
-    let unbound = "module Last<T, const N: uint>(values: in [T; N]) -> (y: out T) {
+    let unbound = "module Last<T, const N: uint>(values: [T; N]) -> (y: T) {
             y = values[N - 1];
         }
         #[top]
-        module Top() -> (c: out bool) {
+        module Top() -> (c: bool) {
             let v = Last([true, false]);
             c = v;
         }";

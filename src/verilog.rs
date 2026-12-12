@@ -4276,14 +4276,14 @@ mod tests {
     fn every_module_starts_with_its_header_and_the_timescale() {
         let design = compile(
             SourceId::new(0),
-            "module Counter(en: in bool) -> (count: out u<4>) {
+            "module Counter(en: bool) -> (count: u<4>) {
                 reg c: u<4> = 0;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
                 assert c != 15, \"wraps\";
             }
             #[top]
-            module Top(go: in bool) -> (leds: out u<4>) { leds = Counter(en: go); }",
+            module Top(go: bool) -> (leds: u<4>) { leds = Counter(en: go); }",
         )
         .unwrap();
         let modules = emit_verilog(&design);
@@ -4304,7 +4304,7 @@ mod tests {
     #[test]
     fn a_module_with_an_ordering_waives_constant_comparisons() {
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>) -> (y: out bool, z: out u<4>) {
+            "module M(a: u<4>, b: u<4>) -> (y: bool, z: u<4>) {
                 y = a < b;
                 z = a ^ b;
             }",
@@ -4330,7 +4330,7 @@ mod tests {
             "{out}"
         );
 
-        let plain = verilog("module M(a: in u<4>, b: in u<4>) -> (y: out bool) { y = a == b; }");
+        let plain = verilog("module M(a: u<4>, b: u<4>) -> (y: bool) { y = a == b; }");
         assert!(!plain.contains("CMPCONST"), "{plain}");
     }
 
@@ -4338,7 +4338,7 @@ mod tests {
     fn a_one_bit_reverse_is_its_operand() {
         let mut design = compile(
             SourceId::new(0),
-            "module M(a: in bool) -> (y: out bool) { y = a; }",
+            "module M(a: bool) -> (y: bool) { y = a; }",
         )
         .unwrap();
         let module = design.modules.last_mut().unwrap();
@@ -4378,7 +4378,7 @@ mod tests {
     #[test]
     fn unread_signals_are_waived_where_they_are_declared() {
         let out = verilog(
-            "module Spare(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<4>) {
+            "module Spare(a: u<8>, b: u<8>) -> (y: u<8>, z: u<4>) {
                 reg r: u<8> = 0;
                 r.next = a;
                 let spare = a +% 1;
@@ -4396,11 +4396,11 @@ mod tests {
 
     #[test]
     fn a_signal_read_through_slices_is_waived_unless_they_cover_it() {
-        let out = verilog("module Low(x: in u<8>) -> (low: out u<4>) { low = x[3:0]; }");
+        let out = verilog("module Low(x: u<8>) -> (low: u<4>) { low = x[3:0]; }");
         assert!(waived(&out, "input wire [7:0] x,"), "{out}");
 
         let out = verilog(
-            "module Halves(x: in u<8>) -> (low: out u<4>, high: out u<4>) {
+            "module Halves(x: u<8>) -> (low: u<4>, high: u<4>) {
                 low = x[3:0];
                 high = x[7:4];
             }",
@@ -4411,8 +4411,8 @@ mod tests {
     #[test]
     fn sign_extension_replicates_the_top_bit() {
         let out = verilog(
-            "module M(a: in s<4>, b: in s<1>, c: in u<4>)
-                -> (x: out s<8>, y: out s<4>, z: out u<8>) {
+            "module M(a: s<4>, b: s<1>, c: u<4>)
+                -> (x: s<8>, y: s<4>, z: u<8>) {
                 x = a as s<8>;
                 y = b as s<4>;
                 z = c as u<8>;
@@ -4432,8 +4432,8 @@ mod tests {
     #[test]
     fn only_signed_comparisons_use_signed() {
         let out = verilog(
-            "module M(a: in s<4>, b: in s<4>, c: in u<4>, d: in u<4>)
-                -> (signed_less: out bool, unsigned_less: out bool, greater: out bool) {
+            "module M(a: s<4>, b: s<4>, c: u<4>, d: u<4>)
+                -> (signed_less: bool, unsigned_less: bool, greater: bool) {
                 signed_less = a < b;
                 unsigned_less = c < d;
                 greater = a > b;
@@ -4447,8 +4447,8 @@ mod tests {
     #[test]
     fn a_product_multiplies_the_values_its_operands_extend() {
         let out = verilog(
-            "module M(a: in s<18>, b: in s<18>, c: in u<16>, d: in u<16>, e: in s<25>)
-                -> (p: out s<36>, q: out u<32>, m: out s<43>, r: out s<35>, k: out s<23>) {
+            "module M(a: s<18>, b: s<18>, c: u<16>, d: u<16>, e: s<25>)
+                -> (p: s<36>, q: u<32>, m: s<43>, r: s<35>, k: s<23>) {
                 p = a * b;
                 q = c * d;
                 m = e * a;
@@ -4481,8 +4481,8 @@ mod tests {
     #[test]
     fn a_product_never_prints_inside_another_expression() {
         let out = verilog(
-            "module M(a: in s<16>, b: in s<16>, c: in u<8>, d: in u<8>, en: in bool)
-                -> (y: out u<17>, z: out s<32>) {
+            "module M(a: s<16>, b: s<16>, c: u<8>, d: u<8>, en: bool)
+                -> (y: u<17>, z: s<32>) {
                 y = (c * d) + 1;
                 reg acc: s<32> = 0;
                 acc.next = if en { a * b } else { acc };
@@ -4508,7 +4508,7 @@ mod tests {
     #[test]
     fn an_operator_under_an_unsigned_product_keeps_its_width() {
         let out = verilog(
-            "module M(c: in u<8>, d: in u<8>) -> (y: out u<16>, z: out u<16>) {
+            "module M(c: u<8>, d: u<8>) -> (y: u<16>, z: u<16>) {
                 y = (c +% d) * d;
                 z = !c * d;
             }",
@@ -4520,7 +4520,7 @@ mod tests {
     #[test]
     fn a_signed_output_takes_a_product_only_it_reads() {
         let out = verilog(
-            "module M(a: in s<8>, b: in s<8>) -> (p: out s<16>, s: out s<16>, lt: out bool) {
+            "module M(a: s<8>, b: s<8>) -> (p: s<16>, s: s<16>, lt: bool) {
                 p = a * b;
                 s = a * a;
                 lt = (a * b).bits() < (a * a).bits();
@@ -4533,7 +4533,7 @@ mod tests {
         assert!(out.contains("assign p = $signed(p_t0);"), "{out}");
         assert!(out.contains("assign lt = p_t0 < s_t0;"), "{out}");
 
-        let out = verilog("module M(a: in s<8>, b: in s<8>) -> (p: out s<16>) { p = a * b; }");
+        let out = verilog("module M(a: s<8>, b: s<8>) -> (p: s<16>) { p = a * b; }");
         assert!(
             out.contains("assign p = $signed(a_u) * $signed(b_u);"),
             "{out}"
@@ -4543,7 +4543,7 @@ mod tests {
     #[test]
     fn a_multiply_of_mixed_extensions_is_not_a_product() {
         let out = verilog(
-            "module M(a: in s<8>, c: in u<8>) -> (y: out s<16>) {
+            "module M(a: s<8>, c: u<8>) -> (y: s<16>) {
                 y = (a as s<16>) *% (c as s<16>);
             }",
         );
@@ -4556,8 +4556,8 @@ mod tests {
     #[test]
     fn division_and_reductions() {
         let out = verilog(
-            "module M(a: in u<8>, b: in u<8>, c: in s<8>, d: in s<8>)
-                -> (q: out u<8>, sq: out s<9>, x: out bool, y: out bool, z: out bool) {
+            "module M(a: u<8>, b: u<8>, c: s<8>, d: s<8>)
+                -> (q: u<8>, sq: s<9>, x: bool, y: bool, z: bool) {
                 q = a / b;
                 sq = c / d;
                 x = a.any();
@@ -4579,17 +4579,17 @@ mod tests {
 
     #[test]
     fn reverse_concatenates_bit_0_first() {
-        let out = verilog("module M(a: in u<4>) -> (y: out u<4>) { y = a.reverse(); }");
+        let out = verilog("module M(a: u<4>) -> (y: u<4>) { y = a.reverse(); }");
         assert!(out.contains(" = {a[0], a[1], a[2], a[3]};"), "{out}");
 
-        let out = verilog("module M(a: in u<1>) -> (y: out u<1>) { y = a.reverse(); }");
+        let out = verilog("module M(a: u<1>) -> (y: u<1>) { y = a.reverse(); }");
         assert!(!out.contains("{a[0]}"), "{out}");
     }
 
     #[test]
     fn signed_ports_convert_explicitly_at_the_boundary() {
         let out = verilog(
-            "module M(a: in s<4>, b: in u<4>) -> (y: out s<5>, z: out u<4>) {
+            "module M(a: s<4>, b: u<4>) -> (y: s<5>, z: u<4>) {
                 y = a as s<5>;
                 z = b;
             }",
@@ -4608,8 +4608,8 @@ mod tests {
     #[test]
     fn shifts_and_concatenation() {
         let out = verilog(
-            "module M(a: in u<4>, b: in s<4>, n: in u<2>)
-                -> (left: out u<4>, right: out u<4>, arithmetic: out s<4>, both: out u<8>) {
+            "module M(a: u<4>, b: s<4>, n: u<2>)
+                -> (left: u<4>, right: u<4>, arithmetic: s<4>, both: u<8>) {
                 left = a << n;
                 right = a >> n;
                 arithmetic = b >> n;
@@ -4628,7 +4628,7 @@ mod tests {
     #[test]
     fn index_ports_are_plain_vectors() {
         let out = verilog(
-            "module M(at: in Index<10>) -> (ahead: out Index<10>) {
+            "module M(at: Index<10>) -> (ahead: Index<10>) {
                 ahead = at +% 1;
             }",
         );
@@ -4640,7 +4640,7 @@ mod tests {
     #[test]
     fn an_escaped_name_keeps_its_space_in_an_arithmetic_shift() {
         let out = verilog(
-            "module Top(a: in s<8>, b: in u<3>) -> (y: out s<8>) {
+            "module Top(a: s<8>, b: u<3>) -> (y: s<8>) {
                 let new = a +% 1;
                 y = new >> b;
             }",
@@ -4651,7 +4651,7 @@ mod tests {
     #[test]
     fn escaped_memory_addresses_keep_their_space() {
         let out = verilog(
-            "module Top(a: in u<2>, d: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            "module Top(a: u<2>, d: u<8>) -> (y: u<8>, z: u<8>) {
                 let new = a;
                 mem m: [u<8>; 4];
                 #[read(async)] mem n: [u<8>; 4];
@@ -4670,7 +4670,7 @@ mod tests {
     #[test]
     fn keyword_names_are_escaped() {
         let out = verilog(
-            "module M(wire: in u<4>, logic: in s<4>) -> (bit: out bool, ok: out s<4>) {
+            "module M(wire: u<4>, logic: s<4>) -> (bit: bool, ok: s<4>) {
                 bit = wire[0];
                 ok = logic;
             }",
@@ -4686,8 +4686,8 @@ mod tests {
     #[test]
     fn escaped_names_have_one_terminating_space() {
         let out = verilog(
-            "module logic(bit: in bool, byte: in u<4>, int: in u<2>, begin: in bool)
-                -> (wire: out u<4>, end: out bool) {
+            "module logic(bit: bool, byte: u<4>, int: u<2>, begin: bool)
+                -> (wire: u<4>, end: bool) {
                 wire = if bit { byte } else { byte << int };
                 end = bit & begin;
             }",
@@ -4725,7 +4725,7 @@ mod tests {
         // The sum the register loads, which the output reads too, is the
         // output's first temporary. It would be `y_t0`, like the input.
         let out = verilog(
-            "module M(y_t0: in u<4>, b: in u<4>) -> (y: out u<4>) {
+            "module M(y_t0: u<4>, b: u<4>) -> (y: u<4>) {
                 reg r: u<4> = 0;
                 r.next = y_t0 +% b;
                 y = r ^ (y_t0 +% b);
@@ -4739,7 +4739,7 @@ mod tests {
     #[test]
     fn registers_and_lets_keep_their_names() {
         let out = verilog(
-            "module M(a: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>) -> (y: u<4>) {
                 reg count: u<4> = 0;
                 let sum: u<4> = count +% a;
                 let wire = sum;
@@ -4757,7 +4757,7 @@ mod tests {
         assert!(out.contains("assign y = count;"), "{out}");
 
         let out = verilog(
-            "module M(a: in bool) -> (y: out bool) {
+            "module M(a: bool) -> (y: bool) {
                 reg logic: bool = false;
                 let wire = logic ^ a;
                 logic.next = wire;
@@ -4789,7 +4789,7 @@ mod tests {
     fn stage_registers_yield_written_names() {
         let out = verilog(
             "pipeline p(a: u<8>) -> u<8> latency 1 { stage; let a_s1 = a +% 1; a_s1 }
-            module M(a: in u<8>) -> (y: out u<8>) { y = p(a); }",
+            module M(a: u<8>) -> (y: u<8>) { y = p(a); }",
         );
         assert!(out.contains("reg [7:0] a_s1_1;"), "{out}");
         assert!(out.contains("wire [7:0] a_s1 = "), "{out}");
@@ -4799,7 +4799,7 @@ mod tests {
     fn source_names_avoid_clock_and_reset_ports() {
         // `_t3` is reserved before temporaries, which then avoid it.
         let out = verilog(
-            "module M(a: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>) -> (y: u<4>) {
                 reg clk: u<4> = 0;
                 let rst = clk +% a;
                 let _t3 = rst;
@@ -4818,7 +4818,7 @@ mod tests {
 
     #[test]
     fn wide_constants_are_written_in_full() {
-        let out = verilog("module M() -> (y: out u<100>) { y = 0x8000000000000000000000001; }");
+        let out = verilog("module M() -> (y: u<100>) { y = 0x8000000000000000000000001; }");
         assert!(
             out.contains("assign y = 100'h8000000000000000000000001;"),
             "{out}"
@@ -4828,7 +4828,7 @@ mod tests {
     #[test]
     fn array_ports_are_flat_vectors() {
         let out = verilog(
-            "module M(words: in [u<8>; 4], at: in Index<4>) -> (picked: out u<8>) {
+            "module M(words: [u<8>; 4], at: Index<4>) -> (picked: u<8>) {
                 picked = words[at];
             }",
         );
@@ -4845,7 +4845,7 @@ mod tests {
     fn struct_ports_are_flat_vectors() {
         let out = verilog(
             "struct P { x: u<4>, y: bool }
-            module M(p: in P) -> (y: out u<4>) { y = p.x; }",
+            module M(p: P) -> (y: u<4>) { y = p.x; }",
         );
         assert!(out.contains("input wire [4:0] p"), "{out}");
     }
@@ -4853,7 +4853,7 @@ mod tests {
     #[test]
     fn other_element_widths_scale_the_index_by_multiplying() {
         let out = verilog(
-            "module M(words: in [u<3>; 5], at: in Index<5>) -> (picked: out u<3>) {
+            "module M(words: [u<3>; 5], at: Index<5>) -> (picked: u<3>) {
                 picked = words[at];
             }",
         );
@@ -4889,11 +4889,11 @@ mod tests {
     fn the_header_names_the_module_as_written_and_its_file() {
         let root = "use a::Delay;
             #[top]
-            module Top(x: in u<8>) -> (y: out u<8>, z: out u<4>) {
+            module Top(x: u<8>) -> (y: u<8>, z: u<4>) {
                 y = Delay::<8>(x: x);
                 z = Delay::<4>(x: x[3:0]);
             }";
-        let a = "pub module Delay<const N: uint>(x: in u<N>) -> (y: out u<N>) {
+        let a = "pub module Delay<const N: uint>(x: u<N>) -> (y: u<N>) {
                 reg r: u<N> = 0;
                 r.next = x;
                 y = r;
@@ -4920,7 +4920,7 @@ mod tests {
             domain Fast { clock: fast_clk }
             #[top]
             #[crossing]
-            module Top(x: in bool @Fast) -> (y: out bool) { y = Sync2::<Fast, Sys>(x: x); }",
+            module Top(x: bool @Fast) -> (y: bool) { y = Sync2::<Fast, Sys>(x: x); }",
         );
         assert!(
             out.contains("// Sync2::<Fast, Sys>  (<std>/cdc.wire)\n"),
@@ -4955,12 +4955,12 @@ mod tests {
     #[test]
     fn an_edit_to_one_module_leaves_the_others_as_they_were() {
         let root = "use a::Count;
-            module Gate(x: in u<4>) -> (y: out bool) { y = x == 9; }
+            module Gate(x: u<4>) -> (y: bool) { y = x == 9; }
             #[top]
-            module Top(en: in bool) -> (y: out bool) { y = Gate(x: Count(en: en)); }";
+            module Top(en: bool) -> (y: bool) { y = Gate(x: Count(en: en)); }";
         let count = |step: u32| {
             format!(
-                "\n\n// counts by {step}\npub module Count(en: in bool) -> (y: out u<4>) {{
+                "\n\n// counts by {step}\npub module Count(en: bool) -> (y: u<4>) {{
                     reg c: u<4> = 0;
                     c.next = if en {{ c +% {step} }} else {{ c }};
                     y = c;
@@ -4981,12 +4981,12 @@ mod tests {
     #[test]
     fn a_wide_instance_has_one_connection_per_line() {
         let out = verilog(
-            "module Wide(first_long_input_name: in u<8>, second_long_input_name: in u<8>)
-                -> (first_long_output_name: out u<8>) {
+            "module Wide(first_long_input_name: u<8>, second_long_input_name: u<8>)
+                -> (first_long_output_name: u<8>) {
                 first_long_output_name = first_long_input_name ^ second_long_input_name;
             }
             #[top]
-            module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+            module Top(a: u<8>, b: u<8>) -> (y: u<8>) {
                 y = Wide(first_long_input_name: a, second_long_input_name: b);
             }",
         );
@@ -5007,7 +5007,7 @@ mod tests {
     fn consecutive_waived_declarations_share_one_pair_of_pragmas() {
         let out = verilog(
             "#[top]
-            module Top(a: in u<8>, b: in u<8>) -> (y: out u<4>) {
+            module Top(a: u<8>, b: u<8>) -> (y: u<4>) {
                 y = a[1:0] ++ b[1:0];
             }",
         );
@@ -5058,9 +5058,9 @@ b
     #[test]
     fn an_instance_follows_its_last_input_with_its_outputs_above_it() {
         let out = verilog(
-            "module Add(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a +% b; }
+            "module Add(a: u<8>, b: u<8>) -> (y: u<8>) { y = a +% b; }
             #[top]
-            module Top(p: in u<8>, q: in u<8>) -> (y: out u<8>) {
+            module Top(p: u<8>, q: u<8>) -> (y: u<8>) {
                 reg r: u<8> = 0;
                 r.next = p;
                 let early = p ^ q;
@@ -5084,14 +5084,14 @@ b
     #[test]
     fn an_instance_follows_the_instances_it_reads() {
         let out = verilog(
-            "module Inv(x: in bool) -> (y: out bool) { y = !x; }
-            module Hold(x: in bool) -> (y: out bool) {
+            "module Inv(x: bool) -> (y: bool) { y = !x; }
+            module Hold(x: bool) -> (y: bool) {
                 reg r: bool = false;
                 r.next = x;
                 y = r;
             }
             #[top]
-            module Top(go: in bool) -> (y: out bool, z: out bool) {
+            module Top(go: bool) -> (y: bool, z: bool) {
                 y = Inv(x: Inv(x: go));
                 let a = Hold(x: b);
                 let b = Hold(x: a);
@@ -5109,13 +5109,13 @@ b
     #[test]
     fn a_registered_output_read_before_the_inputs_is_declared_above_its_reader() {
         let out = verilog(
-            "module Hold(x: in u<8>) -> (y: out u<8>) {
+            "module Hold(x: u<8>) -> (y: u<8>) {
                 reg r: u<8> = 0;
                 r.next = x;
                 y = r;
             }
             #[top]
-            module Top(p: in u<8>) -> (y: out u<8>) {
+            module Top(p: u<8>) -> (y: u<8>) {
                 let back = Hold(x: next);
                 let next = back +% p;
                 y = next;
@@ -5131,14 +5131,14 @@ b
     #[test]
     fn instances_become_verilog_instances() {
         let out = verilog(
-            "module Counter(en: in bool) -> (count: out u<4>, wrap: out bool) {
+            "module Counter(en: bool) -> (count: u<4>, wrap: bool) {
                 reg c: u<4> = 0;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
                 wrap = c == 15;
             }
             #[top]
-            module Top(go: in bool) -> (leds: out u<4>) {
+            module Top(go: bool) -> (leds: u<4>) {
                 let ctr = Counter(en: go);
                 leds = ctr.count;
             }",
@@ -5164,13 +5164,13 @@ b
     #[test]
     fn instance_names_avoid_clock_and_reset_ports() {
         let out = verilog(
-            "module Counter(en: in bool) -> (count: out u<4>) {
+            "module Counter(en: bool) -> (count: u<4>) {
                 reg c: u<4> = 0;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
             }
             #[top]
-            module Top(en: in bool) -> (y: out u<4>) {
+            module Top(en: bool) -> (y: u<4>) {
                 let clk = Counter(en);
                 y = clk;
             }",
@@ -5184,14 +5184,14 @@ b
     #[test]
     fn instance_names_avoid_names_inside_their_module() {
         let out = verilog(
-            "module Counter(en: in bool) -> (count: out u<4>) {
+            "module Counter(en: bool) -> (count: u<4>) {
                 reg c: u<4> = 0;
                 let c_1 = c +% 1;
                 c.next = if en { c_1 } else { c };
                 count = c;
             }
             #[top]
-            module Top(en: in bool) -> (y: out u<4>, z: out u<4>) {
+            module Top(en: bool) -> (y: u<4>, z: u<4>) {
                 let count = Counter(en);
                 let c = Counter(en);
                 y = count;
@@ -5205,9 +5205,9 @@ b
     #[test]
     fn signed_instance_ports_convert_at_the_boundary() {
         let out = verilog(
-            "module Neg(a: in s<4>) -> (y: out s<5>) { y = -a; }
+            "module Neg(a: s<4>) -> (y: s<5>) { y = -a; }
             #[top]
-            module Top(a: in s<4>) -> (y: out s<5>) { y = Neg(a); }",
+            module Top(a: s<4>) -> (y: s<5>) { y = Neg(a); }",
         );
         assert!(
             out.contains(
@@ -5231,9 +5231,9 @@ b
     #[test]
     fn signed_conversion_wires_take_suffixes_and_escapes() {
         let out = verilog(
-            "module Neg(a: in s<4>, ff: in s<4>) -> (y: out s<5>) { y = -a +% (ff as s<5>); }
+            "module Neg(a: s<4>, ff: s<4>) -> (y: s<5>) { y = -a +% (ff as s<5>); }
             #[top]
-            module Top(a: in s<4>) -> (y: out s<5>, z: out s<5>, w: out u<4>) {
+            module Top(a: s<4>) -> (y: s<5>, z: s<5>, w: u<4>) {
                 let always = Neg(a, a);
                 let n_a = 3 as u<4>;
                 let n = Neg(a, a);
@@ -5264,9 +5264,9 @@ b
     fn signed_extern_ports_convert_under_their_external_names() {
         let out = verilog(
             "#[name(\"MAC\")]
-            extern module Mac(#[name(\"A\")] a: in s<8>) -> (#[name(\"P\")] p: out s<16>);
+            extern module Mac(#[name(\"A\")] a: s<8>) -> (#[name(\"P\")] p: s<16>);
             #[top]
-            module Top(a: in s<8>) -> (p: out s<16>) { let m = Mac(a); p = m; }",
+            module Top(a: s<8>) -> (p: s<16>) { let m = Mac(a); p = m; }",
         );
         assert!(out.contains("    wire signed [15:0] m_P;\n"), "{out}");
         assert!(out.contains("    MAC m (.A(m_A), .P(m_P));\n"), "{out}");
@@ -5280,7 +5280,7 @@ b
     fn domain_settings_in_verilog() {
         let out = verilog(
             "domain Fast { clock: fclk, reset: fast_n async low, edge: falling }
-            module M(a: in u<4>) -> (y: out u<4>) @Fast {
+            module M(a: u<4>) -> (y: u<4>) @Fast {
                 reg r: u<4> = 3;
                 r.next = a;
                 y = r;
@@ -5302,7 +5302,7 @@ b
 
         let out = verilog(
             "domain Free { clock: tick, reset: none }
-            module M(a: in bool) -> (y: out bool) @Free { reg r: bool = false; r.next = a; y = r; }",
+            module M(a: bool) -> (y: bool) @Free { reg r: bool = false; r.next = a; y = r; }",
         );
         assert!(
             out.contains("module M (\n    input wire tick,\n    input wire a,"),
@@ -5318,8 +5318,8 @@ b
     fn one_always_block_per_domain() {
         let out = verilog(
             "domain Other { clock: clk2, reset: rst2 sync high }
-            module M(a: in bool, b: in bool @Other)
-                -> (x: out bool, y: out bool, z: out bool @Other) {
+            module M(a: bool, b: bool @Other)
+                -> (x: bool, y: bool, z: bool @Other) {
                 reg p: bool = false;
                 reg q: bool = true;
                 reg o: bool @Other = false;
@@ -5351,7 +5351,7 @@ b
     #[test]
     fn registers_without_a_reset_value_ignore_reset() {
         let out = verilog(
-            "module M(d: in u<8>) -> (q: out u<8>, r: out u<8>) {
+            "module M(d: u<8>) -> (q: u<8>, r: u<8>) {
                 reg free: u<8>;
                 free.next = d;
                 reg kept: u<8> = 3;
@@ -5376,9 +5376,8 @@ b
         ];
         assert!(out.contains(&blocks.join("\n")), "{out}");
 
-        let out = verilog(
-            "module M(d: in u<8>) -> (q: out u<8>) { reg free: u<8>; free.next = d; q = free; }",
-        );
+        let out =
+            verilog("module M(d: u<8>) -> (q: u<8>) { reg free: u<8>; free.next = d; q = free; }");
         assert!(!out.contains("rst"), "{out}");
     }
 
@@ -5386,7 +5385,7 @@ b
     fn an_async_reset_leaves_registers_without_a_reset_value_alone() {
         let out = verilog(
             "domain A { clock: clk, reset: rst_n async low }
-            module M(d: in u<8>) -> (q: out u<8>, r: out u<8>) @A {
+            module M(d: u<8>) -> (q: u<8>, r: u<8>) @A {
                 reg free: u<8>;
                 free.next = d;
                 reg kept: u<8> = 3;
@@ -5409,7 +5408,7 @@ b
     fn init_unknown_writes_no_initial_values() {
         let out = verilog(
             "domain Cold { clock: clk, reset: rst sync high, init: unknown }
-            module M(d: in u<8>) -> (q: out u<8>) @Cold { reg kept: u<8> = 3; kept.next = d; q = kept; }",
+            module M(d: u<8>) -> (q: u<8>) @Cold { reg kept: u<8> = 3; kept.next = d; q = kept; }",
         );
         assert!(!out.contains("initial"), "{out}");
         assert!(out.contains("kept <= 8'd3;"), "{out}");
@@ -5418,7 +5417,7 @@ b
     #[test]
     fn dontcare_is_x() {
         let out = verilog(
-            "module M(s: in bool, d: in u<8>) -> (y: out u<8>) { y = if s { d } else { dontcare }; }",
+            "module M(s: bool, d: u<8>) -> (y: u<8>) { y = if s { d } else { dontcare }; }",
         );
         assert!(out.contains(" = s ? d : {8{1'bx}};"), "{out}");
     }
@@ -5428,7 +5427,7 @@ b
     fn contents(depth: u32, width: u32, init: &str) -> String {
         let address = crate::ir::address_width(depth);
         let out = verilog(&format!(
-            "module M(we: in bool, a: in u<{address}>, d: in u<{width}>) -> (q: out u<{width}>) {{
+            "module M(we: bool, a: u<{address}>, d: u<{width}>) -> (q: u<{width}>) {{
                 #[read(async)]
                 mem ram: [u<{width}>; {depth}] = {init};
                 comb {{ if we {{ ram.write(a, d); }} }}
@@ -5583,7 +5582,7 @@ b
     #[test]
     fn loop_variables_come_after_source_names() {
         let out = verilog(
-            "module M(we: in bool, a: in u<5>, d: in u<8>) -> (q: out u<8>, r: out u<8>) {
+            "module M(we: bool, a: u<5>, d: u<8>) -> (q: u<8>, r: u<8>) {
                 #[read(async)]
                 mem table: [u<8>; 32] = [7; 32];
                 let table_i = d +% 1;
@@ -5605,8 +5604,8 @@ b
         let out = verilog(
             "type Bytes = [u<8>; 2];
             type Strobes = [bool; 2];
-            module M(a: in u<2>, d: in u<16>, s: in u<2>, e: in u<2>, t: in u<2>)
-                -> (q: out u<16>, f: out u<2>)
+            module M(a: u<2>, d: u<16>, s: u<2>, e: u<2>, t: u<2>)
+                -> (q: u<16>, f: u<2>)
             {
                 #[read(async)]
                 mem ram: [Bytes; 4];
@@ -5636,7 +5635,7 @@ b
     #[test]
     fn memories_use_the_inference_templates() {
         let out = verilog(
-            "module M(we: in bool, a: in u<2>, d: in u<4>) -> (old: out u<4>, fresh: out u<4>, now: out u<4>, blank: out u<4>) {
+            "module M(we: bool, a: u<2>, d: u<4>) -> (old: u<4>, fresh: u<4>, now: u<4>, blank: u<4>) {
                 mem table: [u<4>; 4] = [1, 2, 3, 4];
                 #[read_during_write(new)]
                 mem ram: [u<4>; 4];
@@ -5699,7 +5698,7 @@ b
     fn assertions_are_checked_outside_reset_and_synthesis() {
         let out = verilog(
             "domain D { clock: c, reset: r_n async low }
-            module M(a: in u<4> @D) -> (y: out u<4> @D) @D {
+            module M(a: u<4> @D) -> (y: u<4> @D) @D {
                 y = a;
                 assert a != 1, \"not one\";
                 comb {
@@ -5739,7 +5738,7 @@ b
     fn only_an_async_reset_waives_syncasyncnet() {
         let out = verilog(
             "domain D { clock: c, reset: r sync high }
-            module M(a: in bool @D) -> (y: out bool @D) @D { y = a; assert a; }",
+            module M(a: bool @D) -> (y: bool @D) @D { y = a; assert a; }",
         );
         assert!(
             out.contains("    always @(posedge c) begin\n        if (!(r)) begin"),
@@ -5750,21 +5749,21 @@ b
         // An async reset nothing is clocked by is in no sensitivity list.
         let unused = verilog(
             "domain D { clock: c, reset: r async high }
-            module M(a: in bool @D) -> (y: out bool @D) @D { y = a; assert a; }",
+            module M(a: bool @D) -> (y: bool @D) @D { y = a; assert a; }",
         );
         assert!(!unused.contains("SYNCASYNCNET"), "{unused}");
 
         // An extern module that takes it may have it in one.
         let external = verilog(
             "domain D { clock: c, reset: r async high }
-            extern module Ip(clk: in clock @D, rst: in reset @D) -> ();
-            module M(a: in bool @D) -> (y: out bool @D) @D { let ip = Ip(); y = a; assert a; }",
+            extern module Ip(clk: clock @D, rst: reset @D) -> ();
+            module M(a: bool @D) -> (y: bool @D) @D { let ip = Ip(); y = a; assert a; }",
         );
         assert!(external.contains("lint_off SYNCASYNCNET"), "{external}");
         let sync = verilog(
             "domain D { clock: c, reset: r sync high }
-            extern module Ip(clk: in clock @D, rst: in reset @D) -> ();
-            module M(a: in bool @D) -> (y: out bool @D) @D { let ip = Ip(); y = a; assert a; }",
+            extern module Ip(clk: clock @D, rst: reset @D) -> ();
+            module M(a: bool @D) -> (y: bool @D) @D { let ip = Ip(); y = a; assert a; }",
         );
         assert!(!sync.contains("SYNCASYNCNET"), "{sync}");
     }
@@ -5772,10 +5771,10 @@ b
     #[test]
     fn an_async_reset_waives_syncasyncnet_in_every_module() {
         let out = verilog(
-            "module Src() -> (q: out bool) { reg r: [bool; 2] = [false, false]; r.next = [!r[1], r[0]]; q = r[1]; }
+            "module Src() -> (q: bool) { reg r: [bool; 2] = [false, false]; r.next = [!r[1], r[0]]; q = r[1]; }
             #[top]
             #[crossing]
-            module T(d: in bool) -> (y: out bool) {
+            module T(d: bool) -> (y: bool) {
                 let s = Src();
                 #[reset(s)]
                 reg x: bool = false;
@@ -5802,7 +5801,7 @@ b
         // Registers on an async reset, which nothing else reads.
         let out = verilog(
             "domain D { clock: c, reset: r_n async low }
-            module M(a: in u<4> @D) -> (y: out u<4> @D) @D {
+            module M(a: u<4> @D) -> (y: u<4> @D) @D {
                 reg q: u<4> = 0;
                 q.next = q +% a;
                 y = q;
@@ -5813,7 +5812,7 @@ b
 
         // An own reset that only an output reads.
         let output = verilog(
-            "module M(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            "module M(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 #[reset(raw)]
                 reg q: u<4> = 0;
                 q.next = a;
@@ -5827,7 +5826,7 @@ b
         // A register read as data whose bit is one term of an own reset:
         // Verilator follows no `||`.
         let term = verilog(
-            "module M(raw: in bool, a: in u<4>) -> (y: out u<4>) {
+            "module M(raw: bool, a: u<4>) -> (y: u<4>) {
                 reg c: u<4> = 0;
                 c.next = c +% 1;
                 #[reset(c[3] || raw)]
@@ -5842,7 +5841,7 @@ b
         // The other element of an array than the one such a register drives:
         // Verilator follows each bit to its own operand.
         let concatenated = verilog(
-            "module M(a: in u<4>, b: in bool) -> (y: out u<4>) {
+            "module M(a: u<4>, b: bool) -> (y: u<4>) {
                 reg c: u<2> = 0;
                 c.next = c +% 1;
                 let w = [c[0], b];
@@ -5866,7 +5865,7 @@ b
         let waived = |declarations: &str, reset: &str| {
             let out = verilog(&format!(
                 "struct Pair {{ hi: bool, lo: bool }}
-                module M(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {{
+                module M(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {{
                     {declarations}
                     #[reset({reset})]
                     reg q: u<4> = 0;
@@ -5922,7 +5921,7 @@ b
     #[test]
     fn a_reset_read_as_a_value_prints_as_its_port() {
         let out = verilog(
-            "module M(we: in bool) -> (y: out u<8>, r: out bool) {
+            "module M(we: bool) -> (y: u<8>, r: bool) {
                 #[read(async)]
                 mem m: [u<8>; 2] = [0, 0];
                 comb { if we && !Sys.in_reset { m.write(0, m.read(0) +% 1); } }
@@ -5944,7 +5943,7 @@ b
         // An active-low reset reads as true while it is low.
         let low = verilog(
             "domain D { clock: c, reset: r_n sync low }
-            module M() -> (y: out bool @D) { y = D.in_reset; }",
+            module M() -> (y: bool @D) { y = D.in_reset; }",
         );
         assert!(
             low.contains("module M (\n    input wire r_n,\n    output wire y\n);"),
@@ -5954,13 +5953,13 @@ b
 
         // A reset the module's instance drives is read from its wire.
         let driven = verilog(
-            "module Watchdog(kick: in bool) -> (expired: out reset @Sys) {
+            "module Watchdog(kick: bool) -> (expired: reset @Sys) {
                 reg idle: u<3> = 0;
                 idle.next = if kick { 0 } else { idle.sat_add(1) };
                 expired = idle == 7;
             }
             #[top]
-            module Top(kick: in bool) -> (y: out bool) {
+            module Top(kick: bool) -> (y: bool) {
                 let w = Watchdog(kick);
                 y = Sys.in_reset;
             }",
@@ -5973,7 +5972,7 @@ b
     #[test]
     fn an_async_reset_read_as_a_value_at_an_edge_waives_syncasyncnet() {
         let source = "domain D { clock: c, reset: r async high }
-            module M(we: in bool @D) -> (y: out u<8> @D, n: out bool @D) @D {
+            module M(we: bool @D) -> (y: u<8> @D, n: bool @D) @D {
                 reg q: bool = false;
                 q.next = !q;
                 n = q;
@@ -5996,7 +5995,7 @@ b
         // An assertion checks its domain's reset in a clocked block.
         waived(
             "domain D { clock: c, reset: r_n async low }
-            module M(a: in u<4> @D) -> (y: out u<4> @D) @D {
+            module M(a: u<4> @D) -> (y: u<4> @D) @D {
                 reg q: u<4> = 0;
                 q.next = a;
                 y = q;
@@ -6005,7 +6004,7 @@ b
         );
         // A bit of a register that reads itself.
         waived(
-            "module M(a: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>) -> (y: u<4>) {
                 reg phase: u<2> = 0;
                 phase.next = phase +% 1;
                 #[reset(phase[1])]
@@ -6017,7 +6016,7 @@ b
         // An own reset that is also a register's next value, both
         // printing as one wire.
         waived(
-            "module M(a: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>) -> (y: u<4>) {
                 reg c: bool = false;
                 c.next = !c;
                 #[reset(!c)]
@@ -6028,7 +6027,7 @@ b
         );
         // A port written to a memory.
         waived(
-            "module M(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            "module M(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 #[reset(raw)]
                 reg q: u<4> = 0;
                 q.next = a;
@@ -6041,8 +6040,8 @@ b
         );
         // A port that an extern module reads, whose blocks are not visible.
         waived(
-            "extern module Ip(x: in bool) -> ();
-            module M(raw: in bool, a: in u<4>) -> (y: out u<4>) {
+            "extern module Ip(x: bool) -> ();
+            module M(raw: bool, a: u<4>) -> (y: u<4>) {
                 #[reset(raw)]
                 reg q: u<4> = 0;
                 q.next = a;
@@ -6056,9 +6055,9 @@ b
     fn a_reset_read_at_an_edge_in_another_module_waives_every_module() {
         // The reset is a port of `Top`, and a register in `Sub` stores it.
         let out = verilog(
-            "module Sub(x: in bool) -> (y: out bool) { reg q: bool = false; q.next = x; y = q; }
+            "module Sub(x: bool) -> (y: bool) { reg q: bool = false; q.next = x; y = q; }
             #[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 #[reset(raw)]
                 reg r: u<4> = 0;
                 r.next = a;
@@ -6070,14 +6069,14 @@ b
 
         // The reset is in `Sub`, and `Top` stores the port it comes from.
         let below = verilog(
-            "module Sub(x: in bool, a: in u<4>) -> (y: out u<4>) {
+            "module Sub(x: bool, a: u<4>) -> (y: u<4>) {
                 #[reset(x)]
                 reg r: u<4> = 0;
                 r.next = a;
                 y = r;
             }
             #[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 y = Sub(raw, a);
                 reg q: bool = false;
                 q.next = raw;
@@ -6088,15 +6087,15 @@ b
 
         // Two instances that each store only their own data.
         let apart = verilog(
-            "module Sub(x: in bool, a: in u<4>) -> (y: out u<4>) {
+            "module Sub(x: bool, a: u<4>) -> (y: u<4>) {
                 #[reset(x)]
                 reg r: u<4> = 0;
                 r.next = a;
                 y = r;
             }
-            module Store(x: in bool) -> (y: out bool) { reg q: bool = false; q.next = x; y = q; }
+            module Store(x: bool) -> (y: bool) { reg q: bool = false; q.next = x; y = q; }
             #[top]
-            module Top(raw: in bool, d: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, d: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 y = Sub(raw, a);
                 z = Store(d);
             }",
@@ -6107,7 +6106,7 @@ b
     #[test]
     fn a_port_as_own_reset_and_data_is_waived_in_the_port_list() {
         let out = verilog(
-            "module M(a: in u<4>, d: in u<8>) -> (y: out u<8>, z: out u<4>) {
+            "module M(a: u<4>, d: u<8>) -> (y: u<8>, z: u<4>) {
                 #[reset(d[0])]
                 reg own: u<4> = 5;
                 own.next = a;
@@ -6141,7 +6140,7 @@ b
     #[test]
     fn an_own_reset_has_its_own_async_block() {
         let out = verilog(
-            "module M(go: in bool, d: in u<4>) -> (y: out u<4>, z: out u<4>, w: out u<4>) {
+            "module M(go: bool, d: u<4>) -> (y: u<4>, z: u<4>, w: u<4>) {
                 #[reset(go)]
                 reg a: u<4> = 3;
                 a.next = d;
@@ -6195,7 +6194,7 @@ b
     #[test]
     fn an_escaped_own_reset_keeps_its_terminating_space() {
         let out = verilog(
-            "module M(event: in bool, d: in u<4>) -> (y: out u<4>) {
+            "module M(event: bool, d: u<4>) -> (y: u<4>) {
                 #[reset(event)]
                 reg a: u<4> = 3;
                 a.next = d;
@@ -6213,7 +6212,7 @@ b
     #[test]
     fn a_register_always_in_reset_loads_its_reset_value() {
         let out = verilog(
-            "module M(d: in u<4>) -> (y: out u<4>) {
+            "module M(d: u<4>) -> (y: u<4>) {
                 #[reset(true)]
                 reg a: u<4> = 3;
                 a.next = d;
@@ -6234,8 +6233,8 @@ b
     fn commutative_expressions_with_swapped_operands_print_as_one_wire() {
         let out = verilog(
             "enum Mode { Off, Slow, Fast }
-            module M(m: in Mode, a: in u<8>, b: in u<8>, c: in bool) -> (
-                x: out bool, y: out bool, s: out u<8>, t: out u<8>, d: out u<8>, e: out u<8>,
+            module M(m: Mode, a: u<8>, b: u<8>, c: bool) -> (
+                x: bool, y: bool, s: u<8>, t: u<8>, d: u<8>, e: u<8>,
             ) {
                 x = (Mode::Fast == m) ^ c;
                 y = (m == Mode::Fast) & c;
@@ -6258,7 +6257,7 @@ b
     fn a_register_always_in_reset_reads_no_variant() {
         let out = verilog(
             "enum S { A, B, C }
-            module M(go: in bool) -> (y: out S) {
+            module M(go: bool) -> (y: S) {
                 #[reset(true)]
                 reg s: S = S::A;
                 s.next = if go { S::B } else { S::C };
@@ -6273,13 +6272,13 @@ b
     fn a_reset_output_drives_the_reset_wire() {
         let out = verilog(
             "domain D { clock: dclk, reset: drst_n sync low }
-            module Gen(go: in bool @D) -> (r: out reset @D) {
+            module Gen(go: bool @D) -> (r: reset @D) {
                 reg seen: bool @D = true;
                 seen.next = go;
                 r = seen;
             }
             #[top]
-            module T(go: in bool @D) -> (y: out u<4> @D) {
+            module T(go: bool @D) -> (y: u<4> @D) {
                 let g = Gen(go);
                 reg c: u<4> @D = 0;
                 c.next = c +% 1;
@@ -6309,7 +6308,7 @@ b
     fn a_domain_without_reset_checks_assertions_at_every_edge() {
         let out = verilog(
             "domain D { clock: c }
-            module M(a: in bool @D) -> (y: out bool @D) @D { y = a; assert a; }",
+            module M(a: bool @D) -> (y: bool @D) @D { y = a; assert a; }",
         );
         assert!(
             out.contains(
@@ -6331,7 +6330,7 @@ b
     #[test]
     fn escaped_names_in_assertions_keep_their_terminating_space() {
         let out = verilog(
-            "module M(a: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>) -> (y: u<4>) {
                 let logic = a != 3;
                 let bit = a != 4;
                 y = a;
@@ -6363,19 +6362,19 @@ b
 
             #[name("PLLE2_BASE"), params(MULT = 10, BIG = 1 << 40, OFF = OFF, MODE = "x\"y")]
             extern module Pll(
-                #[name("CLKIN1")] clk_in: in clock @Sys,
-                #[name("CLKFBIN")] fb_in: in clock @Fb,
+                #[name("CLKIN1")] clk_in: clock @Sys,
+                #[name("CLKFBIN")] fb_in: clock @Fb,
             ) -> (
-                #[name("CLKOUT0")] clk_out: out clock @Pix,
-                #[name("CLKOUT1")] spare: out clock @Spare,
-                #[name("CLKFBOUT")] fb_out: out clock @Fb,
-                #[name("LOCKED")] locked: out bool,
+                #[name("CLKOUT0")] clk_out: clock @Pix,
+                #[name("CLKOUT1")] spare: clock @Spare,
+                #[name("CLKFBOUT")] fb_out: clock @Fb,
+                #[name("LOCKED")] locked: bool,
             );
 
-            extern module Pad(i: in bool, io: inout bool) -> ();
+            extern module Pad(i: bool, io: inout bool) -> ();
 
             #[top]
-            module Top(a: in bool, pad: inout bool) -> (count: out u<4> @Pix) {
+            module Top(a: bool, pad: inout bool) -> (count: u<4> @Pix) {
                 let pll = Pll();
                 Pad(a, pad);
                 reg c: u<4> @Pix = 0;
@@ -6439,15 +6438,15 @@ b
     fn escaped_names_in_clock_and_inout_connections_keep_their_terminating_space() {
         let out = verilog(
             "domain D { clock: int, period_ps: 10_000 }
-            extern module Ip(c: in clock @D, io: inout bool) -> ();
-            extern module Osc() -> (o: out clock @D);
-            module Use() -> (y: out bool @D) {
+            extern module Ip(c: clock @D, io: inout bool) -> ();
+            extern module Osc() -> (o: clock @D);
+            module Use() -> (y: bool @D) {
                 reg r: bool @D = false;
                 r.next = !r;
                 y = r;
             }
             #[top]
-            module Top(logic: inout bool) -> (y: out bool @D) {
+            module Top(logic: inout bool) -> (y: bool @D) {
                 let osc = Osc();
                 Ip(logic);
                 y = Use();
@@ -6462,7 +6461,7 @@ b
     #[test]
     fn constants_print_where_they_are_read() {
         let out = verilog(
-            "module M(en: in bool) -> (count: out u<8>) {
+            "module M(en: bool) -> (count: u<8>) {
                 reg c: u<8> = 0;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
@@ -6477,7 +6476,7 @@ b
         let out = verilog(
             "struct Cfg { step: u<8>, limit: u<8> }
             const CFG: Cfg = Cfg { step: 3, limit: 12 };
-            module M(x: in u<8>) -> (y: out u<8>) { y = x +% CFG.step; }",
+            module M(x: u<8>) -> (y: u<8>) { y = x +% CFG.step; }",
         );
         let declaration = out
             .lines()
@@ -6495,9 +6494,9 @@ b
     #[test]
     fn aliases_are_not_declared() {
         let out = verilog(
-            "module Pass(x: in u<4>) -> (y: out u<4>) { y = x; }
+            "module Pass(x: u<4>) -> (y: u<4>) { y = x; }
             #[top]
-            module Top(a: in u<4>) -> (y: out u<4>) { y = Pass(a); }",
+            module Top(a: u<4>) -> (y: u<4>) { y = Pass(a); }",
         );
         assert!(out.contains("    assign y = x;\n"), "{out}");
         assert!(out.contains(" (.x(a), .y(Pass_0_y));"), "{out}");
@@ -6508,7 +6507,7 @@ b
     #[test]
     fn named_wires_take_the_operator_of_their_temporary() {
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>, b: u<4>) -> (y: u<4>) {
                 reg r: u<4> = 0;
                 let sum = a +% b;
                 let held = r;
@@ -6525,7 +6524,7 @@ b
     #[test]
     fn an_output_takes_the_operator_of_a_temporary_others_read() {
         let out = verilog(
-            "module Adder(a: in u<8>, b: in u<8>) -> (sum: out u<9>, low: out u<8>, carry: out bool) {
+            "module Adder(a: u<8>, b: u<8>) -> (sum: u<9>, low: u<8>, carry: bool) {
                 sum = a + b;
                 low = sum.trunc::<8>();
                 carry = sum != (low as u<9>);
@@ -6550,7 +6549,7 @@ b
     #[test]
     fn the_first_of_two_outputs_with_one_temporary_takes_it() {
         let out = verilog(
-            "module M(a: in u<8>, b: in u<8>) -> (x: out u<8>, y: out u<8>) {
+            "module M(a: u<8>, b: u<8>) -> (x: u<8>, y: u<8>) {
                 x = a ^ b;
                 y = a ^ b;
             }",
@@ -6563,8 +6562,8 @@ b
     #[test]
     fn outputs_that_take_no_temporary_keep_its_wire() {
         let out = verilog(
-            "module M(a: in u<8>, b: in u<8>, sel: in u<2>, d: in s<8>)
-                -> (n: out u<8>, w: out u<9>, sd: out s<9>, low: out u<4>, m: out u<8>) {
+            "module M(a: u<8>, b: u<8>, sel: u<2>, d: s<8>)
+                -> (n: u<8>, w: u<9>, sd: s<9>, low: u<4>, m: u<8>) {
                 let s = a & b;
                 n = s;
                 w = s + 1;
@@ -6591,7 +6590,7 @@ b
     #[test]
     fn an_output_that_takes_a_temporary_owns_those_under_it() {
         let out = verilog(
-            "module M(a: in u<8>, b: in u<8>) -> (x: out u<8>, y: out u<8>) {
+            "module M(a: u<8>, b: u<8>) -> (x: u<8>, y: u<8>) {
                 x = y ^ 1;
                 y = (a * b).trunc::<8>();
             }",
@@ -6604,10 +6603,10 @@ b
     #[test]
     fn an_output_read_by_an_instance_and_a_sensitivity_list_is_named() {
         let out = verilog(
-            "module Inc(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }
+            "module Inc(x: u<8>) -> (y: u<8>) { y = x +% 1; }
             #[top]
-            module M(a: in u<8>, b: in u<8>, d: in bool, e: in bool)
-                -> (s: out u<8>, t: out u<8>, r: out bool, q: out u<8>) {
+            module M(a: u<8>, b: u<8>, d: bool, e: bool)
+                -> (s: u<8>, t: u<8>, r: bool, q: u<8>) {
                 s = a ^ b;
                 let inc = Inc(x: s);
                 t = inc.y;
@@ -6636,7 +6635,7 @@ b
     fn a_variant_test_of_a_tag_an_output_takes_is_named_after_it() {
         let out = verilog(
             "enum State { Idle, Run(u<4>), Done }
-            module M(start: in bool) -> (tag: out u<2>, busy: out bool) {
+            module M(start: bool) -> (tag: u<2>, busy: bool) {
                 reg state: State = State::Idle;
                 comb {
                     match state {
@@ -6662,7 +6661,7 @@ b
     fn an_enum_value_an_output_takes_names_its_tag() {
         let out = verilog(
             "enum State { Idle, Run(u<4>), Done }
-            module M(start: in bool, n: in u<4>) -> (o: out State, busy: out bool, left: out u<4>) {
+            module M(start: bool, n: u<4>) -> (o: State, busy: bool, left: u<4>) {
                 o = if start { State::Run(n) } else { State::Idle };
                 busy = match o { State::Run(_) => true, _ => false };
                 left = match o { State::Run(k) => k, _ => 0 };
@@ -6685,7 +6684,7 @@ b
     #[test]
     fn readers_name_an_escaped_output() {
         let out = verilog(
-            "module M(a: in u<8>, b: in u<8>) -> (tagged: out u<8>, low: out u<4>, z: out bool) {
+            "module M(a: u<8>, b: u<8>) -> (tagged: u<8>, low: u<4>, z: bool) {
                 tagged = a ^ b;
                 low = tagged.trunc::<4>();
                 z = tagged == 0;
@@ -6699,7 +6698,7 @@ b
     #[test]
     fn an_output_takes_the_operator_of_a_temporary_only_it_reads() {
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>, s: in s<4>) -> (y: out u<4>, z: out s<4>) {
+            "module M(a: u<4>, b: u<4>, s: s<4>) -> (y: u<4>, z: s<4>) {
                 y = a +% b;
                 z = s +% s;
             }",
@@ -6715,7 +6714,7 @@ b
     #[test]
     fn identical_expressions_print_as_one_wire() {
         let out = verilog(
-            "module M(a: in u<4>) -> (y: out u<4>, z: out u<4>) {
+            "module M(a: u<4>) -> (y: u<4>, z: u<4>) {
                 reg r: u<4> = 0;
                 r.next = a +% 1;
                 y = a +% 1;
@@ -6731,7 +6730,7 @@ b
     #[test]
     fn a_later_equal_expression_names_the_wire_that_took_it() {
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>, z: out u<4>) {
+            "module M(a: u<4>, b: u<4>) -> (y: u<4>, z: u<4>) {
                 reg r: u<4> = 0;
                 let sum = a +% b;
                 r.next = sum;
@@ -6748,7 +6747,7 @@ b
     fn unread_signals_are_not_emitted_whatever_their_name() {
         // The first assignment to `y` leaves `a + b` unread.
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>, b: u<4>) -> (y: u<4>) {
                 let debug = a ^ b;
                 #[name(\"probe\")]
                 let pinned = a & b;
@@ -6768,7 +6767,7 @@ b
     #[test]
     fn an_unread_ordering_waives_nothing() {
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>) -> (y: out bool) {
+            "module M(a: u<4>, b: u<4>) -> (y: bool) {
                 comb {
                     y = a < b;
                     y = a == b;
@@ -6782,7 +6781,7 @@ b
     #[test]
     fn literals_are_bits_decimal_or_hex() {
         let out = verilog(
-            "module M(a: in u<8>, b: in bool) -> (y: out u<8>, z: out u<8>, w: out bool) {
+            "module M(a: u<8>, b: bool) -> (y: u<8>, z: u<8>, w: bool) {
                 reg r: u<8> = 0x9e;
                 r.next = a;
                 y = a ^ 200;
@@ -6801,7 +6800,7 @@ b
     fn a_constant_shift_amount_is_a_plain_number() {
         let out = verilog(
             "fn shl(x: u<64>, n: u<64>) -> u<64> { x << n }
-            module M(x: in u<128>, s: in s<8>, w: in u<64>) -> (y: out u<128>, z: out s<8>, v: out u<64>) {
+            module M(x: u<128>, s: s<8>, w: u<64>) -> (y: u<128>, z: s<8>, v: u<64>) {
                 y = x << 23;
                 z = s >> 1;
                 v = shl(w, 0x80000000);
@@ -6818,7 +6817,7 @@ b
     fn an_unread_sync_read_is_not_emitted_with_its_address_register() {
         // The first assignment to `y` leaves the read unread.
         let out = verilog(
-            "module M(we: in bool, a: in u<2>, d: in u<4>) -> (y: out u<4>) {
+            "module M(we: bool, a: u<2>, d: u<4>) -> (y: u<4>) {
                 #[read_during_write(new)]
                 mem ram: [u<4>; 4];
                 comb {
@@ -6840,7 +6839,7 @@ b
     #[test]
     fn an_unread_register_is_not_emitted_with_what_only_it_reads() {
         let out = verilog(
-            "module M(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            "module M(a: u<8>, b: u<8>) -> (y: u<8>, z: u<8>) {
                 reg spare: u<8> = 0;
                 spare.next = a +% b;
                 reg kept: u<8> = 0;
@@ -6858,7 +6857,7 @@ b
     #[test]
     fn an_unread_named_wire_leaves_its_temporary_to_the_next() {
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>, b: u<4>) -> (y: u<4>) {
                 reg r: u<4> = 0;
                 let first = a +% b;
                 let second = a +% b;
@@ -6874,7 +6873,7 @@ b
     #[test]
     fn a_clock_nothing_emitted_reads_is_waived() {
         let out = verilog(
-            "module M(a: in u<8>) -> (y: out u<8>) {
+            "module M(a: u<8>) -> (y: u<8>) {
                 reg spare: u<8> = 0;
                 spare.next = a;
                 y = a;
@@ -6890,8 +6889,8 @@ b
     /// and `u` of `bool`, with `y` of type `output`.
     fn printed(expression: &str, output: &str) -> String {
         let out = verilog(&format!(
-            "module M(a: in u<8>, b: in u<8>, c: in u<8>, n: in u<3>, s: in bool, t: in bool, u: in bool)
-                -> (y: out {output}) {{ y = {expression}; }}"
+            "module M(a: u<8>, b: u<8>, c: u<8>, n: u<3>, s: bool, t: bool, u: bool)
+                -> (y: {output}) {{ y = {expression}; }}"
         ));
         let line = out
             .lines()
@@ -7010,7 +7009,7 @@ b
     #[test]
     fn signed_operators_nest_inside_their_conversions() {
         let out = verilog(
-            "module M(c: in s<8>, d: in s<8>, n: in u<3>) -> (y: out bool, z: out s<8>) {
+            "module M(c: s<8>, d: s<8>, n: u<3>) -> (y: bool, z: s<8>) {
                 y = (c +% d) < (c -% d);
                 z = (c ^ d) >> (n +% 1);
             }",
@@ -7028,7 +7027,7 @@ b
     #[test]
     fn a_temporary_read_twice_keeps_its_wire() {
         let out = verilog(
-            "module M(a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            "module M(a: u<8>, b: u<8>) -> (y: u<8>, z: u<8>) {
                 y = (a +% b) & (a +% b);
                 z = (a -% b) ^ 1;
             }",
@@ -7049,8 +7048,8 @@ b
     #[test]
     fn a_selected_temporary_keeps_its_wire() {
         let out = verilog(
-            "module M(a: in u<8>, b: in u<8>, c: in s<4>, d: in s<4>)
-                -> (y: out u<4>, z: out u<8>, w: out s<8>) {
+            "module M(a: u<8>, b: u<8>, c: s<4>, d: s<4>)
+                -> (y: u<4>, z: u<8>, w: s<8>) {
                 y = (a +% b)[5:2];
                 z = (a -% b).reverse();
                 w = (c +% d) as s<8>;
@@ -7083,7 +7082,7 @@ b
     #[test]
     fn an_own_reset_keeps_its_wire() {
         let out = verilog(
-            "module M(s: in bool, t: in bool, d: in u<4>) -> (y: out u<4>) {
+            "module M(s: bool, t: bool, d: u<4>) -> (y: u<4>) {
                 #[reset(s || t)]
                 reg r: u<4> = 3;
                 r.next = d +% 1;
@@ -7106,10 +7105,10 @@ b
     #[test]
     fn an_instance_connection_is_a_name_or_a_literal() {
         let out = verilog(
-            "module Pass(x: in u<4>, k: in u<4>) -> (y: out u<4>) { y = x ^ k; }
-            module Neg(a: in s<4>) -> (y: out s<4>) { y = a +% 1; }
+            "module Pass(x: u<4>, k: u<4>) -> (y: u<4>) { y = x ^ k; }
+            module Neg(a: s<4>) -> (y: s<4>) { y = a +% 1; }
             #[top]
-            module Top(a: in u<4>, b: in u<4>, c: in s<4>) -> (y: out u<4>, z: out s<4>) {
+            module Top(a: u<4>, b: u<4>, c: s<4>) -> (y: u<4>, z: s<4>) {
                 y = Pass(a +% b, 5);
                 z = Neg(c +% c);
             }",
@@ -7131,7 +7130,7 @@ b
     #[test]
     fn edge_statements_and_assertions_nest() {
         let out = verilog(
-            "module M(we: in bool, a: in u<2>, d: in u<4>, e: in u<4>) -> (y: out u<4>) {
+            "module M(we: bool, a: u<2>, d: u<4>, e: u<4>) -> (y: u<4>) {
                 mem m: [u<4>; 4];
                 comb {
                     if we & (d != 0) { m.write(a +% 1, d ^ e); }
@@ -7149,7 +7148,7 @@ b
     #[test]
     fn an_escaped_name_keeps_its_space_inside_parentheses() {
         let out = verilog(
-            "module M(a: in u<4>, begin: in u<4>, c: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>, begin: u<4>, c: u<4>) -> (y: u<4>) {
                 y = (a +% begin) *% c;
             }",
         );
@@ -7158,12 +7157,12 @@ b
 
     #[test]
     fn a_dynamic_bit_select_inside_its_value_is_a_select() {
-        let out = verilog("module M(x: in u<8>, i: in u<3>) -> (y: out bool) { y = x[i]; }");
+        let out = verilog("module M(x: u<8>, i: u<3>) -> (y: bool) { y = x[i]; }");
         assert!(out.contains("assign y = x[i];"), "{out}");
         assert!(!out.contains(">>"), "{out}");
 
         // A 3-bit index can leave a 6-bit value, where `x[i]` is `x`.
-        let out = verilog("module M(x: in u<6>, i: in Index<6>) -> (y: out bool) { y = x[i]; }");
+        let out = verilog("module M(x: u<6>, i: Index<6>) -> (y: bool) { y = x[i]; }");
         let line = out
             .lines()
             .find(|line| line.ends_with(" = x >> i;"))
@@ -7173,14 +7172,12 @@ b
         assert!(out.contains(&format!("assign y = {wire}[0];")), "{out}");
 
         // A 16-bit value wants a 4-bit index.
-        let out = verilog("module M(x: in u<16>, i: in u<3>) -> (y: out bool) { y = x[i]; }");
+        let out = verilog("module M(x: u<16>, i: u<3>) -> (y: bool) { y = x[i]; }");
         assert!(out.contains(" = x >> i;"), "{out}");
         assert!(!out.contains("x[i]"), "{out}");
 
         // The value of the select is a name.
-        let out = verilog(
-            "module M(x: in u<8>, w: in u<8>, i: in u<3>) -> (y: out bool) { y = (x ^ w)[i]; }",
-        );
+        let out = verilog("module M(x: u<8>, w: u<8>, i: u<3>) -> (y: bool) { y = (x ^ w)[i]; }");
         let line = out
             .lines()
             .find(|line| line.ends_with(" = x ^ w;"))
@@ -7193,8 +7190,8 @@ b
     #[test]
     fn a_line_too_long_puts_its_widest_nested_temporary_on_a_wire() {
         let out = verilog(
-            "module M(first_operand_with_a_long_name: in u<8>, second_operand_with_a_long_name: in u<8>,
-                third: in u<8>) -> (y: out u<8>) {
+            "module M(first_operand_with_a_long_name: u<8>, second_operand_with_a_long_name: u<8>,
+                third: u<8>) -> (y: u<8>) {
                 y = (first_operand_with_a_long_name +% second_operand_with_a_long_name)
                     ^ (first_operand_with_a_long_name -% third) ^ third;
             }",
@@ -7225,8 +7222,8 @@ b
     #[test]
     fn of_equally_wide_nested_temporaries_the_leftmost_goes() {
         let out = verilog(
-            "module M(an_operand_with_a_long_name: in u<8>, another_with_a_long_name: in u<8>)
-                -> (y: out u<8>) {
+            "module M(an_operand_with_a_long_name: u<8>, another_with_a_long_name: u<8>)
+                -> (y: u<8>) {
                 y = (an_operand_with_a_long_name +% another_with_a_long_name)
                     ^ (an_operand_with_a_long_name -% another_with_a_long_name);
             }",
@@ -7248,7 +7245,7 @@ b
     fn a_line_without_a_nested_temporary_may_be_longer() {
         let name = "an_operand_with_a_name_long_enough_to_fill_half_a_line";
         let out = verilog(&format!(
-            "module M({name}: in u<8>, {name}_too: in u<8>) -> (y: out u<8>) {{
+            "module M({name}: u<8>, {name}_too: u<8>) -> (y: u<8>) {{
                 y = {name} +% {name}_too;
             }}"
         ));
@@ -7260,9 +7257,9 @@ b
     #[test]
     fn an_array_repeat_is_a_replication() {
         let out = verilog(
-            "module M(a: in u<8>, b: in bool) -> (
-                extended: out u<32>, words: out [u<8>; 5], masked: out u<8>,
-                fives: out [u<4>; 6], sums: out [u<8>; 2], one: out [u<8>; 1]
+            "module M(a: u<8>, b: bool) -> (
+                extended: u<32>, words: [u<8>; 5], masked: u<8>,
+                fives: [u<4>; 6], sums: [u<8>; 2], one: [u<8>; 1]
             ) {
                 extended = [a[7]; 24].bits() ++ a;
                 words = [a; 5];
@@ -7288,8 +7285,8 @@ b
     fn a_module_with_a_replication_above_8192_copies_waives_widthconcat() {
         let waived = |body: &str| {
             let out = verilog(&format!(
-                "module M(a: in u<4>, b: in s<1>, c: in s<4>, d: in u<4>) -> (
-                    y: out u<36000>, z: out bool
+                "module M(a: u<4>, b: s<1>, c: s<4>, d: u<4>) -> (
+                    y: u<36000>, z: bool
                 ) {{
                     y = {body};
                     z = a < d;
@@ -7322,8 +7319,7 @@ b
 
     #[test]
     fn a_one_bit_sign_extension_is_a_replication() {
-        let out =
-            verilog("module M(p: in s<1>, q: in s<1>) -> (y: out s<4>) { y = (p ^ q) as s<4>; }");
+        let out = verilog("module M(p: s<1>, q: s<1>) -> (y: s<4>) { y = (p ^ q) as s<4>; }");
         assert!(out.contains("assign y = $signed({4{p_u ^ q_u}});"), "{out}");
     }
 
@@ -7344,8 +7340,8 @@ b
     fn an_unrelated_output_renames_nothing() {
         // The added output comes first, so the last port keeps its line.
         let before = renames_nothing(
-            "module Stable(we: in bool, wa: in u<10>, wd: in u<16>, ra: in u<10>, x: in u<8>)
-                -> ($OUTPUTrd: out u<16>, y: out u<8>) {
+            "module Stable(we: bool, wa: u<10>, wd: u<16>, ra: u<10>, x: u<8>)
+                -> ($OUTPUTrd: u<16>, y: u<8>) {
                 $ADDED
                 mem ram: [u<16>; 1024];
                 comb { if we { ram.write(wa, wd); } }
@@ -7357,7 +7353,7 @@ b
                 h.next = h +% x;
                 y = h;
             }",
-            "dbg: out bool, ",
+            "dbg: bool, ",
             "dbg = x == 3;",
         );
         assert!(before.contains("    reg [15:0] ram_rdata;\n"), "{before}");
@@ -7369,7 +7365,7 @@ b
 
         let before = renames_nothing(
             "enum Op: u<2> { Add = 0, Sub = 1, And = 2, Or = 3 }
-            module Sync2(d: in bool) -> (q: out bool) {
+            module Sync2(d: bool) -> (q: bool) {
                 reg first: bool = false;
                 reg second: bool = false;
                 first.next = d;
@@ -7377,9 +7373,9 @@ b
                 q = second;
             }
             #[top]
-            module Top(we: in bool, wa: in u<4>, wd: in u<8>, ra: in u<4>, a: in u<8>,
-                b: in u<8>, code: in u<2>, s: in bool)
-                -> ($OUTPUTrd: out u<8>, alu: out u<8>, flag: out bool, sum: out u<8>) {
+            module Top(we: bool, wa: u<4>, wd: u<8>, ra: u<4>, a: u<8>,
+                b: u<8>, code: u<2>, s: bool)
+                -> ($OUTPUTrd: u<8>, alu: u<8>, flag: bool, sum: u<8>) {
                 $ADDED
                 #[read(sync), read_during_write(new)]
                 mem ram: [u<8>; 16];
@@ -7394,7 +7390,7 @@ b
                 flag = Sync2(d: s);
                 sum = (a ^ b) +% ((a ^ b) >> 1);
             }",
-            "dbg: out bool, ",
+            "dbg: bool, ",
             "dbg = a == 3 && extra; let extra = Sync2(d: s && we);",
         );
         for line in [
@@ -7412,10 +7408,10 @@ b
     #[test]
     fn unnamed_instances_are_numbered_per_module() {
         let out = verilog(
-            "module A(x: in u<4>) -> (y: out u<4>) { y = x; }
-            module B<const K: uint>(x: in u<4>) -> (y: out u<4>) { y = x +% K; }
+            "module A(x: u<4>) -> (y: u<4>) { y = x; }
+            module B<const K: uint>(x: u<4>) -> (y: u<4>) { y = x +% K; }
             #[top]
-            module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>, r: out u<4>, s: out u<4>) {
+            module Top(x: u<4>) -> (p: u<4>, q: u<4>, r: u<4>, s: u<4>) {
                 let A_1 = x;
                 p = A(x);
                 q = B::<1>(x);
@@ -7436,9 +7432,9 @@ b
     #[test]
     fn generated_port_wires_avoid_source_names() {
         let out = verilog(
-            "module S(x: in s<4>) -> (y: out s<4>) { y = x; }
+            "module S(x: s<4>) -> (y: s<4>) { y = x; }
             #[top]
-            module Top(x: in s<4>, a: in u<4>) -> (p: out u<4>) {
+            module Top(x: s<4>, a: u<4>) -> (p: u<4>) {
                 let x_u = a;
                 let S_0_x = a;
                 let S_0_y = a;
@@ -7461,7 +7457,7 @@ b
     #[test]
     fn sync_reads_are_numbered_among_their_memory_reads() {
         let out = verilog(
-            "module M(we: in bool, a: in u<2>, d: in u<4>) -> (x: out u<4>, y: out u<4>) {
+            "module M(we: bool, a: u<2>, d: u<4>) -> (x: u<4>, y: u<4>) {
                 mem ram: [u<4>; 4];
                 #[read_during_write(new)]
                 mem fast: [u<4>; 4];
@@ -7489,10 +7485,10 @@ b
     #[test]
     fn temporaries_are_named_after_their_first_reader() {
         let out = verilog(
-            "module Pass(x: in u<4>) -> (y: out u<4>) { y = x; }
+            "module Pass(x: u<4>) -> (y: u<4>) { y = x; }
             #[top]
-            module Top(a: in u<4>, b: in u<4>, we: in bool)
-                -> (y: out u<4>, z: out u<4>, w: out u<4>) {
+            module Top(a: u<4>, b: u<4>, we: bool)
+                -> (y: u<4>, z: u<4>, w: u<4>) {
                 mem ram: [u<4>; 16];
                 comb { if we { ram.write(a ^ b, (a & b) +% (a & b)); } }
                 reg r: u<4> = 0;
@@ -7525,7 +7521,7 @@ b
     fn a_temporary_under_a_named_wire_is_named_after_the_wire() {
         let out = verilog(
             "#[top]
-            module Top(a: in u<8>, b: in u<8>, c: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            module Top(a: u<8>, b: u<8>, c: u<8>) -> (y: u<8>, z: u<8>) {
                 y = ((a +% b) & ((a +% b) -% c)) ^ c;
                 let w = (a +% b) & ((a +% b) -% c);
                 z = w;
@@ -7548,7 +7544,7 @@ b
     fn enum_variants_print_by_name() {
         let out = verilog(
             "enum State { Idle, Run(u<4>), Done }
-            module Top(start: in bool) -> (busy: out bool, left: out u<4>) {
+            module Top(start: bool) -> (busy: bool, left: u<4>) {
                 reg state: State = State::Idle;
                 comb {
                     match state {
@@ -7592,7 +7588,7 @@ b
     fn an_enum_without_a_payload_compares_the_value_itself() {
         let out = verilog(
             "enum Mode { Off, Slow, Fast }
-            module Top(m: in Mode, a: in u<8>) -> (y: out u<8>, z: out bool) {
+            module Top(m: Mode, a: u<8>) -> (y: u<8>, z: bool) {
                 y = match m { Mode::Off => 0, Mode::Slow => a, Mode::Fast => a << 1 };
                 z = match m { Mode::Fast => true, _ => false } & (a == 0)
                     | match m { Mode::Fast => a[0], _ => false };
@@ -7611,7 +7607,7 @@ b
         let out = verilog(
             "enum Tx { Idle, Busy }
             enum Rx { Idle, Busy, Done }
-            module Top(a: in bool, b: in bool) -> (x: out bool, y: out bool) {
+            module Top(a: bool, b: bool) -> (x: bool, y: bool) {
                 reg t: Tx = Tx::Idle;
                 reg r: Rx = Rx::Idle;
                 t.next = if a { Tx::Busy } else { Tx::Idle };
@@ -7642,7 +7638,7 @@ b
         let out = verilog(
             "#[encoding(one_hot)]
             enum S { A, B, C }
-            module Top(go: in bool) -> (y: out S) {
+            module Top(go: bool) -> (y: S) {
                 reg s: S = S::A;
                 s.next = match s { S::A => if go { S::B } else { S::A }, S::B => S::C, S::C => S::A };
                 y = s;
@@ -7669,7 +7665,7 @@ b
     fn a_generic_enum_is_named_without_its_arguments() {
         let out = verilog(
             "enum Slot<T> { Empty, Full(T) }
-            module Top(a: in u<8>, b: in u<4>, v: in bool) -> (y: out u<8>, z: out u<4>) {
+            module Top(a: u<8>, b: u<4>, v: bool) -> (y: u<8>, z: u<4>) {
                 let s: Slot<u<8>> = if v { Slot::Full(a) } else { Slot::Empty };
                 let t: Slot<u<4>> = if v { Slot::Full(b) } else { Slot::Empty };
                 y = match s { Slot::Full(x) => x, Slot::Empty => 0 };
@@ -7688,7 +7684,7 @@ b
     fn one_enum_with_different_tags_names_its_arguments() {
         let out = verilog(
             "enum E<const N: uint> { A = N, B }
-            module Top(a: in bool) -> (x: out bool, y: out bool) {
+            module Top(a: bool) -> (x: bool, y: bool) {
                 let p: E<1> = if a { E::A } else { E::B };
                 let q: E<4> = if a { E::A } else { E::B };
                 x = match p { E::A => true, _ => false };
@@ -7717,7 +7713,7 @@ b
     fn enum_names_take_suffixes_and_escapes() {
         let out = verilog(
             "enum Slot<T> { Empty, Full(T) }
-            module Top(a: in u<8>, v: in bool) -> (y: out u<8>, z: out bool) {
+            module Top(a: u<8>, v: bool) -> (y: u<8>, z: bool) {
                 let Slot_Full: bool = v;
                 reg bit: Slot<u<8>> = Slot::Empty;
                 let bit_tag: bool = !v;
@@ -7738,9 +7734,9 @@ b
     fn the_tag_of_an_unnamed_value_is_a_temporary() {
         let out = verilog(
             "enum Op { Add(u<4>), Neg(u<4>) }
-            module Inner(x: in u<5>) -> (y: out Op) { y = Op::from_bits(x); }
+            module Inner(x: u<5>) -> (y: Op) { y = Op::from_bits(x); }
             #[top]
-            module Top(x: in u<5>) -> (y: out u<4>) {
+            module Top(x: u<5>) -> (y: u<4>) {
                 y = match Inner(x) { Op::Add(v) => v +% 1, Op::Neg(v) => 0 -% v };
             }",
         );
@@ -7754,7 +7750,7 @@ b
             .stack_size(1 << 20)
             .spawn(|| {
                 verilog(
-                    "module M(a: in u<4096>) -> (y: out u<16>) {
+                    "module M(a: u<4096>) -> (y: u<16>) {
                         comb {
                             y = 0;
                             for i in 0..4096 { y = y +% (a[i] as u<16>); }
@@ -7772,7 +7768,7 @@ b
     fn a_chain_of_three_tests_prints_as_a_case() {
         let out = verilog(
             "enum Op: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
-            module Sel(op: in Op, a: in u<8>, b: in u<8>, s: in u<8>) -> (y: out u<8>) {
+            module Sel(op: Op, a: u<8>, b: u<8>, s: u<8>) -> (y: u<8>) {
                 y = match op {
                     Op::Add => a +% b,
                     Op::Slt => (a < b) as u<8>,
@@ -7805,7 +7801,7 @@ b
     fn arms_that_print_the_same_are_one_arm() {
         let out = verilog(
             "enum Op: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
-            module Sel(op: in Op, a: in u<8>, b: in u<8>, s: in u<8>) -> (y: out u<8>) {
+            module Sel(op: Op, a: u<8>, b: u<8>, s: u<8>) -> (y: u<8>) {
                 y = match op {
                     Op::Add => a +% b,
                     Op::Slt => a ^ b,
@@ -7827,7 +7823,7 @@ b
     #[test]
     fn an_async_memory_read_stays_out_of_a_case() {
         let out = verilog(
-            "module Sel(ra: in u<3>, sel: in u<2>, a: in u<8>) -> (y: out u<8>) {
+            "module Sel(ra: u<3>, sel: u<2>, a: u<8>) -> (y: u<8>) {
                 #[read(async)]
                 mem ram: [u<8>; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
                 y = match sel { 0 => ram.read(ra) +% a, 1 => a, 2 => a ^ 3, _ => 0 };
@@ -7846,7 +7842,7 @@ b
     fn an_arm_that_prints_as_the_default_is_left_out() {
         let out = verilog(
             "enum Op: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
-            module Sel(op: in Op, a: in u<8>, b: in u<8>, s: in u<8>) -> (y: out u<8>) {
+            module Sel(op: Op, a: u<8>, b: u<8>, s: u<8>) -> (y: u<8>) {
                 y = match op { Op::Add => a +% b, Op::Slt => s, Op::Xor => a ^ b, _ => s };
             }",
         );
@@ -7863,7 +7859,7 @@ b
     fn a_chain_whose_arms_all_print_as_the_default_stays_a_choice() {
         let out = verilog(
             "enum Op: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
-            module Sel(op: in Op, a: in u<8>, s: in u<8>) -> (y: out u<8>) {
+            module Sel(op: Op, a: u<8>, s: u<8>) -> (y: u<8>) {
                 y = match op { Op::Add => s, Op::Slt => s, Op::Xor => s, _ => s };
             }",
         );
@@ -7873,7 +7869,7 @@ b
     #[test]
     fn a_chain_of_two_tests_stays_a_choice() {
         let out = verilog(
-            "module Sel(op: in u<2>, a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+            "module Sel(op: u<2>, a: u<8>, b: u<8>) -> (y: u<8>) {
                 y = match op { 0 => a, 1 => b, _ => a ^ b };
             }",
         );
@@ -7887,7 +7883,7 @@ b
     #[test]
     fn a_named_wire_takes_a_chain_as_a_reg() {
         let out = verilog(
-            "module Sel(op: in u<2>, a: in u<8>, b: in u<8>) -> (y: out u<8>, z: out u<8>) {
+            "module Sel(op: u<2>, a: u<8>, b: u<8>) -> (y: u<8>, z: u<8>) {
                 let class = match op { 0 => a, 1 => b, 2 => a +% b, _ => a -% b };
                 y = class;
                 z = class ^ a;
@@ -7912,7 +7908,7 @@ b
     fn a_chain_reads_its_subject_and_not_its_tests() {
         let out = verilog(
             "enum State { Idle, Run(u<4>), Done, Halt }
-            module M(s: in State, a: in u<4>) -> (y: out u<4>, idle: out bool) {
+            module M(s: State, a: u<4>) -> (y: u<4>, idle: bool) {
                 y = match s {
                     State::Idle => a,
                     State::Done => a +% 1,
@@ -7942,7 +7938,7 @@ b
     fn a_chain_on_a_literal_stays_a_choice() {
         let out = verilog(
             "const K: u<2> = 1;
-            module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+            module Top(a: u<8>, b: u<8>) -> (y: u<8>) {
                 y = match K { 0 => a, 1 => b, 2 => a +% b, _ => a -% b };
             }",
         );
@@ -7953,7 +7949,7 @@ b
     #[test]
     fn a_repeated_constant_ends_a_chain() {
         let out = verilog(
-            "module Top(x: in u<3>, a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+            "module Top(x: u<3>, a: u<8>, b: u<8>) -> (y: u<8>) {
                 y = match x { 0 => a, 1 => b, 2 => a ^ b, 2 => a & b, 3 => a | b, _ => a -% b };
             }",
         );
@@ -7968,7 +7964,7 @@ b
     #[test]
     fn a_long_arm_splits_its_widest_temporary() {
         let out = verilog(
-            "module Top(x: in u<2>, a: in u<64>, b: in u<64>, c: in u<64>) -> (y: out u<64>) {
+            "module Top(x: u<2>, a: u<64>, b: u<64>, c: u<64>) -> (y: u<64>) {
                 y = match x {
                     0 => (a +% b) ^ (b -% c) ^ (a & c) ^ (a | c) ^ (b *% c),
                     1 => a,
@@ -7999,7 +7995,7 @@ b
     #[test]
     fn hardware_that_logic_also_reads_stays_outside_the_region() {
         let out = verilog(
-            "module M(a: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>) -> (y: u<4>) {
                 reg r: u<4> = 0;
                 r.next = a +% 1;
                 let s = r ^ a;
@@ -8023,7 +8019,7 @@ b
     #[test]
     fn a_chain_that_only_assertions_read_moves_whole() {
         let out = verilog(
-            "module M(a: in u<4>, b: in u<4>) -> (y: out u<4>) {
+            "module M(a: u<4>, b: u<4>) -> (y: u<4>) {
                 y = a;
                 reg first: u<4> = 0;
                 reg second: u<4> = 0;
@@ -8053,9 +8049,9 @@ b
     #[test]
     fn an_instance_moves_with_its_connections() {
         let out = verilog(
-            "module Neg(a: in s<4>) -> (y: out s<5>) { y = -a; }
+            "module Neg(a: s<4>) -> (y: s<5>) { y = -a; }
             #[top]
-            module Top(a: in s<4>, b: in u<4>) -> (q: out u<4>) {
+            module Top(a: s<4>, b: u<4>) -> (q: u<4>) {
                 q = b;
                 let n = Neg(a);
                 assert n != 3, \"not three\";
@@ -8080,10 +8076,10 @@ b
     #[test]
     fn an_unread_instance_moves_and_an_extern_one_stays() {
         let out = verilog(
-            "module Check(a: in u<4>) -> () { assert a != 5, \"five\"; }
-            extern module Probe(a: in u<4>) -> (seen: out bool);
+            "module Check(a: u<4>) -> () { assert a != 5, \"five\"; }
+            extern module Probe(a: u<4>) -> (seen: bool);
             #[top]
-            module Top(a: in u<4>) -> (y: out u<4>) {
+            module Top(a: u<4>) -> (y: u<4>) {
                 y = a;
                 Check(a);
                 let p = Probe(a);
@@ -8108,14 +8104,14 @@ b
     #[test]
     fn an_instance_with_an_extern_inside_stays_outside() {
         let out = verilog(
-            "extern module Ila(clk: in clock, probe: in u<8>) -> ();
-            extern module Counter(clk: in clock, en: in bool) -> (count: out u<8>);
-            module Debug(x: in u<8>) -> () { Ila(x); }
-            module Wrap(en: in bool) -> (count: out u<8>) { count = Counter(en); }
-            module Outer(en: in bool) -> (count: out u<8>) { count = Wrap(en); }
-            module Plain(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }
+            "extern module Ila(clk: clock, probe: u<8>) -> ();
+            extern module Counter(clk: clock, en: bool) -> (count: u<8>);
+            module Debug(x: u<8>) -> () { Ila(x); }
+            module Wrap(en: bool) -> (count: u<8>) { count = Counter(en); }
+            module Outer(en: bool) -> (count: u<8>) { count = Wrap(en); }
+            module Plain(x: u<8>) -> (y: u<8>) { y = x +% 1; }
             #[top]
-            module Top(a: in u<8>, en: in bool) -> (y: out u<8>) {
+            module Top(a: u<8>, en: bool) -> (y: u<8>) {
                 y = a;
                 Debug(a);
                 let c = Outer(en);
@@ -8141,7 +8137,7 @@ b
     fn a_localparam_and_bits_only_the_region_reads() {
         let out = verilog(
             "enum Mode { Idle, Run, Stop }
-            module M(m: in Mode, a: in u<8>) -> (y: out u<4>, run: out bool) {
+            module M(m: Mode, a: u<8>) -> (y: u<4>, run: bool) {
                 reg r: u<8> = 0;
                 r.next = a;
                 y = r[3:0];
@@ -8170,7 +8166,7 @@ b
         let out = verilog(
             "domain Rd { clock: rclk, period_ps: 15_000 }
             #[crossing]
-            module M(a: in u<2>, d: in u<8>, ra: in u<2> @Rd) -> (y: out u<8> @Rd, z: out u<8>) {
+            module M(a: u<2>, d: u<8>, ra: u<2> @Rd) -> (y: u<8> @Rd, z: u<8>) {
                 #[read_during_write(new)]
                 mem m: [u<8>; 4];
                 m.write(a, d);
@@ -8196,7 +8192,7 @@ b
     #[test]
     fn reads_only_assertions_read_have_blocks_in_the_region() {
         let out = verilog(
-            "module M(a: in u<2>, d: in u<8>) -> (y: out u<8>) {
+            "module M(a: u<2>, d: u<8>) -> (y: u<8>) {
                 mem m: [u<8>; 4];
                 m.write(a, d);
                 y = m.read(a);
@@ -8229,9 +8225,9 @@ b
         let out = verilog(
             "domain A { clock: aclk, reset: arst_n async low, period_ps: 7_000 }
             enum Op { Add, Sub, And, Or, Xor }
-            extern module Pll(clk_in: in clock @Sys) -> (clk_out: out clock @A);
+            extern module Pll(clk_in: clock @Sys) -> (clk_out: clock @A);
             #[top]
-            module Top(a: in u<4>, d: in u<8>, op: in Op, x: in u<8> @A) -> (y: out u<8>) {
+            module Top(a: u<4>, d: u<8>, op: Op, x: u<8> @A) -> (y: u<8>) {
                 let pll = Pll();
                 #[read_during_write(new)] mem m: [u<8>; 4];
                 m.write(a[1:0], d);

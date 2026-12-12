@@ -4,7 +4,7 @@ fn add<const W: uint>(a: u<W>, b: u<W>) -> u<W> {
 }
 
 /// The sum of the last `N` samples of `x`.
-module WindowSum<const N: uint>(x: in u<8>) -> (sum: out u<{8 + clog2(N)}>) {
+module WindowSum<const N: uint>(x: u<8>) -> (sum: u<{8 + clog2(N)}>) {
     const W: uint = 8 + clog2(N);
     let taps: [u<W>; N];
     for i in 0..N {
@@ -14,7 +14,7 @@ module WindowSum<const N: uint>(x: in u<8>) -> (sum: out u<{8 + clog2(N)}>) {
 }
 
 #[top]
-module Top(x: in u<8>, start: in bool) -> (sum: out u<10>, started: out bool) {
+module Top(x: u<8>, start: bool) -> (sum: u<10>, started: bool) {
     sum = WindowSum::<4>(x);
     started = rose(start);
 }

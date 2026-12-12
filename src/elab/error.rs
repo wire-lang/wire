@@ -260,9 +260,16 @@ fn shift_out_of_range(amount: &BigInt, ty: Option<Ty>) -> String {
     }
 }
 
-/// Why an `inout` direction or connection is invalid.
+/// Why a direction or an `inout` connection is invalid.
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 pub enum DirectionProblem {
+    /// The `in` or `out` written on a module's port.
+    #[error(
+        "a module's port takes no `{0}`: the ports before `->` are inputs, and those after it are outputs"
+    )]
+    Written(&'static str),
+    #[error("`inout` port `{0}` must be in the first list, before `->`")]
+    Output(Symbol),
     #[error("interface field `{0}` cannot be `inout`")]
     Field(Symbol),
     /// The port, and its type as written.

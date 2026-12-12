@@ -1,5 +1,5 @@
 // sim: --set a=200 --set b=100
-module Adder(a: in u<8>, b: in u<8>) -> (sum: out u<9>, low: out u<8>, carry: out bool) {
+module Adder(a: u<8>, b: u<8>) -> (sum: u<9>, low: u<8>, carry: bool) {
     sum = a + b;
     low = sum.trunc::<8>();
     carry = sum != (low as u<9>);

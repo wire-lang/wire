@@ -2,6 +2,6 @@ domain Sys {
     clock: clk,
 }
 
-module Top(x: in u<8>) -> (y: out u<8>) {
+module Top(x: u<8>) -> (y: u<8>) {
     y = delay::<2>(x);
 }

@@ -808,7 +808,7 @@ pub(crate) mod tests {
     fn free_running_counter_wraps() {
         let module = compile(
             SourceId::new(0),
-            "module Free() -> (count: out u<8>) { reg c: u<8> = 0; c.next = c +% 1; count = c; }",
+            "module Free() -> (count: u<8>) { reg c: u<8> = 0; c.next = c +% 1; count = c; }",
         )
         .unwrap();
         let mut simulator = Simulator::new(&module);
@@ -823,15 +823,15 @@ pub(crate) mod tests {
     fn signed_operations_match_integer_arithmetic() {
         let module = compile(
             SourceId::new(0),
-            "module M(a: in s<4>, b: in s<4>) -> (
-                sum: out s<5>,
-                difference: out s<5>,
-                product: out s<8>,
-                negated: out s<5>,
-                less: out bool,
-                less_equal: out bool,
-                greater: out bool,
-                greater_equal: out bool,
+            "module M(a: s<4>, b: s<4>) -> (
+                sum: s<5>,
+                difference: s<5>,
+                product: s<8>,
+                negated: s<5>,
+                less: bool,
+                less_equal: bool,
+                greater: bool,
+                greater_equal: bool,
             ) {
                 sum = a + b;
                 difference = a - b;
@@ -881,7 +881,7 @@ pub(crate) mod tests {
             SourceId::new(0),
             &format!(
                 "domain D {{ clock: clk, reset: {reset} }}
-                module C() -> (count: out u<4>) @D {{ reg c: u<4> = 5; c.next = c +% 1; count = c; }}"
+                module C() -> (count: u<4>) @D {{ reg c: u<4> = 5; c.next = c +% 1; count = c; }}"
             ),
         )
         .unwrap()
@@ -964,7 +964,7 @@ pub(crate) mod tests {
         let design = compile(
             SourceId::new(0),
             "domain Fast { clock: fclk, reset: none, period_ps: 4_000 }
-            module M() -> (slow: out u<8>, fast: out u<8> @Fast) {
+            module M() -> (slow: u<8>, fast: u<8> @Fast) {
                 reg s: u<8> = 0;
                 reg f: u<8> @Fast = 0;
                 s.next = s +% 1;
@@ -1030,7 +1030,7 @@ pub(crate) mod tests {
     fn a_register_without_a_reset_value_is_poison_until_written() {
         let design = compile(
             SourceId::new(0),
-            "module M(d: in u<8>) -> (q: out u<8>, k: out bool) {
+            "module M(d: u<8>) -> (q: u<8>, k: bool) {
                 reg r: u<8>;
                 r.next = d;
                 q = r;
@@ -1054,7 +1054,7 @@ pub(crate) mod tests {
         let design = compile(
             SourceId::new(0),
             "domain Cold { clock: clk, reset: rst sync high, init: unknown }
-            module M() -> (q: out u<4>) @Cold { reg c: u<4> = 5; c.next = c +% 1; q = c; }",
+            module M() -> (q: u<4>) @Cold { reg c: u<4> = 5; c.next = c +% 1; q = c; }",
         )
         .unwrap();
         let cold = DomainId(1);
@@ -1073,7 +1073,7 @@ pub(crate) mod tests {
         let design = compile(
             SourceId::new(0),
             "domain Hot { clock: clk, reset: rst async high, init: unknown }
-            module M(d: in u<4>) -> (kept: out u<4>, loose: out u<4>) @Hot {
+            module M(d: u<4>) -> (kept: u<4>, loose: u<4>) @Hot {
                 reg k: u<4> = 5;
                 k.next = d;
                 reg l: u<4>;
@@ -1102,19 +1102,19 @@ pub(crate) mod tests {
     fn poison_propagates_by_node_kind() {
         let design = compile(
             SourceId::new(0),
-            "module M(d: in u<4>, s: in bool) -> (
-                joined: out u<8>,
-                low: out u<4>,
-                inverted: out u<4>,
-                sum: out u<5>,
-                chosen: out u<4>,
-                blind: out u<4>,
-                masked: out u<4>,
-                filled: out u<4>,
-                flipped: out u<4>,
-                moved: out u<4>,
-                spread: out s<4>,
-                lost: out u<4>,
+            "module M(d: u<4>, s: bool) -> (
+                joined: u<8>,
+                low: u<4>,
+                inverted: u<4>,
+                sum: u<5>,
+                chosen: u<4>,
+                blind: u<4>,
+                masked: u<4>,
+                filled: u<4>,
+                flipped: u<4>,
+                moved: u<4>,
+                spread: s<4>,
+                lost: u<4>,
             ) {
                 reg r: u<4>;
                 r.next = d;
@@ -1181,8 +1181,8 @@ pub(crate) mod tests {
     fn wide_registers_and_memory_words_commit_whole() {
         let design = compile(
             SourceId::new(0),
-            "module W(a: in u<130>, b: in u<130>, wa: in u<2>, wb: in u<2>, ra: in u<2>) -> (
-                first: out u<100>, second: out u<100>, older: out u<130>, newer: out u<130>
+            "module W(a: u<130>, b: u<130>, wa: u<2>, wb: u<2>, ra: u<2>) -> (
+                first: u<100>, second: u<100>, older: u<130>, newer: u<130>
             ) {
                 reg p: u<100> = 1 << 70;
                 reg q: u<100> = 3;

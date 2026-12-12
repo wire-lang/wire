@@ -38,7 +38,7 @@ fn invalid_name() -> ElabErrorKind {
 }
 
 const INNER: &str = "
-    module Inner(x: in u<4>) -> (y: out u<4>) {
+    module Inner(x: u<4>) -> (y: u<4>) {
         reg acc: u<4> = 0;
         acc.next = acc +% x;
         y = acc;
@@ -49,7 +49,7 @@ fn pinned_names_replace_source_names_in_the_netlist() {
     let source = format!(
         "{INNER}
         #[top]
-        module Top(a: in u<4>, sel: in u<2>) -> (b: out u<4>) {{
+        module Top(a: u<4>, sel: u<2>) -> (b: u<4>) {{
             #[name(\"u_inner\")] let i = Inner(a);
             #[name(\"total_q\")] reg total: u<4> = 0;
             #[name(\"sum\")] let s = i +% total;
@@ -83,7 +83,7 @@ fn pinned_names_replace_source_names_in_the_netlist() {
 
 #[test]
 fn a_source_name_equal_to_a_pinned_name_takes_a_suffix() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>, c: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>, c: u<4>) {
             #[name(\"sum\")] let total = a +% 1;
             let sum = a +% 2;
             b = total;
@@ -96,7 +96,7 @@ fn a_source_name_equal_to_a_pinned_name_takes_a_suffix() {
 
 #[test]
 fn a_pinned_keyword_is_escaped() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>) {
             #[name(\"wire\")] let w = a +% 1;
             b = w;
         }";
@@ -119,8 +119,8 @@ fn a_pinned_reserved_name_is_reserved() {
         (r#"#[name("randomize")] let w = Inner(a);"#, "randomize"),
     ] {
         let source = format!(
-            "module Inner(x: in bool) -> (y: out bool) {{ y = x; }}
-            #[top] module Top(a: in bool) -> (b: out bool) {{ {statement} b = a; }}"
+            "module Inner(x: bool) -> (y: bool) {{ y = x; }}
+            #[top] module Top(a: bool) -> (b: bool) {{ {statement} b = a; }}"
         );
         assert_eq!(
             lower_error(&source),
@@ -133,15 +133,15 @@ fn a_pinned_reserved_name_is_reserved() {
 
 #[test]
 fn randomize_is_escaped() {
-    let source = "#[params(randomize = 1)] extern module Ip(x: in bool) -> (y: out bool);
-        #[top] module Top(x: in bool) -> (b: out bool) { b = Ip(x); }";
+    let source = "#[params(randomize = 1)] extern module Ip(x: bool) -> (y: bool);
+        #[top] module Top(x: bool) -> (b: bool) { b = Ip(x); }";
     let text = top_verilog(source);
     assert!(text.contains("Ip #(.\\randomize (1)) "), "{text}");
 }
 
 #[test]
 fn names_are_pinned_in_generate_branches_and_single_iterations() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>, c: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>, c: u<4>) {
             const ON: bool = true;
             if ON {
                 #[name(\"chosen\")] let x = a +% 1;
@@ -160,7 +160,7 @@ fn names_are_pinned_in_generate_branches_and_single_iterations() {
 
 #[test]
 fn two_pins_of_one_name_are_duplicates() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>) {
             #[name(\"x\")] let p = a +% 1;
             #[name(\"x\")] let q = p +% 1;
             b = q;
@@ -172,7 +172,7 @@ fn two_pins_of_one_name_are_duplicates() {
 
 #[test]
 fn a_pin_in_a_loop_of_several_iterations_is_a_duplicate() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>) {
             for i in 0..2 {
                 #[name(\"r\")] reg q: u<4> = 0;
                 q.next = a;
@@ -192,7 +192,7 @@ fn a_pin_in_a_loop_of_several_iterations_is_a_duplicate() {
 
 #[test]
 fn a_pin_may_not_take_a_port_name() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>) {
             #[name(\"b\")] let x = a +% 1;
             b = x;
         }";
@@ -201,7 +201,7 @@ fn a_pin_may_not_take_a_port_name() {
     assert_eq!(labels(source), [("b", "a port is named `b`".to_string())]);
 
     let flattened = "interface Pair { lo: bool, hi: bool }
-        module Top(p: in Pair) -> (b: out bool) {
+        module Top(p: Pair) -> (b: bool) {
             #[name(\"p_lo\")] let x = p.lo;
             b = x;
         }";
@@ -210,7 +210,7 @@ fn a_pin_may_not_take_a_port_name() {
 
 #[test]
 fn a_pin_may_not_take_a_clock_or_reset_name() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>) {
             #[name(\"rst\")] reg r: u<4> = 0;
             r.next = a;
             b = r;
@@ -226,7 +226,7 @@ fn a_pinned_instance_name_may_not_be_declared_inside_its_module() {
     let source = format!(
         "{INNER}
         #[top]
-        module Top(a: in u<4>) -> (b: out u<4>) {{
+        module Top(a: u<4>) -> (b: u<4>) {{
             #[name(\"acc\")] let i = Inner(a);
             b = i;
         }}"
@@ -247,7 +247,7 @@ fn temporaries_avoid_pinned_instance_names() {
     let source = format!(
         "{INNER}
         #[top]
-        module Top(a: in u<4>) -> (b: out u<4>) {{
+        module Top(a: u<4>) -> (b: u<4>) {{
             #[name(\"_t1\")] let i = Inner(a);
             b = i;
         }}"
@@ -266,14 +266,14 @@ fn temporaries_avoid_pinned_instance_names() {
 fn a_pinned_name_is_a_verilog_identifier() {
     for name in ["\"1x\"", "\"a b\"", "5", "\"\""] {
         let source = format!(
-            "module Top(a: in u<4>) -> (b: out u<4>) {{
+            "module Top(a: u<4>) -> (b: u<4>) {{
                 #[name({name})] let x = a;
                 b = x;
             }}"
         );
         assert_eq!(lower_error(&source), invalid_name(), "{name}");
     }
-    let dollar = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let dollar = "module Top(a: u<4>) -> (b: u<4>) {
             #[name(\"x$1\")] let x = a;
             b = x;
         }";
@@ -282,7 +282,7 @@ fn a_pinned_name_is_a_verilog_identifier() {
 
 #[test]
 fn a_destructuring_let_cannot_be_pinned() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>) {
             #[name(\"pair\")] let (x, y) = (a, a);
             b = x +% y;
         }";
@@ -297,7 +297,7 @@ fn a_destructuring_let_cannot_be_pinned() {
 #[test]
 fn name_is_defined_only_on_module_body_declarations() {
     let unknown = |body: &str| {
-        let source = format!("module Top(a: in u<4>) -> (b: out u<4>) {{ {body} }}");
+        let source = format!("module Top(a: u<4>) -> (b: u<4>) {{ {body} }}");
         lower_error(&source)
     };
     let name = ElabErrorKind::UnknownName(Symbol::from("name"));
@@ -313,13 +313,13 @@ fn name_is_defined_only_on_module_body_declarations() {
 
 #[test]
 fn name_is_given_once() {
-    let source = "module Top(a: in u<4>) -> (b: out u<4>) {
+    let source = "module Top(a: u<4>) -> (b: u<4>) {
             #[name(\"p\"), name(\"q\")] let x = a;
             b = x;
         }";
     assert_eq!(lower_error(source), duplicate_name("name"));
 
-    let memory = "module Top(a: in u<2>) -> (b: out u<4>) {
+    let memory = "module Top(a: u<2>) -> (b: u<4>) {
             #[name(\"p\"), read(async), name(\"q\")] mem m: [u<4>; 4] = [1, 2, 3, 4];
             b = m.read(a);
         }";
@@ -328,7 +328,7 @@ fn name_is_given_once() {
 
 #[test]
 fn messages_name_pinned_declarations_as_written() {
-    let source = "module Top(a: in u<2>) -> (b: out u<4>) {
+    let source = "module Top(a: u<2>) -> (b: u<4>) {
             #[name(\"store\")] mem m: [u<4>; 4] = [1, 2, 3, 4];
             b = m;
         }";

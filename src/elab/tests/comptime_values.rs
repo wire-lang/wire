@@ -7,7 +7,7 @@ fn apply(const f: fn(u<8>) -> u<8>, x: u<8>) -> u<8> { f(x) }";
 
 /// The value of `expr` in a file with `items`, as a `u<16>`.
 fn value(items: &str, expr: &str) -> u64 {
-    let source = format!("{items}\nmodule M() -> (y: out u<16>) {{ y = {expr}; }}");
+    let source = format!("{items}\nmodule M() -> (y: u<16>) {{ y = {expr}; }}");
     simulate(&source, &[])[0]
 }
 
@@ -17,7 +17,7 @@ fn program(items: &str, body: &str) -> String {
         "{items}
         {FUNCTIONS}
         #[top]
-        module M(a: in u<8>, i: in u<2>) -> (y: out u<8>) {{ {body} }}"
+        module M(a: u<8>, i: u<2>) -> (y: u<8>) {{ {body} }}"
     )
 }
 
@@ -209,12 +209,12 @@ fn comptime_values_are_not_hardware() {
     assert_eq!(message(&function), "`fn inc` is not a hardware type");
     assert_eq!(error_text(&function), "inc");
 
-    let port = "module M(a: in fn(u<8>) -> u<8>) -> (y: out u<8>) { y = 0; }";
+    let port = "module M(a: fn(u<8>) -> u<8>) -> (y: u<8>) { y = 0; }";
     assert_eq!(message(port), "`fn(u<8>) -> u<8>` is not a hardware type");
     assert_eq!(error_text(port), "fn(u<8>) -> u<8>");
 
     for kind in ["type", "domain"] {
-        let constant = format!("const X: {kind} = 1;\nmodule M() -> (y: out bool) {{ y = true; }}");
+        let constant = format!("const X: {kind} = 1;\nmodule M() -> (y: bool) {{ y = true; }}");
         assert_eq!(
             lower_error(&constant),
             ElabErrorKind::NotPackable(Symbol::from(kind))
@@ -231,7 +231,7 @@ fn comptime_arrays_indexed_in_hardware() {
     }
 
     let flags = "const FLAGS = [true, false];
-        module M(i: in u<1>) -> (y: out bool) { let f = FLAGS[i]; y = f; }";
+        module M(i: u<1>) -> (y: bool) { let f = FLAGS[i]; y = f; }";
     assert_eq!(simulate(flags, &[1]), [0]);
 
     let unsized_ = program("const TABLE = [1, 2, 3, 4];", "let t = TABLE[i]; y = t;");
@@ -239,7 +239,7 @@ fn comptime_arrays_indexed_in_hardware() {
     assert_eq!(error_text(&unsized_), "TABLE");
 
     // A tuple or array literal keeps its written widths.
-    let written = "module M() -> (y: out (u<4>, u<2>)) { y = (0b1010, 0b11); }";
+    let written = "module M() -> (y: (u<4>, u<2>)) { y = (0b1010, 0b11); }";
     assert_eq!(simulate(written, &[]), [0b10_1011]);
 }
 
@@ -256,20 +256,20 @@ fn typed_aggregate_constants_at_compile_time() {
     assert_eq!(value(items, "TABLE[2] as u<16>"), 9);
     assert_eq!(value(items, "PAIR.0 as u<16>"), 5);
 
-    let width = format!("{items}\nmodule M(a: in u<CFG.w>) -> (y: out u<CFG.w>) {{ y = a; }}");
+    let width = format!("{items}\nmodule M(a: u<CFG.w>) -> (y: u<CFG.w>) {{ y = a; }}");
     assert_eq!(lower_source(&width).unwrap().top().outputs[0].width, 6);
 
-    let length = format!("{items}\nmodule M() -> (y: out [bool; TABLE[0]]) {{ y = [true; 7]; }}");
+    let length = format!("{items}\nmodule M() -> (y: [bool; TABLE[0]]) {{ y = [true; 7]; }}");
     assert_eq!(lower_source(&length).unwrap().top().outputs[0].width, 7);
 
-    let length = format!("{items}\nmodule M() -> (y: out u<TABLE.len()>) {{ y = 0; }}");
+    let length = format!("{items}\nmodule M() -> (y: u<TABLE.len()>) {{ y = 0; }}");
     assert_eq!(lower_source(&length).unwrap().top().outputs[0].width, 3);
 
     // A function result or a constant is a reset value.
     let reset = format!(
         "{items}
         fn pair(const n: uint) -> (uint, bool) {{ (n, n > 2) }}
-        module M() -> (y: out (u<4>, bool), z: out (u<4>, bool)) {{
+        module M() -> (y: (u<4>, bool), z: (u<4>, bool)) {{
             reg r: (u<4>, bool) = pair(3);
             reg s: (u<4>, bool) = PAIR;
             y = r;
@@ -281,21 +281,20 @@ fn typed_aggregate_constants_at_compile_time() {
     // A generic struct literal takes its arguments from the declared type.
     let generic = "struct Boxed<const W: uint> { v: u<W> }
         const B: Boxed<4> = Boxed { v: 3 };
-        module M() -> (y: out u<B.v>) { y = 0b111; }";
+        module M() -> (y: u<B.v>) { y = 0b111; }";
     assert_eq!(lower_source(generic).unwrap().top().outputs[0].width, 3);
 }
 
 #[test]
 fn hardware_typed_const_parameters() {
-    let module = "module Add<const K: u<4>>(a: in u<8>) -> (y: out u<8>) { y = a +% (K as u<8>); }";
+    let module = "module Add<const K: u<4>>(a: u<8>) -> (y: u<8>) { y = a +% (K as u<8>); }";
     let fits = format!(
-        "{module}\n#[top] module M(a: in u<8>) -> (y: out u<8>) {{ y = Add::<15>(Add::<1>(a)); }}"
+        "{module}\n#[top] module M(a: u<8>) -> (y: u<8>) {{ y = Add::<15>(Add::<1>(a)); }}"
     );
     assert_eq!(simulate(&fits, &[1]), [17]);
     assert!(module_names(&fits).contains(&"Add__K_15".to_string()));
 
-    let wide =
-        format!("{module}\n#[top] module M(a: in u<8>) -> (y: out u<8>) {{ y = Add::<16>(a); }}");
+    let wide = format!("{module}\n#[top] module M(a: u<8>) -> (y: u<8>) {{ y = Add::<16>(a); }}");
     assert_eq!(
         lower_error(&wide),
         ElabErrorKind::ValueOutOfRange { ty: Ty::U(4) }
@@ -316,9 +315,9 @@ fn hardware_typed_const_parameters() {
 
     // A struct constant is a hardware value of its type.
     let point = "struct P { a: u<4>, b: u<4> }
-        module Pt<const K: P>(x: in u<8>) -> (y: out u<8>) { y = x +% (K.b as u<8>); }
+        module Pt<const K: P>(x: u<8>) -> (y: u<8>) { y = x +% (K.b as u<8>); }
         #[top]
-        module M(a: in u<8>) -> (y: out u<8>) { y = Pt::<{P { a: 1, b: 15 }}>(Pt::<{P { a: 0, b: 1 }}>(a)); }";
+        module M(a: u<8>) -> (y: u<8>) { y = Pt::<{P { a: 1, b: 15 }}>(Pt::<{P { a: 0, b: 1 }}>(a)); }";
     assert_eq!(simulate(point, &[5]), [21]);
     assert!(module_names(point).contains(&"Pt__K_x1f".to_string()));
 
@@ -340,14 +339,14 @@ fn hardware_typed_const_parameters() {
     // A typed constant binds a type parameter.
     let infer = "const K: u<6> = 9;
         fn same<T>(const k: T) -> T { k }
-        module M() -> (y: out u<6>) { y = same(K); }";
+        module M() -> (y: u<6>) { y = same(K); }";
     assert_eq!(simulate(infer, &[]), [9]);
 
     let parts = "struct Cfg { w: u<6>, t: (bool, u<3>) }
         const C: Cfg = Cfg { w: 9, t: (true, 5) };
         const A: [u<5>; 2] = [3, 4];
         fn same<T>(const k: T) -> T { k }
-        module M() -> (x: out u<6>, y: out u<6>, z: out u<3>, w: out u<5>) {
+        module M() -> (x: u<6>, y: u<6>, z: u<3>, w: u<5>) {
             x = same((C.w));
             y = same(C.w);
             z = same(C.t.1);
@@ -426,15 +425,15 @@ fn function_values() {
 fn mangled_names() {
     let items = "fn inc(x: u<8>) -> u<8> { x +% 1 }
         fn id<T>(x: T) -> T { x }
-        module Map<const F: fn(u<8>) -> u<8>>(x: in u<8>) -> (y: out u<8>) { y = F(x); }
-        module Tag<const NAME: str, const T: (uint, bool), const A: [uint; 3]>(x: in u<8>) -> (y: out u<8>) {
+        module Map<const F: fn(u<8>) -> u<8>>(x: u<8>) -> (y: u<8>) { y = F(x); }
+        module Tag<const NAME: str, const T: (uint, bool), const A: [uint; 3]>(x: u<8>) -> (y: u<8>) {
             y = x +% A[1];
         }
-        module Long<const NAME: str>(x: in u<8>) -> (y: out u<8>) { y = x +% NAME.len(); }";
+        module Long<const NAME: str>(x: u<8>) -> (y: u<8>) { y = x +% NAME.len(); }";
     let source = format!(
         "{items}
         #[top]
-        module Top(a: in u<8>) -> (y0: out u<8>, y1: out u<8>, y2: out u<8>, y3: out u<8>, y4: out u<8>, y5: out u<8>) {{
+        module Top(a: u<8>) -> (y0: u<8>, y1: u<8>, y2: u<8>, y3: u<8>, y4: u<8>, y5: u<8>) {{
             y0 = Map::<inc>(a);
             y1 = Map::<id>(a);
             y2 = Tag::<\"hi\", {{(1, true)}}, {{[1, 2, 3]}}>(a);
@@ -483,11 +482,11 @@ fn long_module_names_are_hashed() {
     let strings = ["a", "b", "c", "d"].map(|letter| letter.repeat(30));
     let arguments = strings.each_ref().map(|text| format!("\"{text}\""));
     let source = format!(
-        "module Leaf<const A: str, const B: str, const C: str, const D: str, const N: uint>(x: in u<8>) -> (y: out u<8>) {{
+        "module Leaf<const A: str, const B: str, const C: str, const D: str, const N: uint>(x: u<8>) -> (y: u<8>) {{
             y = x ^ (N as u<8>);
         }}
         #[top]
-        module Top(x: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+        module Top(x: u<8>) -> (y: u<8>, z: u<8>) {{
             y = Leaf::<{list}, 1>(x);
             z = Leaf::<{list}, 2>(x);
         }}",
@@ -519,11 +518,11 @@ fn a_hashed_argument_counts_as_its_hash() {
     // Two arguments of 100 characters each hash to 17, so the name fits.
     let text = "x".repeat(50);
     let source = format!(
-        "module Leaf<const A: str, const B: str, const N: uint>(x: in u<8>) -> (y: out u<8>) {{
+        "module Leaf<const A: str, const B: str, const N: uint>(x: u<8>) -> (y: u<8>) {{
             y = x ^ (N as u<8>);
         }}
         #[top]
-        module Top(x: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+        module Top(x: u<8>) -> (y: u<8>, z: u<8>) {{
             y = Leaf::<\"{text}\", \"{text}\", 1>(x);
             z = Leaf::<\"{text}\", \"{text}\", 2>(x);
         }}"
@@ -543,9 +542,9 @@ fn names_are_hashed_from_121_characters() {
         let a = "a".repeat(30);
         let b = "b".repeat(30);
         format!(
-            "module {name}<const S: str>(x: in u<8>) -> (y: out u<8>) {{ y = x +% S.len(); }}
+            "module {name}<const S: str>(x: u<8>) -> (y: u<8>) {{ y = x +% S.len(); }}
             #[top]
-            module Top(x: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+            module Top(x: u<8>) -> (y: u<8>, z: u<8>) {{
                 y = {name}::<\"{a}\">(x);
                 z = {name}::<\"{b}\">(x);
             }}"
@@ -576,7 +575,7 @@ fn growing_values_count_against_the_budget() {
     let source = "fn grow(const s: str, const k: uint) -> uint {
             if k == 0 { s.len() } else { grow(s ++ s, k - 1) }
         }
-        module M() -> (y: out u<64>) { y = grow(\"ab\", 40); }";
+        module M() -> (y: u<64>) { y = grow(\"ab\", 40); }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::ElaborationLimit(Limit::Steps(_))
@@ -588,10 +587,10 @@ fn a_written_bool_is_the_bool_a_type_parameter_stands_for() {
     let source = "enum Light { Red, Green }
         fn step(light: Light, go: bool) -> Light { if go { Light::Green } else { light } }
         fn pair(a: bool, b: (bool, bool)) -> [bool; 2] { [a, b.0] }
-        module Hold<S, I, const f: fn(S, I) -> S>(x: in I, s: in S) -> (y: out S) { y = f(s, x); }
-        module Pairs<A, B, R, const f: fn(A, B) -> R>(a: in A, b: in B) -> (y: out R) { y = f(a, b); }
+        module Hold<S, I, const f: fn(S, I) -> S>(x: I, s: S) -> (y: S) { y = f(s, x); }
+        module Pairs<A, B, R, const f: fn(A, B) -> R>(a: A, b: B) -> (y: R) { y = f(a, b); }
         #[top]
-        module M(go: in bool, b: in (bool, bool)) -> (y: out Light, z: out [bool; 2]) {
+        module M(go: bool, b: (bool, bool)) -> (y: Light, z: [bool; 2]) {
             y = Hold::<Light, bool, step>(go, Light::Red);
             z = Pairs::<bool, (bool, bool), [bool; 2], pair>(go, b);
         }";
@@ -601,18 +600,18 @@ fn a_written_bool_is_the_bool_a_type_parameter_stands_for() {
 #[test]
 fn a_variant_is_a_generic_argument() {
     let source = "enum Light { Red, Green }
-        module Hold<const L: Light>() -> (y: out Light) { y = L; }
+        module Hold<const L: Light>() -> (y: Light) { y = L; }
         #[top]
-        module M() -> (y: out Light, z: out Light) {
+        module M() -> (y: Light, z: Light) {
             y = Hold::<Light::Green>();
             z = Hold::<{Light::Red}>();
         }";
     assert_eq!(simulate(source, &[]), [1, 0]);
 
     let payload = "enum Maybe { Some(u<4>), None }
-        module Hold<const m: Maybe>() -> (y: out Maybe) { y = m; }
+        module Hold<const m: Maybe>() -> (y: Maybe) { y = m; }
         #[top]
-        module M() -> (y: out Maybe) { y = Hold::<Maybe::Some>(); }";
+        module M() -> (y: Maybe) { y = Hold::<Maybe::Some>(); }";
     assert_eq!(message(payload), "`m` expects a compile-time value");
     assert_eq!(error_text(payload), "Maybe::Some");
 }
@@ -621,15 +620,15 @@ fn a_variant_is_a_generic_argument() {
 fn explicit_const_arguments_bind_the_types_they_are_declared_with() {
     let source = "enum Light { Red, Green }
         fn step(light: Light, go: bool) -> (Light, u<4>) { (if go { Light::Green } else { light }, 9) }
-        module Machine<S, I, O, const f: fn(S, I) -> (S, O), const init: S>(x: in I) -> (y: out O) {
+        module Machine<S, I, O, const f: fn(S, I) -> (S, O), const init: S>(x: I) -> (y: O) {
             reg s: S = init;
             let (next, out) = f(s, x);
             s.next = next;
             y = out;
         }
-        module Start<S, const init: S>() -> (y: out S) { y = init; }
+        module Start<S, const init: S>() -> (y: S) { y = init; }
         #[top]
-        module M(go: in bool) -> (y: out u<4>, z: out Light) {
+        module M(go: bool) -> (y: u<4>, z: Light) {
             y = Machine::<_, _, _, step, Light::Red>(go);
             z = Start::<_, Light::Green>();
         }";
@@ -639,9 +638,9 @@ fn explicit_const_arguments_bind_the_types_they_are_declared_with() {
 #[test]
 fn an_explicit_type_must_agree_with_a_const_argument() {
     let source = "fn inc(x: u<8>) -> u<8> { x +% 1 }
-        module Apply<T, const f: fn(T) -> T>(x: in T) -> (y: out T) { y = f(x); }
+        module Apply<T, const f: fn(T) -> T>(x: T) -> (y: T) { y = f(x); }
         #[top]
-        module M(a: in u<4>) -> (y: out u<4>) { y = Apply::<u<4>, inc>(a); }";
+        module M(a: u<4>) -> (y: u<4>) { y = Apply::<u<4>, inc>(a); }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::ComptimeTypeMismatch { .. }

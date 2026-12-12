@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn comb_paths_merge_through_muxes() {
-    let source = "module M(a: in bool, s: in u<2>, b: in u<4>) -> (y: out u<4>, z: out u<4>) {
+    let source = "module M(a: bool, s: u<2>, b: u<4>) -> (y: u<4>, z: u<4>) {
         comb {
             if a { y = b; } else { y = 0; }
             if s == 0 { z = 1; } else if s == 1 { z = 2; } else { z = 3; }
@@ -16,7 +16,7 @@ fn comb_paths_merge_through_muxes() {
 #[test]
 fn comb_reads_see_earlier_assignments() {
     // Inside the block `y` changes, but outside it `z` sees the final value.
-    let source = "module M(a: in u<4>) -> (y: out u<4>, w: out u<4>, z: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>, w: u<4>, z: u<4>) {
         z = y;
         comb {
             y = a;
@@ -29,7 +29,7 @@ fn comb_reads_see_earlier_assignments() {
 
 #[test]
 fn comb_locals_shadow_and_merge() {
-    let source = "module M(a: in bool, b: in bool) -> (y: out bool, z: out bool) {
+    let source = "module M(a: bool, b: bool) -> (y: bool, z: bool) {
         comb {
             let t = a;
             let t = !t;
@@ -47,7 +47,7 @@ fn comb_locals_shadow_and_merge() {
 #[test]
 fn an_unassigned_next_holds() {
     let module = lower_source(
-        "module Count(en: in bool, clear: in bool) -> (count: out u<4>, upcoming: out u<4>) {
+        "module Count(en: bool, clear: bool) -> (count: u<4>, upcoming: u<4>) {
             reg c: u<4> = 0;
             count = c;
             comb {
@@ -69,9 +69,8 @@ fn an_unassigned_next_holds() {
 
 #[test]
 fn rejects_latches_early_reads_and_extra_drivers() {
-    let module = |body: &str| {
-        format!("module M(a: in bool, b: in bool) -> (y: out bool, z: out bool) {{ {body} }}")
-    };
+    let module =
+        |body: &str| format!("module M(a: bool, b: bool) -> (y: bool, z: bool) {{ {body} }}");
     let y = || Symbol::from("y");
     let cases = [
         (
@@ -129,7 +128,7 @@ fn rejects_latches_early_reads_and_extra_drivers() {
 #[test]
 fn loops_through_comb_blocks_are_found() {
     let error = lower_error(
-        "module M() -> (y: out bool, z: out bool) {
+        "module M() -> (y: bool, z: bool) {
             comb { y = !z; }
             comb { z = !y; }
         }",
@@ -143,8 +142,8 @@ fn loops_through_comb_blocks_are_found() {
 #[test]
 fn next_follows_the_first_true_branch() {
     let module = lower_source(
-        "module M(load: in bool, up: in bool, down: in bool, value: in u<4>)
-            -> (count: out u<4>) {
+        "module M(load: bool, up: bool, down: bool, value: u<4>)
+            -> (count: u<4>) {
             reg c: u<4> = 0;
             count = c;
             comb {
@@ -168,7 +167,7 @@ fn next_follows_the_first_true_branch() {
 #[test]
 fn next_reads_as_the_register_until_assigned() {
     let module = lower_source(
-        "module M(en: in bool) -> (before: out u<4>, after: out u<4>) {
+        "module M(en: bool) -> (before: u<4>, after: u<4>) {
             reg c: u<4> = 3;
             comb {
                 before = c.next;
@@ -191,15 +190,14 @@ fn unread_value_less_locals_need_no_value() {
         "comb { let u: bool; if a { u = b; } y = a; }",
         "comb { { let u: bool; } y = a; }",
     ] {
-        let source = format!("module M(a: in bool, b: in bool) -> (y: out bool) {{ {body} }}");
+        let source = format!("module M(a: bool, b: bool) -> (y: bool) {{ {body} }}");
         lower_source(&source).unwrap();
     }
 }
 
 #[test]
 fn control_flow_errors_point_somewhere_useful() {
-    let module =
-        |body: &str| format!("module M(a: in bool, b: in bool) -> (y: out bool) {{ {body} }}");
+    let module = |body: &str| format!("module M(a: bool, b: bool) -> (y: bool) {{ {body} }}");
     let cases = [
         (
             "if (a) { y = a; } else { y = b; }",
@@ -229,13 +227,13 @@ fn control_flow_errors_point_somewhere_useful() {
 
 #[test]
 fn compile_time_lets_steer_the_generate_constructs_after_them() {
-    let looped = "module M(a: in u<8>) -> (y: out u<8>) {
+    let looped = "module M(a: u<8>) -> (y: u<8>) {
         comb { let n = 4; y = a; for i in 0..n { y = y +% 1; } }
     }";
     assert_eq!(simulate(looped, &[10]), vec![14]);
 
     // Only the taken branch claims its targets, so `z` is driven outside the block.
-    let branch = "module M(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+    let branch = "module M(a: u<8>) -> (y: u<8>, z: u<8>) {
         comb { let n = 2; if n == 2 { y = a; } else { z = a; } }
         z = 3;
     }";

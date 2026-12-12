@@ -5,7 +5,7 @@ use crate::ir::{Edge, Reset, ResetKind, ResetPolarity};
 const OTHER: &str = "domain Other { clock: clk2, reset: rst2 sync high }";
 
 const SLOW: &str =
-    "module Slow(a: in bool) -> (y: out bool) @Other { reg r: bool = false; r.next = a; y = r; }";
+    "module Slow(a: bool) -> (y: bool) @Other { reg r: bool = false; r.next = a; y = r; }";
 
 fn mismatch(expected: &str, actual: &str) -> ElabErrorKind {
     ElabErrorKind::DomainMismatch(DomainClash::Driver {
@@ -16,10 +16,9 @@ fn mismatch(expected: &str, actual: &str) -> ElabErrorKind {
 
 #[test]
 fn modules_default_to_sys() {
-    let design = lower_source(
-        "module M(a: in bool) -> (y: out bool) { reg r: bool = false; r.next = a; y = r; }",
-    )
-    .unwrap();
+    let design =
+        lower_source("module M(a: bool) -> (y: bool) { reg r: bool = false; r.next = a; y = r; }")
+            .unwrap();
     assert_eq!(design.domains[0].name, Symbol::from("Sys"));
     assert_eq!(design.top().clocked_domains(), [SYS]);
     assert_eq!(design.top().reset_domains(), [SYS]);
@@ -30,7 +29,7 @@ fn modules_default_to_sys() {
 fn domain_settings() {
     let design = lower_source(
         "domain Fast { clock: fclk, reset: frst_n async low, edge: falling, init: defined, period_ps: 2_500 }
-        module M(a: in bool) -> (y: out bool) @Fast { reg r: bool = false; r.next = a; y = r; }",
+        module M(a: bool) -> (y: bool) @Fast { reg r: bool = false; r.next = a; y = r; }",
     )
     .unwrap();
     let fast = &design.domains[1];
@@ -51,7 +50,7 @@ fn domain_settings() {
 
 #[test]
 fn rejects_invalid_domains() {
-    let module = "module M() -> (y: out bool) { y = true; }";
+    let module = "module M() -> (y: bool) { y = true; }";
     let invalid = [
         ("domain D { reset: none }", "clock"),
         ("domain D { clock: c, reset: r sync }", "reset"),
@@ -99,24 +98,24 @@ fn rejects_invalid_domains() {
 #[test]
 fn unknown_domains() {
     assert_eq!(
-        lower_error("module M() -> (y: out bool) @Nope { y = true; }"),
+        lower_error("module M() -> (y: bool) @Nope { y = true; }"),
         ElabErrorKind::UnknownName(Symbol::from("Nope"))
     );
     assert_eq!(
-        lower_error("module M(a: in bool @Nope) -> (y: out bool) { y = true; }"),
+        lower_error("module M(a: bool @Nope) -> (y: bool) { y = true; }"),
         ElabErrorKind::UnknownName(Symbol::from("Nope"))
     );
 }
 
 #[test]
 fn domains_only_on_declared_types() {
-    let pinned = "module M(a: in bool) -> (y: out bool) { let b: bool @Sys = a; y = b; }";
+    let pinned = "module M(a: bool) -> (y: bool) { let b: bool @Sys = a; y = b; }";
     assert_eq!(simulate(pinned, &[1]), [1]);
 
     for source in [
-        "struct P { x: bool @Sys } module M(p: in P) -> (y: out bool) { y = p.x; }",
-        "const C: bool @Sys = true; module M() -> (y: out bool) { y = C; }",
-        "module M(a: in [bool @Sys; 2]) -> (y: out bool) { y = a[0]; }",
+        "struct P { x: bool @Sys } module M(p: P) -> (y: bool) { y = p.x; }",
+        "const C: bool @Sys = true; module M() -> (y: bool) { y = C; }",
+        "module M(a: [bool @Sys; 2]) -> (y: bool) { y = a[0]; }",
     ] {
         assert_eq!(
             lower_error(source),
@@ -128,7 +127,7 @@ fn domains_only_on_declared_types() {
 
 #[test]
 fn rejects_mixed_domains() {
-    let operation = "module M(a: in bool, b: in bool @Other) -> (y: out bool) { y = a & b; }";
+    let operation = "module M(a: bool, b: bool @Other) -> (y: bool) { y = a & b; }";
     assert_eq!(
         lower_error(&format!("{OTHER} {operation}")),
         ElabErrorKind::DomainMismatch(DomainClash::Operands(
@@ -137,13 +136,13 @@ fn rejects_mixed_domains() {
         ))
     );
 
-    let output = "module M(b: in bool @Other) -> (y: out bool) { y = b; }";
+    let output = "module M(b: bool @Other) -> (y: bool) { y = b; }";
     assert_eq!(
         lower_error(&format!("{OTHER} {output}")),
         mismatch("Sys", "Other")
     );
 
-    let next = "module M(b: in bool @Other) -> (y: out bool) {
+    let next = "module M(b: bool @Other) -> (y: bool) {
         reg r: bool = false; r.next = b; y = r;
     }";
     assert_eq!(
@@ -152,7 +151,7 @@ fn rejects_mixed_domains() {
     );
 
     // The `if` becomes a mux whose select is in `Other`.
-    let comb = "module M(a: in u<4>, b: in bool @Other) -> (y: out u<4>) {
+    let comb = "module M(a: u<4>, b: bool @Other) -> (y: u<4>) {
         reg r: u<4> = 0; comb { if b { r.next = a; } } y = r;
     }";
     assert!(matches!(
@@ -164,7 +163,7 @@ fn rejects_mixed_domains() {
 #[test]
 fn constants_combine_with_any_domain() {
     lower_source(&format!(
-        "{OTHER} module M(b: in u<4> @Other) -> (y: out u<4> @Other) {{ y = b +% 3; }}"
+        "{OTHER} module M(b: u<4> @Other) -> (y: u<4> @Other) {{ y = b +% 3; }}"
     ))
     .unwrap();
 }
@@ -174,7 +173,7 @@ fn domains_match_by_item_not_by_settings() {
     assert_eq!(
         lower_error(
             "domain A { clock: clk } domain B { clock: clk }
-            module M(a: in bool @A) -> (y: out bool @B) { y = a; }"
+            module M(a: bool @A) -> (y: bool @B) { y = a; }"
         ),
         mismatch("B", "A")
     );
@@ -184,18 +183,18 @@ fn domains_match_by_item_not_by_settings() {
 fn instance_ports_keep_their_domains() {
     let top = |ports: &str| format!("{OTHER} {SLOW} #[top] module Top{ports} {{ y = Slow(a); }}");
 
-    let design = lower_source(&top("(a: in bool @Other) -> (y: out bool @Other)")).unwrap();
+    let design = lower_source(&top("(a: bool @Other) -> (y: bool @Other)")).unwrap();
     assert_eq!(design.top().clocked_domains(), [DomainId(1)]);
     assert_eq!(design.top().reset_domains(), [DomainId(1)]);
 
     // A `Sys` value can't drive an `Other` input.
     assert_eq!(
-        lower_error(&top("(a: in bool) -> (y: out bool @Other)")),
+        lower_error(&top("(a: bool) -> (y: bool @Other)")),
         mismatch("Other", "Sys")
     );
     // An `Other` instance output can't drive a `Sys` output.
     assert_eq!(
-        lower_error(&top("(a: in bool @Other) -> (y: out bool)")),
+        lower_error(&top("(a: bool @Other) -> (y: bool)")),
         mismatch("Sys", "Other")
     );
 }
@@ -203,7 +202,7 @@ fn instance_ports_keep_their_domains() {
 #[test]
 fn ports_alone_put_no_domain_in_use() {
     let design = lower_source(&format!(
-        "{OTHER} module M(b: in bool @Other) -> (y: out bool @Other) {{ y = b; }}"
+        "{OTHER} module M(b: bool @Other) -> (y: bool @Other) {{ y = b; }}"
     ))
     .unwrap();
     assert!(design.top().clocked_domains().is_empty());
@@ -215,7 +214,7 @@ fn clock_ports_of_two_domains_clash() {
     assert_eq!(
         lower_error(
             "domain A { clock: clk }
-            module M(a: in bool) -> (x: out bool, y: out bool @A) {
+            module M(a: bool) -> (x: bool, y: bool @A) {
                 reg p: bool = false;
                 reg q: bool @A = false;
                 p.next = a;
@@ -229,7 +228,7 @@ fn clock_ports_of_two_domains_clash() {
 }
 
 const SYNC2: &str = "#[crossing]
-module Sync2(a: in bool) -> (y: out bool @Other) {
+module Sync2(a: bool) -> (y: bool @Other) {
     reg s1: bool @Other = false;
     reg s2: bool @Other = false;
     s1.next = a;
@@ -255,14 +254,13 @@ fn only_crossing_modules_cross() {
 
 #[test]
 fn crossing_modules_only_cross_at_registers() {
-    let operation =
-        "#[crossing] module M(a: in bool, b: in bool @Other) -> (y: out bool) { y = a & b; }";
+    let operation = "#[crossing] module M(a: bool, b: bool @Other) -> (y: bool) { y = a & b; }";
     assert!(matches!(
         lower_error(&format!("{OTHER} {operation}")),
         ElabErrorKind::DomainMismatch(DomainClash::Operands(..))
     ));
 
-    let output = "#[crossing] module M(b: in bool @Other) -> (y: out bool) { y = b; }";
+    let output = "#[crossing] module M(b: bool @Other) -> (y: bool) { y = b; }";
     assert_eq!(
         lower_error(&format!("{OTHER} {output}")),
         mismatch("Sys", "Other")
@@ -287,8 +285,8 @@ fn operands(left: &str, right: &str) -> ElabErrorKind {
 fn crossing(next: &str) -> String {
     format!(
         "{OTHER} #[crossing]
-        module M(d: in [u<4>; 4], take: in bool @Other, at: in u<2> @Other, slow: in bool)
-            -> (y: out u<4> @Other) {{
+        module M(d: [u<4>; 4], take: bool @Other, at: u<2> @Other, slow: bool)
+            -> (y: u<4> @Other) {{
             reg r: u<4> @Other = 0;
             {next}
             y = r;
@@ -339,7 +337,7 @@ fn a_let_declared_in_a_domain_is_no_choice() {
 fn a_choice_that_crosses_is_used_only_as_next() {
     let source = format!(
         "{OTHER} #[crossing]
-        module M(d: in u<4>, take: in bool @Other) -> (y: out u<4> @Other, z: out u<4> @Other) {{
+        module M(d: u<4>, take: bool @Other) -> (y: u<4> @Other, z: u<4> @Other) {{
             reg r: u<4> @Other = 0;
             let chosen = if take {{ d }} else {{ r }};
             r.next = chosen;
@@ -373,12 +371,12 @@ fn only_crossing_modules_choose_across_domains() {
 fn a_period_is_a_compile_time_expression() {
     let source = "const P: uint = 2_500;
         domain F { clock: fclk, reset: none, period_ps: P * 2 }
-        module M(a: in bool) -> (y: out bool) @F { y = a; }";
+        module M(a: bool) -> (y: bool) @F { y = a; }";
     let design = lower_source(source).unwrap();
     assert_eq!(design.domains[1].period_ps, 5_000);
 
     let negative = "domain F { clock: fclk, reset: none, period_ps: 1 - 2 }
-        module M(a: in bool) -> (y: out bool) @F { y = a; }";
+        module M(a: bool) -> (y: bool) @F { y = a; }";
     assert!(matches!(
         lower_error(negative),
         ElabErrorKind::InvalidDomainSetting { .. }
@@ -387,9 +385,8 @@ fn a_period_is_a_compile_time_expression() {
 
 #[test]
 fn a_let_with_a_domain_is_in_that_domain() {
-    let source = |body: &str| {
-        format!("{OTHER} module M(a: in bool, b: in bool @Other) -> (y: out bool) {{ {body} }}")
-    };
+    let source =
+        |body: &str| format!("{OTHER} module M(a: bool, b: bool @Other) -> (y: bool) {{ {body} }}");
     assert_eq!(
         lower_error(&source("let v: bool @Other = a; y = a;")),
         mismatch("Other", "Sys")
@@ -420,7 +417,7 @@ fn a_let_in_a_compile_time_function_has_no_domain() {
     let source = |ty: &str| {
         format!(
             "fn f(const n: uint) -> uint {{ let m: {ty} = n; m }}
-            module M() -> (y: out u<4>) {{ y = f(2); }}"
+            module M() -> (y: u<4>) {{ y = f(2); }}"
         )
     };
     for ty in ["uint @Sys", "u<4> @Sys"] {
@@ -434,14 +431,14 @@ fn a_let_in_a_compile_time_function_has_no_domain() {
     }
 
     let hardware = "fn f(x: u<4>) -> u<4> { let m: u<4> @Sys = x; m }
-        module M(a: in u<4>) -> (y: out u<4>) { y = f(a); }";
+        module M(a: u<4>) -> (y: u<4>) { y = f(a); }";
     assert_eq!(simulate(hardware, &[3]), [3]);
 }
 
 #[test]
 fn memories_and_registers_without_a_reset_value_need_no_reset() {
     let design = lower_source(
-        "module M(we: in bool, a: in u<2>, d: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        "module M(we: bool, a: u<2>, d: u<8>) -> (y: u<8>, z: u<8>) {
             mem m: [u<8>; 4];
             comb { if we { m.write(a, d); } }
             y = m.read(a);
@@ -458,21 +455,21 @@ fn memories_and_registers_without_a_reset_value_need_no_reset() {
 #[test]
 fn registers_with_a_reset_value_and_assertions_need_the_reset() {
     let register = lower_source(
-        "module M(d: in u<8>) -> (y: out u<8>) { reg kept: u<8> = 0; kept.next = d; y = kept; }",
+        "module M(d: u<8>) -> (y: u<8>) { reg kept: u<8> = 0; kept.next = d; y = kept; }",
     )
     .unwrap();
     assert_eq!(register.top().reset_domains(), [SYS]);
 
-    let assertion = lower_source("module M(d: in u<8>) -> () { assert d != 3; }").unwrap();
+    let assertion = lower_source("module M(d: u<8>) -> () { assert d != 3; }").unwrap();
     assert_eq!(assertion.top().reset_domains(), [SYS]);
 }
 
 #[test]
 fn an_instance_passes_up_only_the_resets_it_reads() {
-    let hold = "module Hold(d: in u<8>) -> (y: out u<8>) { reg r: u<8>; r.next = d; y = r; }
-        module Count() -> (y: out u<8>) { reg c: u<8> = 0; c.next = c +% 1; y = c; }";
+    let hold = "module Hold(d: u<8>) -> (y: u<8>) { reg r: u<8>; r.next = d; y = r; }
+        module Count() -> (y: u<8>) { reg c: u<8> = 0; c.next = c +% 1; y = c; }";
     let design = lower_source(&format!(
-        "{hold} #[top] module Top(d: in u<8>) -> (y: out u<8>) {{ y = Hold(d); }}"
+        "{hold} #[top] module Top(d: u<8>) -> (y: u<8>) {{ y = Hold(d); }}"
     ))
     .unwrap();
     assert!(
@@ -484,7 +481,7 @@ fn an_instance_passes_up_only_the_resets_it_reads() {
     assert_eq!(design.top().clocked_domains(), [SYS]);
 
     let design = lower_source(&format!(
-        "{hold} #[top] module Top(d: in u<8>) -> (y: out u<8>) {{ y = Hold(d) +% Count(); }}"
+        "{hold} #[top] module Top(d: u<8>) -> (y: u<8>) {{ y = Hold(d) +% Count(); }}"
     ))
     .unwrap();
     assert_eq!(design.top().reset_domains(), [SYS]);

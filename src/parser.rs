@@ -236,6 +236,8 @@ struct Parser {
     patterns: Patterns,
     /// What the ports being parsed belong to.
     ports: AttributePlace,
+    /// The directions the ports being parsed can have.
+    directions: &'static [&'static str],
     /// The prefix of the `use` list being parsed.
     use_prefix: Option<Vec<Symbol>>,
 }
@@ -272,6 +274,7 @@ impl Parser {
             value: None,
             patterns: Patterns::Let,
             ports: AttributePlace::Port,
+            directions: &["inout"],
             use_prefix: None,
         }
     }
@@ -715,12 +718,15 @@ impl Parser {
         let name = self.expect_ident()?;
         let generics = self.parse_generic_params()?;
         self.ports = AttributePlace::InterfacePort;
+        self.directions = &["in", "out"];
         let ports = self.parse_delimited(
             TokenKind::LeftBrace,
             TokenKind::RightBrace,
             Self::parse_port,
-        )?;
+        );
         self.ports = AttributePlace::Port;
+        self.directions = &["inout"];
+        let ports = ports?;
 
         Ok(InterfaceItem {
             name,
@@ -748,11 +754,14 @@ impl Parser {
             Self::parse_port,
         )?;
         let outputs = if self.eat(TokenKind::Arrow).is_some() {
-            self.parse_delimited(
+            self.directions = &[];
+            let outputs = self.parse_delimited(
                 TokenKind::LeftParen,
                 TokenKind::RightParen,
                 Self::parse_port,
-            )?
+            );
+            self.directions = &["inout"];
+            outputs?
         } else {
             Vec::new()
         };
@@ -787,8 +796,9 @@ impl Parser {
     }
 
     /// `in`/`out`/`inout` are directions only when a type follows them.
+    /// Any of them is parsed, whichever the port can have.
     fn parse_direction(&mut self) -> Option<Spanned<Direction>> {
-        for keyword in ["in", "out", "inout"] {
+        for keyword in self.directions {
             self.expect_here(Expected::Keyword(keyword));
         }
         let direction = match self.current_ident()? {
@@ -2482,7 +2492,7 @@ mod tests {
     fn parses_function_types() {
         let file = parse(
             "type A = fn(u<8>, bool) -> (u<8>, bool); type B = fn(); type C = M<fn(T) -> T>; \
-             module M(f: in fn(uint) -> uint) {}",
+             module M(f: inout fn(uint) -> uint) {}",
         );
 
         let TypeKind::Function { params, returns } = &alias_type(&file, 0).kind else {
@@ -2643,7 +2653,7 @@ mod tests {
     #[test]
     fn parses_statement_forms() {
         let file = parse(
-            "module M(a: in bool) -> (y: out bool) @Sys {
+            "module M(a: bool) -> (y: bool) @Sys {
                 #[read(sync)]
                 mem m: [u<8>; 4] = [1, 2, 3, 4];
                 reg r: u<4> = 0;
@@ -2733,8 +2743,7 @@ mod tests {
 
     #[test]
     fn ports_take_attributes() {
-        let file =
-            parse(r#"extern module P(#[name("A")] a: in bool) -> (#[x] #[y(1)] b: out bool);"#);
+        let file = parse(r#"extern module P(#[name("A")] a: bool) -> (#[x] #[y(1)] b: bool);"#);
         let ItemKind::ExternModule(signature) = &file.items[0].kind else {
             panic!("expected extern module")
         };
@@ -2751,22 +2760,33 @@ mod tests {
 
     #[test]
     fn contextual_keywords_work_as_names() {
-        let file = parse("extern module P(reset: in reset, in: in in) -> (out: out out);");
+        let file = parse(
+            "extern module P(reset: reset, in: inout in) -> (out: out); \
+             interface I { in: in in, out: out out }",
+        );
         let ItemKind::ExternModule(signature) = &file.items[0].kind else {
             panic!("expected extern module")
         };
 
         let port = &signature.inputs[1];
         assert_eq!(port.name.value.as_str(), "in");
-        assert_eq!(port.direction.as_ref().unwrap().value, Direction::In);
+        assert_eq!(port.direction.as_ref().unwrap().value, Direction::Inout);
         let TypeKind::Path { path, .. } = &port.ty.kind else {
             panic!("expected path type")
         };
         assert_eq!(path.segments[0].value.as_str(), "in");
-        assert_eq!(
-            signature.outputs[0].direction.as_ref().unwrap().value,
-            Direction::Out
-        );
+        let output = &signature.outputs[0];
+        assert_eq!(output.name.value.as_str(), "out");
+        assert!(output.direction.is_none());
+
+        let ItemKind::Interface(interface) = &file.items[1].kind else {
+            panic!("expected interface")
+        };
+        let directions = interface
+            .ports
+            .iter()
+            .map(|port| port.direction.as_ref().unwrap().value);
+        assert!(directions.eq([Direction::In, Direction::Out]));
     }
 
     #[test]

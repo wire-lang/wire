@@ -17,11 +17,11 @@ fn labels(source: &str) -> Vec<(&str, String)> {
 }
 
 const SINK: &str = "interface Stream<T> { valid: out bool, ready: in bool, data: out T }
-    module Sink<const W: uint>(src: in Stream<u<W>>) -> (seen: out bool) {
+    module Sink<const W: uint>(src: Stream<u<W>>) -> (seen: bool) {
         src.ready = true;
         seen = src.valid;
     }
-    module Inv(x: in bool) -> (y: out bool) { y = !x; }";
+    module Inv(x: bool) -> (y: bool) { y = !x; }";
 
 const ASSIGNED: &str = "an instance's inputs are connected in its call, not assigned";
 
@@ -30,7 +30,7 @@ fn an_interface_input_without_an_argument_points_at_its_assignment() {
     let source = format!(
         "{SINK}
         #[top]
-        module Top(v: in bool, d: in u<8>) -> (seen: out bool) {{
+        module Top(v: bool, d: u<8>) -> (seen: bool) {{
             let k = Sink::<8>();
             k.src.valid = v;
             k.src.data = d;
@@ -59,7 +59,7 @@ fn a_plain_input_without_an_argument_points_at_its_assignment() {
     let assigned = format!(
         "{SINK}
         #[top]
-        module Top(v: in bool) -> (y: out bool) {{
+        module Top(v: bool) -> (y: bool) {{
             let k = Inv();
             if true {{ k.x = v; }}
             y = k.y;
@@ -73,7 +73,7 @@ fn a_plain_input_without_an_argument_points_at_its_assignment() {
     assert_eq!(labels(&assigned), [("k.x", ASSIGNED.to_string())]);
 
     // Without an assignment, and for an unnamed instance, there is no label.
-    let unnamed = format!("{SINK} #[top] module Top() -> (y: out bool) {{ y = Inv(); }}");
+    let unnamed = format!("{SINK} #[top] module Top() -> (y: bool) {{ y = Inv(); }}");
     assert_eq!(
         lower_error(&unnamed).to_string(),
         "input `x` of `Inv` has no argument"
@@ -87,7 +87,7 @@ fn the_assignment_label_looks_in_the_instance_s_own_scope() {
     let sibling = format!(
         "{SINK}
         #[top]
-        module Top(v: in bool) -> (y: out [bool; 2], z: out [bool; 2]) {{
+        module Top(v: bool) -> (y: [bool; 2], z: [bool; 2]) {{
             for i in 0..2 {{
                 let k = Inv(v);
                 k.x = v;
@@ -106,7 +106,7 @@ fn the_assignment_label_looks_in_the_instance_s_own_scope() {
     let tail = format!(
         "{SINK}
         #[top]
-        module Top(v: in bool) -> (y: out bool) {{
+        module Top(v: bool) -> (y: bool) {{
             let k = Inv();
             comb {{
                 if v {{ k.x = true; }} else {{ k.x = false; }}
@@ -123,9 +123,9 @@ fn the_assignment_label_looks_in_the_instance_s_own_scope() {
 
 #[test]
 fn an_inout_port_without_an_argument_is_named_as_one() {
-    let source = "extern module Pad(p: inout bool, a: in bool) -> (y: out bool);
+    let source = "extern module Pad(p: inout bool, a: bool) -> (y: bool);
         #[top]
-        module Top(p: inout bool, a: in bool) -> (y: out bool) {
+        module Top(p: inout bool, a: bool) -> (y: bool) {
             y = Pad(a: a);
         }";
     assert_eq!(
@@ -136,13 +136,13 @@ fn an_inout_port_without_an_argument_is_named_as_one() {
     assert_eq!(error_text(source), "Pad(a: a)");
 }
 
-const DOMAINS: &str = "module M<domain D>(x: in bool @D) -> (y: out bool @D) { y = x; }
-    module N<domain D, const W: uint>(x: in u<W> @D) -> (y: out u<W> @D) { y = x; }";
+const DOMAINS: &str = "module M<domain D>(x: bool @D) -> (y: bool @D) { y = x; }
+    module N<domain D, const W: uint>(x: u<W> @D) -> (y: u<W> @D) { y = x; }";
 
 #[test]
 fn instances_before_inference_are_named_as_calls() {
     let top = |body: &str| {
-        format!("{DOMAINS} #[top] module Top(x: in bool, w: in u<4>) -> (y: out bool) {{ {body} }}")
+        format!("{DOMAINS} #[top] module Top(x: bool, w: u<4>) -> (y: bool) {{ {body} }}")
     };
     let cases = [
         ("let m = M(x); y = m.a;", "`M` has no output `a`", "a"),
@@ -169,7 +169,7 @@ fn declaration_labels_leave_out_attributes() {
     let memory = format!(
         "{domains}
         #[top]
-        module Top(a: in u<2> @Rd, d: in u<8> @Wr) -> (q: out u<8> @Wr) {{
+        module Top(a: u<2> @Rd, d: u<8> @Wr) -> (q: u<8> @Wr) {{
             #[read(async)]
             mem ram: [u<8>; 4] @Wr;
             ram.write(a, d);
@@ -192,7 +192,7 @@ fn declaration_labels_leave_out_attributes() {
     let register = format!(
         "{domains}
         #[top]
-        module Top(a: in u<8> @Wr, z: in bool @Rd) -> (q: out u<8> @Wr) {{
+        module Top(a: u<8> @Wr, z: bool @Rd) -> (q: u<8> @Wr) {{
             #[reset(z)]
             reg r: u<8> @Wr = 0;
             r.next = a;

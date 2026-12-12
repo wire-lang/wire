@@ -2,13 +2,13 @@ use super::*;
 use crate::elab::error::GenericProblem;
 use crate::elab::error::TypeWidth;
 
-const DELAY: &str = "module Delay<const W: uint>(d: in u<W>) -> (q: out u<W>) {
+const DELAY: &str = "module Delay<const W: uint>(d: u<W>) -> (q: u<W>) {
     reg r: u<W> = 0;
     r.next = d;
     q = r;
 }";
 
-const INV: &str = "module Inv<domain D>(a: in bool @D) -> (y: out bool @D) { y = !a; }";
+const INV: &str = "module Inv<domain D>(a: bool @D) -> (y: bool @D) { y = !a; }";
 
 fn names(design: &Design) -> Vec<&str> {
     design
@@ -36,7 +36,7 @@ fn each_argument_list_is_one_module() {
     let source = format!(
         "{DELAY}
         #[top]
-        module Top(a: in u<8>, b: in u<4>) -> (x: out u<8>, y: out u<8>, z: out u<4>) {{
+        module Top(a: u<8>, b: u<4>) -> (x: u<8>, y: u<8>, z: u<4>) {{
             x = Delay::<8>(a);
             y = Delay::<8>(x);
             z = Delay::<4>(b);
@@ -53,13 +53,13 @@ fn each_argument_list_is_one_module() {
 
 #[test]
 fn defaults_and_values() {
-    let source = "module Offset<const K: int = -3, const ON: bool = true>(a: in s<8>)
-            -> (y: out s<8>, on: out bool) {
+    let source = "module Offset<const K: int = -3, const ON: bool = true>(a: s<8>)
+            -> (y: s<8>, on: bool) {
             y = a +% K;
             on = ON;
         }
         #[top]
-        module Top(a: in s<8>) -> (p: out s<8>, q: out s<8>, on: out bool) {
+        module Top(a: s<8>) -> (p: s<8>, q: s<8>, on: bool) {
             let d = Offset(a);
             let e = Offset::<5, false>(a);
             p = d.y;
@@ -76,20 +76,20 @@ fn defaults_and_values() {
 
 #[test]
 fn parameters_in_types_indices_and_reset_values() {
-    let source = "module Pick<const N: uint>(a: in [u<4>; N], i: in Index<N>) -> (y: out u<4>) {
+    let source = "module Pick<const N: uint>(a: [u<4>; N], i: Index<N>) -> (y: u<4>) {
             y = a[i];
         }
-        module Wrap<const N: uint>(a: in [u<4>; N], i: in Index<N>) -> (y: out u<4>) {
+        module Wrap<const N: uint>(a: [u<4>; N], i: Index<N>) -> (y: u<4>) {
             y = Pick::<N>(a, i);
         }
-        module Bit<const K: uint>(a: in u<8>) -> (y: out bool, c: out u<8>) {
+        module Bit<const K: uint>(a: u<8>) -> (y: bool, c: u<8>) {
             reg r: u<8> = K;
             y = a[K];
             c = r;
         }
         #[top]
-        module Top(a: in [u<4>; 3], i: in Index<3>, b: in u<8>)
-            -> (y: out u<4>, set: out bool, k: out u<8>) {
+        module Top(a: [u<4>; 3], i: Index<3>, b: u<8>)
+            -> (y: u<4>, set: bool, k: u<8>) {
             let bit = Bit::<3>(b);
             y = Wrap::<3>(a, i);
             set = bit.y;
@@ -109,13 +109,13 @@ fn domain_parameters() {
     let source = format!(
         "domain Board {{ clock: bclk, reset: none }}
         {INV}
-        module Flop<domain D>(a: in bool) -> (y: out bool) @D {{
+        module Flop<domain D>(a: bool) -> (y: bool) @D {{
             reg r: bool = false;
             r.next = a;
             y = r;
         }}
         #[top]
-        module Top(a: in bool @Board, b: in bool) -> (y: out bool @Board, z: out bool) {{
+        module Top(a: bool @Board, b: bool) -> (y: bool @Board, z: bool) {{
             y = Flop::<Board>(Inv::<Board>(a));
             z = Inv::<Sys>(b);
         }}"
@@ -132,17 +132,16 @@ fn domain_parameters() {
 #[test]
 fn generic_top_modules_use_their_defaults() {
     let design =
-        lower_source("module M<const W: uint = 3>(a: in u<W>) -> (y: out u<W>) { y = a; }")
-            .unwrap();
+        lower_source("module M<const W: uint = 3>(a: u<W>) -> (y: u<W>) { y = a; }").unwrap();
     assert_eq!(design.top().name.as_str(), "M");
     assert_eq!(design.top().inputs[0].width, 3);
 
     assert_eq!(
-        lower_error("module M<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }"),
+        lower_error("module M<const W: uint>(a: u<W>) -> (y: u<W>) { y = a; }"),
         invalid(GenericProblem::Missing(Symbol::from("W")))
     );
     assert_eq!(
-        lower_error("module M<domain D>(a: in bool @D) -> (y: out bool @D) { y = a; }"),
+        lower_error("module M<domain D>(a: bool @D) -> (y: bool @D) { y = a; }"),
         invalid(GenericProblem::Missing(Symbol::from("D")))
     );
 }
@@ -152,7 +151,7 @@ fn rejects_invalid_arguments() {
     let top = |call: &str| {
         format!(
             "{DELAY} {INV}
-            #[top] module Top(a: in u<8>, b: in bool) -> (y: out u<8>, z: out bool) {{ {call} }}"
+            #[top] module Top(a: u<8>, b: bool) -> (y: u<8>, z: bool) {{ {call} }}"
         )
     };
     let with_delay = |call: &str| top(&format!("y = {call}; z = b;"));
@@ -196,27 +195,24 @@ fn rejects_invalid_arguments() {
 #[test]
 fn rejects_clashing_names() {
     assert_eq!(
-        lower_error("module M<const a: uint = 1>(a: in bool) -> (y: out bool) { y = a; }"),
+        lower_error("module M<const a: uint = 1>(a: bool) -> (y: bool) { y = a; }"),
         ElabErrorKind::DuplicateName(Symbol::from("a"))
     );
 }
 
 #[test]
 fn names_that_verilog_names_reserve() {
-    let top = "#[top] module Top(a: in bool) -> (y: out bool) { y = a; }";
+    let top = "#[top] module Top(a: bool) -> (y: bool) { y = a; }";
     for (source, name) in [
         (
-            "module Delay__W_8(d: in u<8>) -> (q: out u<8>) { q = d; }",
+            "module Delay__W_8(d: u<8>) -> (q: u<8>) { q = d; }",
             "Delay__W_8",
         ),
-        (
-            "module Delay_(d: in u<8>) -> (q: out u<8>) { q = d; }",
-            "Delay_",
-        ),
+        ("module Delay_(d: u<8>) -> (q: u<8>) { q = d; }", "Delay_"),
         ("domain Fast__1 { clock: fclk }", "Fast__1"),
         ("domain Fast_ { clock: fclk }", "Fast_"),
         (
-            "module M<const W__2: uint>(d: in u<W__2>) -> (q: out u<W__2>) { q = d; }",
+            "module M<const W__2: uint>(d: u<W__2>) -> (q: u<W__2>) { q = d; }",
             "W__2",
         ),
         ("struct S<T_> { x: T_ }", "T_"),
@@ -238,17 +234,17 @@ fn names_that_verilog_names_reserve() {
 
     // Single underscores, and a leading one, are fine anywhere else in a name.
     let allowed = "domain Fast_clk { clock: fclk }
-        module Delay_line<const _W: uint, const MAX_W: uint = 1>(d: in u<_W>) -> (q: out u<_W>) { q = d; }
-        #[top] module Top(a: in u<8>) -> (y: out u<8>) { y = Delay_line::<8>(a); }";
+        module Delay_line<const _W: uint, const MAX_W: uint = 1>(d: u<_W>) -> (q: u<_W>) { q = d; }
+        #[top] module Top(a: u<8>) -> (y: u<8>) { y = Delay_line::<8>(a); }";
     assert!(lower_source(allowed).is_ok());
 }
 
 #[test]
 fn errors_inside_instances_carry_the_trace() {
     let error = lower_source(
-        "module Bad<const W: uint>(a: in u<W>) -> (y: out u<4>) { y = a; }
+        "module Bad<const W: uint>(a: u<W>) -> (y: u<4>) { y = a; }
         #[top]
-        module Top(x: in u<8>) -> (y: out u<4>) { y = Bad::<8>(x); }",
+        module Top(x: u<8>) -> (y: u<4>) { y = Bad::<8>(x); }",
     )
     .unwrap_err();
     assert_eq!(
@@ -291,13 +287,13 @@ fn wrong_kind(parameter: &str, expected: &'static str) -> ElabErrorKind {
 
 #[test]
 fn parameters_in_bit_ranges_shifts_and_trunc() {
-    let source = "module M<const W: uint>(a: in u<8>) -> (y: out u<W>, z: out u<8>, t: out u<W>) {
+    let source = "module M<const W: uint>(a: u<8>) -> (y: u<W>, z: u<8>, t: u<W>) {
             y = a[W:1];
             z = a << W;
             t = a.trunc::<W>();
         }
         #[top]
-        module Top(a: in u<8>) -> (y: out u<4>, z: out u<8>, t: out u<4>) {
+        module Top(a: u<8>) -> (y: u<4>, z: u<8>, t: u<4>) {
             let m = M::<4>(a);
             y = m.y;
             z = m.z;
@@ -308,12 +304,12 @@ fn parameters_in_bit_ranges_shifts_and_trunc() {
 
 #[test]
 fn signed_widths() {
-    let source = "module Sign<const W: uint>(a: in s<W>) -> (y: out s<W>, negative: out bool) {
+    let source = "module Sign<const W: uint>(a: s<W>) -> (y: s<W>, negative: bool) {
             y = a;
             negative = a < 0;
         }
         #[top]
-        module Top(a: in s<4>) -> (y: out s<4>, negative: out bool) {
+        module Top(a: s<4>) -> (y: s<4>, negative: bool) {
             let sign = Sign::<4>(a);
             y = sign.y;
             negative = sign.negative;
@@ -324,14 +320,14 @@ fn signed_widths() {
 #[test]
 fn domain_parameters_on_registers_and_passed_through() {
     let source = "domain Board { clock: bclk, reset: none }
-        module Flop<domain D>(a: in bool @D) -> (y: out bool @D) {
+        module Flop<domain D>(a: bool @D) -> (y: bool @D) {
             reg r: bool @D = false;
             r.next = a;
             y = r;
         }
-        module Pass<domain E>(a: in bool @E) -> (y: out bool @E) { y = Flop::<E>(a); }
+        module Pass<domain E>(a: bool @E) -> (y: bool @E) { y = Flop::<E>(a); }
         #[top]
-        module Top(a: in bool @Board) -> (y: out bool @Board) { y = Pass::<Board>(a); }";
+        module Top(a: bool @Board) -> (y: bool @Board) { y = Pass::<Board>(a); }";
     let design = lower_source(source).unwrap();
     assert_eq!(written(&design), ["Flop::<Board>", "Pass::<Board>", "Top"]);
 
@@ -349,10 +345,10 @@ fn domain_parameters_on_registers_and_passed_through() {
 
 #[test]
 fn every_spelling_of_the_same_arguments_is_one_module() {
-    let source = "module D<const W: uint = 8>(d: in u<W>) -> (q: out u<W>) { q = d; }
-        module P<const W: uint>(d: in u<W>) -> (q: out u<W>) { q = D::<W>(d); }
+    let source = "module D<const W: uint = 8>(d: u<W>) -> (q: u<W>) { q = d; }
+        module P<const W: uint>(d: u<W>) -> (q: u<W>) { q = D::<W>(d); }
         #[top]
-        module Top(a: in u<8>) -> (x: out u<8>, y: out u<8>, z: out u<8>, w: out u<8>) {
+        module Top(a: u<8>) -> (x: u<8>, y: u<8>, z: u<8>, w: u<8>) {
             x = D::<8>(a);
             y = D(a);
             z = P::<8>(a);
@@ -364,19 +360,18 @@ fn every_spelling_of_the_same_arguments_is_one_module() {
 
 #[test]
 fn defaults_see_earlier_parameters() {
-    let source =
-        "module R<const A: uint, const B: uint = A>(d: in u<A>) -> (q: out u<B>) { q = d; }
+    let source = "module R<const A: uint, const B: uint = A>(d: u<A>) -> (q: u<B>) { q = d; }
         #[top]
-        module Top(a: in u<5>) -> (y: out u<5>) { y = R::<5>(a); }";
+        module Top(a: u<5>) -> (y: u<5>) { y = R::<5>(a); }";
     let design = lower_source(source).unwrap();
     assert_eq!(written(&design), ["R::<5, 5>", "Top"]);
 }
 
 #[test]
 fn negative_explicit_arguments() {
-    let source = "module Add<const K: int>(a: in s<8>) -> (y: out s<8>) { y = a +% K; }
+    let source = "module Add<const K: int>(a: s<8>) -> (y: s<8>) { y = a +% K; }
         #[top]
-        module Top(a: in s<8>) -> (y: out s<8>) { y = Add::<-2>(Add::<3>(a)); }";
+        module Top(a: s<8>) -> (y: s<8>) { y = Add::<-2>(Add::<3>(a)); }";
     let design = lower_source(source).unwrap();
     assert!(names(&design).contains(&"Add__K_n2"));
     assert_eq!(simulate(source, &[10]), [11]);
@@ -384,11 +379,11 @@ fn negative_explicit_arguments() {
 
 #[test]
 fn trace_labels_run_innermost_first() {
-    let source = "module C<const W: uint>(a: in u<W>) -> (y: out u<4>) { y = a; }
-        module B<const W: uint>(a: in u<W>) -> (y: out u<4>) { y = C::<W>(a); }
-        module A(a: in u<8>) -> (y: out u<4>) { y = B::<8>(a); }
+    let source = "module C<const W: uint>(a: u<W>) -> (y: u<4>) { y = a; }
+        module B<const W: uint>(a: u<W>) -> (y: u<4>) { y = C::<W>(a); }
+        module A(a: u<8>) -> (y: u<4>) { y = B::<8>(a); }
         #[top]
-        module T(a: in u<8>) -> (y: out u<4>) { y = A(a); }";
+        module T(a: u<8>) -> (y: u<4>) { y = A(a); }";
     assert_labels(
         source,
         &[
@@ -401,16 +396,16 @@ fn trace_labels_run_innermost_first() {
 
 #[test]
 fn elaboration_limit_adds_no_labels_of_its_own() {
-    let itself = "module R(a: in bool) -> (y: out bool) { y = R(a); }";
+    let itself = "module R(a: bool) -> (y: bool) { y = R(a); }";
     assert_eq!(
         lower_error(itself),
         ElabErrorKind::ElaborationLimit(Limit::Instantiation(Symbol::from("R")))
     );
     assert_labels(itself, &[]);
 
-    let generic = "module R<const N: uint>(a: in bool) -> (y: out bool) { y = R::<N>(a); }
+    let generic = "module R<const N: uint>(a: bool) -> (y: bool) { y = R::<N>(a); }
         #[top]
-        module T(a: in bool) -> (y: out bool) { y = R::<3>(a); }";
+        module T(a: bool) -> (y: bool) { y = R::<3>(a); }";
     let error = lower_source(generic).unwrap_err();
     let start = generic.find("R::<N>").unwrap() as u32;
     assert_eq!(
@@ -422,16 +417,15 @@ fn elaboration_limit_adds_no_labels_of_its_own() {
 
 #[test]
 fn errors_in_the_signature_carry_the_trace() {
-    let default =
-        "module D<const A: int, const W: uint = A>(d: in u<8>) -> (q: out u<8>) { q = d; }
+    let default = "module D<const A: int, const W: uint = A>(d: u<8>) -> (q: u<8>) { q = d; }
         #[top]
-        module T(a: in u<8>) -> (y: out u<8>) { y = D::<-1>(a); }";
+        module T(a: u<8>) -> (y: u<8>) { y = D::<-1>(a); }";
     assert_eq!(lower_error(default), wrong_kind("W", "a `uint`"));
     assert_labels(default, &[("D::<-1>", "in `D`, instantiated here")]);
 
-    let parameter_type = "module M<const W: Missing>(a: in bool) -> (y: out bool) { y = a; }
+    let parameter_type = "module M<const W: Missing>(a: bool) -> (y: bool) { y = a; }
         #[top]
-        module T(a: in bool) -> (y: out bool) { y = M::<1>(a); }";
+        module T(a: bool) -> (y: bool) { y = M::<1>(a); }";
     assert_eq!(
         lower_error(parameter_type),
         ElabErrorKind::UnknownName(Symbol::from("Missing"))
@@ -442,7 +436,7 @@ fn errors_in_the_signature_carry_the_trace() {
     let extra = format!(
         "{DELAY}
         #[top]
-        module T(a: in u<8>) -> (y: out u<8>) {{ y = Delay::<8, 4>(a); }}"
+        module T(a: u<8>) -> (y: u<8>) {{ y = Delay::<8, 4>(a); }}"
     );
     assert_labels(&extra, &[]);
 }
@@ -451,7 +445,7 @@ fn errors_in_the_signature_carry_the_trace() {
 fn unknown_inputs_name_the_instance_as_written() {
     let source = format!(
         "{DELAY}
-        #[top] module Top(a: in u<8>) -> (y: out u<8>) {{ y = Delay::<8>(x: a); }}"
+        #[top] module Top(a: u<8>) -> (y: u<8>) {{ y = Delay::<8>(x: a); }}"
     );
     assert_eq!(
         lower_error(&source).to_string(),
@@ -466,7 +460,7 @@ fn messages_never_show_verilog_names() {
             "domain Board {{ clock: bclk, reset: none }}
             {DELAY} {INV}
             #[top]
-            module Top(a: in u<8>, b: in bool) -> (y: out u<8>, z: out bool @Board) {{ {body} }}"
+            module Top(a: u<8>, b: bool) -> (y: u<8>, z: bool @Board) {{ {body} }}"
         )
     };
     for (body, kind) in [
@@ -501,11 +495,11 @@ fn names_in_type_and_argument_positions() {
             {DELAY}
             module M<const B: bool = true, const K: int = -2, domain D>{signature} {{ {body} }}
             #[top]
-            module Top(a: in u<8>) -> (y: out u<8>) {{ let m = M::<true, -2, Sys>(a); y = a; }}"
+            module Top(a: u<8>) -> (y: u<8>) {{ let m = M::<true, -2, Sys>(a); y = a; }}"
         )
     };
-    let port = |ty: &str| module(&format!("(a: in u<8>) -> (y: out {ty})"), "y = a;");
-    let body = |statement: &str| module("(a: in u<8>) -> (y: out u<8>)", statement);
+    let port = |ty: &str| module(&format!("(a: u<8>) -> (y: {ty})"), "y = a;");
+    let body = |statement: &str| module("(a: u<8>) -> (y: u<8>)", statement);
 
     for unknown in [
         port("u<X>"),
@@ -522,7 +516,7 @@ fn names_in_type_and_argument_positions() {
         );
     }
 
-    let default = "module M<const W: uint = Q>(a: in u<8>) -> (y: out u<8>) { y = a; }";
+    let default = "module M<const W: uint = Q>(a: u<8>) -> (y: u<8>) { y = a; }";
     assert_eq!(
         lower_error(default),
         ElabErrorKind::UnknownName(Symbol::from("Q"))
@@ -548,7 +542,7 @@ fn names_in_type_and_argument_positions() {
         );
     }
 
-    let domain_default = "module M<const W: uint = Sys>(a: in u<8>) -> (y: out u<8>) { y = a; }";
+    let domain_default = "module M<const W: uint = Sys>(a: u<8>) -> (y: u<8>) { y = a; }";
     assert_eq!(lower_error(domain_default), wrong_kind("W", "a `uint`"));
 
     assert_eq!(
@@ -562,9 +556,9 @@ fn names_in_type_and_argument_positions() {
 
 #[test]
 fn parameters_may_not_reuse_item_names() {
-    let module = "module W(a: in bool) -> (y: out bool) { y = a; }
+    let module = "module W(a: bool) -> (y: bool) { y = a; }
         #[top]
-        module M<const W: uint = 3>(a: in bool) -> (y: out bool) { y = a; }";
+        module M<const W: uint = 3>(a: bool) -> (y: bool) { y = a; }";
     assert_eq!(
         lower_error(module),
         ElabErrorKind::DuplicateName(Symbol::from("W"))
@@ -572,14 +566,14 @@ fn parameters_may_not_reuse_item_names() {
     assert_labels(module, &[("W", "first defined here")]);
 
     let domain = "domain Fast { clock: fclk, reset: none }
-        module M<domain Fast>(a: in bool @Fast) -> (y: out bool @Fast) { y = a; }";
+        module M<domain Fast>(a: bool @Fast) -> (y: bool @Fast) { y = a; }";
     assert_eq!(
         lower_error(domain),
         ElabErrorKind::DuplicateName(Symbol::from("Fast"))
     );
     assert_labels(domain, &[("Fast", "first defined here")]);
 
-    let sys = "module M<const Sys: uint = 1>(a: in bool) -> (y: out bool) { y = a; }";
+    let sys = "module M<const Sys: uint = 1>(a: bool) -> (y: bool) { y = a; }";
     assert_eq!(
         lower_error(sys),
         ElabErrorKind::DuplicateName(Symbol::from("Sys"))
@@ -595,8 +589,7 @@ fn parameters_cannot_be_assigned() {
         "comb { W = 3; y = a; }",
         "comb { W.next = a; y = a; }",
     ] {
-        let source =
-            format!("module M<const W: uint = 3>(a: in u<W>) -> (y: out u<W>) {{ {body} }}");
+        let source = format!("module M<const W: uint = 3>(a: u<W>) -> (y: u<W>) {{ {body} }}");
         assert_eq!(
             lower_error(&source),
             ElabErrorKind::NotAssignable(Symbol::from("W")),
@@ -607,9 +600,9 @@ fn parameters_cannot_be_assigned() {
 
 #[test]
 fn domains_are_not_values() {
-    let parameter = "module M<domain D>(a: in bool) -> (y: out bool) { y = D; }
+    let parameter = "module M<domain D>(a: bool) -> (y: bool) { y = D; }
         #[top]
-        module T(a: in bool) -> (y: out bool) { y = M::<Sys>(a); }";
+        module T(a: bool) -> (y: bool) { y = M::<Sys>(a); }";
     assert_eq!(
         lower_error(parameter),
         ElabErrorKind::UnknownName(Symbol::from("D"))
@@ -623,7 +616,7 @@ fn domains_are_not_values() {
     );
 
     let item = "domain Fast { clock: fclk, reset: none }
-        module M(a: in bool) -> (y: out bool) { y = Fast; }";
+        module M(a: bool) -> (y: bool) { y = Fast; }";
     assert_eq!(
         lower_error(item),
         ElabErrorKind::UnknownName(Symbol::from("Fast"))
@@ -635,17 +628,16 @@ fn domains_are_not_values() {
 fn const_parameters_are_not_domain_arguments() {
     let source = format!(
         "{INV}
-        module M<const W: uint>(a: in bool) -> (y: out bool) {{ y = Inv::<W>(a); }}
+        module M<const W: uint>(a: bool) -> (y: bool) {{ y = Inv::<W>(a); }}
         #[top]
-        module T(a: in bool) -> (y: out bool) {{ y = M::<1>(a); }}"
+        module T(a: bool) -> (y: bool) {{ y = M::<1>(a); }}"
     );
     assert_eq!(lower_error(&source), wrong_kind("D", "a domain"));
 }
 
 #[test]
 fn comb_lets_may_not_reuse_parameter_names() {
-    let source =
-        "module M<const W: uint = 3>(a: in u<W>) -> (y: out u<W>) { comb { let W = a; y = W; } }";
+    let source = "module M<const W: uint = 3>(a: u<W>) -> (y: u<W>) { comb { let W = a; y = W; } }";
     let error = lower_source(source).unwrap_err();
     assert_eq!(error.kind, ElabErrorKind::DuplicateName(Symbol::from("W")));
 
@@ -660,16 +652,16 @@ fn argument_counts_read_correctly() {
     let one = format!(
         "{DELAY}
         #[top]
-        module T(a: in u<8>) -> (y: out u<8>) {{ y = Delay::<8, 4>(a); }}"
+        module T(a: u<8>) -> (y: u<8>) {{ y = Delay::<8, 4>(a); }}"
     );
     assert_eq!(
         lower_error(&one).to_string(),
         "`Delay` takes 1 generic argument"
     );
 
-    let two = "module P<const A: uint, const B: uint>(a: in bool) -> (y: out bool) { y = a; }
+    let two = "module P<const A: uint, const B: uint>(a: bool) -> (y: bool) { y = a; }
         #[top]
-        module T(a: in bool) -> (y: out bool) { y = P::<1, 2, 3>(a); }";
+        module T(a: bool) -> (y: bool) { y = P::<1, 2, 3>(a); }";
     assert_eq!(
         lower_error(two).to_string(),
         "`P` takes 2 generic arguments"
@@ -683,9 +675,9 @@ const SPEND: &str = "fn spend(const n: uint) -> uint { for i in 0..6_000_000 {} 
 fn each_instance_spends_its_own_budget_on_its_ports() {
     let source = format!(
         "{SPEND}
-        module Wide<const N: uint>(a: in u<spend(N)>) -> (y: out u<N>) {{ y = a; }}
+        module Wide<const N: uint>(a: u<spend(N)>) -> (y: u<N>) {{ y = a; }}
         #[top]
-        module Top(a: in u<8>, b: in u<9>) -> (y: out u<8>, z: out u<9>) {{
+        module Top(a: u<8>, b: u<9>) -> (y: u<8>, z: u<9>) {{
             y = Wide::<8>(a);
             z = Wide::<9>(b);
         }}"
@@ -697,9 +689,9 @@ fn each_instance_spends_its_own_budget_on_its_ports() {
 fn each_instance_spends_its_own_budget_on_its_generic_defaults() {
     let source = format!(
         "{SPEND}
-        module Wide<const N: uint, const W: uint = spend(N)>(a: in u<W>) -> (y: out u<W>) {{ y = a; }}
+        module Wide<const N: uint, const W: uint = spend(N)>(a: u<W>) -> (y: u<W>) {{ y = a; }}
         #[top]
-        module Top(a: in u<8>, b: in u<9>) -> (y: out u<8>, z: out u<9>) {{
+        module Top(a: u<8>, b: u<9>) -> (y: u<8>, z: u<9>) {{
             y = Wide::<8>(a);
             z = Wide::<9>(b);
         }}"
@@ -711,14 +703,14 @@ fn each_instance_spends_its_own_budget_on_its_generic_defaults() {
 fn running_out_of_steps_names_the_instance_as_written() {
     let spin = "fn spin(const n: uint) -> uint { for i in 0..20_000_000 {} n }";
     for module in [
-        "module Wide<const N: uint>(a: in u<spin(N)>) -> (y: out bool) { y = true; }",
-        "module Wide<const N: uint, const W: uint = spin(N)>(a: in u<8>) -> (y: out u<W>) { y = 0; }",
+        "module Wide<const N: uint>(a: u<spin(N)>) -> (y: bool) { y = true; }",
+        "module Wide<const N: uint, const W: uint = spin(N)>(a: u<8>) -> (y: u<W>) { y = 0; }",
     ] {
         let source = format!(
             "{spin}
             {module}
             #[top]
-            module Top(a: in u<8>) -> (y: out bool) {{ y = Wide::<8>(a); }}"
+            module Top(a: u<8>) -> (y: bool) {{ y = Wide::<8>(a); }}"
         );
         assert_eq!(
             lower_error(&source),

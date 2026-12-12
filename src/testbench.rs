@@ -567,7 +567,7 @@ pub(crate) mod tests {
     fn testbench_drives_inputs_and_checks_outputs() {
         let design = compile(
             SourceId::new(0),
-            "module M(a: in u<8>, b: in u<8>) -> (y: out u<9>) { y = a + b; }",
+            "module M(a: u<8>, b: u<8>) -> (y: u<9>) { y = a + b; }",
         )
         .unwrap();
 
@@ -598,7 +598,7 @@ pub(crate) mod tests {
     fn testbench_connects_inout_ports() {
         let design = compile(
             SourceId::new(0),
-            "module M(a: in bool, pad: inout u<2>) -> (y: out bool) { y = a; }",
+            "module M(a: bool, pad: inout u<2>) -> (y: bool) { y = a; }",
         )
         .unwrap();
 
@@ -622,7 +622,7 @@ pub(crate) mod tests {
     fn poisoned_output_bits_are_not_compared() {
         let design = compile(
             SourceId::new(0),
-            "module M(a: in u<8>) -> (y: out u<8>) { y = a; }",
+            "module M(a: u<8>) -> (y: u<8>) { y = a; }",
         )
         .unwrap();
 
@@ -647,18 +647,18 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs Verilator 5"]
     fn modules_of_the_same_name_in_packages_match_verilator() {
-        let a = "pub module Acc(x: in u<4>) -> (y: out u<4>) {
+        let a = "pub module Acc(x: u<4>) -> (y: u<4>) {
             reg r: u<4> = 0;
             r.next = r +% x;
             y = r;
         }";
-        let b = "pub module Acc(x: in u<4>) -> (y: out u<4>) {
+        let b = "pub module Acc(x: u<4>) -> (y: u<4>) {
             reg r: u<4> = 1;
             r.next = r ^ x;
             y = r;
         }";
         let root = "#[top]
-            module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>) {
+            module Top(x: u<4>) -> (p: u<4>, q: u<4>) {
                 p = a::Acc(x: x);
                 q = root::b::Acc(x: x);
             }";
@@ -689,23 +689,23 @@ pub(crate) mod tests {
     fn generic_modules_named_as_declared_match_verilator() {
         // `b::Acc` takes `Acc`, so `Acc::<2>` keeps its mangled name though
         // it has one instance. `Ram` has one instance and takes `Ram`.
-        let root = "module Acc<const K: uint>(x: in u<4>) -> (y: out u<4>) {
+        let root = "module Acc<const K: uint>(x: u<4>) -> (y: u<4>) {
                 reg r: u<4> = 0;
                 r.next = r +% x +% K;
                 y = r;
             }
-            module Ram<const IMAGE: str>(x: in u<4>) -> (y: out u<4>) {
+            module Ram<const IMAGE: str>(x: u<4>) -> (y: u<4>) {
                 reg r: u<4> = IMAGE.len();
                 r.next = r ^ x;
                 y = r;
             }
             #[top]
-            module Top(x: in u<4>) -> (p: out u<4>, q: out u<4>, s: out u<4>) {
+            module Top(x: u<4>) -> (p: u<4>, q: u<4>, s: u<4>) {
                 p = Acc::<2>(x: x);
                 q = b::Acc(x: x);
                 s = Ram::<\"fib\">(x: x);
             }";
-        let b = "pub module Acc(x: in u<4>) -> (y: out u<4>) {
+        let b = "pub module Acc(x: u<4>) -> (y: u<4>) {
             reg r: u<4> = 1;
             r.next = r ^ x;
             y = r;
@@ -740,13 +740,13 @@ pub(crate) mod tests {
         let b = "b".repeat(30);
         differential(
             &format!(
-                "module Leaf<const A: str, const B: str, const C: str, const D: str, const N: uint>(x: in u<8>) -> (y: out u<8>) {{
+                "module Leaf<const A: str, const B: str, const C: str, const D: str, const N: uint>(x: u<8>) -> (y: u<8>) {{
                     reg r: u<8> = N;
                     r.next = r +% x;
                     y = r;
                 }}
                 #[top]
-                module Top(x: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+                module Top(x: u<8>) -> (y: u<8>, z: u<8>) {{
                     y = Leaf::<\"{a}\", \"{b}\", \"{a}\", \"{b}\", 1>(x);
                     z = Leaf::<\"{a}\", \"{b}\", \"{a}\", \"{b}\", 2>(x);
                 }}"
@@ -760,7 +760,7 @@ pub(crate) mod tests {
     fn a_top_module_with_generic_arguments_matches_verilator() {
         let root = "const STEP: uint = 3;
             struct Pair<const N: uint> { a: u<N>, b: u<N> }
-            module Acc<const W: uint, T, const S: uint = 1>(x: in T) -> (y: out u<W>, z: out T) {
+            module Acc<const W: uint, T, const S: uint = 1>(x: T) -> (y: u<W>, z: T) {
                 reg r: u<W> = 0;
                 r.next = r +% S;
                 y = r;
@@ -797,15 +797,15 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn submodules_without_a_reset_port_match_verilator() {
         differential(
-            "module Ram(we: in bool, a: in u<2>, d: in u<8>) -> (q: out u<8>) {
+            "module Ram(we: bool, a: u<2>, d: u<8>) -> (q: u<8>) {
                 mem m: [u<8>; 4];
                 comb { if we { m.write(a, d); } }
                 q = m.read(a);
             }
-            module Hold(x: in u<8>) -> (y: out u<8>) { reg r: u<8>; r.next = x; y = r; }
-            module Count() -> (y: out u<8>) { reg c: u<8> = 0; c.next = c +% 1; y = c; }
+            module Hold(x: u<8>) -> (y: u<8>) { reg r: u<8>; r.next = x; y = r; }
+            module Count() -> (y: u<8>) { reg c: u<8> = 0; c.next = c +% 1; y = c; }
             #[top]
-            module Top(we: in bool, a: in u<2>, d: in u<8>) -> (q: out u<8>, h: out u<8>, c: out u<8>) {
+            module Top(we: bool, a: u<2>, d: u<8>) -> (q: u<8>, h: u<8>, c: u<8>) {
                 q = Ram(we: we, a: a, d: d);
                 h = Hold(d);
                 c = Count();
@@ -818,10 +818,10 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn arithmetic_matches_verilator() {
         differential(
-            "module Arith(a: in u<8>, b: in u<8>, c: in s<8>, d: in s<8>) -> (
-                sum: out u<9>, difference: out s<9>, product: out u<16>, wrapped: out u<8>,
-                signed_sum: out s<9>, signed_product: out s<16>,
-                less: out bool, signed_less: out bool, at_most: out bool
+            "module Arith(a: u<8>, b: u<8>, c: s<8>, d: s<8>) -> (
+                sum: u<9>, difference: s<9>, product: u<16>, wrapped: u<8>,
+                signed_sum: s<9>, signed_product: s<16>,
+                less: bool, signed_less: bool, at_most: bool
             ) {
                 sum = a + b;
                 difference = a - b;
@@ -842,17 +842,17 @@ pub(crate) mod tests {
     fn products_match_verilator() {
         // Half of all stimuli are 0, 1, all ones or the most negative value.
         differential(
-            "module Pass(x: in s<36>) -> (y: out s<36>) { y = x; }
+            "module Pass(x: s<36>) -> (y: s<36>) { y = x; }
             enum Op { Mul, Add, Zero }
             #[top]
-            module Products(a: in s<18>, b: in s<18>, c: in u<16>, d: in u<16>, e: in s<25>,
-                w: in u<40>, x: in u<40>, g: in u<64>, h: in u<64>, acc: in s<48>,
-                s1: in s<1>, s2: in s<1>, en: in bool, op: in Op) -> (
-                p: out s<36>, q: out u<32>, r: out s<35>, k: out s<23>, m: out s<43>,
-                t: out s<20>, l: out s<48>, wide: out u<80>, w128: out u<128>, tr: out s<30>,
-                sq: out s<36>, lt: out bool, sum: out u<32>, inv: out u<32>, one: out s<2>,
-                held: out s<36>, big: out s<40>, ubig: out u<40>, passed: out s<36>,
-                alu: out u<32>,
+            module Products(a: s<18>, b: s<18>, c: u<16>, d: u<16>, e: s<25>,
+                w: u<40>, x: u<40>, g: u<64>, h: u<64>, acc: s<48>,
+                s1: s<1>, s2: s<1>, en: bool, op: Op) -> (
+                p: s<36>, q: u<32>, r: s<35>, k: s<23>, m: s<43>,
+                t: s<20>, l: s<48>, wide: u<80>, w128: u<128>, tr: s<30>,
+                sq: s<36>, lt: bool, sum: u<32>, inv: u<32>, one: s<2>,
+                held: s<36>, big: s<40>, ubig: u<40>, passed: s<36>,
+                alu: u<32>,
             ) {
                 big = (a as s<40>) *% (b as s<40>);
                 ubig = (c as u<40>) *% (d as u<40>);
@@ -889,11 +889,11 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn nested_expressions_match_verilator() {
         differential(
-            "module Nested(a: in u<8>, b: in u<8>, c: in u<8>, n: in u<3>, i: in u<3>,
-                p: in s<8>, q: in s<8>, s: in bool, t: in bool) -> (
-                y0: out u<8>, y1: out u<8>, y2: out u<8>, y3: out u<8>, y4: out u<8>,
-                y5: out u<8>, y6: out u<8>, y7: out u<8>, y8: out u<16>, y9: out s<8>,
-                z0: out bool, z1: out bool, z2: out bool, z3: out bool,
+            "module Nested(a: u<8>, b: u<8>, c: u<8>, n: u<3>, i: u<3>,
+                p: s<8>, q: s<8>, s: bool, t: bool) -> (
+                y0: u<8>, y1: u<8>, y2: u<8>, y3: u<8>, y4: u<8>,
+                y5: u<8>, y6: u<8>, y7: u<8>, y8: u<16>, y9: s<8>,
+                z0: bool, z1: bool, z2: bool, z3: bool,
             ) {
                 reg r: u<8> = 0;
                 r.next = if s { (r +% a) >> n } else { r -% (b -% c) };
@@ -925,8 +925,8 @@ pub(crate) mod tests {
             enum Slot<T> { Empty, Full(T) }
             #[encoding(one_hot)]
             enum Hot { A, B, C }
-            module Machines(go: in bool, m: in Mode, a: in u<8>, code: in u<2>) -> (
-                busy: out bool, bit: out u<3>, y: out u<8>, z: out bool, h: out Hot, w: out u<8>,
+            module Machines(go: bool, m: Mode, a: u<8>, code: u<2>) -> (
+                busy: bool, bit: u<3>, y: u<8>, z: bool, h: Hot, w: u<8>,
             ) {
                 reg state: State = State::Idle;
                 comb {
@@ -957,9 +957,9 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn shifts_and_bit_access_match_verilator() {
         differential(
-            "module Shifts(x: in u<8>, s: in s<8>, n: in u<4>, m: in u<3>) -> (
-                left: out u<8>, right: out u<8>, arithmetic: out s<8>,
-                bit: out bool, top: out u<4>, joined: out u<8>
+            "module Shifts(x: u<8>, s: s<8>, n: u<4>, m: u<3>) -> (
+                left: u<8>, right: u<8>, arithmetic: s<8>,
+                bit: bool, top: u<4>, joined: u<8>
             ) {
                 left = x << n;
                 right = x >> n;
@@ -976,12 +976,12 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn division_and_methods_match_verilator() {
         differential(
-            "module Methods(a: in u<8>, b: in u<4>, c: in s<8>, d: in s<4>, i: in u<4>) -> (
-                quotient: out u<8>, remainder: out u<4>, signed_quotient: out s<9>, signed_remainder: out s<4>,
-                some: out bool, every: out bool, odd: out bool, reversed: out u<8>,
-                sum: out u<8>, difference: out u<8>, product: out u<8>,
-                signed_sum: out s<8>, signed_difference: out s<8>, signed_product: out s<8>,
-                index: out Index<10>
+            "module Methods(a: u<8>, b: u<4>, c: s<8>, d: s<4>, i: u<4>) -> (
+                quotient: u<8>, remainder: u<4>, signed_quotient: s<9>, signed_remainder: s<4>,
+                some: bool, every: bool, odd: bool, reversed: u<8>,
+                sum: u<8>, difference: u<8>, product: u<8>,
+                signed_sum: s<8>, signed_difference: s<8>, signed_product: s<8>,
+                index: Index<10>
             ) {
                 quotient = a / b;
                 remainder = a % b;
@@ -1009,9 +1009,9 @@ pub(crate) mod tests {
         differential(
             "struct Pair<T> { first: T, second: T }
 
-            module Reinterpret(a: in u<8>, b: in bool, i: in u<3>) -> (
-                wide: out u<32>, bit: out u<4>, number: out s<16>, first: out u<4>,
-                element: out u<2>, index: out Index<5>
+            module Reinterpret(a: u<8>, b: bool, i: u<3>) -> (
+                wide: u<32>, bit: u<4>, number: s<16>, first: u<4>,
+                element: u<2>, index: Index<5>
             ) {
                 wide = a.sign_extend();
                 bit = (b as u<1>).sign_extend();
@@ -1029,8 +1029,8 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn wide_values_match_verilator() {
         differential(
-            "module Wide(a: in u<64>, b: in u<64>, c: in s<70>, n: in u<7>) -> (
-                product: out u<128>, sum: out u<65>, shifted: out s<70>, high: out u<64>
+            "module Wide(a: u<64>, b: u<64>, c: s<70>, n: u<7>) -> (
+                product: u<128>, sum: u<65>, shifted: s<70>, high: u<64>
             ) {
                 let p = a * b;
                 product = p;
@@ -1047,19 +1047,19 @@ pub(crate) mod tests {
     fn wide_operations_match_verilator() {
         differential(
             "module WideOps(
-                a: in u<100>, b: in u<100>, c: in s<130>, d: in s<130>, e: in u<70>,
-                n: in u<8>, s: in bool, i: in Index<3>, j: in Index<3>
+                a: u<100>, b: u<100>, c: s<130>, d: s<130>, e: u<70>,
+                n: u<8>, s: bool, i: Index<3>, j: Index<3>
             ) -> (
-                sum: out u<100>, difference: out u<100>, product: out u<100>,
-                quotient: out u<100>, remainder: out u<100>,
-                signed_quotient: out s<131>, signed_remainder: out s<130>,
-                less: out bool, signed_less: out bool, at_most: out bool, same: out bool,
-                left: out u<100>, right: out u<100>, arithmetic: out s<130>,
-                masked: out u<100>, either: out u<100>, toggled: out u<100>, inverted: out u<100>,
-                some: out bool, every: out bool, odd: out bool, reversed: out u<100>,
-                middle: out u<40>, high: out u<64>, joined: out u<170>,
-                extended: out s<200>, widened: out u<200>, chosen: out u<100>,
-                looked: out u<100>, fresh: out u<130>, acc: out u<130>
+                sum: u<100>, difference: u<100>, product: u<100>,
+                quotient: u<100>, remainder: u<100>,
+                signed_quotient: s<131>, signed_remainder: s<130>,
+                less: bool, signed_less: bool, at_most: bool, same: bool,
+                left: u<100>, right: u<100>, arithmetic: s<130>,
+                masked: u<100>, either: u<100>, toggled: u<100>, inverted: u<100>,
+                some: bool, every: bool, odd: bool, reversed: u<100>,
+                middle: u<40>, high: u<64>, joined: u<170>,
+                extended: s<200>, widened: u<200>, chosen: u<100>,
+                looked: u<100>, fresh: u<130>, acc: u<130>
             ) {
                 sum = a +% b;
                 difference = a -% b;
@@ -1114,8 +1114,8 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn index_counters_and_comb_match_verilator() {
         differential(
-            "module Ring(step: in Index<10>, en: in bool, clear: in bool) -> (
-                count: out Index<10>, wrapped: out bool
+            "module Ring(step: Index<10>, en: bool, clear: bool) -> (
+                count: Index<10>, wrapped: bool
             ) {
                 reg c: Index<10> = 0;
                 count = c;
@@ -1138,9 +1138,9 @@ pub(crate) mod tests {
     fn arrays_match_verilator() {
         differential(
             "module Regs(
-                we: in bool, waddr: in Index<4>, wdata: in u<8>, raddr: in Index<4>,
-                pick: in [u<3>; 5], at: in Index<5>
-            ) -> (rdata: out u<8>, picked: out u<3>, all: out [u<8>; 4]) {
+                we: bool, waddr: Index<4>, wdata: u<8>, raddr: Index<4>,
+                pick: [u<3>; 5], at: Index<5>
+            ) -> (rdata: u<8>, picked: u<3>, all: [u<8>; 4]) {
                 reg file: [u<8>; 4] = [1, 2, 3, 4];
                 rdata = file[raddr];
                 all = file;
@@ -1157,10 +1157,10 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn array_repeats_match_verilator() {
         differential(
-            "module Repeats(a: in u<8>, b: in bool, c: in u<40>, s: in s<5>) -> (
-                extended: out u<32>, words: out [u<8>; 5], masked: out u<8>,
-                fives: out [u<4>; 6], wide: out [u<40>; 3], bits: out [bool; 70],
-                signed: out [s<5>; 4], sums: out [u<8>; 2], one: out [u<8>; 1]
+            "module Repeats(a: u<8>, b: bool, c: u<40>, s: s<5>) -> (
+                extended: u<32>, words: [u<8>; 5], masked: u<8>,
+                fives: [u<4>; 6], wide: [u<40>; 3], bits: [bool; 70],
+                signed: [s<5>; 4], sums: [u<8>; 2], one: [u<8>; 1]
             ) {
                 extended = [a[7]; 24].bits() ++ a;
                 words = [a; 5];
@@ -1180,13 +1180,13 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn instance_named_clk_matches_verilator() {
         differential(
-            "module Counter(en: in bool) -> (count: out u<4>) {
+            "module Counter(en: bool) -> (count: u<4>) {
                 reg c: u<4> = 0;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
             }
             #[top]
-            module Top(en: in bool) -> (y: out u<4>) {
+            module Top(en: bool) -> (y: u<4>) {
                 let clk = Counter(en);
                 y = clk;
             }",
@@ -1198,7 +1198,7 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn hierarchy_matches_verilator() {
         differential(
-            "module Acc(d: in s<8>, en: in bool) -> (total: out s<12>, big: out bool) {
+            "module Acc(d: s<8>, en: bool) -> (total: s<12>, big: bool) {
                 reg t: s<12> = 0;
                 comb {
                     t.next = t;
@@ -1207,12 +1207,12 @@ pub(crate) mod tests {
                 total = t;
                 big = t > 100;
             }
-            module Pick(a: in u<8>, b: in u<8>, s: in bool) -> (y: out u<8>) {
+            module Pick(a: u<8>, b: u<8>, s: bool) -> (y: u<8>) {
                 y = if s { a } else { b };
             }
             #[top]
-            module Top(a: in u<8>, b: in u<8>, d: in s<8>, en: in bool, s: in bool)
-                -> (picked: out u<8>, total: out s<12>, nested: out u<8>) {
+            module Top(a: u<8>, b: u<8>, d: s<8>, en: bool, s: bool)
+                -> (picked: u<8>, total: s<12>, nested: u<8>) {
                 let acc = Acc(d: d, en: en);
                 total = acc.total;
                 picked = Pick(a, b, s);
@@ -1227,7 +1227,7 @@ pub(crate) mod tests {
         let design = compile(
             SourceId::new(0),
             "domain N { clock: ck, reset: rs async low, edge: falling }
-            module M(a: in bool) -> (y: out bool) @N { reg r: bool = false; r.next = a; y = r; }",
+            module M(a: bool) -> (y: bool) @N { reg r: bool = false; r.next = a; y = r; }",
         )
         .unwrap();
         let events = [Event {
@@ -1255,7 +1255,7 @@ pub(crate) mod tests {
         let design = compile(
             SourceId::new(0),
             "domain Fast { clock: fclk, reset: none, period_ps: 5_000 }
-            module M() -> (a: out bool, b: out bool @Fast) {
+            module M() -> (a: bool, b: bool @Fast) {
                 reg p: bool = false;
                 reg q: bool @Fast = false;
                 p.next = !p;
@@ -1288,7 +1288,7 @@ pub(crate) mod tests {
     fn async_low_reset_on_the_falling_edge_matches_verilator() {
         differential(
             "domain Neg { clock: clk_n, reset: rst_n async low, edge: falling }
-            module Acc(d: in u<8>, en: in bool) -> (total: out u<8>, odd: out bool) @Neg {
+            module Acc(d: u<8>, en: bool) -> (total: u<8>, odd: bool) @Neg {
                 reg t: u<8> = 0x5a;
                 comb {
                     if en { t.next = t +% d; }
@@ -1305,14 +1305,14 @@ pub(crate) mod tests {
     fn hierarchy_in_one_domain_matches_verilator() {
         differential(
             "domain Main { clock: ck, reset: rs sync low }
-            module Counter(en: in bool) -> (count: out u<4>) @Main {
+            module Counter(en: bool) -> (count: u<4>) @Main {
                 reg c: u<4> = 9;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
             }
-            module Pass(a: in u<4>) -> (y: out u<4>) @Main { y = a; }
+            module Pass(a: u<4>) -> (y: u<4>) @Main { y = a; }
             #[top]
-            module Top(en: in bool) -> (count: out u<4>, same: out u<4>) @Main {
+            module Top(en: bool) -> (count: u<4>, same: u<4>) @Main {
                 let ctr = Counter(en);
                 count = ctr;
                 same = Pass(ctr.count);
@@ -1326,7 +1326,7 @@ pub(crate) mod tests {
     fn domain_without_reset_matches_verilator() {
         differential(
             "domain Free { clock: tick, reset: none }
-            module Lfsr() -> (state: out u<8>) @Free {
+            module Lfsr() -> (state: u<8>) @Free {
                 reg s: u<8> = 1;
                 s.next = (s << 1) | ((s[7] ^ s[5] ^ s[4] ^ s[3]) as u<8>);
                 state = s;
@@ -1342,7 +1342,7 @@ pub(crate) mod tests {
             "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
 
             #[crossing]
-            module Sync2(a: in bool) -> (y: out bool @Fast) {
+            module Sync2(a: bool) -> (y: bool @Fast) {
                 reg s1: bool @Fast = false;
                 reg s2: bool @Fast = false;
                 s1.next = a;
@@ -1351,8 +1351,8 @@ pub(crate) mod tests {
             }
 
             #[top]
-            module Top(en: in bool, d: in u<8> @Fast)
-                -> (slow: out u<4>, fast: out u<8> @Fast, seen: out bool @Fast) {
+            module Top(en: bool, d: u<8> @Fast)
+                -> (slow: u<4>, fast: u<8> @Fast, seen: bool @Fast) {
                 reg c: u<4> = 0;
                 reg acc: u<8> @Fast = 0;
                 c.next = if en { c +% 1 } else { c };
@@ -1372,7 +1372,7 @@ pub(crate) mod tests {
             "domain Fast { clock: fclk, reset: frst sync high, period_ps: 4_000 }
 
             #[crossing]
-            module Take(d: in [u<4>; 4] @Sys, take: in bool, at: in u<2>) -> (held: out u<4>, picked: out u<4>) @Fast {
+            module Take(d: [u<4>; 4] @Sys, take: bool, at: u<2>) -> (held: u<4>, picked: u<4>) @Fast {
                 reg h: u<4> = 0;
                 h.next = if take { d[1] } else { h };
                 reg p: u<4> = 0;
@@ -1388,8 +1388,8 @@ pub(crate) mod tests {
             }
 
             #[top]
-            module Top(en: in bool, take: in bool @Fast, at: in u<2> @Fast)
-                -> (held: out u<4> @Fast, picked: out u<4> @Fast) {
+            module Top(en: bool, take: bool @Fast, at: u<2> @Fast)
+                -> (held: u<4> @Fast, picked: u<4> @Fast) {
                 reg c: [u<4>; 4] = [0, 1, 2, 3];
                 c.next = if en { [c[1], c[2], c[3], c[0] +% 5] } else { c };
                 let t = Take(c, take, at);
@@ -1407,14 +1407,14 @@ pub(crate) mod tests {
             "domain Odd { clock: oclk, reset: orst_n async low, edge: falling, period_ps: 7_000 }
 
             #[crossing]
-            module Cross(a: in u<4> @Sys) -> (y: out u<4>) @Odd {
+            module Cross(a: u<4> @Sys) -> (y: u<4>) @Odd {
                 reg r: u<4> = 3;
                 r.next = a;
                 y = r;
             }
 
             #[top]
-            module Top(en: in bool) -> (count: out u<4>, copy: out u<4> @Odd) {
+            module Top(en: bool) -> (count: u<4>, copy: u<4> @Odd) {
                 reg c: u<4> = 0;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
@@ -1430,7 +1430,7 @@ pub(crate) mod tests {
         differential(
             "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
 
-            module Counter<const W: uint, const MAX: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) {
+            module Counter<const W: uint, const MAX: uint>(en: bool) -> (count: u<W>, wrap: bool) {
                 reg c: u<W> = 0;
                 let at_max = c == MAX;
                 c.next = if en { if at_max { 0 } else { c +% 1 } } else { c };
@@ -1438,14 +1438,14 @@ pub(crate) mod tests {
                 count = c;
             }
 
-            module Delay<const W: uint, domain D>(d: in u<W>) -> (q: out u<W>) @D {
+            module Delay<const W: uint, domain D>(d: u<W>) -> (q: u<W>) @D {
                 reg r: u<W> = 0;
                 r.next = d;
                 q = r;
             }
 
             #[crossing]
-            module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {
+            module Sync2<domain Src, domain Dst>(a: bool @Src) -> (y: bool @Dst) {
                 reg s1: bool @Dst = false;
                 reg s2: bool @Dst = false;
                 s1.next = a;
@@ -1454,7 +1454,7 @@ pub(crate) mod tests {
             }
 
             #[top]
-            module Top(en: in bool) -> (count: out u<3>, wrap: out bool, late: out u<3>, seen: out bool @Fast) {
+            module Top(en: bool) -> (count: u<3>, wrap: bool, late: u<3>, seen: bool @Fast) {
                 let ctr = Counter::<3, 5>(en);
                 count = ctr.count;
                 wrap = ctr.wrap;
@@ -1471,7 +1471,7 @@ pub(crate) mod tests {
         differential(
             "const STEP: uint = 3;
 
-            module Counter<const W: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) {
+            module Counter<const W: uint>(en: bool) -> (count: u<W>, wrap: bool) {
                 reg c: u<W> = 0;
                 let at_max = c == (1 << W) - 1;
                 c.next = if en { c +% 1 } else { c };
@@ -1480,8 +1480,8 @@ pub(crate) mod tests {
             }
 
             #[top]
-            module Top(en: in bool, a: in u<8>)
-                -> (small: out u<3>, small_wrap: out bool, big: out u<4>, big_wrap: out bool, masked: out u<8>, y: out u<8>) {
+            module Top(en: bool, a: u<8>)
+                -> (small: u<3>, small_wrap: bool, big: u<4>, big_wrap: bool, masked: u<8>, y: u<8>) {
                 const MASK: u<8> = 0xf0;
                 let three = Counter::<3>(en);
                 let four = Counter::<4>(en);
@@ -1502,7 +1502,7 @@ pub(crate) mod tests {
         differential(
             "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
 
-            module Counter<const W: uint, const MAX: uint>(en: in bool) -> (count: out u<W>, wrap: out bool) {
+            module Counter<const W: uint, const MAX: uint>(en: bool) -> (count: u<W>, wrap: bool) {
                 reg c: u<W> = 0;
                 let at_max = c == MAX;
                 c.next = if en { if at_max { 0 } else { c +% 1 } } else { c };
@@ -1510,14 +1510,14 @@ pub(crate) mod tests {
                 count = c;
             }
 
-            module Delay<const W: uint, domain D>(d: in u<W>) -> (q: out u<W>) @D {
+            module Delay<const W: uint, domain D>(d: u<W>) -> (q: u<W>) @D {
                 reg r: u<W> = 0;
                 r.next = d;
                 q = r;
             }
 
             #[crossing]
-            module Sync2<domain Src, domain Dst>(a: in bool @Src) -> (y: out bool @Dst) {
+            module Sync2<domain Src, domain Dst>(a: bool @Src) -> (y: bool @Dst) {
                 reg s1: bool @Dst = false;
                 reg s2: bool @Dst = false;
                 s1.next = a;
@@ -1526,7 +1526,7 @@ pub(crate) mod tests {
             }
 
             #[top]
-            module Top(en: in bool) -> (count: out u<3>, wrap: out bool, late: out u<3>, seen: out bool @Fast) {
+            module Top(en: bool) -> (count: u<3>, wrap: bool, late: u<3>, seen: bool @Fast) {
                 let ctr = Counter::<3, 5>(en);
                 count = ctr.count;
                 wrap = ctr.wrap;
@@ -1541,7 +1541,7 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn generate_matches_verilator() {
         differential(
-            "module Shift<const N: uint>(d: in u<8>) -> (q: out u<8>) {
+            "module Shift<const N: uint>(d: u<8>) -> (q: u<8>) {
                 let taps: [u<8>; N + 1];
                 taps[0] = d;
                 for i in 0..N {
@@ -1552,21 +1552,21 @@ pub(crate) mod tests {
                 q = taps[N];
             }
 
-            module Chain<const N: uint>(d: in u<8>) -> (q: out u<8>) {
+            module Chain<const N: uint>(d: u<8>) -> (q: u<8>) {
                 if N == 0 { q = d; } else { reg r: u<8> = 0; r.next = d; q = Chain::<N - 1>(r); }
             }
 
-            module Pop<const N: uint>(a: in u<N>) -> (count: out u<8>) {
+            module Pop<const N: uint>(a: u<N>) -> (count: u<8>) {
                 comb { count = 0; for i in 0..N { count = count +% (a[i] as u<8>); } }
             }
 
-            module Spread<const N: uint>(a: in u<8>) -> (y: out [u<8>; N]) {
+            module Spread<const N: uint>(a: u<8>) -> (y: [u<8>; N]) {
                 for i in 0..N { y[i] = a +% i; }
             }
 
             #[top]
-            module Top(d: in u<8>, a: in u<8>)
-                -> (shifted: out u<8>, chained: out u<8>, count: out u<8>, spread: out [u<8>; 3]) {
+            module Top(d: u<8>, a: u<8>)
+                -> (shifted: u<8>, chained: u<8>, count: u<8>, spread: [u<8>; 3]) {
                 shifted = Shift::<3>(d);
                 chained = Chain::<2>(d);
                 count = Pop::<8>(a);
@@ -1580,7 +1580,7 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn unread_signals_match_verilator() {
         differential(
-            "module Unread(a: in u<8>, b: in u<8>, x: in u<8>) -> (y: out u<8>, low: out u<4>) {
+            "module Unread(a: u<8>, b: u<8>, x: u<8>) -> (y: u<8>, low: u<4>) {
                 reg r: u<8> = 0;
                 r.next = a;
                 let spare = a +% 1;
@@ -1596,8 +1596,8 @@ pub(crate) mod tests {
     fn poison_matches_verilator() {
         differential(
             "domain Cold { clock: cclk, reset: crst sync high, init: unknown, period_ps: 7_000 }
-            module Poison(d: in u<8>, s: in bool) -> (
-                held: out u<8>, joined: out u<16>, picked: out u<8>, warm: out u<4> @Cold
+            module Poison(d: u<8>, s: bool) -> (
+                held: u<8>, joined: u<16>, picked: u<8>, warm: u<4> @Cold
             ) {
                 reg free: u<8>;
                 free.next = d;
@@ -1619,7 +1619,7 @@ pub(crate) mod tests {
         // expressions that decide on them make their values poison.
         differential(
             "domain Free { clock: clk }
-            module Decode(go: in bool, d: in u<4>) -> (kind: out u<8>, picked: out u<8>) @Free {
+            module Decode(go: bool, d: u<4>) -> (kind: u<8>, picked: u<8>) @Free {
                 #[read(sync)]
                 mem rom: [u<4>; 4] = [1, 2, 4, 7];
                 reg n: u<2> = 0;
@@ -1647,7 +1647,7 @@ pub(crate) mod tests {
         // and are poison until then.
         differential(
             "domain Free { clock: clk }
-            module Core(load: in u<3>, d: in u<2>) -> (y: out u<8>, late: out u<8>) @Free {
+            module Core(load: u<3>, d: u<2>) -> (y: u<8>, late: u<8>) @Free {
                 #[read(async)]
                 mem regs: [u<8>; 4] = [1, 2, 3, 4];
                 mem rom: [u<8>; 4] = [5, 6, 7, 8];
@@ -1670,7 +1670,7 @@ pub(crate) mod tests {
         // that decide on it make what they assign poison.
         differential(
             "domain Free { clock: clk }
-            module Decode(go: in u<3>, d: in u<4>) -> (kind: out u<8>, picked: out u<8>) @Free {
+            module Decode(go: u<3>, d: u<4>) -> (kind: u<8>, picked: u<8>) @Free {
                 let load = go == 0;
                 reg loose: u<4>;
                 loose.next = if load { d } else { loose };
@@ -1696,7 +1696,7 @@ pub(crate) mod tests {
     fn registers_without_reset_values_match_verilator() {
         differential(
             "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }
-            module Loose(d: in u<8>) -> (loose: out u<8>, tight: out u<8>) @Hot {
+            module Loose(d: u<8>) -> (loose: u<8>, tight: u<8>) @Hot {
                 reg l: u<8>;
                 l.next = d;
                 reg t: u<8> = 1;
@@ -1714,9 +1714,9 @@ pub(crate) mod tests {
         differential(
             "struct Pixel { r: u<4>, g: u<4>, b: u<4> }
             struct Cmd { slot: Index<10>, data: u<4> }
-            module Aggregates(p: in Pixel, code: in u<8>, valid: in bool) -> (
-                gray: out u<6>, swapped: out Pixel, cmd: out Cmd, same: out bool,
-                tagged: out (Pixel, bool), count: out u<4>
+            module Aggregates(p: Pixel, code: u<8>, valid: bool) -> (
+                gray: u<6>, swapped: Pixel, cmd: Cmd, same: bool,
+                tagged: (Pixel, bool), count: u<4>
             ) {
                 let Pixel { r, g, b } = p;
                 gray = r + g + b;
@@ -1741,8 +1741,8 @@ pub(crate) mod tests {
 
             enum Op: u<2> { Add = 0, Sub = 1, Shl = 2 }
 
-            module Match(start: in bool, code: in u<2>, a: in u<8>, b: in u<8>) -> (
-                busy: out bool, left: out u<4>, result: out u<8>, kind: out u<2>, op: out Op
+            module Match(start: bool, code: u<2>, a: u<8>, b: u<8>) -> (
+                busy: bool, left: u<4>, result: u<8>, kind: u<2>, op: Op
             ) {
                 reg state: State = State::Idle;
                 comb {
@@ -1784,8 +1784,8 @@ pub(crate) mod tests {
             enum Alu: u<3> { Add, Sll, Slt, Sltu, Xor, Shr, Or, And }
             enum State { Idle, Run(u<4>), Done, Halt }
 
-            module Cases(code: in u<2>, f: in Alu, a: in u<8>, b: in u<8>, go: in bool) -> (
-                op: out Op, late: out Op, y: out u<8>, left: out u<4>
+            module Cases(code: u<2>, f: Alu, a: u<8>, b: u<8>, go: bool) -> (
+                op: Op, late: Op, y: u<8>, left: u<4>
             ) {
                 op = Op::from_bits(code);
                 reg r: u<2>;
@@ -1836,11 +1836,11 @@ pub(crate) mod tests {
         // Outputs that take temporaries other logic reads: as a select's
         // base, an instance input, an own reset and a variant test's tag.
         let source = "enum State { Idle, Run(u<4>), Done }
-            module Inc(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }
+            module Inc(x: u<8>) -> (y: u<8>) { y = x +% 1; }
             #[top]
-            module Top(a: in u<8>, b: in u<8>, d: in bool, e: in bool, start: in bool) -> (
-                sum: out u<9>, low: out u<8>, carry: out bool, x: out u<8>, y: out u<8>,
-                t: out u<8>, r: out bool, q: out u<8>, tag: out u<2>, busy: out bool
+            module Top(a: u<8>, b: u<8>, d: bool, e: bool, start: bool) -> (
+                sum: u<9>, low: u<8>, carry: bool, x: u<8>, y: u<8>,
+                t: u<8>, r: bool, q: u<8>, tag: u<2>, busy: bool
             ) {
                 sum = a + b;
                 low = sum.trunc::<8>();
@@ -1887,9 +1887,9 @@ pub(crate) mod tests {
     fn hardware_only_assertions_read_matches_verilator() {
         // Registers, a signed instance, a sync read from a memory outside
         // and a memory that only assertions read, next to logic they share.
-        let source = "module Neg(a: in s<4>) -> (y: out s<4>) { y = 0 -% a; }
+        let source = "module Neg(a: s<4>) -> (y: s<4>) { y = 0 -% a; }
             #[top]
-            module Top(a: in u<4>, b: in u<4>, c: in s<4>) -> (y: out u<4>, z: out u<4>) {
+            module Top(a: u<4>, b: u<4>, c: s<4>) -> (y: u<4>, z: u<4>) {
                 reg r: u<4> = 0;
                 r.next = a;
                 y = r ^ b;
@@ -1935,19 +1935,19 @@ pub(crate) mod tests {
         // Unnamed instances, their outputs and signed conversions, sync
         // reads, an own reset, a `case` register and temporaries of owners.
         let source = "enum Op: u<2> { Add = 0, Sub = 1, And = 2, Or = 3 }
-            module Sync2(d: in bool) -> (q: out bool) {
+            module Sync2(d: bool) -> (q: bool) {
                 reg first: bool = false;
                 reg second: bool = false;
                 first.next = d;
                 second.next = first;
                 q = second;
             }
-            module Neg(a: in s<4>) -> (y: out s<4>) { y = 0 -% a; }
+            module Neg(a: s<4>) -> (y: s<4>) { y = 0 -% a; }
             #[top]
-            module Top(we: in bool, wa: in u<4>, wd: in u<8>, ra: in u<4>, a: in u<8>,
-                b: in u<8>, code: in u<2>, s: in bool, n: in s<4>)
-                -> (rd: out u<8>, old: out u<8>, alu: out u<8>, flag: out bool, sum: out u<8>,
-                    h_out: out u<8>, neg: out s<4>) {
+            module Top(we: bool, wa: u<4>, wd: u<8>, ra: u<4>, a: u<8>,
+                b: u<8>, code: u<2>, s: bool, n: s<4>)
+                -> (rd: u<8>, old: u<8>, alu: u<8>, flag: bool, sum: u<8>,
+                    h_out: u<8>, neg: s<4>) {
                 #[read(sync), read_during_write(new)]
                 mem ram: [u<8>; 16];
                 mem back: [u<8>; 16];
@@ -2008,8 +2008,8 @@ pub(crate) mod tests {
                 popcount(x, lo, half) +% popcount(x, lo + half, n - half)
             }
 
-            module Functions(a: in u<8>, b: in u<8>) -> (
-                big: out u<8>, ones: out u<4>, bits: out u<clog2(WIDTH)>, mean: out u<8>
+            module Functions(a: u<8>, b: u<8>) -> (
+                big: u<8>, ones: u<4>, bits: u<clog2(WIDTH)>, mean: u<8>
             ) {
                 big = max(a, b);
                 ones = popcount(a, 0, 8);
@@ -2026,9 +2026,9 @@ pub(crate) mod tests {
         differential(
             "fn mix(a: u<8>, b: u<8>) -> u<8> { a *% 3 +% b }
 
-            module Std(a: in u<8>, b: in u<8>, en: in bool) -> (
-                d: out u<8>, p: out u<8>, r: out bool, f: out bool, s: out bool,
-                t: out u<8>, c: out u<8>, w: out u<clog2(300)>
+            module Std(a: u<8>, b: u<8>, en: bool) -> (
+                d: u<8>, p: u<8>, r: bool, f: bool, s: bool,
+                t: u<8>, c: u<8>, w: u<clog2(300)>
             ) {
                 d = delay::<3>(a);
                 p = past(b);
@@ -2057,16 +2057,16 @@ pub(crate) mod tests {
             }
             fn widen<const W: uint>(x: u<W>) -> Word<{W + 1}> { x as u<{W + 1}> }
 
-            module Delay<const N: uint, T>(x: in T) -> (y: out T) {
+            module Delay<const N: uint, T>(x: T) -> (y: T) {
                 reg r: T;
                 r.next = x;
                 if N == 1 { y = r; } else { y = Delay::<{N - 1}>(r); }
             }
 
             #[top]
-            module Generic(a: in u<8>, b: in u<8>, en: in bool) -> (
-                s: out Pair<u<8>>, w: out Word<9>, m: out u<8>, d: out Pair<u<8>>, e: out bool,
-                k: out Maybe<u<4>>
+            module Generic(a: u<8>, b: u<8>, en: bool) -> (
+                s: Pair<u<8>>, w: Word<9>, m: u<8>, d: Pair<u<8>>, e: bool,
+                k: Maybe<u<4>>
             ) {
                 let p = Pair { hi: a, lo: b };
                 s = swap(p);
@@ -2096,15 +2096,15 @@ pub(crate) mod tests {
             fn twice<T>(x: T) -> T { x +% x }
             fn code(const s: str) -> uint { match s { \"up\" => 1, \"down\" => 2, _ => 0 } }
 
-            module Step<const F: fn(u<8>) -> u<8>, const LIMIT: u<8>>(x: in u<8>) -> (y: out u<8>) {
+            module Step<const F: fn(u<8>) -> u<8>, const LIMIT: u<8>>(x: u<8>) -> (y: u<8>) {
                 reg r: u<8> = LIMIT;
                 r.next = if r == LIMIT { x } else { F(r) };
                 y = r;
             }
 
             #[top]
-            module Values(a: in u<8>, i: in u<2>) -> (
-                t: out u<8>, u: out u<8>, v: out u<8>, w: out u<8>, c: out u<4>
+            module Values(a: u<8>, i: u<2>) -> (
+                t: u<8>, u: u<8>, v: u<8>, w: u<8>, c: u<4>
             ) {
                 t = TABLE[i];
                 u = Step::<up, 250>(a);
@@ -2122,7 +2122,7 @@ pub(crate) mod tests {
         differential(
             "domain D { clock: int, reset: delete sync high }
 
-            module Words(new: in u<8>, sc_in: in u<8>, unread: in bool) -> (class: out u<8>, auto: out u<8>) @D {
+            module Words(new: u<8>, sc_in: u<8>, unread: bool) -> (class: u<8>, auto: u<8>) @D {
                 reg operator: u<8> = 0;
                 operator.next = new +% sc_in;
                 class = operator;
@@ -2140,8 +2140,8 @@ pub(crate) mod tests {
             struct P { e: E, i: Index<5> }
             const T: [u<4>; 3] = [7, 8, 9];
 
-            module Limited(p: in P, a: in [u<4>; 5], j: in Index<6>) -> (
-                tag: out u<2>, low: out u<4>, pick: out u<4>, next: out Index<6>
+            module Limited(p: P, a: [u<4>; 5], j: Index<6>) -> (
+                tag: u<2>, low: u<4>, pick: u<4>, next: Index<6>
             ) {
                 tag = match p.e { E::A(_) => 0, E::B => 1, E::C => 2 };
                 low = match p.e { E::A(n) => T[n], _ => 0 };
@@ -2159,7 +2159,7 @@ pub(crate) mod tests {
             "struct Px { hi: u<3>, lo: u<5> }
             const TABLE: [u<8>; 6] = [3, 1, 4, 1, 5, 9];
 
-            module Bank(we: in bool, a: in Index<6>, d: in u<8>) -> (q: out u<8>) {
+            module Bank(we: bool, a: Index<6>, d: u<8>) -> (q: u<8>) {
                 mem m: [u<8>; 6] = TABLE;
                 comb { if we { m.write(a, d); } }
                 q = m.read(a);
@@ -2167,10 +2167,10 @@ pub(crate) mod tests {
 
             #[top]
             module Memories(
-                we: in bool, wa: in u<3>, wd: in u<8>, ra: in u<3>, i: in Index<6>, sel: in u<2>,
+                we: bool, wa: u<3>, wd: u<8>, ra: u<3>, i: Index<6>, sel: u<2>,
             ) -> (
-                old: out u<8>, latest: out u<8>, comb_read: out u<8>, rom: out u<8>,
-                one: out u<8>, px: out u<8>, banked: out u<8>, blank: out u<8>,
+                old: u<8>, latest: u<8>, comb_read: u<8>, rom: u<8>,
+                one: u<8>, px: u<8>, banked: u<8>, blank: u<8>,
             ) {
                 mem plain: [u<8>; 8] = [0; 8];
                 #[read_during_write(new)]
@@ -2229,11 +2229,11 @@ pub(crate) mod tests {
 
             #[top]
             module Masked(
-                we: in bool, wa: in u<3>, wd: in u<32>, wm: in u<4>, ra: in u<3>, sel: in u<2>,
-                ld: in u<144>,
+                we: bool, wa: u<3>, wd: u<32>, wm: u<4>, ra: u<3>, sel: u<2>,
+                ld: u<144>,
             ) -> (
-                bytes: out u<32>, fresh: out u<32>, flags: out u<8>, nines: out u<18>,
-                one: out u<32>, halves: out u<144>,
+                bytes: u<32>, fresh: u<32>, flags: u<8>, nines: u<18>,
+                one: u<32>, halves: u<144>,
             ) {
                 #[read(async)]
                 mem ram: [Bytes; 8] = [[0; 4]; 8];
@@ -2284,8 +2284,8 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn memories_wider_than_a_type_match_verilator() {
         differential(
-            "module Deep(we: in bool, wa: in u<14>, wd: in u<8>, sel: in bool)
-                -> (q: out u<8>, r: out u<16>, s: out u<8>)
+            "module Deep(we: bool, wa: u<14>, wd: u<8>, sel: bool)
+                -> (q: u<8>, r: u<16>, s: u<8>)
             {
                 mem ram: [u<8>; 16384] = [0x5a; 16384];
                 #[read(async)]
@@ -2318,8 +2318,8 @@ pub(crate) mod tests {
         }
         fs::write(&file, words).unwrap();
         let source = format!(
-            "module Rom(ra: in u<22>, lo: in u<4>)
-                -> (q: out u<8>, a: out u<8>, b: out u<8>, c: out u<8>, d: out u<8>)
+            "module Rom(ra: u<22>, lo: u<4>)
+                -> (q: u<8>, a: u<8>, b: u<8>, c: u<8>, d: u<8>)
             {{
                 #[read(async), init_file(\"{}\")]
                 mem rom: [u<8>; 1 << 22];
@@ -2351,8 +2351,8 @@ pub(crate) mod tests {
         differential(
             "domain Fast { clock: fclk, reset: frst async low, edge: falling, period_ps: 4_000 }
 
-            module M(we: in bool @Fast, wa: in u<2> @Fast, wd: in u<4> @Fast, ra: in u<2> @Fast)
-                -> (q: out u<4> @Fast, r: out u<4> @Fast)
+            module M(we: bool @Fast, wa: u<2> @Fast, wd: u<4> @Fast, ra: u<2> @Fast)
+                -> (q: u<4> @Fast, r: u<4> @Fast)
             {
                 mem m: [u<4>; 4] @Fast = [1, 2, 3, 4];
                 #[read(async)]
@@ -2372,8 +2372,8 @@ pub(crate) mod tests {
             "domain Rd { clock: rclk, reset: rrst_n async low, period_ps: 14_000 }
 
             #[crossing]
-            module M(we: in bool, wa: in u<2>, wd: in [u<4>; 2], mask: in [bool; 2], ra: in u<2> @Rd)
-                -> (q: out [u<4>; 2] @Rd, a: out [u<4>; 2] @Rd, r: out [u<4>; 2] @Rd)
+            module M(we: bool, wa: u<2>, wd: [u<4>; 2], mask: [bool; 2], ra: u<2> @Rd)
+                -> (q: [u<4>; 2] @Rd, a: [u<4>; 2] @Rd, r: [u<4>; 2] @Rd)
             {
                 mem m: [[u<4>; 2]; 4] = [[1, 2], [3, 4], [5, 6], [7, 8]];
                 #[read(async)]
@@ -2398,13 +2398,13 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn assertions_match_verilator() {
         differential(
-            "module Check(x: in u<8>) -> (y: out u<8>) {
+            "module Check(x: u<8>) -> (y: u<8>) {
                 y = x;
                 assert y == x, \"passes through\";
                 cover x[0];
             }
             #[top]
-            module M(a: in u<8>, b: in bool) -> (y: out u<8>) {
+            module M(a: u<8>, b: bool) -> (y: u<8>) {
                 let check = Check(x: a);
                 reg r: u<8> = 0;
                 r.next = a;
@@ -2428,7 +2428,7 @@ pub(crate) mod tests {
         differential(
             "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }
             #[top]
-            module M(a: in u<4> @Hot) -> (y: out u<4> @Hot) @Hot {
+            module M(a: u<4> @Hot) -> (y: u<4> @Hot) @Hot {
                 reg c: u<4> = 0;
                 c.next = c +% a;
                 assert (c ^ c) == 0, \"holds\";
@@ -2444,7 +2444,7 @@ pub(crate) mod tests {
     fn resets_read_as_values_match_verilator() {
         differential(
             "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }
-            module Gated<domain D>(we: in bool @D, d: in u<4> @D) -> (y: out u<4> @D) @D {
+            module Gated<domain D>(we: bool @D, d: u<4> @D) -> (y: u<4> @D) @D {
                 #[read(async)]
                 mem m: [u<4>; 2] = [0, 0];
                 comb {
@@ -2455,12 +2455,12 @@ pub(crate) mod tests {
                 y = m.read(d[1:1]);
             }
             #[top]
-            module M(we: in bool, d: in u<4>, hwe: in bool @Hot, hd: in u<4> @Hot) -> (
-                y: out u<4>,
-                r: out bool,
-                hy: out u<4> @Hot,
-                hr: out bool @Hot,
-                hq: out u<4> @Hot,
+            module M(we: bool, d: u<4>, hwe: bool @Hot, hd: u<4> @Hot) -> (
+                y: u<4>,
+                r: bool,
+                hy: u<4> @Hot,
+                hr: bool @Hot,
+                hq: u<4> @Hot,
             ) {
                 y = Gated(we, d);
                 r = Sys.in_reset;
@@ -2487,7 +2487,7 @@ pub(crate) mod tests {
             domain A { clock: aclk, reset: arst_n async low }
             domain B { clock: bclk, reset: brst_n async low, period_ps: 14_000 }
             #[top]
-            module Top() -> (y: out u<4> @B, m: out u<4>, p: out u<4>, s: out bool @A) {
+            module Top() -> (y: u<4> @B, m: u<4>, p: u<4>, s: bool @A) {
                 reg n: u<4> @A = 0;
                 n.next = n +% 1;
                 y = GrayCount::<4, A, B>(n);
@@ -2587,7 +2587,7 @@ pub(crate) mod tests {
             }
 
             #[top]
-            module M(src: Stream<u<8>>, bus: Bus, go: in bool) -> (dst: Stream<u<8>>, served: out bool) {
+            module M(src: Stream<u<8>>, bus: Bus, go: bool) -> (dst: Stream<u<8>>, served: bool) {
                 dst <> Skid(Skid::<u<8>>(src));
                 let server = Server(bus: bus);
                 served = go && bus.req.valid;
@@ -2623,12 +2623,12 @@ pub(crate) mod tests {
 
             #[top]
             module M(
-                #[name("mem")] bus: out Bus,
                 #[name("s_axis", data = "tdata")] src: Stream<u<8>>,
-                go: in bool,
+                go: bool,
             ) -> (
+                #[name("mem")] bus: Bus,
                 #[name(valid = "tvalid", ready = "tready", data = "tdata")] dst: Stream<u<8>>,
-                #[name("count")] n: out u<4>,
+                #[name("count")] n: u<4>,
             ) {
                 reg c: u<4> = 0;
                 #[name("mid")] let a: Stream<u<8>>;
@@ -2677,7 +2677,7 @@ pub(crate) mod tests {
             }
 
             #[top]
-            module M(a: in u<8>, b: in s<4>, c: in bool) -> (lo: out u<8>, hi: out s<5>, d: out u<8>) {
+            module M(a: u<8>, b: s<4>, c: bool) -> (lo: u<8>, hi: s<5>, d: u<8>) {
                 let p = mix(a, b, c);
                 lo = p.lo;
                 hi = p.hi;
@@ -2693,30 +2693,30 @@ pub(crate) mod tests {
         differential(
             "domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 30_000 }
 
-            extern module Osc() -> (clk: out clock @Pix, rst: out reset @Pix);
+            extern module Osc() -> (clk: clock @Pix, rst: reset @Pix);
 
-            module MacModel(a: in s<6>, b: in s<6>) -> (p: out s<16>) {
+            module MacModel(a: s<6>, b: s<6>) -> (p: s<16>) {
                 reg acc: s<16> = 0;
                 acc.next = acc +% (a as s<16>) *% (b as s<16>);
                 p = acc;
             }
 
             #[name(\"dsp_mac\"), sim(MacModel)]
-            extern module Mac(clk: in clock, rst: in reset, b: in s<6>, a: in s<6>) -> (p: out s<16>);
+            extern module Mac(clk: clock, rst: reset, b: s<6>, a: s<6>) -> (p: s<16>);
 
-            module PadModel(a: in bool) -> (y: out bool) { y = !a; }
+            module PadModel(a: bool) -> (y: bool) { y = !a; }
 
             #[sim(PadModel)]
-            extern module Pad(a: in bool, io: inout u<2>) -> (y: out bool);
+            extern module Pad(a: bool, io: inout u<2>) -> (y: bool);
 
-            module Count() -> (count: out u<5> @Pix) {
+            module Count() -> (count: u<5> @Pix) {
                 reg c: u<5> @Pix = 0;
                 c.next = c +% 1;
                 count = c;
             }
 
             #[top]
-            module Top(a: in s<6>, b: in s<6>, pad: inout u<2>) -> (p: out s<16>, y: out bool, count: out u<5> @Pix) {
+            module Top(a: s<6>, b: s<6>, pad: inout u<2>) -> (p: s<16>, y: bool, count: u<5> @Pix) {
                 let osc = Osc();
                 p = Mac(a: a, b: b);
                 y = Pad(a < 0, pad);
@@ -2732,7 +2732,7 @@ pub(crate) mod tests {
         differential(
             "domain A { clock: aclk, reset: arst_n async low, period_ps: 7_000 }
 
-            module Src() -> (q: out bool) {
+            module Src() -> (q: bool) {
                 reg r: [bool; 2] = [false, true];
                 r.next = [!r[1], r[0]];
                 q = r[1];
@@ -2740,8 +2740,8 @@ pub(crate) mod tests {
 
             #[top]
             #[crossing]
-            module Top(go: in bool, d: in u<4>, e: in u<4> @A) -> (
-                a: out u<4>, b: out u<4>, c: out u<4>, n: out u<4>, f: out u<4> @A, g: out u<4> @A,
+            module Top(go: bool, d: u<4>, e: u<4> @A) -> (
+                a: u<4>, b: u<4>, c: u<4>, n: u<4>, f: u<4> @A, g: u<4> @A,
             ) {
                 #[reset(go)]
                 reg x: u<4> = 3;
@@ -2785,7 +2785,7 @@ pub(crate) mod tests {
     fn a_port_as_own_reset_and_data_matches_verilator() {
         differential(
             "#[top]
-            module Top(a: in u<4>, d: in u<8>) -> (y: out u<8>, z: out u<4>) {
+            module Top(a: u<4>, d: u<8>) -> (y: u<8>, z: u<4>) {
                 #[reset(d[0])]
                 reg own: u<4> = 5;
                 own.next = a;
@@ -2806,21 +2806,21 @@ pub(crate) mod tests {
             "domain S { clock: sclk, reset: srst_n sync low, period_ps: 9_000 }
             domain A { clock: aclk, reset: arst async high, period_ps: 4_000 }
 
-            module Watchdog(kick: in bool @S) -> (expired: out reset @S) {
+            module Watchdog(kick: bool @S) -> (expired: reset @S) {
                 reg idle: u<2> @S = 0;
                 idle.next = if kick { 0 } else { idle.sat_add(1) };
                 expired = idle == 3;
             }
 
-            module Count<domain D>() -> (count: out u<4> @D) {
+            module Count<domain D>() -> (count: u<4> @D) {
                 reg c: u<4> @D = 0;
                 c.next = c +% 1;
                 count = c;
             }
 
             #[top]
-            module Top(kick: in bool @S, raw: in bool, held: in bool @A) -> (
-                s: out u<4> @S, a: out u<4> @A, b: out u<4>, level: out reset @A,
+            module Top(kick: bool @S, raw: bool, held: bool @A) -> (
+                s: u<4> @S, a: u<4> @A, b: u<4>, level: reset @A,
             ) {
                 let w = Watchdog(kick);
                 s = Count::<S>();
@@ -2841,7 +2841,7 @@ pub(crate) mod tests {
             domain S { clock: sclk, reset: srst sync high, period_ps: 13_000 }
 
             #[top]
-            module Top(raw: in bool) -> (a: out u<4> @A, s: out u<4> @S) {
+            module Top(raw: bool) -> (a: u<4> @A, s: u<4> @S) {
                 let fast = std::reset::Synchronizer::<A>(raw);
                 let slow = std::reset::Synchronizer::<S>(raw);
                 reg ca: u<4> @A = 0;
@@ -2861,21 +2861,21 @@ pub(crate) mod tests {
         differential(
             "domain Half { clock: clk_half, reset: rst_half sync high, period_ps: 2 * 10_000 }
 
-            module Pass<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+            module Pass<const W: uint>(a: u<W>) -> (y: u<W>) { y = a; }
 
-            module Slow(a: in bool) -> (y: out bool) @Half {
+            module Slow(a: bool) -> (y: bool) @Half {
                 reg r: bool = false;
                 r.next = a;
                 y = r;
             }
 
             #[top]
-            module Top(a: in u<4>, en: in bool, b: in bool @Half) -> (
-                now: out u<4>,
-                soon: out u<4>,
-                pair: out [u<4>; 2],
-                passed: out u<4>,
-                slow: out bool @Half,
+            module Top(a: u<4>, en: bool, b: bool @Half) -> (
+                now: u<4>,
+                soon: u<4>,
+                pair: [u<4>; 2],
+                passed: u<4>,
+                slow: bool @Half,
             ) {
                 reg c: u<4> = 0;
                 comb { if en { c.next = c +% a; } }
@@ -2904,38 +2904,38 @@ pub(crate) mod tests {
         let sources = [
             // An own reset stored by a register: here, below, and above.
             "#[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
-            "module Sub(x: in bool) -> (y: out bool) { reg q: bool = false; q.next = x; y = q; }
+            "module Sub(x: bool) -> (y: bool) { reg q: bool = false; q.next = x; y = q; }
             #[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
                 z = Sub(raw);
             }",
-            "module Sub(x: in bool, a: in u<4>) -> (y: out u<4>) {
+            "module Sub(x: bool, a: u<4>) -> (y: u<4>) {
                 #[reset(x)] reg r: u<4> = 0; r.next = a; y = r;
             }
             #[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 y = Sub(raw, a);
                 reg q: bool = false; q.next = raw; z = q;
             }",
             // Through a wire, as a condition, and into a memory.
             "#[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out u<4>) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: u<4>) {
                 #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
                 let t = a +% (raw as u<4>);
                 reg q: u<4> = 0; q.next = t; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out u<4>) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: u<4>) {
                 #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: u<4> = 0; q.next = if raw { a } else { q }; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
                 #[read(async)] mem m: [bool; 4];
                 m.write(a[1:0], raw);
@@ -2943,32 +2943,32 @@ pub(crate) mod tests {
             }",
             // Read only by an output.
             "#[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r; z = raw;
             }",
             // Registers that drive own resets.
             "#[top]
-            module Top(a: in u<4>) -> (y: out u<4>) {
+            module Top(a: u<4>) -> (y: u<4>) {
                 reg c: u<2> = 0; c.next = c +% 1;
                 #[reset(c[1])] reg r: u<4> = 0; r.next = a; y = r;
             }",
             "#[top]
-            module Top(b: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+            module Top(b: bool, a: u<4>) -> (y: u<4>, z: bool) {
                 reg c: bool = false; c.next = b;
                 #[reset(c)] reg r: u<4> = 0; r.next = a; y = r; z = c;
             }",
             "#[top]
-            module Top(a: in u<4>) -> (y: out u<4>) {
+            module Top(a: u<4>) -> (y: u<4>) {
                 reg c: bool = false; c.next = !c;
                 #[reset(!c)] reg r: u<4> = 0; r.next = a; y = r;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>) {
                 reg c: u<4> = 0; c.next = c +% 1;
                 #[reset(c[3] || raw)] reg r: u<4> = 0; r.next = a; y = r;
             }",
             "#[top]
-            module Top(a: in u<4>, b: in bool) -> (y: out u<4>) {
+            module Top(a: u<4>, b: bool) -> (y: u<4>) {
                 reg c: u<2> = 0; c.next = c +% 1;
                 let w = [c[0], b];
                 #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
@@ -2977,103 +2977,103 @@ pub(crate) mod tests {
             // extension or a reversal, which is `raw` or is not, and of a
             // repeat of a value that is computed.
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [raw; 3];
                 #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [[c[0], raw]; 2];
                 #[reset(w[1][1])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [[c[0], raw]; 2];
                 #[reset(w[1][0])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [c[0], raw];
                 #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [c[0], raw];
                 #[reset(w[0])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [raw; 2].bits() ++ c[0:0];
                 #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [raw; 2].bits() ++ c[0:0];
                 #[reset(w[0])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [c[0], raw, c[1]]; let s = w.bits()[2:1];
                 #[reset(s[0])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [c[0], raw, c[1]]; let s = w.bits()[2:1];
                 #[reset(s[1])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = raw as u<3>;
                 #[reset(w[0])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = raw as u<3>;
                 #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w: u<3> = (raw as u<1>).sign_extend();
                 #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w: u<5> = (raw as u<1> ++ c[0:0]).sign_extend();
                 #[reset(w[4])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w: u<5> = (c[0:0] ++ raw as u<1>).sign_extend();
                 #[reset(w[4])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = (raw as u<1> ++ c).reverse();
                 #[reset(w[0])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = (raw as u<1> ++ c).reverse();
                 #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: u<2>) -> (y: u<4>, z: bool) {
                 let w = [!raw; 2];
                 #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
@@ -3081,56 +3081,56 @@ pub(crate) mod tests {
             // A field of a struct, and an element of a port.
             "struct Pair { hi: bool, lo: bool }
             #[top]
-            module Top(raw: in bool, a: in u<4>, c: in bool) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: bool) -> (y: u<4>, z: bool) {
                 let w = Pair { hi: c, lo: raw };
                 #[reset(w.lo)] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "struct Pair { hi: bool, lo: bool }
             #[top]
-            module Top(raw: in bool, a: in u<4>, c: in bool) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: bool) -> (y: u<4>, z: bool) {
                 let w = Pair { hi: c, lo: raw };
                 #[reset(w.hi)] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
-            "module Held(go: in [bool; 2], a: in u<4>) -> (y: out u<4>) {
+            "module Held(go: [bool; 2], a: u<4>) -> (y: u<4>) {
                 #[reset(go[1])] reg r: u<4> = 0; r.next = a; y = r;
             }
             #[top]
-            module Top(raw: in bool, a: in u<4>, c: in bool) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: bool) -> (y: u<4>, z: bool) {
                 y = Held([c, raw], a);
                 reg q: bool = false; q.next = raw; z = q;
             }",
-            "module Held(go: in [bool; 2], a: in u<4>) -> (y: out u<4>) {
+            "module Held(go: [bool; 2], a: u<4>) -> (y: u<4>) {
                 #[reset(go[1])] reg r: u<4> = 0; r.next = a; y = r;
             }
             #[top]
-            module Top(raw: in bool, a: in u<4>, c: in bool) -> (y: out u<4>, z: out bool) {
+            module Top(raw: bool, a: u<4>, c: bool) -> (y: u<4>, z: bool) {
                 y = Held([raw, c], a);
                 reg q: bool = false; q.next = raw; z = q;
             }",
             // Assertions in an async domain, and one that reads an own reset.
             "domain F { clock: fclk, reset: frst_n async low, period_ps: 5_000 }
             #[top]
-            module Top(a: in u<4> @F) -> (y: out u<4> @F) {
+            module Top(a: u<4> @F) -> (y: u<4> @F) {
                 reg c: u<4> @F = 0; c.next = a; y = c;
                 assert c != 15, \"never 15\";
             }",
             "domain F { clock: fclk, reset: frst_n async low, period_ps: 5_000 }
             #[top]
-            module Top(a: in u<4> @F) -> (y: out u<4> @F) {
+            module Top(a: u<4> @F) -> (y: u<4> @F) {
                 reg c: u<4> @F = 0; c.next = a; y = c;
                 assert std::past(c) != 15, \"never 15\";
             }",
             "#[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>) {
+            module Top(raw: bool, a: u<4>) -> (y: u<4>) {
                 #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
                 assert raw || r != 15, \"never 15\";
             }",
             // A reset synchronizer, whose stages are one register.
             "domain F { clock: fclk, reset: frst async high, period_ps: 5_000 }
             #[top]
-            module Top(raw: in bool) -> (y: out u<4> @F) {
+            module Top(raw: bool) -> (y: u<4> @F) {
                 let sync = std::reset::Synchronizer::<F>(raw);
                 reg c: u<4> @F = 0; c.next = c +% 1; y = c;
             }",
@@ -3279,18 +3279,18 @@ pub(crate) mod tests {
 
     const NAME_POSITIONS: &[(&str, Position)] = &[
         ("top input", |names| {
-            let ports: Vec<String> = names.iter().map(|n| format!("{n}: in bool")).collect();
+            let ports: Vec<String> = names.iter().map(|n| format!("{n}: bool")).collect();
             let y = xor(names.iter().map(|n| n.to_string()));
             format!(
-                "#[top] module Top({}) -> (y: out bool) {{ y = {y}; }}",
+                "#[top] module Top({}) -> (y: bool) {{ y = {y}; }}",
                 ports.join(", ")
             )
         }),
         ("top output", |names| {
-            let ports: Vec<String> = names.iter().map(|n| format!("{n}: out bool")).collect();
+            let ports: Vec<String> = names.iter().map(|n| format!("{n}: bool")).collect();
             let body: String = names.iter().map(|n| format!("{n} = a; ")).collect();
             format!(
-                "#[top] module Top(a: in bool) -> ({}) {{ {body}}}",
+                "#[top] module Top(a: bool) -> ({}) {{ {body}}}",
                 ports.join(", ")
             )
         }),
@@ -3298,20 +3298,20 @@ pub(crate) mod tests {
             let ports: String = names.iter().map(|n| format!(", {n}: inout bool")).collect();
             let body: String = names.iter().map(|n| format!("Pad(a, {n}); ")).collect();
             format!(
-                "extern module Pad(o: in bool, io: inout bool) -> ();
-                #[top] module Top(a: in bool{ports}) -> () {{ {body}}}"
+                "extern module Pad(o: bool, io: inout bool) -> ();
+                #[top] module Top(a: bool{ports}) -> () {{ {body}}}"
             )
         }),
         ("submodule port", |names| {
-            let inputs: Vec<String> = names.iter().map(|n| format!("{n}: in bool")).collect();
-            let outputs: Vec<String> = names.iter().map(|n| format!("{n}: out bool")).collect();
+            let inputs: Vec<String> = names.iter().map(|n| format!("{n}: bool")).collect();
+            let outputs: Vec<String> = names.iter().map(|n| format!("{n}: bool")).collect();
             let drive: String = names.iter().map(|n| format!("{n} = a; ")).collect();
             let read = xor(names.iter().map(|n| n.to_string()));
             let fields: Vec<String> = names.iter().map(|n| format!("s.{n}")).collect();
             format!(
-                "module In({}) -> (y: out bool) {{ y = {read}; }}
-                module Out(a: in bool) -> ({}) {{ {drive}}}
-                #[top] module Top(a: in bool) -> (y: out bool) {{ let s = Out(a); y = In({}); }}",
+                "module In({}) -> (y: bool) {{ y = {read}; }}
+                module Out(a: bool) -> ({}) {{ {drive}}}
+                #[top] module Top(a: bool) -> (y: bool) {{ let s = Out(a); y = In({}); }}",
                 inputs.join(", "),
                 outputs.join(", "),
                 fields.join(", ")
@@ -3322,16 +3322,14 @@ pub(crate) mod tests {
                 .map(|(i, n)| format!("let {n} = {} ^ b[{}]; ", bit(i), i / 8 % 8))
                 .collect();
             let y = xor(names.iter().map(|n| n.to_string()));
-            format!(
-                "#[top] module Top(a: in u<8>, b: in u<8>) -> (y: out bool) {{ {body}y = {y}; }}"
-            )
+            format!("#[top] module Top(a: u<8>, b: u<8>) -> (y: bool) {{ {body}y = {y}; }}")
         }),
         ("reg", |names| {
             let body: String = (names.iter().enumerate())
                 .map(|(i, n)| format!("reg {n}: bool = false; {n}.next = {}; ", bit(i)))
                 .collect();
             let y = xor(names.iter().map(|n| n.to_string()));
-            format!("#[top] module Top(a: in u<8>) -> (y: out bool) {{ {body}y = {y}; }}")
+            format!("#[top] module Top(a: u<8>) -> (y: bool) {{ {body}y = {y}; }}")
         }),
         ("mem", |names| {
             let body: String = (names.iter().enumerate())
@@ -3339,7 +3337,7 @@ pub(crate) mod tests {
                 .collect();
             let y = xor(names.iter().map(|n| format!("{n}.read(r)")));
             format!(
-                "#[top] module Top(a: in u<8>, w: in u<1>, r: in u<1>) -> (y: out bool) {{ {body}y = {y}; }}"
+                "#[top] module Top(a: u<8>, w: u<1>, r: u<1>) -> (y: bool) {{ {body}y = {y}; }}"
             )
         }),
         ("instance", |names| {
@@ -3348,8 +3346,8 @@ pub(crate) mod tests {
                 .collect();
             let y = xor(names.iter().map(|n| format!("{n}.y")));
             format!(
-                "module Inner(x: in bool) -> (y: out bool) {{ y = !x; }}
-                #[top] module Top(a: in u<8>) -> (y: out bool) {{ {body}y = {y}; }}"
+                "module Inner(x: bool) -> (y: bool) {{ y = !x; }}
+                #[top] module Top(a: u<8>) -> (y: bool) {{ {body}y = {y}; }}"
             )
         }),
         ("pinned name", |names| {
@@ -3372,38 +3370,38 @@ pub(crate) mod tests {
                 reads.push(read);
             }
             format!(
-                "module Inner(x: in bool) -> (y: out bool) {{ y = !x; }}
-                #[top] module Top(a: in u<8>, w: in u<1>, r: in u<1>) -> (y: out bool) {{ {body}y = {}; }}",
+                "module Inner(x: bool) -> (y: bool) {{ y = !x; }}
+                #[top] module Top(a: u<8>, w: u<1>, r: u<1>) -> (y: bool) {{ {body}y = {}; }}",
                 xor(reads)
             )
         }),
         ("pinned port name", |names| {
             let ports: Vec<String> = (names.iter().enumerate())
-                .map(|(i, n)| format!("#[name(\"{n}\")] p{i}: in bool"))
+                .map(|(i, n)| format!("#[name(\"{n}\")] p{i}: bool"))
                 .collect();
             let y = xor((0..names.len()).map(|i| format!("p{i}")));
             format!(
-                "#[top] module Top({}) -> (y: out bool) {{ y = {y}; }}",
+                "#[top] module Top({}) -> (y: bool) {{ y = {y}; }}",
                 ports.join(", ")
             )
         }),
         ("module name", |names| {
             let modules: String = names
                 .iter()
-                .map(|n| format!("module {n}(x: in bool) -> (y: out bool) {{ y = !x; }}\n"))
+                .map(|n| format!("module {n}(x: bool) -> (y: bool) {{ y = !x; }}\n"))
                 .collect();
             let y = xor(names
                 .iter()
                 .enumerate()
                 .map(|(i, n)| format!("{n}({})", bit(i))));
-            format!("{modules}#[top] module Top(a: in u<8>) -> (y: out bool) {{ y = {y}; }}")
+            format!("{modules}#[top] module Top(a: u<8>) -> (y: bool) {{ y = {y}; }}")
         }),
         ("clock name", |names| {
             let domains: String = (names.iter().enumerate())
                 .map(|(i, n)| format!("domain D{i} {{ clock: {n} }}\n"))
                 .collect();
             let outputs: Vec<String> = (0..names.len())
-                .map(|i| format!("o{i}: out bool @D{i}"))
+                .map(|i| format!("o{i}: bool @D{i}"))
                 .collect();
             let body: String = (0..names.len())
                 .map(|i| format!("reg r{i}: bool @D{i} = false; r{i}.next = !r{i}; o{i} = r{i}; "))
@@ -3421,7 +3419,7 @@ pub(crate) mod tests {
                 })
                 .collect();
             let outputs: Vec<String> = (0..names.len())
-                .map(|i| format!("o{i}: out bool @D{i}"))
+                .map(|i| format!("o{i}: bool @D{i}"))
                 .collect();
             let body: String = (0..names.len())
                 .map(|i| format!("reg r{i}: bool @D{i} = false; r{i}.next = !r{i}; o{i} = r{i}; "))
@@ -3435,26 +3433,25 @@ pub(crate) mod tests {
             let mut items = String::new();
             let mut reads = Vec::new();
             for (i, n) in names.iter().enumerate() {
-                items += &format!("extern module {n}(x: in bool) -> (y: out bool);\n");
-                items +=
-                    &format!("#[name(\"{n}\")] extern module E{i}(x: in bool) -> (y: out bool);\n");
+                items += &format!("extern module {n}(x: bool) -> (y: bool);\n");
+                items += &format!("#[name(\"{n}\")] extern module E{i}(x: bool) -> (y: bool);\n");
                 reads.push(format!("{n}({})", bit(i)));
                 reads.push(format!("E{i}({})", bit(i)));
             }
-            let ports: Vec<String> = names.iter().map(|n| format!("{n}: in bool")).collect();
+            let ports: Vec<String> = names.iter().map(|n| format!("{n}: bool")).collect();
             let params: Vec<String> = (names.iter().enumerate())
                 .map(|(i, n)| format!("{n} = {i}"))
                 .collect();
-            items += &format!("extern module P({}) -> (y: out bool);\n", ports.join(", "));
+            items += &format!("extern module P({}) -> (y: bool);\n", ports.join(", "));
             items += &format!(
-                "#[params({})] extern module Q(x: in bool) -> (y: out bool);\n",
+                "#[params({})] extern module Q(x: bool) -> (y: bool);\n",
                 params.join(", ")
             );
             let arguments: Vec<String> = (0..names.len()).map(bit).collect();
             reads.push(format!("P({})", arguments.join(", ")));
             reads.push("Q(a[0])".to_owned());
             format!(
-                "{items}#[top] module Top(a: in u<8>) -> (y: out bool) {{ y = {}; }}",
+                "{items}#[top] module Top(a: u<8>) -> (y: bool) {{ y = {}; }}",
                 xor(reads)
             )
         }),
@@ -3575,16 +3572,16 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs Verilator 5"]
     fn replications_above_8192_copies_lint_clean() {
-        let source = "module Fill(b: in bool, k: in u<4>) -> (
-                bits: out [bool; 20000], words: out [u<4>; 9000]
+        let source = "module Fill(b: bool, k: u<4>) -> (
+                bits: [bool; 20000], words: [u<4>; 9000]
             ) {
                 bits = [b; 20000];
                 words = [k; 9000];
             }
             #[top]
-            module Top(b: in s<1>, c: in s<4>) -> (
-                zeros: out [u<4>; 9000], free: out u<9000>, ones: out s<9000>,
-                wide: out s<8200>, bits: out [bool; 20000], words: out [u<4>; 9000]
+            module Top(b: s<1>, c: s<4>) -> (
+                zeros: [u<4>; 9000], free: u<9000>, ones: s<9000>,
+                wide: s<8200>, bits: [bool; 20000], words: [u<4>; 9000]
             ) {
                 zeros = [0; 9000];
                 free = dontcare;
@@ -3626,24 +3623,24 @@ pub(crate) mod tests {
 
             #[name("PLLE2_BASE"), params(MULT = 10, BIG = 1 << 40, OFF = OFF, MODE = "fast")]
             extern module Pll(
-                #[name("CLKIN1")] clk_in: in clock @Sys,
-                #[name("CLKFBIN")] fb_in: in clock @Fb,
+                #[name("CLKIN1")] clk_in: clock @Sys,
+                #[name("CLKFBIN")] fb_in: clock @Fb,
             ) -> (
-                #[name("CLKOUT0")] clk_out: out clock @Pix,
-                #[name("CLKFBOUT")] fb_out: out clock @Fb,
-                #[name("LOCKED")] locked: out bool,
+                #[name("CLKOUT0")] clk_out: clock @Pix,
+                #[name("CLKFBOUT")] fb_out: clock @Fb,
+                #[name("LOCKED")] locked: bool,
             );
 
-            extern module Pad(i: in bool, io: inout u<2>) -> (o: out bool);
+            extern module Pad(i: bool, io: inout u<2>) -> (o: bool);
 
-            module Count() -> (count: out u<4> @Pix) {
+            module Count() -> (count: u<4> @Pix) {
                 reg c: u<4> @Pix = 0;
                 c.next = c +% 1;
                 count = c;
             }
 
             #[top]
-            module Top(a: in bool, pad: inout u<2>, spare: inout bool) -> (count: out u<4> @Pix, o: out bool, locked: out bool) {
+            module Top(a: bool, pad: inout u<2>, spare: inout bool) -> (count: u<4> @Pix, o: bool, locked: bool) {
                 let pll = Pll();
                 locked = pll.locked;
                 o = Pad(a, pad);
@@ -3690,7 +3687,7 @@ pub(crate) mod tests {
     fn emitted_modules_lint_next_to_a_module_with_a_timescale() {
         let design = compile(
             SourceId::new(0),
-            "module Counter(en: in bool) -> (count: out u<8>) {
+            "module Counter(en: bool) -> (count: u<8>) {
                 reg c: u<8> = 0;
                 c.next = if en { c +% 1 } else { c };
                 count = c;
@@ -3740,14 +3737,14 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn pinned_names_match_verilator() {
         differential(
-            r#"module Inner(x: in u<4>) -> (y: out u<4>) {
+            r#"module Inner(x: u<4>) -> (y: u<4>) {
                 reg acc: u<4> = 0;
                 acc.next = acc +% x;
                 y = acc;
             }
 
             #[top]
-            module Top(a: in u<4>, sel: in u<2>) -> (b: out u<4>, c: out u<4>) {
+            module Top(a: u<4>, sel: u<2>) -> (b: u<4>, c: u<4>) {
                 #[name("u_inner")] let i = Inner(a);
                 #[name("total_q")] reg total: u<4> = 0;
                 #[name("wire")] let s = i +% total;
@@ -3766,7 +3763,7 @@ pub(crate) mod tests {
     fn constant_orderings_pass_lint() {
         differential(
             "const TOP: u<4> = 15;
-            module M(b: in u<4>, x: in u<2>, y: in u<2>) -> (z: out bool, w: out bool, v: out bool) {
+            module M(b: u<4>, x: u<2>, y: u<2>) -> (z: bool, w: bool, v: bool) {
                 z = TOP < b;
                 w = b <= TOP;
                 v = (x | 3) < y;

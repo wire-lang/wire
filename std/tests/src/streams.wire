@@ -3,11 +3,7 @@ use std::test::{expect, stimuli};
 
 /// Offers 0, 1, 2, ... while `en`. `sent` counts the words taken, and
 /// `stalled` is whether a word is offered but not taken.
-pub module Source<domain D>(en: in bool) -> (
-    out: out Stream<u<8>>,
-    sent: out u<8>,
-    stalled: out bool,
-) @D {
+pub module Source<domain D>(en: bool) -> (out: Stream<u<8>>, sent: u<8>, stalled: bool) @D {
     reg n: u<8> = 0;
     out.valid = en;
     out.data = n;
@@ -18,7 +14,7 @@ pub module Source<domain D>(en: in bool) -> (
 
 /// Takes words while `en` and asserts that they arrive in order. `got`
 /// counts the words taken.
-pub module Sink<domain D>(src: in Stream<u<8>>, en: in bool) -> (got: out u<8>) @D {
+pub module Sink<domain D>(src: Stream<u<8>>, en: bool) -> (got: u<8>) @D {
     reg n: u<8> = 0;
     src.ready = en;
     let take = src.valid && en;
@@ -28,7 +24,7 @@ pub module Sink<domain D>(src: in Stream<u<8>>, en: in bool) -> (got: out u<8>) 
 }
 
 /// Offers 0, 1, 2, ... out of reset, and 255 while `D` is in reset.
-pub module ResetSource<domain D>() -> (out: out Stream<u<8>>) @D {
+pub module ResetSource<domain D>() -> (out: Stream<u<8>>) @D {
     reg n: u<8> = 0;
     out.valid = true;
     out.data = if D.in_reset { 255 } else { n };
@@ -62,7 +58,7 @@ module a_fifo_of_one_word_alternates() {
 }
 
 /// A `Fifo` that reads its words combinationally, the model `Fifo` is held to.
-module RefFifo<T, const DEPTH: uint, domain D>(src: in Stream<T>) -> (dst: out Stream<T>) @D {
+module RefFifo<T, const DEPTH: uint, domain D>(src: Stream<T>) -> (dst: Stream<T>) @D {
     #[read(async)]
     mem words: [T; DEPTH];
     reg head: Index<DEPTH> = 0;
@@ -90,7 +86,7 @@ module RefFifo<T, const DEPTH: uint, domain D>(src: in Stream<T>) -> (dst: out S
 }
 
 /// Offers 0, 1, 2, ... while `en`. `ready` is whether its stream is ready.
-module Offer(en: in bool) -> (out: out Stream<u<8>>, ready: out bool) {
+module Offer(en: bool) -> (out: Stream<u<8>>, ready: bool) {
     reg n: u<8> = 0;
     out.valid = en;
     out.data = n;
@@ -102,11 +98,7 @@ module Offer(en: in bool) -> (out: out Stream<u<8>>, ready: out bool) {
 /// both while `take`, and asserts that their ports agree, `dst.data` while
 /// `dst.valid`. `got` counts the words `Fifo` passed on, and `full` and
 /// `empty` are its state.
-module Agree<const DEPTH: uint>(offer: in bool, take: in bool) -> (
-    got: out u<8>,
-    full: out bool,
-    empty: out bool,
-) {
+module Agree<const DEPTH: uint>(offer: bool, take: bool) -> (got: u<8>, full: bool, empty: bool) {
     let a = Offer(offer);
     let b = Offer(offer);
     let fifo = Fifo::<_, DEPTH>(a.out);

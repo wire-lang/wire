@@ -2,7 +2,7 @@
 domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
 
 #[crossing]
-module Sync2(a: in bool) -> (y: out bool @Fast) {
+module Sync2(a: bool) -> (y: bool @Fast) {
     reg s1: bool @Fast = false;
     reg s2: bool @Fast = false;
     s1.next = a;
@@ -11,7 +11,7 @@ module Sync2(a: in bool) -> (y: out bool @Fast) {
 }
 
 #[top]
-module Top(a: in bool) -> (x: out bool, y: out bool @Fast) {
+module Top(a: bool) -> (x: bool, y: bool @Fast) {
     reg slow: bool = false;
     slow.next = a;
     x = slow;

@@ -1,4 +1,4 @@
-module Top(we: in bool, wa: in u<25>, wd: in u<8>, ra: in u<25>) -> (q: out u<8>) {
+module Top(we: bool, wa: u<25>, wd: u<8>, ra: u<25>) -> (q: u<8>) {
     mem ram: [u<8>; 1 << 25];
     comb {
         if we {

@@ -4,8 +4,8 @@ use super::*;
 
 #[test]
 fn arrays_put_element_zero_in_the_low_bits() {
-    let source = "module M(a: in u<8>, b: in u<8>)
-        -> (pair: out [u<8>; 2], same: out [u<4>; 3], flat: out u<16>) {
+    let source = "module M(a: u<8>, b: u<8>)
+        -> (pair: [u<8>; 2], same: [u<4>; 3], flat: u<16>) {
         pair = [a, b];
         same = [5; 3];
         flat = [a, b].bits();
@@ -15,8 +15,8 @@ fn arrays_put_element_zero_in_the_low_bits() {
 
 #[test]
 fn elements_are_read_by_literal_and_hardware_indices() {
-    let source = "module M(table: in [u<8>; 3], at: in Index<3>, low: in u<1>)
-        -> (first: out u<8>, picked: out u<8>, either: out u<8>) {
+    let source = "module M(table: [u<8>; 3], at: Index<3>, low: u<1>)
+        -> (first: u<8>, picked: u<8>, either: u<8>) {
         first = table[0];
         picked = table[at];
         either = table[low];
@@ -34,7 +34,7 @@ fn elements_are_read_by_literal_and_hardware_indices() {
 
 #[test]
 fn indexing_scales_by_any_element_width() {
-    let source = "module M(table: in [u<3>; 5], at: in Index<5>) -> (picked: out u<3>) {
+    let source = "module M(table: [u<3>; 5], at: Index<5>) -> (picked: u<3>) {
         picked = table[at];
     }";
     // Elements 2, 3, 4, 5, 6.
@@ -46,8 +46,8 @@ fn indexing_scales_by_any_element_width() {
 
 #[test]
 fn nested_arrays_index_twice() {
-    let source = "module M(grid: in [[u<4>; 2]; 2], row: in Index<2>, column: in Index<2>)
-        -> (cell: out u<4>) {
+    let source = "module M(grid: [[u<4>; 2]; 2], row: Index<2>, column: Index<2>)
+        -> (cell: u<4>) {
         cell = grid[row][column];
     }";
     // Row 0 is [0xA, 0xB], row 1 is [0xC, 0xD].
@@ -58,7 +58,7 @@ fn nested_arrays_index_twice() {
 
 #[test]
 fn arrays_compare_for_equality() {
-    let source = "module M(a: in [u<4>; 2], b: in [u<4>; 2]) -> (same: out bool) {
+    let source = "module M(a: [u<4>; 2], b: [u<4>; 2]) -> (same: bool) {
         same = a == b;
     }";
     assert_eq!(simulate(source, &[0x12, 0x12]), vec![1]);
@@ -67,8 +67,8 @@ fn arrays_compare_for_equality() {
 
 #[test]
 fn comb_blocks_assign_elements_and_bits() {
-    let source = "module M(v: in [u<4>; 3], at: in Index<3>, x: in u<4>, n: in u<4>)
-        -> (set: out [u<4>; 3], fixed: out [u<4>; 3], word: out u<8>) {
+    let source = "module M(v: [u<4>; 3], at: Index<3>, x: u<4>, n: u<4>)
+        -> (set: [u<4>; 3], fixed: [u<4>; 3], word: u<8>) {
         comb {
             set = v;
             set[at] = x;
@@ -94,7 +94,7 @@ fn comb_blocks_assign_elements_and_bits() {
 #[test]
 fn array_registers_reset_and_update_elements() {
     let module = lower_source(
-        "module Taps(d: in u<4>) -> (taps: out [u<4>; 3]) {
+        "module Taps(d: u<4>) -> (taps: [u<4>; 3]) {
             reg r: [u<4>; 3] = [1, 2, 3];
             taps = r;
             comb {
@@ -115,7 +115,7 @@ fn array_registers_reset_and_update_elements() {
 #[test]
 fn arrays_can_be_wider_than_64_bits() {
     let module = lower_source(
-        "module M(words: in [u<64>; 3], at: in Index<3>) -> (picked: out u<64>) {
+        "module M(words: [u<64>; 3], at: Index<3>) -> (picked: u<64>) {
             picked = words[at];
         }",
     )
@@ -140,8 +140,8 @@ fn arrays_can_be_wider_than_64_bits() {
 fn rejects_invalid_arrays_and_element_access() {
     let module = |body: &str| {
         format!(
-            "module M(a: in [u<4>; 3], i: in u<2>, n: in u<4>, g: in [[u<4>; 2]; 2])
-                -> (y: out [u<4>; 3], e: out u<4>, b: out bool, h: out [[u<4>; 2]; 2]) {{ {body} }}"
+            "module M(a: [u<4>; 3], i: u<2>, n: u<4>, g: [[u<4>; 2]; 2])
+                -> (y: [u<4>; 3], e: u<4>, b: bool, h: [[u<4>; 2]; 2]) {{ {body} }}"
         )
     };
     let message = |body: &str| lower_source(&module(body)).unwrap_err().to_string();
@@ -197,17 +197,17 @@ fn rejects_invalid_arrays_and_element_access() {
     }
 
     assert_eq!(
-        lower_error("module M() -> (y: out [bool; 0]) { }"),
+        lower_error("module M() -> (y: [bool; 0]) { }"),
         ElabErrorKind::EmptyArray
     );
 }
 
 #[test]
 fn each_compilation_names_its_own_array_types() {
-    let first = lower_source("module M(a: in [u<8>; 2]) -> (y: out u<8>) { y = a; }")
+    let first = lower_source("module M(a: [u<8>; 2]) -> (y: u<8>) { y = a; }")
         .unwrap_err()
         .to_string();
-    let second = lower_source("module M(a: in [bool; 5]) -> (y: out u<8>) { y = a; }")
+    let second = lower_source("module M(a: [bool; 5]) -> (y: u<8>) { y = a; }")
         .unwrap_err()
         .to_string();
 
@@ -223,12 +223,12 @@ fn array_types_only_exist_during_elaboration() {
 
 #[test]
 fn an_array_repeat_is_one_node() {
-    let source = "module M(a: in u<8>, b: in bool) -> (
-            words: out [u<8>; 5],
-            mask: out u<8>,
-            fives: out [u<4>; 3],
-            wide: out [u<40>; 3],
-            one: out [u<8>; 1],
+    let source = "module M(a: u<8>, b: bool) -> (
+            words: [u<8>; 5],
+            mask: u<8>,
+            fives: [u<4>; 3],
+            wide: [u<40>; 3],
+            one: [u<8>; 1],
         ) {
             words = [a; 5];
             mask = [b; 8].bits();

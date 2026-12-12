@@ -2,13 +2,13 @@ domain Pix { clock: pclk, reset: prst sync high, period_ps: 4_000 }
 
 // `take` is in `Sys`, so the choice is not made in the register's domain.
 #[crossing]
-module Capture(d: in u<8> @Sys, take: in bool @Sys) -> (y: out u<8>) @Pix {
+module Capture(d: u<8> @Sys, take: bool @Sys) -> (y: u<8>) @Pix {
     reg held: u<8> = 0;
     held.next = if take { d } else { held };
     y = held;
 }
 
 #[top]
-module Top(d: in u<8>, take: in bool) -> (y: out u<8> @Pix) {
+module Top(d: u<8>, take: bool) -> (y: u<8> @Pix) {
     y = Capture(d, take);
 }

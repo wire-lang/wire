@@ -1,5 +1,5 @@
 // sim: --set a=18446744073709551615 --set b=1
-module Wide(a: in u<64>, b: in u<64>) -> (sum: out u<65>, product: out u<128>, top: out bool) {
+module Wide(a: u<64>, b: u<64>) -> (sum: u<65>, product: u<128>, top: bool) {
     sum = a + b;
     product = a * b;
     top = product[127];

@@ -98,7 +98,7 @@ fn register(module: &Module, model: &Model, name: &str) -> TermId {
 #[test]
 fn an_assert_fails_where_its_condition_is_false_outside_reset() {
     let design = design(
-        "module T() -> (y: out u<4>) {
+        "module T() -> (y: u<4>) {
             reg n: u<4> = 0;
             n.next = n +% 1;
             y = n;
@@ -126,7 +126,7 @@ fn an_assert_fails_where_its_condition_is_false_outside_reset() {
 fn a_poisoned_condition_is_observed_at_an_assert_and_hits_no_cover() {
     // `r` holds poison, whatever value the model chooses for it.
     let design = design(
-        "module T() -> (y: out bool) {
+        "module T() -> (y: bool) {
             reg r: bool;
             r.next = r;
             y = r;
@@ -166,7 +166,7 @@ fn a_poisoned_condition_is_observed_at_an_assert_and_hits_no_cover() {
 fn an_assert_under_a_poisoned_condition_is_observed_unless_it_holds() {
     // `r` holds poison and `k` is a defined `false`. `n` is 2 at step 3.
     let design = design(
-        "module T() -> (y: out u<2>) {
+        "module T() -> (y: u<2>) {
             reg r: bool;
             r.next = r;
             reg k: bool = false;
@@ -211,7 +211,7 @@ fn an_assert_under_a_poisoned_condition_is_observed_unless_it_holds() {
 #[test]
 fn assumptions_constrain_only_defined_conditions() {
     let design = design(
-        "module T(a: in u<4>) -> (y: out u<4>) {
+        "module T(a: u<4>) -> (y: u<4>) {
             reg r: u<4>;
             r.next = r;
             y = r;
@@ -233,7 +233,7 @@ fn assumptions_constrain_only_defined_conditions() {
 #[test]
 fn a_poisoned_condition_fails_only_at_a_write_port() {
     let design = design(
-        "module T() -> (y: out u<4>) {
+        "module T() -> (y: u<4>) {
             reg r: bool;
             r.next = r;
             reg n: u<4> = 0;
@@ -259,7 +259,7 @@ fn a_poisoned_condition_fails_only_at_a_write_port() {
 fn a_poisoned_read_address_fails_only_where_a_write_uses_it() {
     // `r` holds poison, so both reads of `m` are poison.
     let design = design(
-        "module T(we: in bool) -> (y: out u<2>) {
+        "module T(we: bool) -> (y: u<2>) {
             reg r: u<2>;
             r.next = r;
             #[read(async)]
@@ -292,7 +292,7 @@ fn a_poisoned_read_address_fails_only_where_a_write_uses_it() {
 fn the_reset_is_held_for_its_cycles() {
     let design = design(
         "#[formal(reset_cycles = 2)]
-        module T() -> (y: out bool) {
+        module T() -> (y: bool) {
             reg r: bool = false;
             r.next = !r;
             y = r;
@@ -348,7 +348,7 @@ fn formal(source: &str, depth: u64, vcd: bool) -> (Vec<String>, bool, std::path:
 
 #[test]
 fn a_design_without_a_domain_has_nothing_to_check() {
-    let source = "module T(a: in u<4>) -> (y: out u<4>) { y = a; }";
+    let source = "module T(a: u<4>) -> (y: u<4>) { y = a; }";
     let (lines, passed, _) = formal(source, 4, false);
     assert_eq!(lines, ["formal result: ok. nothing to check"]);
     assert!(passed);
@@ -357,7 +357,7 @@ fn a_design_without_a_domain_has_nothing_to_check() {
 #[test]
 fn a_design_with_two_domains_is_rejected() {
     let source = "domain Fast { clock: fclk, period_ps: 3000 }
-        module T() -> (y: out bool) {
+        module T() -> (y: bool) {
             reg a: bool = false;
             a.next = !a;
             reg b: bool @Fast = false;
@@ -394,7 +394,7 @@ fn a_design_with_two_domains_is_rejected() {
 fn a_memory_read_in_another_domain_uses_two_domains() {
     let source = "domain Rd { clock: rclk, period_ps: 3000 }
         #[crossing]
-        module T(we: in bool, wd: in bool, ra: in u<1> @Rd) -> (y: out bool @Rd) {
+        module T(we: bool, wd: bool, ra: u<1> @Rd) -> (y: bool @Rd) {
             mem m: [bool; 2];
             comb { if we { m.write(0, wd); } }
             y = m.read(ra);
@@ -417,13 +417,13 @@ fn a_memory_read_in_another_domain_uses_two_domains() {
 
 /// A PLL without a model: it takes `Sys`'s clock and sources `Pix`'s.
 const PLL: &str = "domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }
-    extern module Pll(clk_in: in clock @Sys) -> (clk_out: out clock @Pix, rst_out: out reset @Pix);";
+    extern module Pll(clk_in: clock @Sys) -> (clk_out: clock @Pix, rst_out: reset @Pix);";
 
 #[test]
 fn a_clock_that_only_feeds_an_extern_module_is_not_a_domain_in_use() {
     let source = format!(
         "{PLL}
-        module T() -> (count: out u<4> @Pix) {{
+        module T() -> (count: u<4> @Pix) {{
             let pll = Pll();
             reg c: u<4> @Pix = 0;
             c.next = c +% 1;
@@ -445,7 +445,7 @@ fn a_clock_that_only_feeds_an_extern_module_is_not_a_domain_in_use() {
         .expect("`Pix` is declared");
     assert_eq!(domains, [DomainId(pix as u32)]);
 
-    let source = format!("{PLL} module T() -> (y: out bool) {{ let pll = Pll(); y = true; }}");
+    let source = format!("{PLL} module T() -> (y: bool) {{ let pll = Pll(); y = true; }}");
     let (lines, passed, _) = formal(&source, 4, false);
     assert_eq!(lines, ["formal result: ok. nothing to check"]);
     assert!(passed);
@@ -456,7 +456,7 @@ fn a_memory_uses_its_domain_with_a_write_port_or_contents_read_in_sync() {
     let uses = |memory: &str| {
         let source = format!(
             "domain Fast {{ clock: fclk, period_ps: 3000 }}
-            module T(a: in u<2> @Fast) -> (y: out u<4> @Fast) {{
+            module T(a: u<2> @Fast) -> (y: u<4> @Fast) {{
                 {memory}
             }}"
         );
@@ -563,7 +563,7 @@ fn the_model_computes_what_the_simulator_does() {
 fn the_model_computes_what_the_simulator_does_with_reset_sources() {
     let sources = [
         // Own resets in a sync domain.
-        "module T(go: in bool, d: in u<4>) -> (a: out u<4>, b: out u<4>, c: out u<4>, n: out u<4>) {
+        "module T(go: bool, d: u<4>) -> (a: u<4>, b: u<4>, c: u<4>, n: u<4>) {
             reg r: [bool; 2] = [false, true];
             r.next = [!r[1], r[0]];
             #[reset(go)]
@@ -585,7 +585,7 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
         }",
         // Own resets in an async domain, with unknown init.
         "domain A { clock: aclk, reset: arst_n async low, init: unknown }
-        module T(go: in bool @A, d: in u<4> @A) -> (a: out u<4> @A, b: out u<4> @A) {
+        module T(go: bool @A, d: u<4> @A) -> (a: u<4> @A, b: u<4> @A) {
             reg tick: u<2> @A = 0;
             tick.next = tick +% 1;
             #[reset(!tick[1] || go)]
@@ -597,13 +597,13 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
             b = y;
         }",
         // A driven sync reset.
-        "module Watchdog(kick: in bool) -> (expired: out reset @Sys) {
+        "module Watchdog(kick: bool) -> (expired: reset @Sys) {
             reg idle: u<2> = 0;
             idle.next = if kick { 0 } else { idle.sat_add(1) };
             expired = idle == 3;
         }
         #[top]
-        module T(kick: in bool) -> (c: out u<4>) {
+        module T(kick: bool) -> (c: u<4>) {
             let w = Watchdog(kick);
             reg count: u<4> = 0;
             count.next = count +% 1;
@@ -612,7 +612,7 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
         // Driven async resets from a synchronizer, defined and unknown at power-on.
         "domain A { clock: aclk, reset: arst async high }
         #[top]
-        module T(raw: in bool) -> (c: out u<4> @A) {
+        module T(raw: bool) -> (c: u<4> @A) {
             let sync = std::reset::Synchronizer::<A>(raw);
             reg count: u<4> @A = 0;
             count.next = count +% 1;
@@ -620,7 +620,7 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
         }",
         "domain A { clock: aclk, reset: arst async high, init: unknown }
         #[top]
-        module T(raw: in bool) -> (c: out u<4> @A) {
+        module T(raw: bool) -> (c: u<4> @A) {
             let sync = std::reset::Synchronizer::<A, Sys, 3>(raw);
             reg count: u<4> @A = 0;
             count.next = count +% 1;
@@ -628,7 +628,7 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
         }",
         "domain S { clock: sclk, reset: srst_n sync low, init: unknown }
         #[top]
-        module T(raw: in bool) -> (c: out u<4> @S) {
+        module T(raw: bool) -> (c: u<4> @S) {
             let sync = std::reset::Synchronizer::<S>(raw);
             reg count: u<4> @S = 0;
             count.next = count +% 1;
@@ -638,7 +638,7 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
         // the design drives and one of a domain it doesn't use.
         "domain B { clock: bclk, reset: brst sync high }
         #[top]
-        module T(we: in bool) -> (c: out u<4>, r: out bool, b: out bool @B) {
+        module T(we: bool) -> (c: u<4>, r: bool, b: bool @B) {
             #[read(async)]
             mem m: [u<4>; 1] = [0];
             comb { if we && !Sys.in_reset { m.write(0, m.read(0) +% 1); } }
@@ -648,7 +648,7 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
         }",
         "domain A { clock: aclk, reset: arst_n async low }
         #[top]
-        module T(we: in bool @A) -> (c: out u<4> @A, n: out u<4> @A) {
+        module T(we: bool @A) -> (c: u<4> @A, n: u<4> @A) {
             #[read(async)]
             mem m: [u<4>; 1] @A = [0];
             comb { if we && !A.in_reset { m.write(0, m.read(0) +% 1); } }
@@ -657,13 +657,13 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
             count.next = if A.in_reset { 7 } else { count +% 1 };
             n = count;
         }",
-        "module Watchdog(kick: in bool) -> (expired: out reset @Sys) {
+        "module Watchdog(kick: bool) -> (expired: reset @Sys) {
             reg idle: u<2> = 0;
             idle.next = if kick { 0 } else { idle.sat_add(1) };
             expired = idle == 3;
         }
         #[top]
-        module T(kick: in bool) -> (c: out u<4>) {
+        module T(kick: bool) -> (c: u<4>) {
             let w = Watchdog(kick);
             reg held: u<4>;
             held.next = if Sys.in_reset { held } else { held +% 1 };
@@ -692,10 +692,10 @@ fn the_model_computes_what_the_simulator_does_with_masked_writes() {
         type K = [bool; 3];
         type L = [u<52>; 3];
         module T(
-            we: in bool, a: in u<2>, d: in u<6>, k: in u<3>,
-            b: in u<2>, e: in u<6>, j: in u<3>, ra: in u<2>,
-            f: in u<156>, g: in u<156>,
-        ) -> (x: out u<6>, y: out u<6>, z: out u<6>, v: out u<156>) {
+            we: bool, a: u<2>, d: u<6>, k: u<3>,
+            b: u<2>, e: u<6>, j: u<3>, ra: u<2>,
+            f: u<156>, g: u<156>,
+        ) -> (x: u<6>, y: u<6>, z: u<6>, v: u<156>) {
             #[read(sync), read_during_write(new)]
             mem n: [W; 4];
             comb { if we { n.write(a, W::from_bits(d), K::from_bits(k)); } }
@@ -731,7 +731,7 @@ fn the_model_computes_what_the_simulator_does_with_masked_writes() {
     }
 }
 
-const COUNTER: &str = "module T(up: in bool) -> (y: out u<4>) {
+const COUNTER: &str = "module T(up: bool) -> (y: u<4>) {
         reg n: u<4> = 0;
         n.next = if up { n +% 1 } else { n };
         y = n;";
@@ -763,7 +763,7 @@ fn a_failing_assert_gives_a_shortest_counterexample() {
 #[test]
 #[ignore = "needs Pono"]
 fn a_counterexample_trace_holds_memory_words() {
-    let source = "module T(we: in bool, wa: in u<1>, wd: in u<4>) -> (y: out u<4>) {
+    let source = "module T(we: bool, wa: u<1>, wd: u<4>) -> (y: u<4>) {
             #[read(async)] mem m: [u<4>; 2] = [0, 0];
             comb { if we { m.write(wa, wd); } }
             y = m.read(0);
@@ -826,7 +826,7 @@ fn a_property_that_reads_an_input_is_checked_up_to_the_last_step() {
 fn a_design_with_a_pll_is_checked_in_the_domain_it_uses() {
     let source = format!(
         "{PLL}
-        module T() -> (count: out u<4> @Pix) {{
+        module T() -> (count: u<4> @Pix) {{
             let pll = Pll();
             reg c: u<4> @Pix = 0;
             c.next = c +% 1;
@@ -846,7 +846,7 @@ fn a_design_with_a_pll_is_checked_in_the_domain_it_uses() {
 }
 
 /// A memory without contents, written at `a` when `we` holds.
-const MEMORY: &str = "module T(a: in u<2>, we: in bool, d: in u<4>) -> (q: out u<4>) {
+const MEMORY: &str = "module T(a: u<2>, we: bool, d: u<4>) -> (q: u<4>) {
         #[read(async)]
         mem ram: [u<4>; 4];
         q = ram.read(a);
@@ -915,7 +915,7 @@ fn assumptions_exclude_runs() {
 #[test]
 #[ignore = "needs Pono"]
 fn observed_poison_is_a_counterexample() {
-    let source = "module T() -> (y: out u<4>) {
+    let source = "module T() -> (y: u<4>) {
             reg r: bool;
             r.next = r;
             reg n: u<4> = 0;
@@ -942,7 +942,7 @@ fn an_assert_that_poison_decides_fails_as_in_the_simulator() {
     // `r` holds poison, and `n` is 2 in cycle 3.
     let source = |check: &str| {
         format!(
-            "module T() -> (y: out u<2>) {{
+            "module T() -> (y: u<2>) {{
                 reg r: bool;
                 r.next = r;
                 reg n: u<2> = 0;
@@ -993,7 +993,7 @@ fn contents_of_the_first_words_hold_and_the_rest_take_any_value() {
     let file = words_file(&["3", "6"]);
     let source = |word: u32| {
         format!(
-            "module T(a: in u<2>) -> (y: out u<4>) {{
+            "module T(a: u<2>) -> (y: u<4>) {{
                 #[read(async), init_file(\"{}\")]
                 mem m: [u<4>; 4];
                 y = m.read(a);
@@ -1023,7 +1023,7 @@ fn contents_of_the_first_words_hold_and_the_rest_take_any_value() {
 fn a_counterexample_trace_holds_words_of_the_contents() {
     let file = words_file(&["3", "6"]);
     let source = format!(
-        "module T(we: in bool, wa: in u<2>, wd: in u<4>) -> (y: out u<4>) {{
+        "module T(we: bool, wa: u<2>, wd: u<4>) -> (y: u<4>) {{
             #[read(async), init_file(\"{}\")]
             mem m: [u<4>; 4];
             comb {{ if we {{ m.write(wa, wd); }} }}
@@ -1056,7 +1056,7 @@ fn a_counterexample_trace_holds_words_of_the_contents() {
 fn memory_contents_write_only_the_words_that_differ_from_the_most_common() {
     let rom = |contents: &str| {
         format!(
-            "module T(a: in u<4>) -> (q: out u<4>) {{
+            "module T(a: u<4>) -> (q: u<4>) {{
                 #[read(async)]
                 mem rom: [u<4>; 16] = {contents};
                 reg r: u<4> = 0;
@@ -1095,7 +1095,7 @@ fn words_file(words: &[&str]) -> std::path::PathBuf {
 fn contents_of_the_first_words_write_only_the_words_that_differ() {
     let file = words_file(&["5", "5", "9", "5", "0", "5"]);
     let source = format!(
-        "module T(a: in u<12>) -> (q: out u<8>) {{
+        "module T(a: u<12>) -> (q: u<8>) {{
             #[read(sync), init_file(\"{}\")]
             mem rom: [u<8>; 4096];
             q = rom.read(a);
@@ -1128,9 +1128,9 @@ fn the_model_computes_what_the_simulator_does_with_contents_of_the_first_words()
         "type W = [u<2>; 3];
         type K = [bool; 3];
         module T(
-            we: in bool, a: in u<3>, d: in u<6>, k: in u<3>,
-            b: in u<3>, e: in u<6>, ra: in u<3>,
-        ) -> (x: out u<6>, y: out u<6>, z: out u<6>) {{
+            we: bool, a: u<3>, d: u<6>, k: u<3>,
+            b: u<3>, e: u<6>, ra: u<3>,
+        ) -> (x: u<6>, y: u<6>, z: u<6>) {{
             #[read(sync), read_during_write(new), init_file(\"{file}\")]
             mem n: [W; 8];
             comb {{ if we {{ n.write(a, W::from_bits(d), K::from_bits(k)); }} }}

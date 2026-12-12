@@ -4,9 +4,9 @@ tests/golden/mismatch.wire:4:9: error[DomainMismatch]: this combines values in d
   |         ^^^^^^
 tests/golden/mismatch.wire:3:12: note: in domain `Sys`
   |
-3 | module Mix(a: in u<4>, b: in u<4> @Board) -> (y: out u<4>) {
-  |            ^^^^^^^^^^
-tests/golden/mismatch.wire:3:24: note: in domain `Board`
+3 | module Mix(a: u<4>, b: u<4> @Board) -> (y: u<4>) {
+  |            ^^^^^^^
+tests/golden/mismatch.wire:3:21: note: in domain `Board`
   |
-3 | module Mix(a: in u<4>, b: in u<4> @Board) -> (y: out u<4>) {
-  |                        ^^^^^^^^^^^^^^^^^
+3 | module Mix(a: u<4>, b: u<4> @Board) -> (y: u<4>) {
+  |                     ^^^^^^^^^^^^^^

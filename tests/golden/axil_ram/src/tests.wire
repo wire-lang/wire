@@ -7,17 +7,17 @@ use std::test::{expect, stimuli};
 /// accepts every response at once. A test connects the RAM to its `bus`,
 /// since a test module has no interface value of its own.
 module Master<const DATA_WIDTH: uint, const ADDR_WIDTH: uint>(
-    write: in bool,
-    awaddr: in u<ADDR_WIDTH>,
-    wdata: in u<DATA_WIDTH>,
-    wstrb: in u<DATA_WIDTH / 8>,
-    read: in bool,
-    araddr: in u<ADDR_WIDTH>,
+    write: bool,
+    awaddr: u<ADDR_WIDTH>,
+    wdata: u<DATA_WIDTH>,
+    wstrb: u<DATA_WIDTH / 8>,
+    read: bool,
+    araddr: u<ADDR_WIDTH>,
 ) -> (
-    bus: out AxiLite<DATA_WIDTH, ADDR_WIDTH>,
-    bvalid: out bool,
-    rvalid: out bool,
-    rdata: out u<DATA_WIDTH>,
+    bus: AxiLite<DATA_WIDTH, ADDR_WIDTH>,
+    bvalid: bool,
+    rvalid: bool,
+    rdata: u<DATA_WIDTH>,
 ) {
     bus.awaddr = awaddr;
     bus.awprot = 0;

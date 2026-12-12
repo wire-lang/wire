@@ -1,9 +1,9 @@
 // sim: --cycles 6 --set we=1 --set wa=3 --set wd=77 --set ra=3 --set sel=3
 const SQUARES: [u<8>; 8] = [0, 1, 4, 9, 16, 25, 36, 49];
 
-module Top(we: in bool, wa: in u<3>, wd: in u<8>, ra: in u<3>, sel: in Index<6>) -> (
-    square: out u<8>, old: out u<8>, latest: out u<8>, glyph: out u<8>, count: out u<4>,
-    picked: out u<8>,
+module Top(we: bool, wa: u<3>, wd: u<8>, ra: u<3>, sel: Index<6>) -> (
+    square: u<8>, old: u<8>, latest: u<8>, glyph: u<8>, count: u<4>,
+    picked: u<8>,
 ) {
     #[read(async)]
     mem squares: [u<8>; 8] = SQUARES;

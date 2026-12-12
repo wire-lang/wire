@@ -1,5 +1,5 @@
 // sim: --cycles 12 --set en=1
-module DecadeIndex(en: in bool) -> (count: out Index<10>, done: out bool) {
+module DecadeIndex(en: bool) -> (count: Index<10>, done: bool) {
     reg c: Index<10> = 0;
     c.next = if en { c +% 1 } else { c };
     count = c;

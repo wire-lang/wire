@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn addition_and_multiplication_grow() {
     let outputs = simulate(
-        "module M(a: in u<8>, b: in u<8>) -> (sum: out u<9>, product: out u<16>) {
+        "module M(a: u<8>, b: u<8>) -> (sum: u<9>, product: u<16>) {
             sum = a + b;
             product = a * b;
         }",
@@ -15,7 +15,7 @@ fn addition_and_multiplication_grow() {
 #[test]
 fn a_literal_operand_takes_the_other_sides_type() {
     let outputs = simulate(
-        "module M(a: in u<8>) -> (y: out u<9>, same: out bool) {
+        "module M(a: u<8>) -> (y: u<9>, same: bool) {
             y = a + 1;
             same = y == 256;
         }",
@@ -27,8 +27,8 @@ fn a_literal_operand_takes_the_other_sides_type() {
 #[test]
 fn widening_and_truncation_are_explicit() {
     let outputs = simulate(
-        "module M(a: in u<8>, b: in u<4>, flag: in bool)
-            -> (low: out u<4>, wide: out u<8>, bit: out u<8>) {
+        "module M(a: u<8>, b: u<4>, flag: bool)
+            -> (low: u<4>, wide: u<8>, bit: u<8>) {
             low = (a + b).trunc::<4>();
             wide = b as u<8>;
             bit = flag as u<8>;
@@ -41,7 +41,7 @@ fn widening_and_truncation_are_explicit() {
 #[test]
 fn hex_literals_have_their_written_width() {
     let error = lower_error(
-        "module M(a: in u<8>) -> (y: out u<8>) {
+        "module M(a: u<8>) -> (y: u<8>) {
             let mask = 0xF;
             y = a & mask;
         }",
@@ -59,32 +59,32 @@ fn hex_literals_have_their_written_width() {
 fn rejects_lossy_or_untyped_conversions() {
     let cases = [
         (
-            "module M(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a + b; }",
+            "module M(a: u<8>, b: u<8>) -> (y: u<8>) { y = a + b; }",
             ElabErrorKind::TypeMismatch {
                 expected: Ty::U(8),
                 actual: Ty::U(9),
             },
         ),
         (
-            "module M(a: in u<8>) -> (y: out u<4>) { y = a as u<4>; }",
+            "module M(a: u<8>) -> (y: u<4>) { y = a as u<4>; }",
             ElabErrorKind::InvalidCast {
                 from: Ty::U(8),
                 to: Ty::U(4),
             },
         ),
         (
-            "module M(a: in u<8>) -> (y: out u<9>) { y = a.trunc::<9>(); }",
+            "module M(a: u<8>) -> (y: u<9>) { y = a.trunc::<9>(); }",
             ElabErrorKind::InvalidTruncation {
                 from: Ty::U(8),
                 width: 9,
             },
         ),
         (
-            "module M(f: in bool) -> (y: out u<2>) { y = f + f; }",
+            "module M(f: bool) -> (y: u<2>) { y = f + f; }",
             ElabErrorKind::NotInteger(Ty::Bool),
         ),
         (
-            "module M() -> (y: out bool) { y = 1; }",
+            "module M() -> (y: bool) { y = 1; }",
             ElabErrorKind::IntegerAsBool,
         ),
     ];
@@ -96,13 +96,13 @@ fn rejects_lossy_or_untyped_conversions() {
 
 #[test]
 fn division_truncates_toward_zero_and_keeps_its_types() {
-    let source = "module M(a: in u<8>, b: in u<4>, c: in s<8>, d: in s<4>) -> (
-            quotient: out u<8>,
-            remainder: out u<4>,
-            signed_quotient: out s<9>,
-            signed_remainder: out s<4>,
-            narrow: out u<4>,
-            narrow_remainder: out u<8>,
+    let source = "module M(a: u<8>, b: u<4>, c: s<8>, d: s<4>) -> (
+            quotient: u<8>,
+            remainder: u<4>,
+            signed_quotient: s<9>,
+            signed_remainder: s<4>,
+            narrow: u<4>,
+            narrow_remainder: u<8>,
         ) {
             quotient = a / b;
             remainder = a % b;
@@ -126,7 +126,7 @@ fn division_truncates_toward_zero_and_keeps_its_types() {
 
 #[test]
 fn a_compile_time_zero_divisor_is_an_error() {
-    let source = "module M(a: in u<8>) -> (q: out u<8>) { q = a / 0; }";
+    let source = "module M(a: u<8>) -> (q: u<8>) { q = a / 0; }";
     let error = lower_source(source).unwrap_err();
     assert_eq!(error.kind, ElabErrorKind::DivisionByZero);
     assert_eq!(
@@ -135,7 +135,7 @@ fn a_compile_time_zero_divisor_is_an_error() {
     );
 
     assert_eq!(
-        lower_error("module M<const D: uint = 0>(a: in u<8>) -> (q: out u<8>) { q = a % D; }"),
+        lower_error("module M<const D: uint = 0>(a: u<8>) -> (q: u<8>) { q = a % D; }"),
         ElabErrorKind::DivisionByZero
     );
 }

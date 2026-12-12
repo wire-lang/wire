@@ -3,8 +3,8 @@
 /// `raw` is released. With an async reset in `D` it is asserted as soon as
 /// `raw` is, and with a sync one at the `STAGES`-th edge of `D` after.
 #[crossing]
-pub module Synchronizer<domain D, domain S, const STAGES: uint = 2>(raw: in bool @S) -> (
-    rst: out reset @D,
+pub module Synchronizer<domain D, domain S, const STAGES: uint = 2>(raw: bool @S) -> (
+    rst: reset @D,
 ) {
     const DEEP: bool = STAGES >= 2;
     assert DEEP, "a `Synchronizer` has at least 2 stages";

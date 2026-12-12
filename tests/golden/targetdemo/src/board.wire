@@ -1,5 +1,5 @@
 use root::Counter;
 
-pub module Top(btn: in bool) -> (leds: out u<8>) {
+pub module Top(btn: bool) -> (leds: u<8>) {
     leds = Counter::<8, 2>(en: btn);
 }

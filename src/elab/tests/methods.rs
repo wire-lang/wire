@@ -5,12 +5,12 @@ use crate::sim::{Simulator, Value};
 
 #[test]
 fn reductions_and_reverse() {
-    let source = "module M(a: in u<8>, s: in s<4>) -> (
-            some: out bool,
-            every: out bool,
-            odd: out bool,
-            reversed: out u<8>,
-            signed_reversed: out s<4>,
+    let source = "module M(a: u<8>, s: s<4>) -> (
+            some: bool,
+            every: bool,
+            odd: bool,
+            reversed: u<8>,
+            signed_reversed: s<4>,
         ) {
             some = a.any();
             every = a.all();
@@ -34,14 +34,13 @@ fn reductions_and_reverse() {
 fn reverse_is_one_node() {
     assert_eq!(
         simulate(
-            "module M(a: in u<5>) -> (y: out u<5>) { y = a.reverse(); }",
+            "module M(a: u<5>) -> (y: u<5>) { y = a.reverse(); }",
             &[0b10110]
         ),
         vec![13]
     );
 
-    let design =
-        lower_source("module M(a: in u<64>) -> (y: out u<64>) { y = a.reverse(); }").unwrap();
+    let design = lower_source("module M(a: u<64>) -> (y: u<64>) { y = a.reverse(); }").unwrap();
     let count = |matches: fn(&NodeKind) -> bool| {
         design
             .top()
@@ -56,13 +55,13 @@ fn reverse_is_one_node() {
 
 #[test]
 fn saturating_methods_clamp() {
-    let source = "module M(a: in u<8>, b: in u<8>, c: in s<8>, d: in s<8>) -> (
-            sum: out u<8>,
-            difference: out u<8>,
-            product: out u<8>,
-            signed_sum: out s<8>,
-            signed_difference: out s<8>,
-            signed_product: out s<8>,
+    let source = "module M(a: u<8>, b: u<8>, c: s<8>, d: s<8>) -> (
+            sum: u<8>,
+            difference: u<8>,
+            product: u<8>,
+            signed_sum: s<8>,
+            signed_difference: s<8>,
+            signed_product: s<8>,
         ) {
             sum = a.sat_add(b);
             difference = a.sat_sub(b);
@@ -91,7 +90,7 @@ fn saturating_methods_clamp() {
         assert_eq!(simulate(source, &inputs), expected, "{inputs:?}");
     }
 
-    let source = "module M(a: in u<8>) -> (y: out u<8>) { y = a.sat_add(1); }";
+    let source = "module M(a: u<8>) -> (y: u<8>) { y = a.sat_add(1); }";
     assert_eq!(simulate(source, &[255]), vec![255]);
     assert_eq!(simulate(source, &[3]), vec![4]);
 }
@@ -99,7 +98,7 @@ fn saturating_methods_clamp() {
 #[test]
 fn to_index_is_poison_out_of_range() {
     let design = lower_source(
-        "module M(a: in u<4>, b: in u<2>) -> (i: out Index<10>, j: out Index<5>) {
+        "module M(a: u<4>, b: u<2>) -> (i: Index<10>, j: Index<5>) {
             i = a.to_index::<10>();
             j = b.to_index::<5>();
         }",
@@ -135,22 +134,22 @@ fn to_index_is_poison_out_of_range() {
 fn methods_check_their_receivers() {
     let cases = [
         (
-            "module M(a: in s<4>) -> (i: out Index<8>) { i = a.to_index::<8>(); }",
+            "module M(a: s<4>) -> (i: Index<8>) { i = a.to_index::<8>(); }",
             ElabErrorKind::TypeMismatch {
                 expected: Ty::U(4),
                 actual: Ty::S(4),
             },
         ),
         (
-            "module M(a: in u<4>) -> (i: out Index<8>) { i = a.to_index::<1>(); }",
+            "module M(a: u<4>) -> (i: Index<8>) { i = a.to_index::<1>(); }",
             ElabErrorKind::InvalidIndexBound(1),
         ),
         (
-            "module M(a: in bool) -> (y: out bool) { y = a.any(); }",
+            "module M(a: bool) -> (y: bool) { y = a.any(); }",
             ElabErrorKind::NotInteger(Ty::Bool),
         ),
         (
-            "module M(a: in u<8>, b: in u<4>) -> (y: out u<8>) { y = a.sat_add(b); }",
+            "module M(a: u<8>, b: u<4>) -> (y: u<8>) { y = a.sat_add(b); }",
             ElabErrorKind::TypeMismatch {
                 expected: Ty::U(8),
                 actual: Ty::U(4),
@@ -161,12 +160,12 @@ fn methods_check_their_receivers() {
         assert_eq!(lower_error(source), expected, "{source}");
     }
 
-    let error = lower_error("module M(a: in [u<2>; 2]) -> (y: out bool) { y = a.any(); }");
+    let error = lower_error("module M(a: [u<2>; 2]) -> (y: bool) { y = a.any(); }");
     assert!(matches!(error, ElabErrorKind::NotInteger(_)), "{error:?}");
 
     assert_eq!(
         simulate(
-            "module M(a: in [u<2>; 2]) -> (y: out bool) { y = a.bits().any(); }",
+            "module M(a: [u<2>; 2]) -> (y: bool) { y = a.bits().any(); }",
             &[0b10_01]
         ),
         vec![1]
@@ -180,16 +179,14 @@ fn internal_values_may_be_wider_than_any_type() {
         "y = a.sat_sub(b);",
         "y = a.sat_mul(b);",
     ] {
-        let source =
-            format!("module M(a: in u<65536>, b: in u<65536>) -> (y: out u<65536>) {{ {body} }}");
+        let source = format!("module M(a: u<65536>, b: u<65536>) -> (y: u<65536>) {{ {body} }}");
         lower_source(&source).unwrap();
     }
-    lower_source("module M(c: in s<65536>, d: in s<65536>) -> (r: out s<65536>) { r = c % d; }")
-        .unwrap();
+    lower_source("module M(c: s<65536>, d: s<65536>) -> (r: s<65536>) { r = c % d; }").unwrap();
     // The quotient itself needs `s<65537>`.
     assert_eq!(
         lower_error(
-            "module M(c: in s<65536>, d: in s<65536>) -> (q: out s<65536>) { q = (c / d).trunc::<65536>(); }"
+            "module M(c: s<65536>, d: s<65536>) -> (q: s<65536>) { q = (c / d).trunc::<65536>(); }"
         ),
         ElabErrorKind::InvalidWidth(Box::new(TypeWidth {
             ty: Symbol::from("s<65537>"),
@@ -201,7 +198,7 @@ fn internal_values_may_be_wider_than_any_type() {
 #[test]
 fn method_calls_check_their_arguments() {
     let module = |output: &str, body: &str| {
-        format!("module M(a: in u<8>, b: in u<8>) -> (y: out {output}) {{ {body} }}")
+        format!("module M(a: u<8>, b: u<8>) -> (y: {output}) {{ {body} }}")
     };
     let count = |callee: &str, expected, found| ElabErrorKind::ArgumentCount {
         callee: Symbol::from(callee),
@@ -240,26 +237,26 @@ fn method_calls_check_their_arguments() {
 
 #[test]
 fn trunc_and_to_index_infer_from_the_expected_type() {
-    let trunc = "module M(a: in u<8>) -> (y: out u<4>, z: out u<3>) {
+    let trunc = "module M(a: u<8>) -> (y: u<4>, z: u<3>) {
         y = a.trunc();
         let t: u<3> = a.trunc();
         z = t;
     }";
     assert_eq!(simulate(trunc, &[0xAD]), [0xD, 0x5]);
 
-    let to_index = "module M(a: in u<4>) -> (y: out u<4>) {
+    let to_index = "module M(a: u<4>) -> (y: u<4>) {
         let table: [u<4>; 5] = [1, 2, 3, 4, 5];
         let i: Index<5> = a.to_index();
         y = table[i];
     }";
     assert_eq!(simulate(to_index, &[3]), [4]);
 
-    let uninferred = "module M(a: in u<8>) -> (y: out u<4>) { y = a.trunc() as u<4>; }";
+    let uninferred = "module M(a: u<8>) -> (y: u<4>) { y = a.trunc() as u<4>; }";
     assert_eq!(
         lower_error(uninferred),
         ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred(Symbol::from("M")))
     );
-    let uninferred = "module M(a: in u<8>) -> (y: out bool) { y = a.to_index() == 0; }";
+    let uninferred = "module M(a: u<8>) -> (y: bool) { y = a.to_index() == 0; }";
     assert_eq!(
         lower_error(uninferred),
         ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred(Symbol::from("N")))
@@ -279,11 +276,11 @@ fn error_text(source: &str) -> &str {
 
 #[test]
 fn sign_extend_copies_the_top_bit() {
-    let source = "module M(a: in u<8>, b: in bool) -> (
-            wide: out u<32>,
-            same: out u<8>,
-            inferred: out u<12>,
-            bit: out u<4>,
+    let source = "module M(a: u<8>, b: bool) -> (
+            wide: u<32>,
+            same: u<8>,
+            inferred: u<12>,
+            bit: u<4>,
         ) {
             wide = a.sign_extend::<32>();
             same = a.sign_extend::<8>();
@@ -300,7 +297,7 @@ fn sign_extend_copies_the_top_bit() {
 
 #[test]
 fn sign_extend_checks_its_receiver_and_width() {
-    let narrower = "module M(a: in u<8>) -> (y: out u<4>) { y = a.sign_extend::<4>(); }";
+    let narrower = "module M(a: u<8>) -> (y: u<4>) { y = a.sign_extend::<4>(); }";
     assert_eq!(
         lower_error(narrower),
         ElabErrorKind::InvalidExtension {
@@ -316,7 +313,7 @@ fn sign_extend_checks_its_receiver_and_width() {
 
     let cases = [
         (
-            "module M(a: in s<4>) -> (y: out u<8>) { y = a.sign_extend::<8>(); }",
+            "module M(a: s<4>) -> (y: u<8>) { y = a.sign_extend::<8>(); }",
             ElabErrorKind::TypeMismatch {
                 expected: Ty::U(4),
                 actual: Ty::S(4),
@@ -324,17 +321,17 @@ fn sign_extend_checks_its_receiver_and_width() {
             "a.sign_extend::<8>()",
         ),
         (
-            "module M(a: in bool) -> (y: out u<8>) { y = a.sign_extend::<8>(); }",
+            "module M(a: bool) -> (y: u<8>) { y = a.sign_extend::<8>(); }",
             ElabErrorKind::NotInteger(Ty::Bool),
             "a.sign_extend::<8>()",
         ),
         (
-            "module M(a: in u<8>) -> (y: out u<16>) { y = a.sign_extend() as u<16>; }",
+            "module M(a: u<8>) -> (y: u<16>) { y = a.sign_extend() as u<16>; }",
             ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred(Symbol::from("M"))),
             "a.sign_extend()",
         ),
         (
-            "module M(a: in u<8>) -> (y: out u<16>) { y = a.sign_extend::<16, 2>(); }",
+            "module M(a: u<8>) -> (y: u<16>) { y = a.sign_extend::<16, 2>(); }",
             ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
                 module: Symbol::from("sign_extend"),
                 count: 1,
@@ -342,7 +339,7 @@ fn sign_extend_checks_its_receiver_and_width() {
             "2",
         ),
         (
-            "module M(a: in u<8>) -> (y: out bool) { y = a.sign_extend::<65537>().any(); }",
+            "module M(a: u<8>) -> (y: bool) { y = a.sign_extend::<65537>().any(); }",
             ElabErrorKind::InvalidWidth(Box::new(TypeWidth {
                 ty: Symbol::from("u<65537>"),
                 width: BigInt::from(65537),
@@ -351,7 +348,7 @@ fn sign_extend_checks_its_receiver_and_width() {
         ),
         // The width comes from the expected type, whatever its signedness.
         (
-            "module M(a: in u<8>) -> (y: out s<16>) { y = a.sign_extend(); }",
+            "module M(a: u<8>) -> (y: s<16>) { y = a.sign_extend(); }",
             ElabErrorKind::TypeMismatch {
                 expected: Ty::S(16),
                 actual: Ty::U(16),
@@ -366,18 +363,18 @@ fn sign_extend_checks_its_receiver_and_width() {
 
     // No type is 0 bits wide, so the message doesn't point at `trunc`.
     assert_eq!(
-        message("module M(a: in u<8>) -> (y: out u<8>) { y = a.sign_extend::<0>(); }"),
+        message("module M(a: u<8>) -> (y: u<8>) { y = a.sign_extend::<0>(); }"),
         "cannot sign-extend u<8> to 0 bits"
     );
 }
 
 #[test]
 fn signed_keeps_the_bits() {
-    let source = "module M(a: in u<8>) -> (
-            y: out s<8>,
-            wide: out s<16>,
-            back: out u<8>,
-            negative: out bool,
+    let source = "module M(a: u<8>) -> (
+            y: s<8>,
+            wide: s<16>,
+            back: u<8>,
+            negative: bool,
         ) {
             y = a.signed();
             wide = a.signed() as s<16>;
@@ -390,7 +387,7 @@ fn signed_keeps_the_bits() {
 
     let cases = [
         (
-            "module M(a: in s<4>) -> (y: out s<4>) { y = a.signed(); }",
+            "module M(a: s<4>) -> (y: s<4>) { y = a.signed(); }",
             ElabErrorKind::TypeMismatch {
                 expected: Ty::U(4),
                 actual: Ty::S(4),
@@ -398,12 +395,12 @@ fn signed_keeps_the_bits() {
             "a.signed()",
         ),
         (
-            "module M(a: in bool) -> (y: out s<1>) { y = a.signed(); }",
+            "module M(a: bool) -> (y: s<1>) { y = a.signed(); }",
             ElabErrorKind::NotInteger(Ty::Bool),
             "a.signed()",
         ),
         (
-            "module M(a: in u<4>) -> (y: out s<4>) { y = a.signed::<4>(); }",
+            "module M(a: u<4>) -> (y: s<4>) { y = a.signed::<4>(); }",
             ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
                 module: Symbol::from("signed"),
                 count: 0,
@@ -421,13 +418,13 @@ fn signed_keeps_the_bits() {
 fn reinterpret_names_any_type() {
     let source = "struct Pair<T> { first: T, second: T }
 
-        module M(a: in u<8>) -> (
-            number: out s<8>,
-            first: out u<4>,
-            second: out u<4>,
-            element: out u<2>,
-            high: out u<5>,
-            low: out u<3>,
+        module M(a: u<8>) -> (
+            number: s<8>,
+            first: u<4>,
+            second: u<4>,
+            element: u<2>,
+            high: u<5>,
+            low: u<3>,
         ) {
             number = a.reinterpret::<s<8>>();
             let pair = a.reinterpret::<Pair<u<4>>>();
@@ -450,7 +447,7 @@ fn reinterpret_names_any_type() {
 #[test]
 fn reinterpret_is_poison_on_an_invalid_encoding() {
     let design =
-        lower_source("module M(a: in u<3>) -> (i: out Index<5>) { i = a.reinterpret(); }").unwrap();
+        lower_source("module M(a: u<3>) -> (i: Index<5>) { i = a.reinterpret(); }").unwrap();
     let mut simulator = Simulator::new(&design);
 
     simulator.set("a", Bits::from_u64(4, 3)).unwrap();
@@ -472,17 +469,17 @@ fn reinterpret_checks_its_argument_and_receiver() {
     };
     let cases = [
         (
-            "module M(a: in u<8>) -> (y: out u<8>) { y = a.reinterpret().bits(); }",
+            "module M(a: u<8>) -> (y: u<8>) { y = a.reinterpret().bits(); }",
             ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred(Symbol::from("T"))),
             "a.reinterpret()",
         ),
         (
-            "module M(a: in u<8>) -> (y: out u<8>) { y = a.reinterpret::<8>(); }",
+            "module M(a: u<8>) -> (y: u<8>) { y = a.reinterpret::<8>(); }",
             wrong_kind("a type"),
             "8",
         ),
         (
-            "module M(a: in u<8>) -> (y: out u<8>) { y = a.reinterpret::<u<8>, s<8>>(); }",
+            "module M(a: u<8>) -> (y: u<8>) { y = a.reinterpret::<u<8>, s<8>>(); }",
             ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
                 module: Symbol::from("reinterpret"),
                 count: 1,
@@ -490,7 +487,7 @@ fn reinterpret_checks_its_argument_and_receiver() {
             "s<8>",
         ),
         (
-            "module M(a: in u<8>) -> (y: out s<4>) { y = a.reinterpret::<s<4>>(); }",
+            "module M(a: u<8>) -> (y: s<4>) { y = a.reinterpret::<s<4>>(); }",
             ElabErrorKind::WidthMismatch {
                 expected: 4,
                 actual: 8,
@@ -499,7 +496,7 @@ fn reinterpret_checks_its_argument_and_receiver() {
             "a.reinterpret::<s<4>>()",
         ),
         (
-            "module M(a: in u<8>) -> (y: out s<4>) { y = a.reinterpret(); }",
+            "module M(a: u<8>) -> (y: s<4>) { y = a.reinterpret(); }",
             ElabErrorKind::WidthMismatch {
                 expected: 4,
                 actual: 8,
@@ -509,7 +506,7 @@ fn reinterpret_checks_its_argument_and_receiver() {
         ),
         (
             "type Nibble = s<4>;
-             module M(a: in u<8>) -> (y: out s<4>) { y = Nibble::from_bits(a); }",
+             module M(a: u<8>) -> (y: s<4>) { y = Nibble::from_bits(a); }",
             ElabErrorKind::WidthMismatch {
                 expected: 4,
                 actual: 8,
@@ -518,7 +515,7 @@ fn reinterpret_checks_its_argument_and_receiver() {
             "Nibble::from_bits(a)",
         ),
         (
-            "module M(a: in s<8>) -> (y: out u<8>) { y = a.reinterpret::<u<8>>(); }",
+            "module M(a: s<8>) -> (y: u<8>) { y = a.reinterpret::<u<8>>(); }",
             ElabErrorKind::TypeMismatch {
                 expected: Ty::U(8),
                 actual: Ty::S(8),
@@ -527,7 +524,7 @@ fn reinterpret_checks_its_argument_and_receiver() {
         ),
         (
             "interface Bus { valid: out bool }
-             module M(a: in u<1>) -> (y: out bool) { y = a.reinterpret::<Bus>().valid; }",
+             module M(a: u<1>) -> (y: bool) { y = a.reinterpret::<Bus>().valid; }",
             ElabErrorKind::NotPackable(Symbol::from("Bus")),
             "Bus",
         ),
@@ -538,7 +535,7 @@ fn reinterpret_checks_its_argument_and_receiver() {
     }
 
     assert_eq!(
-        message("module M(a: in u<8>) -> (y: out s<4>) { y = a.reinterpret(); }"),
+        message("module M(a: u<8>) -> (y: s<4>) { y = a.reinterpret(); }"),
         "expected 4 bits for s<4>, found 8"
     );
 }

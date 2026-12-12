@@ -33,11 +33,11 @@ module CicDecimator<
     const REG_WIDTH: uint = WIDTH + clog2(pow(RMAX * M, N)),
 >(
     #[name(valid = "tvalid", ready = "tready", data = "tdata")]
-    input: in Stream<s<WIDTH>>,
-    rate: in u<clog2(RMAX + 1)>,
+    input: Stream<s<WIDTH>>,
+    rate: u<clog2(RMAX + 1)>,
 ) -> (
     #[name(valid = "tvalid", ready = "tready", data = "tdata")]
-    output: out Stream<s<REG_WIDTH>>,
+    output: Stream<s<REG_WIDTH>>,
 ) {
     assert REG_WIDTH >= WIDTH, "the registers hold at least an input sample";
 

@@ -1,7 +1,7 @@
 // sim: --cycles 6
 domain Pix { clock: clk_pix, reset: rst_n async low, period_ps: 40_000 }
 
-module Count() -> (y: out u<4> @Pix) {
+module Count() -> (y: u<4> @Pix) {
     reg c: u<4> @Pix = 0;
     c.next = c +% 1;
     assert c <= 14, "bounded";

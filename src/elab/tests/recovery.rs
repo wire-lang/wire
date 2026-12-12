@@ -65,7 +65,7 @@ fn found(errors: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
 #[test]
 fn each_statement_is_lowered_after_an_error_in_another() {
     let source = "#[top]
-        module Top(a: in u<8>, en: in bool) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>, en: bool) -> (y: u<8>, z: u<8>) {
             let wide: u<4> = 300;
             y = a + en;
             z = a & 0x1ff;
@@ -83,7 +83,7 @@ fn each_statement_is_lowered_after_an_error_in_another() {
 #[test]
 fn reads_of_a_let_with_an_error_are_not_reported() {
     let source = "#[top]
-        module Top(en: in bool) -> (y: out u<8>) {
+        module Top(en: bool) -> (y: u<8>) {
             reg count: u<8> = 0;
             let step: u<8> = en + 1;
             count.next = count +% step;
@@ -95,7 +95,7 @@ fn reads_of_a_let_with_an_error_are_not_reported() {
 #[test]
 fn reads_of_a_declaration_with_an_error_are_not_reported() {
     let source = "#[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>) {
             reg r: u<0> = 0;
             r.next = a;
             y = r;
@@ -111,7 +111,7 @@ fn reads_of_a_declaration_with_an_error_are_not_reported() {
 #[test]
 fn an_unknown_name_is_reported_at_its_first_read_in_an_instance() {
     let source = "#[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>) {
             y = count;
             z = count +% a;
         }";
@@ -121,7 +121,7 @@ fn an_unknown_name_is_reported_at_its_first_read_in_an_instance() {
 #[test]
 fn a_signal_a_statement_with_an_error_assigns_is_not_checked_for_drivers() {
     let source = "#[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>, w: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>, w: u<8>) {
             y = missing;
             y = a;
             comb {
@@ -148,7 +148,7 @@ fn a_signal_a_statement_with_an_error_assigns_is_not_checked_for_drivers() {
 #[test]
 fn a_generate_construct_with_an_error_is_skipped() {
     let source = "#[top]
-        module Top<const N: uint = 2>(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module Top<const N: uint = 2>(a: u<8>) -> (y: u<8>, z: u<8>) {
             if N / 0 == 1 {
                 y = a;
             } else {
@@ -169,9 +169,9 @@ fn a_generate_construct_with_an_error_is_skipped() {
 fn a_constant_with_an_error_is_reported_once() {
     let source = "const BAD: uint = 1 / 0;
         const MORE: uint = BAD + 1;
-        module Child<const W: uint>(a: in u<8>) -> (y: out u<8>) { y = a; }
+        module Child<const W: uint>(a: u<8>) -> (y: u<8>) { y = a; }
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>) {
             const LOCAL: uint = MORE;
             y = Child::<BAD>(a);
             z = a +% LOCAL;
@@ -181,11 +181,11 @@ fn a_constant_with_an_error_is_reported_once() {
 
 #[test]
 fn an_instance_with_an_error_is_reported_once_and_still_connected() {
-    let source = "module Broken(a: in u<8>) -> (y: out u<8>) {
+    let source = "module Broken(a: u<8>) -> (y: u<8>) {
             y = a + true;
         }
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>) {
             let first = Broken(a);
             let second = Broken(a);
             y = first.y +% second.y;
@@ -200,9 +200,9 @@ fn an_instance_with_an_error_is_reported_once_and_still_connected() {
 
 #[test]
 fn an_instance_whose_ports_have_an_error_is_failed() {
-    let source = "module Odd<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+    let source = "module Odd<const W: uint>(a: u<W>) -> (y: u<W>) { y = a; }
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>) {
             let odd = Odd::<0>(a);
             y = odd.y;
             z = Odd::<0>(a);
@@ -213,7 +213,7 @@ fn an_instance_whose_ports_have_an_error_is_failed() {
 #[test]
 fn whole_module_checks_are_left_out_after_an_error() {
     let looped = "#[top]
-        module Top(a: in u<8>) -> (y: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>) {
             let w: u<8>;
             w = w +% a;
             y = w;
@@ -221,7 +221,7 @@ fn whole_module_checks_are_left_out_after_an_error() {
     assert_eq!(errors(looped)[0].0, "CombinationalLoop");
 
     let broken = "#[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>) {
             let w: u<8>;
             w = w +% a;
             y = w;
@@ -236,7 +236,7 @@ fn errors_in_several_items_are_reported() {
         struct P { a: u<8> }
         domain Fast { clock: clk, edge: sideways }
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>) {
             y = a;
         }";
     assert_eq!(
@@ -250,16 +250,16 @@ fn errors_in_several_items_are_reported() {
 
 #[test]
 fn modules_that_nothing_reaches_are_checked() {
-    let source = "module Plain(a: in u<8>) -> (y: out u<8>) {
+    let source = "module Plain(a: u<8>) -> (y: u<8>) {
             y = missing;
         }
-        module Defaulted<const W: uint = 4>(a: in u<W>) -> (y: out u<W>) {
+        module Defaulted<const W: uint = 4>(a: u<W>) -> (y: u<W>) {
             y = a + true;
         }
-        module Generic<const W: uint>(a: in u<W>) -> (y: out u<W>) {
+        module Generic<const W: uint>(a: u<W>) -> (y: u<W>) {
             y = nope;
         }
-        module Clocked<domain D>(a: in u<8> @D) -> (y: out u<8> @D) {
+        module Clocked<domain D>(a: u<8> @D) -> (y: u<8> @D) {
             y = nope;
         }
         module Bidirectional(pad: inout u<8>) -> () {
@@ -269,9 +269,9 @@ fn modules_that_nothing_reaches_are_checked() {
             stage;
             x + undefined
         }
-        extern module Ip(a: in u<8>) -> (y: out u<8> @Unknown);
+        extern module Ip(a: u<8>) -> (y: u<8> @Unknown);
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>) {
             y = a;
         }";
     assert_eq!(
@@ -288,11 +288,11 @@ fn modules_that_nothing_reaches_are_checked() {
 
 #[test]
 fn a_module_reached_from_the_top_is_not_checked_again_on_its_own() {
-    let source = "module Leaf<const W: uint = 8>(a: in u<W>) -> (y: out u<W>) {
+    let source = "module Leaf<const W: uint = 8>(a: u<W>) -> (y: u<W>) {
             y = a +% W;
         }
         #[top]
-        module Top(a: in u<4>) -> (y: out u<4>) {
+        module Top(a: u<4>) -> (y: u<4>) {
             y = Leaf::<4>(a);
         }";
     assert_eq!(errors(source), found(&[]));
@@ -303,9 +303,9 @@ fn each_file_reports_its_first_lex_or_parse_error() {
     let files = [
         (
             "",
-            "#[top] module Top(a: in u<8>) -> (y: out u<8>) { y = a +; y = ; }",
+            "#[top] module Top(a: u<8>) -> (y: u<8>) { y = a +; y = ; }",
         ),
-        ("a", "pub module A(a: in u<8>) -> (y: out u<8>) { y = (a; }"),
+        ("a", "pub module A(a: u<8>) -> (y: u<8>) { y = (a; }"),
         ("b", "pub module B() -> () { let s = \"open; }"),
     ];
     assert_eq!(
@@ -350,12 +350,12 @@ fn resolving_reports_every_error_of_its_step() {
 
 #[test]
 fn a_budget_an_instance_exceeds_stops_only_that_instance() {
-    let source = "module Spin(a: in bool) -> (y: out bool) {
+    let source = "module Spin(a: bool) -> (y: bool) {
             for i in 0..1_000_000_000 {}
             y = missing;
         }
         #[top]
-        module Top(a: in bool) -> (y: out bool, z: out u<4>) {
+        module Top(a: bool) -> (y: bool, z: u<4>) {
             y = Spin(a);
             z = 300;
         }";
@@ -370,12 +370,12 @@ fn a_budget_an_instance_exceeds_stops_only_that_instance() {
 
 #[test]
 fn nesting_too_deep_stops_only_the_innermost_instance() {
-    let source = "module Deep<const N: uint>(a: in u<8>) -> (y: out u<8>) {
+    let source = "module Deep<const N: uint>(a: u<8>) -> (y: u<8>) {
             y = Deep::<N + 1>(a);
         }
-        module Other(a: in u<8>) -> (y: out u<8>) { y = a & 0x1ff; }
+        module Other(a: u<8>) -> (y: u<8>) { y = a & 0x1ff; }
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>) {
             y = Deep::<0>(a);
             z = Other(a);
         }";
@@ -411,7 +411,7 @@ fn an_enum_whose_encoding_has_an_error_is_still_declared() {
     let source = "#[encoding(sideways)]
         enum E { A, B }
         #[top]
-        module Top(a: in bool) -> (y: out bool) {
+        module Top(a: bool) -> (y: bool) {
             let e: E = E::A;
             y = e == E::B;
         }";

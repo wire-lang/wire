@@ -6,7 +6,7 @@ const P: &str = "struct P { x: u<4>, y: bool }";
 
 /// `body` in a module with inputs `a: u<4>` and `f: bool`, next to struct `P`.
 fn with_p(outputs: &str, body: &str) -> String {
-    format!("{P} module M(a: in u<4>, f: in bool) -> ({outputs}) {{ {body} }}")
+    format!("{P} module M(a: u<4>, f: bool) -> ({outputs}) {{ {body} }}")
 }
 
 fn missing_field(kind: &ElabErrorKind) -> Option<&str> {
@@ -19,7 +19,7 @@ fn missing_field(kind: &ElabErrorKind) -> Option<&str> {
 #[test]
 fn struct_literals_fields_and_layout() {
     let source = with_p(
-        "p: out P, x: out u<4>, y: out bool, bits: out u<5>",
+        "p: P, x: u<4>, y: bool, bits: u<5>",
         "p = P { x: a, y: f }; x = p.x; y = p.y; bits = p.bits();",
     );
     assert_eq!(simulate(&source, &[0b1010, 1]), [21, 10, 1, 21]);
@@ -27,8 +27,8 @@ fn struct_literals_fields_and_layout() {
 
 #[test]
 fn tuples() {
-    let source = "module M(a: in u<4>, f: in bool) -> (
-            t: out (u<4>, bool), first: out u<4>, second: out bool, c: out (u<4>, bool)
+    let source = "module M(a: u<4>, f: bool) -> (
+            t: (u<4>, bool), first: u<4>, second: bool, c: (u<4>, bool)
         ) {
             t = (a, f);
             first = t.0;
@@ -43,7 +43,7 @@ fn literal_errors() {
     let literal = |value: &str| {
         lower_error(&format!(
             "type B = u<4>; {}",
-            with_p("p: out P", &format!("p = {value};"))
+            with_p("p: P", &format!("p = {value};"))
         ))
     };
 
@@ -65,17 +65,15 @@ fn literal_errors() {
 #[test]
 fn field_errors() {
     assert_eq!(
-        lower_error(&format!(
-            "{P} module M(p: in P) -> (y: out bool) {{ y = p.z; }}"
-        )),
+        lower_error(&format!("{P} module M(p: P) -> (y: bool) {{ y = p.z; }}")),
         ElabErrorKind::UnknownName(Symbol::from("z"))
     );
     assert!(matches!(
-        lower_error("module M(t: in (u<4>, bool)) -> (y: out bool) { y = t.2; }"),
+        lower_error("module M(t: (u<4>, bool)) -> (y: bool) { y = t.2; }"),
         ElabErrorKind::IndexOutOfRange { index: 2, .. }
     ));
     assert_eq!(
-        lower_error("module M(a: in u<4>) -> (y: out bool) { y = a.x; }"),
+        lower_error("module M(a: u<4>) -> (y: bool) { y = a.x; }"),
         ElabErrorKind::UnknownName(Symbol::from("x"))
     );
 }
@@ -85,13 +83,13 @@ fn structs_are_nominal_tuples_are_structural() {
     assert!(matches!(
         lower_error(
             "struct A { v: u<4> } struct B { v: u<4> }
-            module M(a: in A) -> (b: out B) { b = a; }"
+            module M(a: A) -> (b: B) { b = a; }"
         ),
         ElabErrorKind::TypeMismatch { .. }
     ));
 
     lower_source(
-        "module M(a: in u<4>, f: in bool) -> (y: out (u<4>, bool)) {
+        "module M(a: u<4>, f: bool) -> (y: (u<4>, bool)) {
             let t: (u<4>, bool) = (a, f);
             let s: (u<4>, bool) = t;
             y = s;
@@ -102,18 +100,18 @@ fn structs_are_nominal_tuples_are_structural() {
 
 #[test]
 fn aliases_and_cycles() {
-    lower_source("type Byte = u<8>; module M(a: in Byte) -> (y: out u<8>) { y = a; }").unwrap();
+    lower_source("type Byte = u<8>; module M(a: Byte) -> (y: u<8>) { y = a; }").unwrap();
 
     assert!(matches!(
-        lower_error("type A = B; type B = A; module M(a: in A) -> (y: out bool) { y = true; }"),
+        lower_error("type A = B; type B = A; module M(a: A) -> (y: bool) { y = true; }"),
         ElabErrorKind::ElaborationLimit(Limit::Type(_))
     ));
     assert_eq!(
-        lower_error("struct S { s: S, v: bool } module M(a: in S) -> (y: out bool) { y = true; }"),
+        lower_error("struct S { s: S, v: bool } module M(a: S) -> (y: bool) { y = true; }"),
         ElabErrorKind::ElaborationLimit(Limit::Type(Symbol::from("S")))
     );
     assert_eq!(
-        lower_error("struct M { v: bool } module M() -> (y: out bool) { y = true; }"),
+        lower_error("struct M { v: bool } module M() -> (y: bool) { y = true; }"),
         ElabErrorKind::DuplicateName(Symbol::from("M"))
     );
 }
@@ -121,11 +119,11 @@ fn aliases_and_cycles() {
 #[test]
 fn empty_types_are_not_packable() {
     assert_eq!(
-        lower_error("struct E {} module M(a: in E) -> (y: out bool) { y = true; }"),
+        lower_error("struct E {} module M(a: E) -> (y: bool) { y = true; }"),
         ElabErrorKind::NotPackable(Symbol::from("E"))
     );
     assert_eq!(
-        lower_error("module M(a: in ()) -> (y: out bool) { y = true; }"),
+        lower_error("module M(a: ()) -> (y: bool) { y = true; }"),
         ElabErrorKind::NotPackable(Symbol::from("()"))
     );
 }
@@ -133,8 +131,8 @@ fn empty_types_are_not_packable() {
 #[test]
 fn equality() {
     let source = format!(
-        "{P} module M(p: in P, q: in P, a: in u<4>, f: in bool, t: in (u<4>, bool))
-            -> (same: out bool, also: out bool) {{
+        "{P} module M(p: P, q: P, a: u<4>, f: bool, t: (u<4>, bool))
+            -> (same: bool, also: bool) {{
             same = p == q;
             also = t == (a, f);
         }}"
@@ -147,7 +145,7 @@ fn equality() {
 fn from_bits() {
     let cmd = "struct C { slot: Index<10>, data: u<4> }";
     let design = lower_source(&format!(
-        "{cmd} module M(x: in u<8>) -> (c: out C) {{ c = C::from_bits(x); }}"
+        "{cmd} module M(x: u<8>) -> (c: C) {{ c = C::from_bits(x); }}"
     ))
     .unwrap();
     let mut simulator = Simulator::new(&design);
@@ -167,7 +165,7 @@ fn from_bits() {
 
     let design = lower_source(
         "type Slots = [Index<5>; 2];
-        module M(x: in u<6>) -> (s: out Slots) { s = Slots::from_bits(x); }",
+        module M(x: u<6>) -> (s: Slots) { s = Slots::from_bits(x); }",
     )
     .unwrap();
     let mut simulator = Simulator::new(&design);
@@ -181,10 +179,10 @@ fn from_bits() {
     );
 
     let byte = "type Byte = u<8>;
-        module M(x: in u<8>) -> (y: out u<8>) { y = Byte::from_bits(x); }";
+        module M(x: u<8>) -> (y: u<8>) { y = Byte::from_bits(x); }";
     assert_eq!(simulate(byte, &[0xa5]), [0xa5]);
 
-    let narrow = format!("{cmd} module M(a: in u<4>) -> (c: out C) {{ c = C::from_bits(a); }}");
+    let narrow = format!("{cmd} module M(a: u<4>) -> (c: C) {{ c = C::from_bits(a); }}");
     let error = lower_source(&narrow).unwrap_err();
     assert!(
         matches!(
@@ -208,12 +206,12 @@ fn from_bits() {
 #[test]
 fn destructuring_at_module_level() {
     let source = |outputs: &str, body: &str| {
-        format!("{P} module M(a: in u<4>, f: in bool, p: in P) -> ({outputs}) {{ {body} }}")
+        format!("{P} module M(a: u<4>, f: bool, p: P) -> ({outputs}) {{ {body} }}")
     };
 
     let parts = source(
-        "o1: out u<4>, o2: out bool, o3: out u<4>, o4: out u<4>,
-        o5: out u<4>, o6: out u<4>, o7: out bool",
+        "o1: u<4>, o2: bool, o3: u<4>, o4: u<4>,
+        o5: u<4>, o6: u<4>, o7: bool",
         "let (h, l) = (a, f);
         let P { x, .. } = p;
         let P { x: px, y: _ } = p;
@@ -223,7 +221,7 @@ fn destructuring_at_module_level() {
     // `p` is `P { x: 6, y: false }`.
     assert_eq!(simulate(&parts, &[9, 1, 12]), [9, 1, 6, 6, 9, 9, 1]);
 
-    let module = |body: &str| source("y: out bool", &format!("{body} y = f;"));
+    let module = |body: &str| source("y: bool", &format!("{body} y = f;"));
     let error = |body: &str| lower_error(&module(body));
     let mismatch = lower_source(&module("let (u, v) = p;")).unwrap_err();
     assert!(
@@ -238,13 +236,13 @@ fn destructuring_at_module_level() {
     );
 
     // Nothing reads `h` or `l`, but both lets are still checked.
-    lower_source(&source("y: out bool", "let (h, l) = (a, f); y = f;")).unwrap();
+    lower_source(&source("y: bool", "let (h, l) = (a, f); y = f;")).unwrap();
     assert_eq!(error("let (h, l) = (a, 1);"), ElabErrorKind::UnsizedValue);
 }
 
 #[test]
 fn destructuring_in_comb() {
-    let source = "module M(t: in (u<4>, bool)) -> (y: out u<4>, z: out bool) {
+    let source = "module M(t: (u<4>, bool)) -> (y: u<4>, z: bool) {
             comb { let (h, l) = t; y = h; z = l; }
         }";
     assert_eq!(simulate(source, &[0b1011]), [5, 1]);
@@ -253,7 +251,7 @@ fn destructuring_in_comb() {
 #[test]
 fn projections_in_comb() {
     let fields = with_p(
-        "p: out P",
+        "p: P",
         "comb { p = P { x: 0, y: false }; p.x = a; if f { p.y = true; } }",
     );
     assert_eq!(simulate(&fields, &[5, 1]), [11]);
@@ -261,14 +259,14 @@ fn projections_in_comb() {
 
     let nested = format!(
         "{P} struct Q {{ inner: P, z: u<2> }}
-        module M(a: in u<4>) -> (q: out Q) {{
+        module M(a: u<4>) -> (q: Q) {{
             comb {{ q = Q {{ inner: P {{ x: 0, y: false }}, z: 0 }}; q.inner.x = a; }}
         }}"
     );
     assert_eq!(simulate(&nested, &[5]), [40]);
 
     let register = format!(
-        "{P} module M(f: in bool) -> (x: out u<4>) {{
+        "{P} module M(f: bool) -> (x: u<4>) {{
             reg s: P = P {{ x: 0, y: false }};
             comb {{ if f {{ s.next.x = s.x +% 1; }} }}
             x = s.x;
@@ -282,7 +280,7 @@ fn projections_in_comb() {
 
 #[test]
 fn driving_one_part_at_a_time() {
-    let source = |body: &str| with_p("p: out P, t: out (u<4>, bool)", body);
+    let source = |body: &str| with_p("p: P, t: (u<4>, bool)", body);
     let tuple = "t.0 = a; t.1 = !f;";
 
     assert_eq!(
@@ -313,7 +311,7 @@ fn driving_one_part_at_a_time() {
 
     let nested = format!(
         "{P} struct Q {{ inner: P, z: u<2> }}
-        module M(a: in u<4>, f: in bool) -> (q: out Q, taps: out [P; 2]) {{
+        module M(a: u<4>, f: bool) -> (q: Q, taps: [P; 2]) {{
             q.inner.x = a; q.inner.y = f; q.z = 0;
             taps = [P {{ x: a, y: f }}; 2];
         }}"
@@ -323,7 +321,7 @@ fn driving_one_part_at_a_time() {
         ElabErrorKind::NotAssignable(Symbol::from("q.inner.x"))
     );
     let element = format!(
-        "{P} module M(a: in u<4>, f: in bool) -> (taps: out [P; 2]) {{
+        "{P} module M(a: u<4>, f: bool) -> (taps: [P; 2]) {{
             for i in 0..2 {{ taps[i].x = a; taps[i].y = f; }}
         }}"
     );
@@ -332,7 +330,7 @@ fn driving_one_part_at_a_time() {
         ElabErrorKind::NotAssignable(Symbol::from("taps[0].x"))
     );
 
-    let ripple = "module M(a: in u<2>) -> (y: out bool) {
+    let ripple = "module M(a: u<2>) -> (y: bool) {
             let s: (bool, bool);
             s.0 = a[0];
             s.1 = s.0 ^ a[1];
@@ -346,7 +344,7 @@ fn driving_one_part_at_a_time() {
 #[test]
 fn next_is_a_field_off_registers() {
     let source = "struct N { next: bool, v: u<4> }
-        module M(a: in u<4>, f: in bool) -> (y: out bool) {
+        module M(a: u<4>, f: bool) -> (y: bool) {
             let n = N { next: f, v: a };
             y = n.next;
         }";
@@ -357,7 +355,7 @@ fn next_is_a_field_off_registers() {
 #[test]
 fn aggregate_reset_values() {
     let reset = |declaration: &str, ty: &str| {
-        format!("{P} module M(a: in u<4>) -> (y: out {ty}) {{ {declaration} y = r; }}")
+        format!("{P} module M(a: u<4>) -> (y: {ty}) {{ {declaration} y = r; }}")
     };
 
     let fields = reset("reg r: P = P { x: 3, y: true };", "P");

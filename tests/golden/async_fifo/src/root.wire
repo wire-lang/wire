@@ -21,15 +21,15 @@ domain Rd { clock: rclk, reset: rrst_n async low, init: unknown }
 /// `arempty` while the read side sees exactly one word.
 #[top]
 module AsyncFifo<const DSIZE: uint = 8, const ASIZE: uint = 4>(
-    winc: in bool @Wr,
-    wdata: in u<DSIZE> @Wr,
-    rinc: in bool @Rd,
+    winc: bool @Wr,
+    wdata: u<DSIZE> @Wr,
+    rinc: bool @Rd,
 ) -> (
-    wfull: out bool @Wr,
-    awfull: out bool @Wr,
-    rdata: out u<DSIZE> @Rd,
-    rempty: out bool @Rd,
-    arempty: out bool @Rd,
+    wfull: bool @Wr,
+    awfull: bool @Wr,
+    rdata: u<DSIZE> @Rd,
+    rempty: bool @Rd,
+    arempty: bool @Rd,
 ) {
     const SIZED: bool = ASIZE >= 1;
     assert SIZED, "an `AsyncFifo` holds at least two words";
@@ -62,13 +62,13 @@ module AsyncFifo<const DSIZE: uint = 8, const ASIZE: uint = 4>(
 /// `limit`, and whether it is one step before it. `RESET_STOP` is the value
 /// of `stop` in reset.
 module Pointer<const A: uint, const RESET_STOP: bool, domain D>(
-    inc: in bool,
-    limit: in u<A + 1>,
+    inc: bool,
+    limit: u<A + 1>,
 ) -> (
-    stop: out bool,
-    near: out bool,
-    addr: out u<A>,
-    ptr: out u<A + 1>,
+    stop: bool,
+    near: bool,
+    addr: u<A>,
+    ptr: u<A + 1>,
 ) @D {
     reg count: u<A + 1> = 0;
     reg code: u<A + 1> = 0;
@@ -100,11 +100,11 @@ fn gray<const W: uint>(x: u<W>) -> u<W> {
 /// the read side has yet to take.
 #[crossing]
 module FifoMem<const DSIZE: uint, const ASIZE: uint>(
-    we: in bool @Wr,
-    waddr: in u<ASIZE> @Wr,
-    wdata: in u<DSIZE> @Wr,
-    raddr: in u<ASIZE> @Rd,
-) -> (rdata: out u<DSIZE> @Rd) {
+    we: bool @Wr,
+    waddr: u<ASIZE> @Wr,
+    wdata: u<DSIZE> @Wr,
+    raddr: u<ASIZE> @Rd,
+) -> (rdata: u<DSIZE> @Rd) {
     #[read(async)]
     mem words: [u<DSIZE>; pow2(ASIZE)] @Wr;
     comb {

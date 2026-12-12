@@ -15,7 +15,7 @@ fn popcount(x: u<8>, const lo: uint, const n: uint) -> u<4> {
 
 fn scale(x: u<8>, const shift: uint) -> u<8> { x >> shift }
 
-module Inc(x: in u<8>) -> (y: out u<8>) { y = x +% 1; }";
+module Inc(x: u<8>) -> (y: u<8>) { y = x +% 1; }";
 
 /// `items`, `FUNCTIONS` and a top module with inputs `a` and `b` whose body is `body`.
 fn program(items: &str, body: &str) -> String {
@@ -23,13 +23,13 @@ fn program(items: &str, body: &str) -> String {
         "{items}
         {FUNCTIONS}
         #[top]
-        module M(a: in u<8>, b: in u<8>) -> (y: out u<8>) {{ {body} }}"
+        module M(a: u<8>, b: u<8>) -> (y: u<8>) {{ {body} }}"
     )
 }
 
 /// The value of `expr` in a file with `items`, as a `u<16>`.
 fn value(items: &str, expr: &str) -> u64 {
-    let source = format!("{items}\nmodule M() -> (y: out u<16>) {{ y = {expr}; }}");
+    let source = format!("{items}\nmodule M() -> (y: u<16>) {{ y = {expr}; }}");
     simulate(&source, &[])[0]
 }
 
@@ -48,7 +48,7 @@ fn compile_time_calls() {
     let constant = format!("{CLOG2}\nconst D: uint = clog2(1000);");
     assert_eq!(value(&constant, "D"), 10);
 
-    let width = format!("{CLOG2}\nmodule M(a: in u<4>) -> (y: out u<clog2(12)>) {{ y = a; }}");
+    let width = format!("{CLOG2}\nmodule M(a: u<4>) -> (y: u<clog2(12)>) {{ y = a; }}");
     assert_eq!(lower_source(&width).unwrap().top().outputs[0].width, 4);
 
     let fact = "fn fact(const n: uint) -> uint { if n == 0 { 1 } else { n * fact(n - 1) } }";
@@ -56,7 +56,7 @@ fn compile_time_calls() {
 
     let bad = "fn bad(const n: uint) -> uint { if n > 0 { return 1; } }";
     assert_eq!(value(bad, "bad(2)"), 1);
-    let source = format!("{bad}\nmodule M() -> (y: out u<16>) {{ y = bad(0); }}");
+    let source = format!("{bad}\nmodule M() -> (y: u<16>) {{ y = bad(0); }}");
     let failure = lower_source(&source).unwrap_err();
     assert_eq!(
         failure.kind,
@@ -69,7 +69,7 @@ fn compile_time_calls() {
     // The path through the body ends at its closing brace.
     assert_eq!(failure.span.start as usize, bad.len() - 1);
 
-    let negative = format!("{CLOG2}\nmodule M() -> (y: out u<16>) {{ y = clog2(-1); }}");
+    let negative = format!("{CLOG2}\nmodule M() -> (y: u<16>) {{ y = clog2(-1); }}");
     assert_eq!(
         lower_error(&negative),
         ElabErrorKind::ComptimeTypeMismatch(Box::new(ComptimeMismatch {
@@ -219,7 +219,7 @@ fn what_functions_cannot_do() {
 #[test]
 fn limits() {
     let recursive = "fn r(const n: uint) -> uint { r(n + 1) }";
-    let source = format!("{recursive}\nmodule M() -> (y: out u<16>) {{ y = r(0); }}");
+    let source = format!("{recursive}\nmodule M() -> (y: u<16>) {{ y = r(0); }}");
     assert_eq!(
         lower_error(&source),
         ElabErrorKind::ElaborationLimit(Limit::Depth)
@@ -227,7 +227,7 @@ fn limits() {
 
     // The range is longer than the steps left, so the loop fails before its first iteration.
     let spin = "fn spin(const n: uint) -> uint { for i in 0..20_000_000 {} n }";
-    let source = format!("{spin}\nmodule M() -> (y: out u<16>) {{ y = spin(1); }}");
+    let source = format!("{spin}\nmodule M() -> (y: u<16>) {{ y = spin(1); }}");
     assert!(matches!(
         lower_error(&source),
         ElabErrorKind::ElaborationLimit(Limit::Steps(_))
@@ -237,18 +237,18 @@ fn limits() {
 
 #[test]
 fn value_blocks() {
-    let mean = "module M(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+    let mean = "module M(a: u<8>, b: u<8>) -> (y: u<8>) {
         y = { let s = a + b; (s >> 1).trunc::<8>() };
     }";
     assert_eq!(simulate(mean, &[200, 56]), [128]);
 
-    let comb = "module M(a: in u<8>) -> (y: out u<8>) { comb { let k = 3; y = a +% k; } }";
+    let comb = "module M(a: u<8>) -> (y: u<8>) { comb { let k = 3; y = a +% k; } }";
     assert_eq!(simulate(comb, &[254]), [1]);
 
-    let width = "module M(a: in u<4>) -> (y: out u<{ let w = 2; w * 2 }>) { y = a; }";
+    let width = "module M(a: u<4>) -> (y: u<{ let w = 2; w * 2 }>) { y = a; }";
     assert_eq!(lower_source(width).unwrap().top().outputs[0].width, 4);
 
-    let shadow = "module M(a: in u<8>) -> (y: out u<8>) { y = { let a = 1; a }; }";
+    let shadow = "module M(a: u<8>) -> (y: u<8>) { y = { let a = 1; a }; }";
     assert_eq!(
         lower_error(shadow),
         ElabErrorKind::DuplicateName(Symbol::from("a"))
@@ -257,7 +257,7 @@ fn value_blocks() {
 
 #[test]
 fn uint_is_not_a_hardware_type() {
-    let source = "module M() -> (y: out u<8>) { let x: uint = 3; y = 0; }";
+    let source = "module M() -> (y: u<8>) { let x: uint = 3; y = 0; }";
     let failure = lower_source(source).unwrap_err();
     assert_eq!(
         failure.kind,
@@ -268,7 +268,7 @@ fn uint_is_not_a_hardware_type() {
 
 #[test]
 fn deferred_divisor_gap() {
-    let source = "module M(a: in u<8>) -> (y: out u<8>) { y = a / if true { 0 } else { 1 }; }";
+    let source = "module M(a: u<8>) -> (y: u<8>) { y = a / if true { 0 } else { 1 }; }";
     assert_eq!(lower_error(source), ElabErrorKind::DivisionByZero);
 }
 
@@ -287,7 +287,7 @@ fn compile_time_functions_run_only_at_elaboration_time() {
 
     // A typed `let` checks that its value fits.
     let wide = "fn h(const n: uint) -> uint { let x: u<4> = 16; n + x }";
-    let source = format!("{wide}\nmodule M() -> (y: out u<16>) {{ y = h(1); }}");
+    let source = format!("{wide}\nmodule M() -> (y: u<16>) {{ y = h(1); }}");
     assert_eq!(
         lower_error(&source),
         ElabErrorKind::ValueOutOfRange { ty: Ty::U(4) }
@@ -341,7 +341,7 @@ fn functions_that_return_nothing() {
 #[test]
 fn attempts_that_need_hardware_give_back_their_steps() {
     // The block runs once while the sum is tried at compile time, and again when it is lowered.
-    let source = "module M(a: in u<8>) -> (y: out u<8>) {
+    let source = "module M(a: u<8>) -> (y: u<8>) {
         y = { for i in 0..4_000_000 {} 3 } +% a;
     }";
     assert_eq!(simulate(source, &[1]), [4]);
@@ -350,7 +350,7 @@ fn attempts_that_need_hardware_give_back_their_steps() {
 #[test]
 fn an_if_without_else_has_no_value_when_its_condition_is_false() {
     let width = "const N: uint = 2;
-    module M(a: in u<8>) -> (y: out u<if N > 4 { 8 }>) { y = a; }";
+    module M(a: u<8>) -> (y: u<if N > 4 { 8 }>) { y = a; }";
     assert_eq!(
         lower_error(width),
         ElabErrorKind::NotPackable(Symbol::from("()"))
@@ -358,7 +358,7 @@ fn an_if_without_else_has_no_value_when_its_condition_is_false() {
     assert_eq!(error_text(width), "if N > 4 { 8 }");
 
     let value = "const N: uint = 2;
-    module M(a: in u<8>) -> (y: out u<8>) { y = if N > 4 { a }; }";
+    module M(a: u<8>) -> (y: u<8>) { y = if N > 4 { a }; }";
     assert_eq!(
         lower_error(value),
         ElabErrorKind::NotPackable(Symbol::from("()"))
@@ -395,10 +395,10 @@ fn block_constants_refer_to_each_other_in_any_order() {
     assert_eq!(value(&function, "f()"), 3);
     assert_eq!(value("", block), 3);
 
-    let width = format!("module M(a: in u<3>) -> (y: out u<{block}>) {{ y = a; }}");
+    let width = format!("module M(a: u<3>) -> (y: u<{block}>) {{ y = a; }}");
     assert_eq!(lower_source(&width).unwrap().top().outputs[0].width, 3);
 
-    let comb = "module M(a: in u<8>) -> (y: out u<8>) {
+    let comb = "module M(a: u<8>) -> (y: u<8>) {
         comb { const B: uint = A + 1; const A: uint = 2; y = a +% B; }
     }";
     assert_eq!(simulate(comb, &[1]), [4]);
@@ -417,25 +417,25 @@ fn block_constants_refer_to_each_other_in_any_order() {
 #[test]
 fn block_constants_see_the_names_at_the_start_of_their_block() {
     let function = "fn f() -> uint { const C: uint = k; let k = 3; C }";
-    let source = format!("{function}\nmodule M() -> (y: out u<16>) {{ y = f(); }}");
+    let source = format!("{function}\nmodule M() -> (y: u<16>) {{ y = f(); }}");
     assert_eq!(
         lower_error(&source),
         ElabErrorKind::UnknownName(Symbol::from("k"))
     );
 
-    let block = "module M() -> (y: out u<16>) { y = { const C: uint = k; let k = 3; C }; }";
+    let block = "module M() -> (y: u<16>) { y = { const C: uint = k; let k = 3; C }; }";
     assert_eq!(
         lower_error(block),
         ElabErrorKind::UnknownName(Symbol::from("k"))
     );
 
-    let cycle = "module M() -> (y: out u<16>) { y = { const A: uint = B; const B: uint = A; A }; }";
+    let cycle = "module M() -> (y: u<16>) { y = { const A: uint = B; const B: uint = A; A }; }";
     assert!(matches!(
         lower_error(cycle),
         ElabErrorKind::ElaborationLimit(Limit::Constant(_))
     ));
 
-    let twice = "module M() -> (y: out u<16>) { y = { const A: uint = 1; const A: uint = 2; A }; }";
+    let twice = "module M() -> (y: u<16>) { y = { const A: uint = 1; const A: uint = 2; A }; }";
     assert_eq!(
         lower_error(twice),
         ElabErrorKind::DuplicateName(Symbol::from("A"))

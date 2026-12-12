@@ -38,7 +38,7 @@ fn unreachable(source: &str) -> Vec<(String, String, Option<String>)> {
 /// A module whose output is a `match` on its `u<3>` input `f` with `arms`.
 fn on_f(arms: &str) -> String {
     format!(
-        "#[top] module Top(f: in u<3>, a: in u<8>, b: in u<8>, g: in bool) -> (y: out u<8>) {{
+        "#[top] module Top(f: u<3>, a: u<8>, b: u<8>, g: bool) -> (y: u<8>) {{
     y = match f {{ {arms} }};
 }}"
     )
@@ -139,7 +139,7 @@ fn a_pattern_that_matches_no_value_is_reported() {
 fn enum_tuple_and_struct_patterns_are_compared_part_by_part() {
     let source = "enum E { A(u<2>), B, C { x: bool } }
 struct P { e: E, n: u<2> }
-#[top] module Top(e: in E, p: in P, t: in (bool, u<2>)) -> (x: out u<2>, y: out u<2>, z: out u<2>) {
+#[top] module Top(e: E, p: P, t: (bool, u<2>)) -> (x: u<2>, y: u<2>, z: u<2>) {
     x = match e {
         E::A(_) => 0,
         E::A(3) => 1,
@@ -221,7 +221,7 @@ fn an_unreachable_arm_is_reported_once_and_not_by_alternative() {
 
 #[test]
 fn an_alternative_inside_another_pattern_is_not_checked() {
-    let source = "#[top] module Top(t: in (bool, u<2>)) -> (y: out u<2>) {
+    let source = "#[top] module Top(t: (bool, u<2>)) -> (y: u<2>) {
     y = match t { (true, 0) => 0, (true, 0 | 1) => 1, _ => 2, };
 }";
     assert_eq!(unreachable(source), []);
@@ -229,7 +229,7 @@ fn an_alternative_inside_another_pattern_is_not_checked() {
 
 #[test]
 fn a_match_statement_of_a_comb_block_is_checked() {
-    let source = "#[top] module Top(f: in u<2>) -> (y: out u<2>) {
+    let source = "#[top] module Top(f: u<2>) -> (y: u<2>) {
     comb { match f { 0 => { y = 1; } 0 => { y = 2; } _ => { y = 3; } } }
 }";
     assert_eq!(unreachable(source), [warning("0", BY, Some("0"))]);
@@ -238,7 +238,7 @@ fn a_match_statement_of_a_comb_block_is_checked() {
 #[test]
 fn a_compile_time_match_is_not_checked() {
     let source = "const N: uint = 2;
-#[top] module Top(a: in u<8>) -> (y: out u<8>) {
+#[top] module Top(a: u<8>) -> (y: u<8>) {
     y = match N { 2 => a, 2 => 0, _ => 1, _ => 2, };
 }";
     assert_eq!(unreachable(source), []);
@@ -246,12 +246,12 @@ fn a_compile_time_match_is_not_checked() {
 
 #[test]
 fn an_arm_some_instance_reaches_is_not_reported() {
-    let pick = "module Pick<const LAST: u<2>>(f: in u<2>) -> (y: out u<2>) {
+    let pick = "module Pick<const LAST: u<2>>(f: u<2>) -> (y: u<2>) {
     y = match f { 0 => 1, LAST => 2, _ => 3, };
 }";
     let both = format!(
         "{pick}
-#[top] module Top(f: in u<2>) -> (y: out u<2>, z: out u<2>) {{
+#[top] module Top(f: u<2>) -> (y: u<2>, z: u<2>) {{
     y = Pick::<0>(f: f);
     z = Pick::<3>(f: f);
 }}"
@@ -259,7 +259,7 @@ fn an_arm_some_instance_reaches_is_not_reported() {
     assert_eq!(unreachable(&both), []);
     let one = format!(
         "{pick}
-#[top] module Top(f: in u<2>) -> (y: out u<2>, z: out u<2>) {{
+#[top] module Top(f: u<2>) -> (y: u<2>, z: u<2>) {{
     y = Pick::<0>(f: f);
     z = Pick::<0>(f: !f);
 }}"
@@ -269,7 +269,7 @@ fn an_arm_some_instance_reaches_is_not_reported() {
 
 #[test]
 fn an_arm_some_iteration_reaches_is_not_reported() {
-    let source = "#[top] module Top(f: in u<2>) -> (y: out [u<2>; 2], z: out [u<2>; 2]) {
+    let source = "#[top] module Top(f: u<2>) -> (y: [u<2>; 2], z: [u<2>; 2]) {
     for i in 0..2 {
         const I: u<2> = i;
         y[i] = match f { 0 => 1, I => 2, _ => 3, };
@@ -284,7 +284,7 @@ fn a_function_called_twice_reports_its_arm_once() {
     let source = "fn pick(f: u<2>) -> u<2> {
     match f { 0 => 1, 0 => 2, _ => 3, }
 }
-#[top] module Top(f: in u<2>, g: in u<2>) -> (y: out u<2>, z: out u<2>) {
+#[top] module Top(f: u<2>, g: u<2>) -> (y: u<2>, z: u<2>) {
     y = pick(f);
     z = pick(g);
 }";
@@ -293,7 +293,7 @@ fn a_function_called_twice_reports_its_arm_once() {
 
 #[test]
 fn a_value_of_an_index_that_does_not_exist_reaches_no_arm() {
-    let source = "#[top] module Top(i: in Index<5>) -> (y: out u<2>) {
+    let source = "#[top] module Top(i: Index<5>) -> (y: u<2>) {
     y = match i { 0b0?? => 0, 0b100 => 1, 0b1?1 => 2, };
 }";
     assert_eq!(unreachable(source), [warning("0b1?1", EMPTY, None)]);
@@ -386,9 +386,8 @@ fn tuple_pattern(random: &mut Random) -> (String, u64) {
 fn check_random(ty: &str, values: u32, mut pattern: impl FnMut(&mut Random) -> (String, u64)) {
     let mut random = Random(7);
     for _ in 0..400 {
-        let mut source = format!(
-            "#[top] module Top(f: in {ty}, h: in bool) -> (y: out bool) {{\n    y = match f {{\n"
-        );
+        let mut source =
+            format!("#[top] module Top(f: {ty}, h: bool) -> (y: bool) {{\n    y = match f {{\n");
         let mut expected = Vec::new();
         // The values the arms without guards so far take.
         let mut taken = 0;
@@ -463,7 +462,7 @@ fn the_first_alternative_of_an_arm_is_checked_too() {
 
 #[test]
 fn a_module_with_an_error_gets_no_warning() {
-    let source = "#[top] module Top(f: in u<2>) -> (y: out u<2>, z: out u<2>) {
+    let source = "#[top] module Top(f: u<2>) -> (y: u<2>, z: u<2>) {
     y = match f { 0 => 1, 0 => 2, _ => 3, };
     z = missing;
 }";
@@ -478,7 +477,7 @@ fn a_match_with_an_arm_per_value_is_checked_within_the_step_limit() {
         .map(|value| format!("{value} => a, "))
         .collect();
     let source = format!(
-        "#[top] module Top(f: in u<13>, a: in bool) -> (y: out bool) {{ y = match f {{ {arms} 7 => a, }}; }}"
+        "#[top] module Top(f: u<13>, a: bool) -> (y: bool) {{ y = match f {{ {arms} 7 => a, }}; }}"
     );
     assert_eq!(unreachable(&source), [warning("7", BY, Some("7"))]);
 }
@@ -503,7 +502,7 @@ fn a_check_that_would_run_out_of_steps_reports_nothing_and_fails_nothing() {
         })
         .collect();
     let source = format!(
-        "#[top] module Top(f: in u<50>, a: in bool) -> (y: out bool) {{ y = match f {{ {arms} _ => a, _ => a, }}; }}"
+        "#[top] module Top(f: u<50>, a: bool) -> (y: bool) {{ y = match f {{ {arms} _ => a, _ => a, }}; }}"
     );
     assert_eq!(unreachable(&source), []);
 }

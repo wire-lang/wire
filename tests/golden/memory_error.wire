@@ -1,7 +1,7 @@
 const SQUARES: [u<8>; 8] = [0, 1, 4, 9, 16, 25, 36, 49];
 
-module Top(we: in bool, wa: in u<3>, wd: in u<8>, ra: in u<3>) -> (
-    square: out u<8>, old: out u<8>, latest: out u<8>, glyph: out u<8>, count: out u<4>,
+module Top(we: bool, wa: u<3>, wd: u<8>, ra: u<3>) -> (
+    square: u<8>, old: u<8>, latest: u<8>, glyph: u<8>, count: u<4>,
 ) {
     #[read(async)]
     mem squares: [u<8>; 8] = SQUARES;

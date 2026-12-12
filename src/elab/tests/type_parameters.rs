@@ -9,7 +9,7 @@ fn swap<T>(p: Pair<T>) -> Pair<T> { Pair { hi: p.lo, lo: p.hi } }
 fn or_else<T>(m: Maybe<T>, d: T) -> T { match m { Maybe::Some(v) => v, Maybe::None => d } }
 fn id<T>(x: T) -> T { x }
 
-module Hold<T>(x: in T) -> (y: out T) { y = x; }";
+module Hold<T>(x: T) -> (y: T) { y = x; }";
 
 /// `ITEMS`, `items` and a top module with inputs `a: u<8>`, `b: u<8>` and `en: bool`.
 fn program(items: &str, outputs: &str, body: &str) -> String {
@@ -17,7 +17,7 @@ fn program(items: &str, outputs: &str, body: &str) -> String {
         "{ITEMS}
         {items}
         #[top]
-        module Top(a: in u<8>, b: in u<8>, en: in bool) -> ({outputs}) {{ {body} }}"
+        module Top(a: u<8>, b: u<8>, en: bool) -> ({outputs}) {{ {body} }}"
     )
 }
 
@@ -66,7 +66,7 @@ fn labels(source: &str) -> Vec<(&str, String)> {
 fn generic_structs_enums_and_aliases() {
     let source = program(
         "",
-        "s: out Pair<u<8>>, w: out Word<9>, m: out u<8>",
+        "s: Pair<u<8>>, w: Word<9>, m: u<8>",
         "s = swap(Pair { hi: a, lo: b });
         w = a as Word<9>;
         let mb: Maybe<u<8>> = if en { Maybe::Some(a) } else { Maybe::None };
@@ -78,7 +78,7 @@ fn generic_structs_enums_and_aliases() {
     // A default sees the parameters before it, and an alias is the type it names.
     let defaults = program(
         "",
-        "y: out u<12>",
+        "y: u<12>",
         "let p: Pair<u<8>, u<4>> = Pair { hi: a, lo: 3 };
         let q: Pair<u<8>> = Pair { hi: a, lo: b };
         let w: Word<8> = q.lo;
@@ -91,14 +91,14 @@ fn generic_structs_enums_and_aliases() {
 fn instances_are_memoized_and_named_with_their_arguments() {
     let same = program(
         "",
-        "y: out Pair<u<8>, u<8>>",
+        "y: Pair<u<8>, u<8>>",
         "let p: Pair<u<8>> = Pair { hi: a, lo: b }; y = p;",
     );
     assert!(lower_source(&same).is_ok());
 
     let different = program(
         "",
-        "y: out Pair<u<8>>",
+        "y: Pair<u<8>>",
         "let p: Pair<u<8>, u<4>> = Pair { hi: a, lo: 1 }; y = p;",
     );
     assert_eq!(
@@ -106,7 +106,7 @@ fn instances_are_memoized_and_named_with_their_arguments() {
         "expected Pair<u<8>, u<8>>, found Pair<u<8>, u<4>>"
     );
 
-    let unknown = program("", "y: out u<8>", "y = Hold::<u<8>>(nope: a);");
+    let unknown = program("", "y: u<8>", "y = Hold::<u<8>>(nope: a);");
     assert_eq!(
         lower_source(&unknown).unwrap_err().message,
         "`Hold::<u<8>>` has no input `nope`"
@@ -117,15 +117,15 @@ fn instances_are_memoized_and_named_with_their_arguments() {
 fn type_parameters_wherever_a_type_goes() {
     let items = "enum Color { Red, Green }
         struct Box<T, const N: uint> { items: [T; N] }
-        module Store<T, const N: uint>(x: in T, i: in Index<N>) -> (y: out T, raw: out u<8>) {
+        module Store<T, const N: uint>(x: T, i: Index<N>) -> (y: T, raw: u<8>) {
             let b: Box<T, N> = Box { items: [x; N] };
             y = b.items[i];
             raw = T::from_bits(x.bits()).bits() as u<8>;
         }
-        module Pick<E>(x: in u<1>) -> (y: out E) { y = E::from_bits(x); }";
+        module Pick<E>(x: u<1>) -> (y: E) { y = E::from_bits(x); }";
     let source = program(
         items,
-        "y: out u<8>, raw: out u<8>, c: out Color",
+        "y: u<8>, raw: u<8>, c: Color",
         "let s = Store::<u<8>, 4>(x: a, i: 2);
         y = s.y;
         raw = s.raw;
@@ -145,8 +145,8 @@ fn inference_from_arguments_then_expected_type_then_defaults() {
         fn pair<T>(x: T) -> Pair<T> { Pair { hi: x, lo: x } }";
     let source = program(
         items,
-        "w: out u<8>, n: out u<8>, i: out u<8>, v: out u<8>, o: out u<8>, d: out u<8>,
-        s: out s<9>, p: out u<16>",
+        "w: u<8>, n: u<8>, i: u<8>, v: u<8>, o: u<8>, d: u<8>,
+        s: s<9>, p: u<16>",
         "let arr: [u<4>; 3] = [1, 2, 3];
         let ix: Index<10> = 3;
         let vec: Vec<5> = Vec { v: [0; 5] };
@@ -173,10 +173,10 @@ fn arguments_that_take_their_type_from_context() {
         fn last<T, const N: uint>(v: [T; N]) -> T { v[N - 1] }
         fn keep<T>(ignored: T, kept: T) -> T { kept }
         struct Holder<T> { m: Maybe<T>, v: T }
-        module Pick<T>(m: in Maybe<T>, d: in T) -> (y: out T) { y = or_else(m, d); }";
+        module Pick<T>(m: Maybe<T>, d: T) -> (y: T) { y = or_else(m, d); }";
     let source = program(
         items,
-        "o: out u<8>, s: out u<8>, l: out u<8>, h: out u<8>, i: out u<8>, e: out u<8>",
+        "o: u<8>, s: u<8>, l: u<8>, h: u<8>, i: u<8>, e: u<8>",
         "o = or_else(Maybe::None, a);
         s = second((3, b));
         l = last([7, a, b]);
@@ -188,7 +188,7 @@ fn arguments_that_take_their_type_from_context() {
     assert_eq!(simulate(&source, &[5, 9, 0]), vec![5, 9, 9, 9, 5, 5]);
 
     // Nothing else binds `T`, so the context-typed argument is lowered on its own.
-    let alone = program("", "y: out u<8>", "let m = or_else(Maybe::None, 3); y = m;");
+    let alone = program("", "y: u<8>", "let m = or_else(Maybe::None, 3); y = m;");
     assert_eq!(
         lower_error(&alone),
         invalid(GenericProblem::UninferredType {
@@ -205,14 +205,14 @@ fn values_whose_parts_are_typed_by_an_alias_take_their_type_from_context() {
         struct Slot<const W: uint> { at: Tagged<W>, ok: bool }";
     let source = program(
         items,
-        "y: out u<8>",
+        "y: u<8>",
         "let s: Slot<8> = Slot { at: Tagged::Data(a), ok: en };
         y = match s.at { Tagged::Data(v) => v, Tagged::Idle => 0 };",
     );
     assert_eq!(simulate(&source, &[5, 9, 1]), vec![5]);
 
     // Without a context, nothing binds `W`.
-    let alone = program(items, "y: out u<8>", "let t = Tagged::Data(a); y = a;");
+    let alone = program(items, "y: u<8>", "let t = Tagged::Data(a); y = a;");
     assert_eq!(
         lower_error(&alone),
         invalid(GenericProblem::UninferredType {
@@ -228,7 +228,7 @@ fn comptime_arguments_spend_their_steps_once() {
     // Each evaluation of `spin(1)` takes more than half the budget.
     let source = program(
         "fn spin(const n: uint) -> uint { for i in 0..6_000_000 {} n }",
-        "y: out Pair<u<8>>",
+        "y: Pair<u<8>>",
         "y = Pair { hi: spin(1), lo: a };",
     );
     assert!(lower_source(&source).is_ok());
@@ -238,27 +238,27 @@ fn comptime_arguments_spend_their_steps_once() {
 fn what_binds_nothing() {
     let alias = program(
         "fn f<const W: uint>(x: Word<W>) -> u<8> { x }",
-        "y: out u<8>",
+        "y: u<8>",
         "y = f(a);",
     );
     assert_eq!(lower_error(&alias), uninferred("W"));
 
     let expression = program(
         "fn f<const W: uint>(x: u<{W + 1}>) -> bool { true }",
-        "y: out bool",
+        "y: bool",
         "y = f(a);",
     );
     assert_eq!(lower_error(&expression), uninferred("W"));
     assert_eq!(error_text(&expression), "f");
 
     // A comptime argument binds nothing, and a `let` without a type expects none.
-    let comptime = program("", "y: out u<8>", "let x = id(3); y = a;");
+    let comptime = program("", "y: u<8>", "let x = id(3); y = a;");
     assert_eq!(lower_error(&comptime), uninferred("T"));
 
     // The first binding wins, and the other argument is checked against it.
     let conflict = program(
         "fn same<T>(x: T, y: T) -> T { x }",
-        "y: out u<8>",
+        "y: u<8>",
         "y = same(a, a[3:0]);",
     );
     assert_eq!(
@@ -272,7 +272,7 @@ fn what_binds_nothing() {
 
     let kind = program(
         "fn f<const B: bool>(x: u<B>) -> bool { B }",
-        "y: out bool",
+        "y: bool",
         "y = f(a);",
     );
     assert_eq!(
@@ -288,7 +288,7 @@ fn what_binds_nothing() {
 fn struct_literals_and_variants_infer_their_arguments() {
     let source = program(
         "",
-        "y: out Maybe<u<8>>, z: out Maybe<u<8>>, p: out Pair<u<8>, u<4>>",
+        "y: Maybe<u<8>>, z: Maybe<u<8>>, p: Pair<u<8>, u<4>>",
         "y = Maybe::Some(a);
         z = Maybe::None;
         p = Pair { hi: a, lo: b[3:0] };",
@@ -298,7 +298,7 @@ fn struct_literals_and_variants_infer_their_arguments() {
         vec![0x105, 0, 5 << 4 | 0xf]
     );
 
-    let unit = program("", "y: out u<8>", "let m = Maybe::None; y = a;");
+    let unit = program("", "y: u<8>", "let m = Maybe::None; y = a;");
     let failure = lower_source(&unit).unwrap_err();
     assert_eq!(
         failure.kind,
@@ -316,7 +316,7 @@ fn struct_literals_and_variants_infer_their_arguments() {
     // Reset values take their arguments from the register's type.
     let reset = program(
         "",
-        "y: out Maybe<u<8>>",
+        "y: Maybe<u<8>>",
         "reg r: Maybe<u<8>> = Maybe::Some(3); r.next = r; y = r;",
     );
     assert_eq!(simulate(&reset, &[0, 0, 0]), vec![0x103]);
@@ -326,7 +326,7 @@ fn struct_literals_and_variants_infer_their_arguments() {
 fn patterns_take_the_scrutinee_arguments() {
     let source = program(
         "",
-        "y: out u<8>, z: out u<8>",
+        "y: u<8>, z: u<8>",
         "let m: Maybe<u<8>> = if en { Maybe::Some(a) } else { Maybe::None };
         comb {
             match m {
@@ -341,7 +341,7 @@ fn patterns_take_the_scrutinee_arguments() {
 
     let other = program(
         "enum Other<T> { None, Some(T) }",
-        "y: out u<8>",
+        "y: u<8>",
         "let m: Maybe<u<8>> = Maybe::None;
         y = match m { Other::Some(v) => v, _ => 0 };",
     );
@@ -354,12 +354,12 @@ fn patterns_take_the_scrutinee_arguments() {
 #[test]
 fn module_type_parameters() {
     let source = program(
-        "module Delay<const N: uint, T>(x: in T) -> (y: out T) {
+        "module Delay<const N: uint, T>(x: T) -> (y: T) {
             reg r: T;
             r.next = x;
             if N == 1 { y = r; } else { y = Delay::<{N - 1}>(r); }
         }",
-        "y: out u<8>, z: out bool, w: out u<8>",
+        "y: u<8>, z: bool, w: u<8>",
         "y = Delay::<2>(a);
         z = Delay::<1, _>(en);
         w = Hold::<u<8>>(b);",
@@ -378,16 +378,16 @@ fn module_type_parameters() {
 
     // A default applies when nothing else binds its parameter.
     let defaults = program(
-        "module Fill<T = u<4>>() -> (y: out T) { y = T::from_bits(0); }",
-        "y: out u<4>",
+        "module Fill<T = u<4>>() -> (y: T) { y = T::from_bits(0); }",
+        "y: u<4>",
         "let f = Fill(); y = f;",
     );
     assert!(lower_source(&defaults).is_ok());
 
     // The expected type binds the output of an instance used as a value.
     let expected = program(
-        "module Zero<T>() -> (y: out T) { y = T::from_bits(0); }",
-        "y: out u<8>",
+        "module Zero<T>() -> (y: T) { y = T::from_bits(0); }",
+        "y: u<8>",
         "y = Zero();",
     );
     assert_eq!(
@@ -401,25 +401,25 @@ fn named_instances_are_created_at_their_first_use() {
     // `second` reads `first` before `first` is declared.
     let source = program(
         "",
-        "y: out u<8>",
+        "y: u<8>",
         "let second = Hold(first);
         let first = Hold(a +% b);
         y = second;",
     );
     assert_eq!(simulate(&source, &[2, 3, 0]), vec![5]);
 
-    let cycle = program("", "y: out u<8>", "let h = Hold(h.y); y = a;");
+    let cycle = program("", "y: u<8>", "let h = Hold(h.y); y = a;");
     assert_eq!(lower_error(&cycle), uninferred("T"));
     assert_eq!(error_text(&cycle), "Hold");
 
     // An input that binds nothing may read the instance's own outputs.
-    let feedback = "module Acc<const W: uint>(x: in u<W>, en: in bool) -> (y: out u<W>) {
+    let feedback = "module Acc<const W: uint>(x: u<W>, en: bool) -> (y: u<W>) {
             reg r: u<W> = 0;
             r.next = if en { r +% x } else { r };
             y = r;
         }
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>) { let acc = Acc(a, acc.y == 0); y = acc.y; }";
+        module Top(a: u<8>) -> (y: u<8>) { let acc = Acc(a, acc.y == 0); y = acc.y; }";
     assert!(lower_source(feedback).is_ok());
 }
 
@@ -427,7 +427,7 @@ fn named_instances_are_created_at_their_first_use() {
 fn verilog_names_of_type_arguments() {
     let source = program(
         "struct Tag<const N: int> { x: u<4> }",
-        "y: out bool",
+        "y: bool",
         "let i: Index<10> = 3;
         let s: s<8> = 0;
         let t: Tag<-2> = Tag { x: 1 };
@@ -459,7 +459,7 @@ fn verilog_names_of_type_arguments() {
     let lookalike = program(
         "struct Pair_u8_u8 { x: u<8>, y: u<8> }
         struct u8 { x: u<8> }",
-        "y: out bool",
+        "y: bool",
         "let p: Pair<u<8>> = Pair { hi: a, lo: b };
         let q: Pair_u8_u8 = Pair_u8_u8 { x: a, y: b };
         let w: u8 = u8 { x: a };
@@ -489,7 +489,7 @@ fn domain_parameters_only_on_modules() {
         "type A<domain D> = bool;",
         "fn f<domain D>(x: bool) -> bool { x }",
     ] {
-        let source = program(item, "y: out bool", "y = en;");
+        let source = program(item, "y: bool", "y = en;");
         assert_eq!(
             lower_error(&source),
             ElabErrorKind::InvalidDomainParameter,
@@ -505,13 +505,13 @@ fn domain_parameters_only_on_modules() {
 
 #[test]
 fn type_arguments_are_hardware_types() {
-    let comptime = program("", "y: out bool", "let p: Pair<uint>; y = en;");
+    let comptime = program("", "y: bool", "let p: Pair<uint>; y = en;");
     assert_eq!(
         lower_error(&comptime),
         ElabErrorKind::NotPackable(Symbol::from("uint"))
     );
 
-    let constant = program("", "y: out u<8>", "y = Hold::<3>(a);");
+    let constant = program("", "y: u<8>", "y = Hold::<3>(a);");
     assert_eq!(
         lower_error(&constant),
         invalid(GenericProblem::WrongKind {
@@ -521,8 +521,8 @@ fn type_arguments_are_hardware_types() {
     );
 
     let with_arguments = program(
-        "module M<T>(x: in T) -> (y: out T) { let z: T<u<8>> = x; y = z; }",
-        "y: out u<8>",
+        "module M<T>(x: T) -> (y: T) { let z: T<u<8>> = x; y = z; }",
+        "y: u<8>",
         "y = M(a);",
     );
     assert_eq!(
@@ -533,7 +533,7 @@ fn type_arguments_are_hardware_types() {
         })
     );
 
-    let missing = program("", "y: out bool", "let m: Maybe; y = en;");
+    let missing = program("", "y: bool", "let m: Maybe; y = en;");
     assert_eq!(
         lower_error(&missing),
         invalid(GenericProblem::Missing(Symbol::from("T")))
@@ -547,7 +547,7 @@ fn types_that_contain_themselves() {
         ("struct S<T = S<u<8>>> { x: T }", "S"),
         ("enum S<T> { A(S<T>) }", "S<bool>"),
     ] {
-        let source = program(item, "y: out bool", &format!("let s: {ty}; y = en;"));
+        let source = program(item, "y: bool", &format!("let s: {ty}; y = en;"));
         assert_eq!(
             lower_error(&source),
             ElabErrorKind::ElaborationLimit(Limit::Type(Symbol::from("S"))),
@@ -556,7 +556,7 @@ fn types_that_contain_themselves() {
     }
 
     // An argument is lowered before its item is entered.
-    let nested = program("", "y: out bool", "let p: Pair<Pair<u<4>>>; y = en;");
+    let nested = program("", "y: bool", "let p: Pair<Pair<u<4>>>; y = en;");
     assert_eq!(
         lower_error(&nested),
         ElabErrorKind::UndrivenSignal(Symbol::from("p"))
@@ -567,7 +567,7 @@ fn types_that_contain_themselves() {
 fn errors_carry_the_trace() {
     let instance = program(
         "struct A<const N: uint> { x: Index<N> }",
-        "y: out bool",
+        "y: bool",
         "let s: A<1>; y = en;",
     );
     assert_eq!(lower_error(&instance), ElabErrorKind::InvalidIndexBound(1));
@@ -579,7 +579,7 @@ fn errors_carry_the_trace() {
     let call = program(
         "fn inc<T>(x: T) -> T { x + 1 }
         fn twice<T>(x: T) -> T { inc(x) }",
-        "y: out u<8>",
+        "y: u<8>",
         "y = twice(a);",
     );
     assert_eq!(
@@ -593,7 +593,7 @@ fn errors_carry_the_trace() {
     // A depth limit keeps only the outermost call.
     let deep = program(
         "fn deep<T>(x: T, const n: uint) -> T { deep(x, n + 1) }",
-        "y: out u<8>",
+        "y: u<8>",
         "y = deep(a, 0);",
     );
     assert_eq!(
@@ -608,7 +608,7 @@ fn errors_carry_the_trace() {
     // Compile-time calls are traced too.
     let comptime = program(
         "fn half<const N: uint>() -> uint { 1 / (N - N) }",
-        "y: out u<8>",
+        "y: u<8>",
         "y = a; const H: uint = half::<4>();",
     );
     assert_eq!(lower_error(&comptime), ElabErrorKind::DivisionByZero);
@@ -626,7 +626,7 @@ fn generic_parameter_names() {
         ("fn f<T>(T: u<8>) -> u<8> { T }", "T"),
         ("struct S<u> { x: bool }", "u"),
     ] {
-        let source = program(item, "y: out bool", "y = en;");
+        let source = program(item, "y: bool", "y = en;");
         assert_eq!(
             lower_error(&source),
             ElabErrorKind::DuplicateName(Symbol::from(name)),
@@ -637,10 +637,10 @@ fn generic_parameter_names() {
 
 #[test]
 fn top_module_type_parameters() {
-    let source = "module Top<T = u<4>>(a: in T) -> (y: out T) { y = a; }";
+    let source = "module Top<T = u<4>>(a: T) -> (y: T) { y = a; }";
     assert_eq!(lower_source(source).unwrap().top().inputs[0].width, 4);
 
-    let missing = "module Top<T>(a: in T) -> (y: out T) { y = a; }";
+    let missing = "module Top<T>(a: T) -> (y: T) { y = a; }";
     assert_eq!(
         lower_error(missing),
         invalid(GenericProblem::Missing(Symbol::from("T")))
@@ -651,7 +651,7 @@ fn top_module_type_parameters() {
 fn compile_time_generic_functions() {
     let source = program(
         "fn scaled<const N: uint, const K: uint = 2>() -> uint { N * K }",
-        "y: out u<{scaled::<3>()}>, z: out u<{scaled::<2, 4>()}>",
+        "y: u<{scaled::<3>()}>, z: u<{scaled::<2, 4>()}>",
         "y = 0; z = 0;",
     );
     let design = lower_source(&source).unwrap();
@@ -666,7 +666,7 @@ fn compile_time_generic_functions() {
 
 #[test]
 fn built_in_types_count_their_arguments() {
-    let module = |ty: &str| format!("module M(a: in {ty}) -> (y: out bool) {{ y = false; }}");
+    let module = |ty: &str| format!("module M(a: {ty}) -> (y: bool) {{ y = false; }}");
     for (ty, name, count) in [
         ("u<4, 5>", "u", 1),
         ("s<4, 5>", "s", 1),

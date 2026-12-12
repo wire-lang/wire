@@ -1389,7 +1389,7 @@ name = \"chip\"
 top = \"Top\"
 ";
         let source = "#[top]
-module Top(x: in bool) -> (y: out bool) { y = x; }
+module Top(x: bool) -> (y: bool) { y = x; }
 ";
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join(spool::MANIFEST), manifest).unwrap();
@@ -1430,9 +1430,9 @@ top = \"Core::<4>\"
 top = \"Core::<WIDE>\"
 ";
         let source = "const WIDE: uint = 16;
-module Core<const W: uint>(x: in u<W>) -> (y: out u<W>) { y = x; }
+module Core<const W: uint>(x: u<W>) -> (y: u<W>) { y = x; }
 #[top]
-module Other(x: in bool) -> (y: out bool) { y = x; }
+module Other(x: bool) -> (y: bool) { y = x; }
 ";
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join(spool::MANIFEST), manifest).unwrap();
@@ -1508,8 +1508,8 @@ top = \"Core::<8>\"
 top = \"Core::<8>\"
 name = \"Inv\"
 ";
-        let source = "module Inv(x: in bool) -> (y: out bool) { y = !x; }
-module Core<const W: uint>(x: in u<W>) -> (y: out u<W>, z: out bool) {
+        let source = "module Inv(x: bool) -> (y: bool) { y = !x; }
+module Core<const W: uint>(x: u<W>) -> (y: u<W>, z: bool) {
     y = x;
     z = Inv(x[0]);
 }
@@ -1670,7 +1670,7 @@ module Core<const W: uint>(x: in u<W>) -> (y: out u<W>, z: out bool) {
             file: Some(file.clone()),
         };
         let unread = "#[top]
-module Top(x: in u<4>, z: in u<4>) -> (y: out u<4>) { y = x; }
+module Top(x: u<4>, z: u<4>) -> (y: u<4>) { y = x; }
 #[test(cycles = 1)]
 module counts() { let spare: u<4> = 3; }
 ";
@@ -1686,10 +1686,10 @@ module counts() { let spare: u<4> = 3; }
 
         // A command that fails prints the warnings of the instances
         // without errors with the errors.
-        let broken = "module A(x: in u<4>, z: in u<4>) -> (y: out u<4>) { y = x; }
-module B() -> (y: out u<4>) { y = 99; }
+        let broken = "module A(x: u<4>, z: u<4>) -> (y: u<4>) { y = x; }
+module B() -> (y: u<4>) { y = 99; }
 #[top]
-module Top(x: in u<4>) -> (y: out u<4>, v: out u<4>) { y = A(x: x, z: x); v = B(); }
+module Top(x: u<4>) -> (y: u<4>, v: u<4>) { y = A(x: x, z: x); v = B(); }
 ";
         fs::write(&file, broken).unwrap();
         let error = load(&sources, None).unwrap_err().to_string();
@@ -1710,7 +1710,7 @@ module Top(x: in u<4>) -> (y: out u<4>, v: out u<4>) { y = A(x: x, z: x); v = B(
             file: Some(file.clone()),
         };
         let top = "#[top]
-module Top(x: in u<4>) -> (y: out u<4>) { y = x; }
+module Top(x: u<4>) -> (y: u<4>) { y = x; }
 ";
         fs::write(&file, top).unwrap();
         assert!(check_texts(&sources, None).unwrap().is_empty());
@@ -1730,7 +1730,7 @@ module bad() { let x: u<4> = 300; }
 
         // A warning is reported, but is no error.
         let unread = "#[top]
-module Top(x: in u<4>, z: in u<4>) -> (y: out u<4>) { y = x; }
+module Top(x: u<4>, z: u<4>) -> (y: u<4>) { y = x; }
 ";
         fs::write(&file, unread).unwrap();
         let diagnostics = check_diagnostics(&sources, None).unwrap();
@@ -1744,7 +1744,7 @@ module Top(x: in u<4>, z: in u<4>) -> (y: out u<4>) { y = x; }
         // An error both find is reported once.
         let shared = "use nowhere::Thing;
 #[top]
-module Top() -> (y: out u<4>) { y = 1; }
+module Top() -> (y: u<4>) { y = 1; }
 #[test(cycles = 2)]
 module counts() {}
 ";
@@ -1760,7 +1760,7 @@ module counts() {}
         // An error in the top module that a test instantiates is reported
         // once, as the top module's.
         let instantiated = "#[top]
-module Top(x: in u<4>) -> (y: out u<4>) { let z: u<4> = 300; y = x ^ z; }
+module Top(x: u<4>) -> (y: u<4>) { let z: u<4> = 300; y = x ^ z; }
 #[test(cycles = 2)]
 module uses_top() { let t = Top(x: 1); }
 ";
@@ -1776,9 +1776,9 @@ module uses_top() { let t = Top(x: 1); }
         // Every error is reported, sorted by position: here a module that
         // nothing instantiates comes before the top module, whose error is
         // found first.
-        let several = "module Unused(x: in u<4>) -> (y: out u<4>) { y = missing; }
+        let several = "module Unused(x: u<4>) -> (y: u<4>) { y = missing; }
 #[top]
-module Top(x: in u<4>) -> (y: out u<4>) { let z: u<4> = 300; y = x ^ z; }
+module Top(x: u<4>) -> (y: u<4>) { let z: u<4> = 300; y = x ^ z; }
 #[test(cycles = 2)]
 module bad() { let t: u<4> = 400; }
 ";
@@ -1818,7 +1818,7 @@ module bad() { let t: u<4> = 400; }
         fs::write(build.join("notes.txt"), "").unwrap();
         let design = crate::compile::compile(
             crate::source::SourceId::new(0),
-            "module Top(x: in bool) -> (y: out bool) { y = x; }",
+            "module Top(x: bool) -> (y: bool) { y = x; }",
         )
         .unwrap();
 
@@ -1851,7 +1851,7 @@ module bad() { let t: u<4> = 400; }
         let design = crate::compile::compile(
             crate::source::SourceId::new(0),
             "domain D { clock: clk, period_ps: 10 }
-            module Top() -> (q: out u<2>) @D {
+            module Top() -> (q: u<2>) @D {
                 reg r: u<2> = 0;
                 r.next = r +% 1;
                 assert r != 2;
@@ -1876,7 +1876,7 @@ module bad() { let t: u<4> = 400; }
         let design = crate::compile::compile(
             crate::source::SourceId::new(0),
             "domain D { clock: clk, period_ps: 10 }
-            module Top() -> (q: out bool) @D { reg r: bool = false; r.next = !r; q = r; }",
+            module Top() -> (q: bool) @D { reg r: bool = false; r.next = !r; q = r; }",
         )
         .unwrap();
         simulate(&design, run(2, 1, &[]), Some(&path), &mut |_, _| {}).unwrap();
@@ -1915,7 +1915,7 @@ module bad() { let t: u<4> = 400; }
 
     /// `count` resets. `writes` counts every edge, in reset or not.
     const RESETTABLE: &str = "domain D { clock: clk, reset: rst sync high, period_ps: 10 }
-        module Top() -> (count: out u<4>, writes: out u<4>) @D {
+        module Top() -> (count: u<4>, writes: u<4>) @D {
             reg c: u<4> = 0;
             c.next = c +% 1;
             count = c;
@@ -1981,7 +1981,7 @@ module bad() { let t: u<4> = 400; }
     fn sim_releases_each_reset_after_edges_of_its_own_domain() {
         let source = "domain Fast { clock: fclk, reset: frst sync high, period_ps: 10 }
             domain Slow { clock: sclk, reset: srst sync high, period_ps: 30 }
-            module Top() -> (f: out u<4> @Fast, s: out u<4> @Slow) {
+            module Top() -> (f: u<4> @Fast, s: u<4> @Slow) {
                 reg a: u<4> @Fast = 0;
                 a.next = a +% 1;
                 f = a;
@@ -2005,7 +2005,7 @@ module bad() { let t: u<4> = 400; }
     #[test]
     fn sim_asserts_an_active_low_reset_at_0() {
         let source = "domain D { clock: clk, reset: rst_n async low, init: unknown, period_ps: 10 }
-            module Top() -> (count: out u<4>) @D {
+            module Top() -> (count: u<4>) @D {
                 reg c: u<4> = 5;
                 c.next = c +% 1;
                 count = c;
@@ -2026,7 +2026,7 @@ module bad() { let t: u<4> = 400; }
 
     #[test]
     fn sim_of_a_design_without_a_clock_prints_its_outputs_once() {
-        let source = "module Top(a: in u<4>) -> (b: out u<4>) { b = a; }";
+        let source = "module Top(a: u<4>) -> (b: u<4>) { b = a; }";
         assert_eq!(transcript(source, run(3, 1, &[])), ["b=0"]);
     }
 

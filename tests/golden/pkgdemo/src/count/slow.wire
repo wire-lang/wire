@@ -3,7 +3,7 @@ use count::STEP;
 // Visible only in this file.
 const BY: uint = STEP - 2;
 
-pub module Counter() -> (n: out u<4>) {
+pub module Counter() -> (n: u<4>) {
     reg c: u<4> = 0;
     c.next = c +% (BY as u<4>);
     n = c;

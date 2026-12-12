@@ -9,6 +9,6 @@ pipeline twice(x: u<8>) -> u<8> latency 2 {
     inc(y)
 }
 
-module Top(a: in u<8>) -> (y: out u<8>) {
+module Top(a: u<8>) -> (y: u<8>) {
     y = twice(a);
 }

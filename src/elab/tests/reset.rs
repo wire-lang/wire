@@ -55,7 +55,7 @@ fn trace(
 const FAST: DomainId = DomainId(1);
 
 /// Holds its domain in reset while `idle` is 7: after 7 edges without `kick`.
-const WATCHDOG: &str = "module Watchdog(kick: in bool) -> (expired: out reset @Sys) {
+const WATCHDOG: &str = "module Watchdog(kick: bool) -> (expired: reset @Sys) {
         reg idle: u<3> = 0;
         idle.next = if kick { 0 } else { idle.sat_add(1) };
         expired = idle == 7;
@@ -66,7 +66,7 @@ fn a_reset_output_drives_its_domains_reset() {
     let source = format!(
         "{WATCHDOG}
         #[top]
-        module Top(kick: in bool) -> (c: out u<4>) {{
+        module Top(kick: bool) -> (c: u<4>) {{
             let w = Watchdog(kick);
             reg count: u<4> = 0;
             count.next = count +% 1;
@@ -99,14 +99,14 @@ fn a_reset_output_drives_its_domains_reset() {
 #[test]
 fn a_reset_output_holds_the_level_of_an_active_low_reset() {
     let source = "domain D { clock: dclk, reset: drst_n sync low }
-        module Gen(go: in bool @D) -> (r: out reset @D) {
+        module Gen(go: bool @D) -> (r: reset @D) {
             #[reset(false)]
             reg seen: bool @D = false;
             seen.next = go;
             r = seen;
         }
         #[top]
-        module Top(go: in bool @D) -> (y: out u<4> @D) {
+        module Top(go: bool @D) -> (y: u<4> @D) {
             let g = Gen(go);
             reg c: u<4> @D = 0;
             c.next = c +% 1;
@@ -126,7 +126,7 @@ fn a_reset_output_holds_the_level_of_an_active_low_reset() {
 #[test]
 fn a_top_level_reset_output_is_the_resets_level() {
     let source = "domain D { clock: dclk, reset: drst_n sync low }
-        module Top(go: in bool @D) -> (r: out reset @D) { r = go; }";
+        module Top(go: bool @D) -> (r: reset @D) { r = go; }";
     let design = lower_source(source).unwrap();
     assert!(design.top().outputs[0].reset);
     let mut simulator = Simulator::new(&design);
@@ -141,7 +141,7 @@ fn a_reset_output_is_not_a_value_on_an_instance() {
     let source = format!(
         "{WATCHDOG}
         #[top]
-        module Top(kick: in bool) -> (y: out bool) {{ let w = Watchdog(kick); y = w.expired; }}"
+        module Top(kick: bool) -> (y: bool) {{ let w = Watchdog(kick); y = w.expired; }}"
     );
     assert_eq!(
         lower_error(&source),
@@ -156,7 +156,7 @@ fn a_reset_output_is_not_a_value_on_an_instance() {
 #[test]
 fn a_reset_output_needs_a_domain_with_a_reset() {
     let source = "domain N { clock: nclk }
-        module Gen(go: in bool @N) -> (r: out reset @N) { r = go; }";
+        module Gen(go: bool @N) -> (r: reset @N) { r = go; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::InvalidDomainSetting {
@@ -174,7 +174,7 @@ fn a_reset_output_needs_a_domain_with_a_reset() {
 #[test]
 fn a_reset_output_is_driven_from_its_domain() {
     let source = "domain D { clock: dclk, reset: drst sync high }
-        module Gen(go: in bool) -> (r: out reset @D) { r = go; }";
+        module Gen(go: bool) -> (r: reset @D) { r = go; }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::DomainMismatch(DomainClash::Driver { .. })
@@ -186,7 +186,7 @@ fn each_reset_has_one_source() {
     let source = format!(
         "{WATCHDOG}
         #[top]
-        module Top(kick: in bool) -> () {{ let a = Watchdog(kick); let b = Watchdog(kick); }}"
+        module Top(kick: bool) -> () {{ let a = Watchdog(kick); let b = Watchdog(kick); }}"
     );
     assert_eq!(
         lower_error(&source),
@@ -196,14 +196,14 @@ fn each_reset_has_one_source() {
     // A reset sourced inside an instance can't also come from a port.
     let source = format!(
         "{WATCHDOG}
-        module Inner(kick: in bool) -> (c: out u<4>) {{
+        module Inner(kick: bool) -> (c: u<4>) {{
             let w = Watchdog(kick);
             reg count: u<4> = 0;
             count.next = count +% 1;
             c = count;
         }}
         #[top]
-        module Top(kick: in bool) -> (c: out u<4>, d: out u<4>) {{
+        module Top(kick: bool) -> (c: u<4>, d: u<4>) {{
             c = Inner(kick);
             reg other: u<4> = 0;
             other.next = other +% 1;
@@ -218,7 +218,7 @@ fn each_reset_has_one_source() {
 
 #[test]
 fn an_own_reset_holds_its_register_at_once() {
-    let source = "module Top(go: in bool) -> (a: out u<4>, b: out u<4>) {
+    let source = "module Top(go: bool) -> (a: u<4>, b: u<4>) {
             #[reset(go)]
             reg x: u<4> = 3;
             x.next = x +% 1;
@@ -254,7 +254,7 @@ fn an_own_reset_holds_its_register_at_once() {
 
 #[test]
 fn constant_own_resets() {
-    let source = "module Top() -> (a: out u<4>, b: out u<4>) {
+    let source = "module Top() -> (a: u<4>, b: u<4>) {
             #[reset(false)]
             reg x: u<4> = 3;
             x.next = x +% 1;
@@ -280,7 +280,7 @@ fn an_own_reset_is_a_bool_of_the_registers_domain() {
     let register = |attribute: &str, ports: &str| {
         format!(
             "domain Fast {{ clock: fclk, reset: frst sync high }}
-            module Top({ports}) -> (y: out bool) {{
+            module Top({ports}) -> (y: bool) {{
                 {attribute}
                 reg r: bool = false;
                 r.next = !r;
@@ -288,7 +288,7 @@ fn an_own_reset_is_a_bool_of_the_registers_domain() {
             }}"
         )
     };
-    let source = register("#[reset(go)]", "go: in u<2>");
+    let source = register("#[reset(go)]", "go: u<2>");
     assert_eq!(
         lower_error(&source),
         ElabErrorKind::TypeMismatch {
@@ -299,7 +299,7 @@ fn an_own_reset_is_a_bool_of_the_registers_domain() {
     assert_eq!(error_text(&source), "go");
 
     for attribute in ["#[reset]", "#[reset(go, go)]"] {
-        let source = register(attribute, "go: in bool");
+        let source = register(attribute, "go: bool");
         assert_eq!(
             lower_error(&source),
             ElabErrorKind::InvalidAttributeArguments {
@@ -309,7 +309,7 @@ fn an_own_reset_is_a_bool_of_the_registers_domain() {
         );
     }
 
-    let source = register("#[reset(go)]", "go: in bool @Fast");
+    let source = register("#[reset(go)]", "go: bool @Fast");
     assert!(matches!(
         lower_error(&source),
         ElabErrorKind::DomainMismatch(_)
@@ -322,13 +322,13 @@ fn an_own_reset_is_a_bool_of_the_registers_domain() {
 #[test]
 fn own_resets_are_only_for_registers_with_a_reset_value() {
     let sources = [
-        "module Top(go: in bool, d: in bool) -> (y: out bool) {
+        "module Top(go: bool, d: bool) -> (y: bool) {
             #[reset(go)]
             reg r: bool;
             r.next = d;
             y = r;
         }",
-        "module Top(go: in bool, d: in bool) -> (y: out bool) { #[reset(go)] let k = d; y = k; }",
+        "module Top(go: bool, d: bool) -> (y: bool) { #[reset(go)] let k = d; y = k; }",
     ];
     for source in sources {
         assert_eq!(
@@ -339,7 +339,7 @@ fn own_resets_are_only_for_registers_with_a_reset_value() {
     }
 
     // In generate branches and loops too.
-    let source = "module Top(go: in bool) -> (y: out [bool; 2]) {
+    let source = "module Top(go: bool) -> (y: [bool; 2]) {
             for i in 0..2 {
                 if i == 1 {
                     #[reset(go)]
@@ -358,9 +358,9 @@ fn own_resets_are_only_for_registers_with_a_reset_value() {
 fn an_async_reset_is_an_or_of_terms() {
     let own = |reset: &str| {
         format!(
-            "extern module Pin() -> (p: out bool);
+            "extern module Pin() -> (p: bool);
             #[top]
-            module Top(a: in bool, b: in u<2>) -> (y: out bool) {{
+            module Top(a: bool, b: u<2>) -> (y: bool) {{
                 reg q: bool = false;
                 q.next = !q;
                 let pin = Pin();
@@ -405,7 +405,7 @@ fn an_async_reset_is_an_or_of_terms() {
 #[test]
 fn an_async_reset_is_traced_through_lets_ports_and_instances() {
     // Through a `let` to the value that breaks the rule.
-    let source = "module Top(a: in bool, b: in bool) -> (y: out bool) {
+    let source = "module Top(a: bool, b: bool) -> (y: bool) {
             let k = a & b;
             #[reset(k)]
             reg r: bool = false;
@@ -415,10 +415,10 @@ fn an_async_reset_is_traced_through_lets_ports_and_instances() {
     assert_eq!(error_text(source), "a & b");
 
     // Into the instance whose output drives it.
-    let source = "module And(a: in bool, b: in bool) -> (y: out bool) { y = a && b; }
-        module Pass(a: in bool) -> (y: out bool) { y = a; }
+    let source = "module And(a: bool, b: bool) -> (y: bool) { y = a && b; }
+        module Pass(a: bool) -> (y: bool) { y = a; }
         #[top]
-        module Top(a: in bool, b: in bool) -> (y: out bool, z: out bool) {
+        module Top(a: bool, b: bool) -> (y: bool, z: bool) {
             #[reset(Pass(a))]
             reg fine: bool = false;
             fine.next = !fine;
@@ -431,14 +431,14 @@ fn an_async_reset_is_traced_through_lets_ports_and_instances() {
     assert_eq!(error_text(source), "a && b");
 
     // Out to the argument of the port that drives it.
-    let source = "module Held(go: in [bool; 2]) -> (y: out bool) {
+    let source = "module Held(go: [bool; 2]) -> (y: bool) {
             #[reset(go[1])]
             reg r: bool = false;
             r.next = !r;
             y = r;
         }
         #[top]
-        module Top(a: in bool, b: in bool) -> (y: out bool, z: out bool) {
+        module Top(a: bool, b: bool) -> (y: bool, z: bool) {
             y = Held([a && b, a]);
             z = Held([a, a && b]);
         }";
@@ -459,13 +459,13 @@ fn an_async_reset_is_traced_through_lets_ports_and_instances() {
 #[test]
 fn a_reset_output_of_an_async_domain_is_an_or_of_terms() {
     let source = "domain A { clock: aclk, reset: arst async high }
-        module Gen(go: in bool @A, stop: in bool @A) -> (r: out reset @A) { r = go && !stop; }";
+        module Gen(go: bool @A, stop: bool @A) -> (r: reset @A) { r = go && !stop; }";
     assert_eq!(lower_error(source), ElabErrorKind::ResetGlitch);
     assert_eq!(error_text(source), "go && !stop");
     assert_eq!(
         labels(source),
         [(
-            "r: out reset @A",
+            "r: reset @A",
             "the async reset this output drives".to_string()
         )]
     );
@@ -477,7 +477,7 @@ fn a_reset_output_of_an_async_domain_is_an_or_of_terms() {
 
 #[test]
 fn a_path_from_a_register_to_its_own_async_reset_is_a_loop() {
-    let source = "module Top(d: in bool) -> (y: out bool) {
+    let source = "module Top(d: bool) -> (y: bool) {
             #[reset(r)]
             reg r: bool = false;
             r.next = d;
@@ -490,13 +490,13 @@ fn a_path_from_a_register_to_its_own_async_reset_is_a_loop() {
 
     // Through a reset output that drives the register's async domain reset.
     let source = "domain A { clock: aclk, reset: arst async high }
-        module Gen(go: in bool @A) -> (r: out reset @A) {
+        module Gen(go: bool @A) -> (r: reset @A) {
             reg fire: bool @A = false;
             fire.next = go;
             r = fire;
         }
         #[top]
-        module Top(go: in bool @A) -> () { let g = Gen(go); }";
+        module Top(go: bool @A) -> () { let g = Gen(go); }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::CombinationalLoop { .. }
@@ -512,12 +512,12 @@ fn a_path_from_a_register_to_its_own_async_reset_is_a_loop() {
 fn a_domains_async_reset_is_a_comptime_bool() {
     let source = "domain A { clock: aclk, reset: arst async high }
         domain N { clock: nclk }
-        module Kind<domain D>() -> (y: out bool) { y = D.async_reset; }
-        module Choose<domain D>(a: in bool @D) -> (y: out bool @D) {
+        module Kind<domain D>() -> (y: bool) { y = D.async_reset; }
+        module Choose<domain D>(a: bool @D) -> (y: bool @D) {
             if D.async_reset { y = a; } else { y = !a; }
         }
         #[top]
-        module Top(a: in bool @A, b: in bool) -> (y: out [bool; 3], z: out bool @A, w: out bool) {
+        module Top(a: bool @A, b: bool) -> (y: [bool; 3], z: bool @A, w: bool) {
             y = [Kind::<A>(), Kind::<Sys>(), Kind::<N>()];
             z = Choose(a);
             w = Choose(b);
@@ -531,19 +531,19 @@ fn a_domains_async_reset_is_a_comptime_bool() {
     assert_eq!(simulator.peek("w").unwrap().bits.to_u32(), Some(0));
 
     let field = "domain A { clock: aclk, reset: arst async high }
-        module Top() -> (y: out bool) { y = A.clock; }";
+        module Top() -> (y: bool) { y = A.clock; }";
     assert_eq!(
         lower_error(field),
         ElabErrorKind::UnknownName("clock".into())
     );
     assert_eq!(error_text(field), "clock");
 
-    let inferred = "module M<domain D>(a: in bool @D) -> (y: out bool @D) {
+    let inferred = "module M<domain D>(a: bool @D) -> (y: bool @D) {
             const C: bool = D.async_reset;
             y = a;
         }
         #[top]
-        module Top(a: in bool) -> (y: out bool) { y = M(a); }";
+        module Top(a: bool) -> (y: bool) { y = M(a); }";
     assert_eq!(
         lower_error(inferred),
         ElabErrorKind::InvalidGenericArgument(GenericProblem::InferredDomain("D".into()))
@@ -554,7 +554,7 @@ fn a_domains_async_reset_is_a_comptime_bool() {
 #[test]
 fn a_domain_named_by_its_path_has_async_reset() {
     let source = "domain A { clock: aclk, reset: arst async high }
-        module Top() -> (y: out [bool; 2]) {
+        module Top() -> (y: [bool; 2]) {
             const S: bool = std::Sys.async_reset;
             y = [S, root::A.async_reset];
         }";
@@ -562,7 +562,7 @@ fn a_domain_named_by_its_path_has_async_reset() {
     let mut simulator = Simulator::new(&design);
     assert_eq!(simulator.peek("y").unwrap().bits.to_u32(), Some(0b10));
 
-    let field = "module Top() -> (y: out bool) { y = std::Sys.clock; }";
+    let field = "module Top() -> (y: bool) { y = std::Sys.clock; }";
     assert_eq!(
         lower_error(field),
         ElabErrorKind::UnknownName("clock".into())
@@ -574,12 +574,12 @@ fn a_domain_named_by_its_path_has_async_reset() {
 fn a_domains_has_reset_is_a_comptime_bool() {
     let source = "domain A { clock: aclk, reset: arst async high }
         domain N { clock: nclk }
-        module Kind<domain D>() -> (y: out bool) { y = D.has_reset; }
-        module Choose<domain D>(a: in bool @D) -> (y: out bool @D) {
+        module Kind<domain D>() -> (y: bool) { y = D.has_reset; }
+        module Choose<domain D>(a: bool @D) -> (y: bool @D) {
             if D.has_reset { y = a; } else { y = !a; }
         }
         #[top]
-        module Top(a: in bool @A, b: in bool @N) -> (y: out [bool; 4], z: out bool @A, w: out bool @N) {
+        module Top(a: bool @A, b: bool @N) -> (y: [bool; 4], z: bool @A, w: bool @N) {
             y = [Kind::<A>(), Kind::<Sys>(), Kind::<N>(), root::N.has_reset];
             z = Choose(a);
             w = Choose(b);
@@ -592,12 +592,12 @@ fn a_domains_has_reset_is_a_comptime_bool() {
     assert_eq!(simulator.peek("z").unwrap().bits.to_u32(), Some(1));
     assert_eq!(simulator.peek("w").unwrap().bits.to_u32(), Some(0));
 
-    let inferred = "module M<domain D>(a: in bool @D) -> (y: out bool @D) {
+    let inferred = "module M<domain D>(a: bool @D) -> (y: bool @D) {
             const C: bool = D.has_reset;
             y = a;
         }
         #[top]
-        module Top(a: in bool) -> (y: out bool) { y = M(a); }";
+        module Top(a: bool) -> (y: bool) { y = M(a); }";
     assert_eq!(
         lower_error(inferred),
         ElabErrorKind::InvalidGenericArgument(GenericProblem::InferredDomain("D".into()))
@@ -607,7 +607,7 @@ fn a_domains_has_reset_is_a_comptime_bool() {
 
 /// A memory word that counts the edges where `we` is true and `D` is not
 /// in reset.
-const GATED: &str = "module Gated<domain D>(we: in bool @D) -> (y: out u<8> @D) {
+const GATED: &str = "module Gated<domain D>(we: bool @D) -> (y: u<8> @D) {
         #[read(async)]
         mem m: [u<8>; 1] @D = [0];
         comb {
@@ -623,7 +623,7 @@ fn in_reset_is_whether_the_reset_is_asserted() {
     let source = "domain A { clock: aclk, reset: arst_n async low }
         domain N { clock: nclk }
         #[top]
-        module Top() -> (y: out bool, z: out bool @A, w: out bool @N) {
+        module Top() -> (y: bool, z: bool @A, w: bool @N) {
             y = Sys.in_reset;
             z = root::A.in_reset;
             w = N.in_reset;
@@ -659,7 +659,7 @@ fn in_reset_is_whether_the_reset_is_asserted() {
 #[test]
 fn in_reset_is_in_its_domain() {
     let source = "domain A { clock: aclk, reset: arst async high }
-        module Top() -> (y: out bool @A) { y = Sys.in_reset; }";
+        module Top() -> (y: bool @A) { y = Sys.in_reset; }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::DomainMismatch { .. }
@@ -667,18 +667,18 @@ fn in_reset_is_in_its_domain() {
 
     // Without a reset it is a constant, which has no domain.
     let constant = "domain N { clock: nclk }
-        module Top() -> (y: out bool) { y = N.in_reset; }";
+        module Top() -> (y: bool) { y = N.in_reset; }";
     let design = lower_source(constant).unwrap();
     assert_eq!(design.top().reset_domains(), []);
 }
 
 #[test]
 fn in_reset_is_not_a_compile_time_value() {
-    let source = "module Top() -> (y: out bool) { const C: bool = Sys.in_reset; y = C; }";
+    let source = "module Top() -> (y: bool) { const C: bool = Sys.in_reset; y = C; }";
     assert!(matches!(lower_error(source), ElabErrorKind::NotComptime(_)));
     assert_eq!(error_text(source), "Sys.in_reset");
 
-    let field = "module Top() -> (y: out bool) { y = Sys.reset; }";
+    let field = "module Top() -> (y: bool) { y = Sys.reset; }";
     assert_eq!(
         lower_error(field),
         ElabErrorKind::UnknownName("reset".into())
@@ -690,7 +690,7 @@ fn a_write_under_in_reset_waits_for_the_reset() {
     let source = format!(
         "{GATED}
         #[top]
-        module Top(we: in bool) -> (y: out u<8>) {{ y = Gated(we); }}"
+        module Top(we: bool) -> (y: u<8>) {{ y = Gated(we); }}"
     );
     let design = lower_source(&source).unwrap();
     // The memory alone needs no reset. Reading the reset does.
@@ -714,7 +714,7 @@ fn a_write_under_in_reset_waits_for_the_reset() {
         "{GATED}
         domain N {{ clock: nclk }}
         #[top]
-        module Top(we: in bool @N) -> (y: out u<8> @N) {{ y = Gated(we); }}"
+        module Top(we: bool @N) -> (y: u<8> @N) {{ y = Gated(we); }}"
     );
     assert_eq!(lower_source(&free).unwrap().top().reset_domains(), []);
     assert_eq!(trace(&free, &[("we", 1)], DomainId(1), 3, "y"), [0, 1, 2]);
@@ -726,7 +726,7 @@ fn in_reset_follows_a_reset_the_design_drives() {
         "{WATCHDOG}
         {GATED}
         #[top]
-        module Top(kick: in bool) -> (r: out bool, y: out u<8>) {{
+        module Top(kick: bool) -> (r: bool, y: u<8>) {{
             let w = Watchdog(kick);
             r = Sys.in_reset;
             y = Gated(true);
@@ -747,9 +747,9 @@ fn in_reset_follows_a_reset_the_design_drives() {
 
 #[test]
 fn a_reset_that_reads_itself_is_a_loop() {
-    let source = "module Hold() -> (r: out reset @Sys) { r = Sys.in_reset; }
+    let source = "module Hold() -> (r: reset @Sys) { r = Sys.in_reset; }
         #[top]
-        module Top() -> (y: out bool) {
+        module Top() -> (y: bool) {
             let h = Hold();
             reg q: bool = false;
             q.next = !q;
@@ -765,7 +765,7 @@ fn a_reset_that_reads_itself_is_a_loop() {
 #[test]
 fn only_an_async_reset_is_a_term_of_an_async_reset() {
     let source = "domain A { clock: aclk, reset: arst_n async low }
-        module Top(d: in bool @A) -> (y: out bool @A) {
+        module Top(d: bool @A) -> (y: bool @A) {
             #[reset(A.in_reset || d_seen)]
             reg r: bool @A = false;
             reg d_seen: bool @A;
@@ -776,7 +776,7 @@ fn only_an_async_reset_is_a_term_of_an_async_reset() {
     assert!(lower_source(source).is_ok());
 
     // Any logic may drive a sync reset.
-    let sync = "module Top() -> (y: out bool) {
+    let sync = "module Top() -> (y: bool) {
             #[reset(Sys.in_reset)]
             reg r: bool = false;
             r.next = true;
@@ -790,7 +790,7 @@ fn only_an_async_reset_is_a_term_of_an_async_reset() {
 fn an_async_reset_is_traced_through_an_array_repeat() {
     let module = |element: &str| {
         format!(
-            "module Top(a: in bool, b: in bool) -> (y: out bool) {{
+            "module Top(a: bool, b: bool) -> (y: bool) {{
                 let copies = [{element}; 3];
                 #[reset(copies[2])]
                 reg r: bool = false;

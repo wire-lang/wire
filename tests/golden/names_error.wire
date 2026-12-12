@@ -1,4 +1,4 @@
-module Delay__W_8(d: in u<8>) -> (q: out u<8>) { q = d; }
+module Delay__W_8(d: u<8>) -> (q: u<8>) { q = d; }
 
 #[top]
-module Top(a: in u<8>) -> (y: out u<8>) { y = Delay__W_8(a); }
+module Top(a: u<8>) -> (y: u<8>) { y = Delay__W_8(a); }

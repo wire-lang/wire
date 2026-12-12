@@ -56,7 +56,7 @@ fn program(items: &str, body: &str) -> String {
     format!(
         "{items}
         #[top]
-        module M(a: in u<8>, b: in u<8>) -> (y: out u<8>) {{ {body} }}"
+        module M(a: u<8>, b: u<8>) -> (y: u<8>) {{ {body} }}"
     )
 }
 
@@ -94,7 +94,7 @@ fn registers(module: &Module) -> Vec<Option<String>> {
 fn stages_delay_the_result() {
     let source = format!(
         "{MUL_ADD}
-        module M(a: in u<16>, b: in u<16>, c: in u<32>) -> (y: out u<33>) {{
+        module M(a: u<16>, b: u<16>, c: u<32>) -> (y: u<33>) {{
             y = mul_add(a, b, c);
         }}"
     );
@@ -311,7 +311,7 @@ fn domains() {
         pipeline p<domain D>(x: u<8> @D) -> u<8> @D latency 1 @D { stage; x }";
     let source = format!(
         "{items}
-        module M(a: in u<8> @Fast) -> (y: out u<8> @Fast) {{ y = p(a); }}"
+        module M(a: u<8> @Fast) -> (y: u<8> @Fast) {{ y = p(a); }}"
     );
     let design = lower_source(&source).unwrap();
     let pipeline = module(&design, "p");
@@ -325,7 +325,7 @@ fn domains() {
         pipeline p(x: u<8> @Fast) -> u<8> latency 1 { stage; x }";
     let source = format!(
         "{items}
-        module M(a: in u<8> @Fast) -> (y: out u<8>) {{ y = p(a); }}"
+        module M(a: u<8> @Fast) -> (y: u<8>) {{ y = p(a); }}"
     );
     assert!(matches!(
         lower_error(&source),
@@ -430,7 +430,7 @@ fn not_in_pipeline() {
     ];
     for (statement, text, expected) in cases {
         let items = format!(
-            "module Inc(x: in u<8>) -> (y: out u<8>) {{ y = x; }}
+            "module Inc(x: u<8>) -> (y: u<8>) {{ y = x; }}
             pipeline p(a: u<8>) -> u<8> latency 0 {{ {statement} a }}"
         );
         let source = program(&items, "y = p(a);");
@@ -484,7 +484,7 @@ fn stage_outside_pipeline() {
 
     // Nor in a compile-time function.
     let source = "fn f(const n: uint) -> uint { stage; n }
-        module M() -> (y: out u<8>) { y = f(1); }";
+        module M() -> (y: u<8>) { y = f(1); }";
     assert_eq!(lower_error(source), ElabErrorKind::StageOutsidePipeline);
 }
 
@@ -564,7 +564,7 @@ fn call_arguments() {
 
 #[test]
 fn pipeline_names() {
-    let source = "module p() -> (y: out u<8>) { y = 0; }
+    let source = "module p() -> (y: u<8>) { y = 0; }
         pipeline p(a: u<8>) -> u<8> latency 0 { a }";
     assert_eq!(
         lower_error(source),
@@ -578,7 +578,7 @@ fn pipeline_names() {
     );
 
     let source = "pipeline p<a>(a: u<8>) -> u<8> latency 0 { a }
-        module M() -> (y: out u<8>) { y = 0; }";
+        module M() -> (y: u<8>) { y = 0; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::DuplicateName(Symbol::from("a"))
@@ -587,7 +587,7 @@ fn pipeline_names() {
     assert_eq!(lower_source(source).unwrap_err().span.start, 14);
 
     let source = "pipeline p(a: u<8>, a: u<8>) -> u<8> latency 0 { a }
-        module M() -> (y: out u<8>) { y = p(0, 0); }";
+        module M() -> (y: u<8>) { y = p(0, 0); }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::DuplicateName(Symbol::from("a"))
@@ -597,7 +597,7 @@ fn pipeline_names() {
 
     // No attribute is defined on a pipeline: it is never the top module.
     let source = "#[top] pipeline p(a: u<8>) -> u<8> latency 0 { a }
-        module M() -> (y: out u<8>) { y = 0; }";
+        module M() -> (y: u<8>) { y = 0; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::UnknownName(Symbol::from("top"))

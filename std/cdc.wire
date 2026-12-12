@@ -3,7 +3,7 @@ use std::stream::Stream;
 /// `x` passed through two registers in `D`: `y` is `x` as sampled two edges
 /// of `D` earlier.
 #[crossing]
-pub module Sync2<domain S, domain D>(x: in bool @S) -> (y: out bool) @D {
+pub module Sync2<domain S, domain D>(x: bool @S) -> (y: bool) @D {
     reg first: bool = false;
     reg second: bool = false;
     first.next = x;
@@ -16,7 +16,7 @@ pub module Sync2<domain S, domain D>(x: in bool @S) -> (y: out bool) @D {
 /// always a value the register in `S` held. The first edge after a reset
 /// of `S` is not checked.
 #[crossing]
-pub module SyncBits<const W: uint, domain S, domain D>(x: in u<W> @S) -> (y: out u<W>) @D {
+pub module SyncBits<const W: uint, domain S, domain D>(x: u<W> @S) -> (y: u<W>) @D {
     let changed = x ^ past(x);
     assert stable(x) || (changed & (changed -% 1)) == 0, "more than one bit changes between edges";
     reg sent: u<W> @S = 0;
@@ -31,7 +31,7 @@ pub module SyncBits<const W: uint, domain S, domain D>(x: in u<W> @S) -> (y: out
 /// True for one edge of `D` after each edge of `S` where `x` is true. Two
 /// pulses with no edge of `D` between them cancel out.
 #[crossing]
-pub module PulseSync<domain S, domain D>(x: in bool @S) -> (y: out bool) @D {
+pub module PulseSync<domain S, domain D>(x: bool @S) -> (y: bool) @D {
     reg toggle: bool @S = false;
     toggle.next = toggle ^ x;
     let seen = Sync2::<S, D>(toggle);
@@ -45,7 +45,7 @@ pub module PulseSync<domain S, domain D>(x: in bool @S) -> (y: out bool) @D {
 /// always a value `x` held. The first edge after a reset of `S` is not
 /// checked, since the reset may move `x` by more than one.
 #[crossing]
-pub module GrayCount<const W: uint, domain S, domain D>(x: in u<W> @S) -> (y: out u<W>) @D {
+pub module GrayCount<const W: uint, domain S, domain D>(x: u<W> @S) -> (y: u<W>) @D {
     let before = past(x);
     assert stable(x) || x == before +% 1 || x == before -% 1,
         "the count changes by more than one between edges";
@@ -75,8 +75,8 @@ fn gray<const W: uint>(x: u<W>) -> u<W> {
 /// count crosses into `R` and the read count into `W` through `GrayCount`,
 /// so `src.ready` and `dst.valid` lag the other side by a few edges.
 #[crossing]
-pub module AsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: in Stream<T> @W) -> (
-    dst: out Stream<T> @R,
+pub module AsyncFifo<T, const DEPTH: uint, domain W, domain R>(src: Stream<T> @W) -> (
+    dst: Stream<T> @R,
 ) {
     const SIZED: bool = DEPTH >= 2 && pow2(clog2(DEPTH)) == DEPTH;
     assert SIZED, "an `AsyncFifo` holds a power of two words, at least 2";

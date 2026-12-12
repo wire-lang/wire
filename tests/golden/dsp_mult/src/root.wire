@@ -16,12 +16,12 @@ use std::stream::Stream;
 /// four transfers earlier, and 0 for the first four after reset.
 module DspMult<const WIDTH: uint = 16>(
     #[name(valid = "tvalid", ready = "tready", data = "tdata")]
-    input_a: in Stream<s<WIDTH>>,
+    input_a: Stream<s<WIDTH>>,
     #[name(valid = "tvalid", ready = "tready", data = "tdata")]
-    input_b: in Stream<s<WIDTH>>,
+    input_b: Stream<s<WIDTH>>,
 ) -> (
     #[name(valid = "tvalid", ready = "tready", data = "tdata")]
-    output: out Stream<s<{2 * WIDTH}>>,
+    output: Stream<s<{2 * WIDTH}>>,
 ) {
     let transfer = input_a.valid && input_b.valid && output.ready;
     input_a.ready = input_b.valid && output.ready;

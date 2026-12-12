@@ -29,9 +29,9 @@ enum TxState<const W: uint> {
 /// A word offered while the line is idle is taken at once, whatever
 /// `src.ready` is. If `src.ready` was false, it is true in the next cycle,
 /// so `src` has to hold a word it offers until the transfer.
-pub module UartTx<const W: uint>(src: in Stream<u<W>>, prescale: in u<16>) -> (
-    txd: out bool,
-    busy: out bool,
+pub module UartTx<const W: uint>(src: Stream<u<W>>, prescale: u<16>) -> (
+    txd: bool,
+    busy: bool,
 ) {
     reg state: TxState<W> = TxState::Idle;
     /// Clock cycles until the next step.
@@ -100,11 +100,11 @@ enum RxState<const W: uint> {
 /// missing, and such a frame's word is dropped. `overrun_error` is true for
 /// one cycle after a word arrived while the word before it was still on
 /// offer, even if `dst` took that one at the same edge.
-pub module UartRx<const W: uint>(rxd: in bool, prescale: in u<16>) -> (
+pub module UartRx<const W: uint>(rxd: bool, prescale: u<16>) -> (
     dst: Stream<u<W>>,
-    busy: out bool,
-    overrun_error: out bool,
-    frame_error: out bool,
+    busy: bool,
+    overrun_error: bool,
+    frame_error: bool,
 ) {
     reg state: RxState<W> = RxState::Idle;
     /// Clock cycles until the next step.
@@ -181,17 +181,17 @@ pub module UartRx<const W: uint>(rxd: in bool, prescale: in u<16>) -> (
 #[top]
 module uart<const DATA_WIDTH: uint = 8>(
     #[name(valid = "tvalid", ready = "tready", data = "tdata")]
-    s_axis: in Stream<u<DATA_WIDTH>>,
-    rxd: in bool,
-    prescale: in u<16>,
+    s_axis: Stream<u<DATA_WIDTH>>,
+    rxd: bool,
+    prescale: u<16>,
 ) -> (
     #[name(valid = "tvalid", ready = "tready", data = "tdata")]
-    m_axis: out Stream<u<DATA_WIDTH>>,
-    txd: out bool,
-    tx_busy: out bool,
-    rx_busy: out bool,
-    rx_overrun_error: out bool,
-    rx_frame_error: out bool,
+    m_axis: Stream<u<DATA_WIDTH>>,
+    txd: bool,
+    tx_busy: bool,
+    rx_busy: bool,
+    rx_overrun_error: bool,
+    rx_frame_error: bool,
 ) {
     let tx = UartTx(s_axis, prescale);
     txd = tx.txd;

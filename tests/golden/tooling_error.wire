@@ -1,12 +1,12 @@
 // sim: --cycles 4 --set a=3 --set sel=2
-module Accumulate(x: in u<4>) -> (y: out u<4>) {
+module Accumulate(x: u<4>) -> (y: u<4>) {
     reg acc: u<4> = 0;
     acc.next = acc +% x;
     y = acc;
 }
 
 #[top]
-module Top(a: in u<4>, sel: in u<2>) -> (total: out u<4>, picked: out u<4>) {
+module Top(a: u<4>, sel: u<2>) -> (total: u<4>, picked: u<4>) {
     #[name("acc")] let inner = Accumulate(a);
     #[name("sum_q")] reg sum: u<4> = 0;
     #[name("store")] mem table: [u<4>; 4] = [1, 2, 3, 4];

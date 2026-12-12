@@ -1,11 +1,11 @@
 // sim: --cycles 6 --set we=1 --set waddr=2 --set wdata=9 --set raddr=2
 module Regs(
-    we: in bool,
-    waddr: in Index<4>,
-    wdata: in u<8>,
-    raddr: in Index<4>
+    we: bool,
+    waddr: Index<4>,
+    wdata: u<8>,
+    raddr: Index<4>
 ) -> (
-    rdata: out u<8>
+    rdata: u<8>
 ) {
     reg file: [u<8>; 4] = [0; 4];
     rdata = file[raddr];

@@ -1,5 +1,5 @@
 /// `values[j]` at edge `j` after reset, and the last value once they run out.
-pub module stimuli<T, const N: uint, domain D>(values: in [T; N]) -> (y: out T) @D {
+pub module stimuli<T, const N: uint, domain D>(values: [T; N]) -> (y: T) @D {
     if N == 1 {
         y = values[0];
     } else {
@@ -12,7 +12,7 @@ pub module stimuli<T, const N: uint, domain D>(values: in [T; N]) -> (y: out T) 
 /// Asserts `x == values[j]` at edge `FROM + j` after reset, and nothing at
 /// the first `FROM` edges, where `x` may be poison, or once the values run
 /// out.
-pub module expect<const FROM: uint = 0, T, const N: uint, domain D>(x: in T, values: in [T; N]) @D {
+pub module expect<const FROM: uint = 0, T, const N: uint, domain D>(x: T, values: [T; N]) @D {
     let started = elapsed::<FROM, D>();
     reg done: bool = false;
     if N == 1 {

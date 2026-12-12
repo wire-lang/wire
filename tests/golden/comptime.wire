@@ -17,16 +17,16 @@ fn sum<const N: uint>(const xs: [uint; N], const i: uint) -> uint {
 fn code(const s: str) -> uint { match s { "up" => 1, "down" => 2, _ => 0 } }
 
 // Applies F each cycle, restarting from `x` once the register reaches LIMIT.
-module Step<const F: fn(u<8>) -> u<8>, const LIMIT: u<8>>(x: in u<8>) -> (y: out u<8>) {
+module Step<const F: fn(u<8>) -> u<8>, const LIMIT: u<8>>(x: u<8>) -> (y: u<8>) {
     reg r: u<8> = 1;
     r.next = if r >= LIMIT { x } else { F(r) };
     y = r;
 }
 
 #[top]
-module Top(a: in u<8>, i: in u<2>) -> (
-    t: out u<8>, s: out u<10>, c: out u<4>,
-    u: out u<8>, d: out u<8>, w: out u<8>
+module Top(a: u<8>, i: u<2>) -> (
+    t: u<8>, s: u<10>, c: u<4>,
+    u: u<8>, d: u<8>, w: u<8>
 ) {
     t = TABLE[i];
     s = sum(TABLE, 0);

@@ -36,7 +36,7 @@ fn first_error(source: &str, inputs: &[u64]) -> Option<SimError> {
 
 #[test]
 fn a_false_comptime_assert_is_a_static_failure() {
-    let source = "module M() -> (y: out u<4>) { y = 0; assert 1 + 1 == 3, \"math\"; }";
+    let source = "module M() -> (y: u<4>) { y = 0; assert 1 + 1 == 3, \"math\"; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::StaticAssertFailed {
@@ -62,7 +62,7 @@ fn failed(message: &str) -> ElabErrorKind {
 fn a_static_assert_is_checked_before_the_rest_of_its_block() {
     let module = |a: u32| {
         format!(
-            "module Top<const A: uint = {a}>() -> (y: out u<8>) {{
+            "module Top<const A: uint = {a}>() -> (y: u<8>) {{
                 reg early: u<A - 1> = 0;
                 early.next = early;
                 assert A >= 1, \"A is at least 1\";
@@ -83,14 +83,14 @@ fn a_static_assert_is_checked_before_the_rest_of_its_block() {
     assert_eq!(error_text(&source), "A >= 1");
 
     // Before the ports' types.
-    let ports = "module Top<const W: uint = 0>(x: in u<W>) -> (y: out u<W>) {
+    let ports = "module Top<const W: uint = 0>(x: u<W>) -> (y: u<W>) {
         assert W >= 1, \"W is at least 1\";
         y = x;
     }";
     assert_eq!(lower_error(ports), failed("W is at least 1"));
 
     // In a generate branch.
-    let branch = "module Top<const A: uint = 0>() -> (y: out u<8>) {
+    let branch = "module Top<const A: uint = 0>() -> (y: u<8>) {
         if A < 8 {
             assert A >= 1, \"in range\";
             const HIGH: u<8> = 1 << (A - 1);
@@ -109,7 +109,7 @@ fn a_static_assert_in_a_function_is_checked_before_its_constants() {
             const HIGH: u<8> = 1 << (A - 1);
             HIGH
         }
-        module Top() -> (y: out u<8>) { y = high(0); }";
+        module Top() -> (y: u<8>) { y = high(0); }";
     assert_eq!(lower_error(hardware), failed("A is at least 1"));
 
     let comptime = "fn high(const A: uint) -> uint {
@@ -118,7 +118,7 @@ fn a_static_assert_in_a_function_is_checked_before_its_constants() {
             HIGH
         }
         const X: uint = high(0);
-        module Top() -> (y: out u<8>) { y = X; }";
+        module Top() -> (y: u<8>) { y = X; }";
     assert_eq!(lower_error(comptime), failed("A is at least 1"));
 
     // One after a `let` is checked where it stands, after the constants.
@@ -128,7 +128,7 @@ fn a_static_assert_in_a_function_is_checked_before_its_constants() {
             const HIGH: u<8> = 1 << (A - 1);
             HIGH
         }
-        module Top() -> (y: out u<8>) { y = high(0); }";
+        module Top() -> (y: u<8>) { y = high(0); }";
     assert!(matches!(
         lower_error(late),
         ElabErrorKind::ShiftOutOfRange { .. }
@@ -137,7 +137,7 @@ fn a_static_assert_in_a_function_is_checked_before_its_constants() {
 
 #[test]
 fn a_static_assert_that_fails_to_evaluate_is_checked_where_it_stands() {
-    let source = "module Top() -> (y: out u<8>) {
+    let source = "module Top() -> (y: u<8>) {
         assert 1 / Z == 0, \"divides\";
         const Z: uint = 0;
         const HIGH: u<8> = 1 << (Z - 1);
@@ -151,7 +151,7 @@ fn a_static_assert_that_fails_to_evaluate_is_checked_where_it_stands() {
 
 #[test]
 fn a_comptime_assume_is_checked_like_assert() {
-    let source = "module M<const W: uint = 4>() -> (y: out u<W>) { y = 0; assume W > 8; }";
+    let source = "module M<const W: uint = 4>() -> (y: u<W>) { y = 0; assume W > 8; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::StaticAssertFailed {
@@ -167,20 +167,20 @@ fn a_comptime_assume_is_checked_like_assert() {
 
 #[test]
 fn a_true_comptime_assert_leaves_nothing_behind() {
-    let source = "module M() -> (y: out u<4>) { y = 0; assert 2 > 1; assume true; }";
+    let source = "module M() -> (y: u<4>) { y = 0; assert 2 > 1; assume true; }";
     assert!(kinds(source).is_empty());
     assert!(lower_source(source).unwrap().top().needs.is_empty());
 }
 
 #[test]
 fn a_comptime_cover_is_a_hardware_cover() {
-    let source = "module M() -> (y: out u<4>) { y = 0; cover false, \"never\"; }";
+    let source = "module M() -> (y: u<4>) { y = 0; cover false, \"never\"; }";
     assert_eq!(kinds(source), [AssertionKind::Cover]);
 }
 
 #[test]
 fn assertions_in_generate_constructs_follow_them() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>) {
         y = a;
         for i in 0..3 { assert a != i; }
         if false { assert false; }
@@ -190,7 +190,7 @@ fn assertions_in_generate_constructs_follow_them() {
 
 #[test]
 fn a_hardware_condition_must_be_bool() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) { y = a; assert a + 1; }";
+    let source = "module M(a: u<4>) -> (y: u<4>) { y = a; assert a + 1; }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::TypeMismatch { .. }
@@ -201,13 +201,13 @@ fn a_hardware_condition_must_be_bool() {
 #[test]
 fn a_typed_constant_makes_the_condition_hardware() {
     let source = "const LIMIT: u<4> = 3;
-        module M() -> (y: out u<4>) { y = 0; assert LIMIT == 4; }";
+        module M() -> (y: u<4>) { y = 0; assert LIMIT == 4; }";
     assert_eq!(kinds(source), [AssertionKind::Assert]);
 }
 
 #[test]
 fn a_hardware_assertion_puts_its_domain_in_use() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) { y = a; cover a == 3; }";
+    let source = "module M(a: u<4>) -> (y: u<4>) { y = a; cover a == 3; }";
     let design = lower_source(source).unwrap();
     assert_eq!(design.top().clocked_domains(), [SYS]);
     assert_eq!(design.top().reset_domains(), [SYS]);
@@ -217,7 +217,7 @@ fn a_hardware_assertion_puts_its_domain_in_use() {
 #[test]
 fn an_assertion_takes_its_conditions_domain() {
     let source = "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5000 }
-        module M(a: in u<4> @Fast) -> (y: out u<4> @Fast) {
+        module M(a: u<4> @Fast) -> (y: u<4> @Fast) {
             y = a;
             assert a != 3;
         }";
@@ -230,7 +230,7 @@ fn an_assertion_takes_its_conditions_domain() {
 #[test]
 fn an_assertion_mixing_domains_with_its_path_is_a_mismatch() {
     let source = "domain Fast { clock: fclk, reset: frst sync high }
-        module M(a: in bool @Fast, b: in bool) -> (y: out bool) {
+        module M(a: bool @Fast, b: bool) -> (y: bool) {
             y = b;
             comb {
                 if a {
@@ -247,7 +247,7 @@ fn an_assertion_mixing_domains_with_its_path_is_a_mismatch() {
 
 #[test]
 fn an_assertion_in_comb_runs_on_its_path() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>) {
         comb {
             y = a;
             if a > 8 {
@@ -269,7 +269,7 @@ fn an_assertion_in_comb_runs_on_its_path() {
 
 #[test]
 fn an_assertion_reads_the_values_assigned_before_it_in_comb() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>) {
         comb {
             y = a;
             assert y == a;
@@ -286,7 +286,7 @@ fn a_function_asserts_where_it_is_called() {
             assert x[0] == false, \"even\";
             x >> 1
         }
-        module M(a: in u<4>) -> (y: out u<4>) { y = half(a); }";
+        module M(a: u<4>) -> (y: u<4>) { y = half(a); }";
     assert_eq!(kinds(source), [AssertionKind::Assert]);
     let Some(SimError::AssertionFailed { message, cycle, .. }) = first_error(source, &[2, 4, 5])
     else {
@@ -302,7 +302,7 @@ fn a_compile_time_function_asserts_at_each_call() {
             assert n > 0, \"log2 of 0\";
             if n == 1 { 0 } else { 1 + log2(n / 2) }
         }
-        module M() -> (y: out u<4>) { y = log2(8); let z: u<4> = log2(0); }";
+        module M() -> (y: u<4>) { y = log2(8); let z: u<4> = log2(0); }";
     let failure = lower_source(source).unwrap_err();
     assert_eq!(
         failure.kind,
@@ -323,7 +323,7 @@ fn a_compile_time_function_asserts_at_each_call() {
 #[test]
 fn a_cover_cannot_run_at_compile_time() {
     let source = "fn one(const n: uint) -> uint { cover n == 1; 1 }
-        module M() -> (y: out u<4>) { y = one(1); }";
+        module M() -> (y: u<4>) { y = one(1); }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::NotInFunction(_)
@@ -332,7 +332,7 @@ fn a_cover_cannot_run_at_compile_time() {
 
 #[test]
 fn a_value_block_can_assert() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>) {
         y = { assert a < 12; a +% 1 };
         let k: u<4> = { assert 1 < 2; 3 };
     }";
@@ -343,9 +343,9 @@ fn a_value_block_can_assert() {
 
 #[test]
 fn a_failed_assertion_stops_the_simulation_and_names_its_instance() {
-    let source = "module Inner(x: in u<4>) -> (y: out u<4>) { y = x; assert x != 5, \"not five\"; }
+    let source = "module Inner(x: u<4>) -> (y: u<4>) { y = x; assert x != 5, \"not five\"; }
         #[top]
-        module M(a: in u<4>) -> (y: out u<4>) { let inner = Inner(x: a); y = inner.y; }";
+        module M(a: u<4>) -> (y: u<4>) { let inner = Inner(x: a); y = inner.y; }";
     let error = first_error(source, &[1, 2, 5, 6]).expect("5 fails");
     assert_eq!(
         error.to_string(),
@@ -359,7 +359,7 @@ fn a_failed_assertion_stops_the_simulation_and_names_its_instance() {
 
 #[test]
 fn assertions_wait_for_reset_and_stop_on_poison() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>) {
         reg r: u<4>;
         r.next = a;
         y = a;
@@ -395,7 +395,7 @@ fn assertions_wait_for_reset_and_stop_on_poison() {
 
 #[test]
 fn covers_count_the_checked_edges_where_they_hold() {
-    let source = "module M(a: in u<4>) -> (y: out u<4>) {
+    let source = "module M(a: u<4>) -> (y: u<4>) {
         y = a;
         cover a == 3;
         comb {
@@ -421,9 +421,9 @@ fn covers_count_the_checked_edges_where_they_hold() {
 
 #[test]
 fn every_instance_has_its_own_covers() {
-    let source = "module Inner(x: in u<4>) -> (y: out u<4>) { y = x; cover x == 1; }
+    let source = "module Inner(x: u<4>) -> (y: u<4>) { y = x; cover x == 1; }
         #[top]
-        module M(a: in u<4>) -> (y: out u<4>) {
+        module M(a: u<4>) -> (y: u<4>) {
             let low = Inner(x: a);
             let high = Inner(x: a +% 1);
             y = low.y +% high.y;
@@ -446,7 +446,7 @@ fn every_instance_has_its_own_covers() {
 fn test_modules_are_never_the_top() {
     let source = "#[test(cycles = 4)]
         module t() { assert true; }
-        module M(a: in u<4>) -> (y: out u<4>) { y = a; }";
+        module M(a: u<4>) -> (y: u<4>) { y = a; }";
     let design = lower_source(source).unwrap();
     assert_eq!(design.top().name.as_str(), "M");
 }
@@ -454,8 +454,8 @@ fn test_modules_are_never_the_top() {
 #[test]
 fn a_test_module_has_no_ports() {
     let source = "#[test(cycles = 4)]
-        module t(a: in bool) {}
-        module M(a: in u<4>) -> (y: out u<4>) { y = a; }";
+        module t(a: bool) {}
+        module M(a: u<4>) -> (y: u<4>) { y = a; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::InvalidTest(TestProblem::Ports)
@@ -468,7 +468,7 @@ fn a_test_module_is_not_the_top_or_an_instance() {
     let marked = "#[test(cycles = 4)]
         #[top]
         module t() {}
-        module M(a: in u<4>) -> (y: out u<4>) { y = a; }";
+        module M(a: u<4>) -> (y: u<4>) { y = a; }";
     assert_eq!(
         lower_error(marked),
         ElabErrorKind::InvalidTest(TestProblem::Top)
@@ -477,7 +477,7 @@ fn a_test_module_is_not_the_top_or_an_instance() {
 
     let instantiated = "#[test(cycles = 4)]
         module t() {}
-        module M(a: in u<4>) -> (y: out u<4>) { y = a; t(); }";
+        module M(a: u<4>) -> (y: u<4>) { y = a; t(); }";
     assert_eq!(
         lower_error(instantiated),
         ElabErrorKind::InvalidTest(TestProblem::Instantiated("t".into()))
@@ -487,7 +487,7 @@ fn a_test_module_is_not_the_top_or_an_instance() {
 
 #[test]
 fn test_settings_are_checked() {
-    let module = "module M(a: in u<4>) -> (y: out u<4>) { y = a; }";
+    let module = "module M(a: u<4>) -> (y: u<4>) { y = a; }";
     for attribute in [
         "#[test]",
         "#[test(cycles = 0)]",
@@ -523,16 +523,16 @@ fn test_settings_are_checked() {
 fn formal_reset_cycles_come_from_the_top_module() {
     let body = "reg n: u<4> = 0; n.next = n +% 1; y = n;";
     let marked = format!(
-        "const K: uint = 3; #[formal(reset_cycles = K)] module T() -> (y: out u<4>) {{ {body} }}"
+        "const K: uint = 3; #[formal(reset_cycles = K)] module T() -> (y: u<4>) {{ {body} }}"
     );
     assert_eq!(lower_source(&marked).unwrap().reset_cycles, 3);
 
-    let plain = format!("module T() -> (y: out u<4>) {{ {body} }}");
+    let plain = format!("module T() -> (y: u<4>) {{ {body} }}");
     assert_eq!(lower_source(&plain).unwrap().reset_cycles, 1);
 
     let elsewhere = format!(
-        "#[formal(reset_cycles = 5)] module M() -> (y: out u<4>) {{ {body} }}
-        #[top] module T() -> (y: out u<4>) {{ {body} }}"
+        "#[formal(reset_cycles = 5)] module M() -> (y: u<4>) {{ {body} }}
+        #[top] module T() -> (y: u<4>) {{ {body} }}"
     );
     assert_eq!(lower_source(&elsewhere).unwrap().reset_cycles, 1);
 }
@@ -546,7 +546,7 @@ fn formal_settings_are_checked() {
         "#[formal(reset_cycles = -1)]",
         "#[formal(reset_cycles = 1, reset_cycles = 2)]",
     ] {
-        let source = format!("{attribute} module T(a: in u<4>) -> (y: out u<4>) {{ y = a; }}");
+        let source = format!("{attribute} module T(a: u<4>) -> (y: u<4>) {{ y = a; }}");
         assert!(
             matches!(
                 lower_error(&source),
@@ -557,7 +557,7 @@ fn formal_settings_are_checked() {
     }
 
     let duplicate = "#[formal(reset_cycles = 1)] #[formal(reset_cycles = 2)]
-        module T(a: in u<4>) -> (y: out u<4>) { y = a; }";
+        module T(a: u<4>) -> (y: u<4>) { y = a; }";
     assert_eq!(
         lower_error(duplicate),
         ElabErrorKind::DuplicateName("formal".into())
@@ -569,7 +569,7 @@ fn a_test_module_takes_no_formal_settings() {
     let source = "#[test(cycles = 4)]
         #[formal(reset_cycles = 2)]
         module t() {}
-        module M(a: in u<4>) -> (y: out u<4>) { y = a; }";
+        module M(a: u<4>) -> (y: u<4>) { y = a; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::InvalidTest(TestProblem::Formal)

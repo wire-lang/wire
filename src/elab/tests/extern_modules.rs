@@ -10,19 +10,19 @@ const PLL: &str = r#"
 
     #[name("PLLE2_BASE"), params(MULT = 10)]
     extern module Pll(
-        #[name("CLKIN1")] clk_in: in clock @Sys,
-        #[name("CLKFBIN")] fb_in: in clock @Fb,
+        #[name("CLKIN1")] clk_in: clock @Sys,
+        #[name("CLKFBIN")] fb_in: clock @Fb,
     ) -> (
-        #[name("CLKOUT0")] clk_out: out clock @Pix,
-        #[name("CLKFBOUT")] fb_out: out clock @Fb,
-        #[name("LOCKED")] locked: out bool,
+        #[name("CLKOUT0")] clk_out: clock @Pix,
+        #[name("CLKFBOUT")] fb_out: clock @Fb,
+        #[name("LOCKED")] locked: bool,
     );"#;
 
 /// `Pix`, and an oscillator that sources its clock and reset.
 const OSC: &str = "
     domain Pix { clock: clk_pix, reset: rst_pix sync high, period_ps: 40_000 }
-    extern module Osc() -> (clk: out clock @Pix, rst: out reset @Pix);
-    module Count() -> (count: out u<4> @Pix) {
+    extern module Osc() -> (clk: clock @Pix, rst: reset @Pix);
+    module Count() -> (count: u<4> @Pix) {
         reg c: u<4> @Pix = 0;
         c.next = c +% 1;
         count = c;
@@ -66,18 +66,14 @@ fn instantiated(items: &str, attributes: &str, ports: &str) -> String {
         {attributes}
         extern module Ip{ports};
         #[top]
-        module Top(a: in u<8>, b: in u<8>) -> (y: out u<8>) {{ y = Ip(a, b); }}"
+        module Top(a: u<8>, b: u<8>) -> (y: u<8>) {{ y = Ip(a, b); }}"
     )
 }
 
 /// The parameters of `Ip` in a file with `items`, given by `params`.
 fn params(items: &str, params: &str) -> Vec<(Symbol, Param)> {
     let attribute = format!("#[params({params})]");
-    let source = instantiated(
-        items,
-        &attribute,
-        "(a: in u<8>, b: in u<8>) -> (y: out u<8>)",
-    );
+    let source = instantiated(items, &attribute, "(a: u<8>, b: u<8>) -> (y: u<8>)");
     let design = lower_source(&source).unwrap();
     extern_module(&design, "Ip").1.params.clone()
 }
@@ -87,7 +83,7 @@ fn an_extern_module_is_a_black_box_with_external_names() {
     let source = format!(
         "{PLL}
         #[top]
-        module Top() -> (count: out u<4> @Pix, locked: out bool) {{
+        module Top() -> (count: u<4> @Pix, locked: bool) {{
             let pll = Pll();
             locked = pll.locked;
             reg c: u<4> @Pix = 0;
@@ -131,7 +127,7 @@ fn an_extern_module_is_a_black_box_with_external_names() {
 
 #[test]
 fn external_names_default_to_the_item_and_its_ports() {
-    let source = instantiated("", "", "(a: in u<8>, b: in u<8>) -> (y: out u<8>)");
+    let source = instantiated("", "", "(a: u<8>, b: u<8>) -> (y: u<8>)");
     let design = lower_source(&source).unwrap();
     let (ip, definition) = extern_module(&design, "Ip");
     assert_eq!(definition.name.as_str(), "Ip");
@@ -144,7 +140,7 @@ fn external_names_default_to_the_item_and_its_ports() {
     let source = instantiated(
         "",
         r#"#[name("ip_core")]"#,
-        "(a: in u<8>, b: in u<8>) -> (y: out u<8>)",
+        "(a: u<8>, b: u<8>) -> (y: u<8>)",
     );
     let design = lower_source(&source).unwrap();
     assert_eq!(extern_module(&design, "Ip").1.name.as_str(), "ip_core");
@@ -189,9 +185,9 @@ fn parameters_are_compile_time_values() {
 
     // Parameters see the extern module's generic parameters.
     let source = "#[params(WIDTH = W * 2)]
-        extern module Ip<const W: uint>(a: in u<W>) -> (y: out u<W>);
+        extern module Ip<const W: uint>(a: u<W>) -> (y: u<W>);
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>) { y = Ip(a); }";
+        module Top(a: u<8>) -> (y: u<8>) { y = Ip(a); }";
     let design = lower_source(source).unwrap();
     let (_, definition) = extern_module(&design, "Ip::<8>");
     assert_eq!(
@@ -209,7 +205,7 @@ fn parameters_are_compile_time_values() {
 
 #[test]
 fn a_reserved_external_name_is_reserved() {
-    let ports = "(a: in u<8>, b: in u<8>) -> (y: out u<8>)";
+    let ports = "(a: u<8>, b: u<8>) -> (y: u<8>)";
     for (attributes, name) in [
         (r#"#[name("randomize")]"#, "randomize"),
         (r#"#[name("std")]"#, "std"),
@@ -224,14 +220,14 @@ fn a_reserved_external_name_is_reserved() {
     let source = instantiated(
         "",
         "",
-        r#"(#[name("semaphore")] a: in u<8>, b: in u<8>) -> (y: out u<8>)"#,
+        r#"(#[name("semaphore")] a: u<8>, b: u<8>) -> (y: u<8>)"#,
     );
     assert_eq!(error_text(&source), "\"semaphore\"");
 }
 
 #[test]
 fn invalid_name_and_params_attributes() {
-    let ports = "(a: in u<8>, b: in u<8>) -> (y: out u<8>)";
+    let ports = "(a: u<8>, b: u<8>) -> (y: u<8>)";
     let invalid = |attributes: &str| {
         let source = instantiated("struct P { x: u<2> }", attributes, ports);
         lower_error(&source)
@@ -268,20 +264,20 @@ fn invalid_name_and_params_attributes() {
         let source = instantiated(
             "interface I { v: out bool }",
             "",
-            &format!("({port}, b: in u<8>) -> (y: out u<8>)"),
+            &format!("({port}, b: u<8>) -> (y: u<8>)"),
         );
         lower_error(&source)
     };
-    assert!(expected(renamed(r#"#[name("x y")] a: in u<8>"#), "name"));
-    assert!(expected(renamed(r#"#[name] a: in u<8>"#), "name"));
+    assert!(expected(renamed(r#"#[name("x y")] a: u<8>"#), "name"));
+    assert!(expected(renamed(r#"#[name] a: u<8>"#), "name"));
     assert_eq!(
-        renamed(r#"#[name("b")] a: in u<8>"#),
+        renamed(r#"#[name("b")] a: u<8>"#),
         ElabErrorKind::DuplicateName("b".into())
     );
     let source = "interface I { v: out bool }
-        extern module Ip(#[name(\"x\")] s: in I) -> ();
+        extern module Ip(#[name(\"x\")] s: I) -> ();
         #[top]
-        module Top(s: in I) -> () { Ip(s); }";
+        module Top(s: I) -> () { Ip(s); }";
     let design = lower_source(source).unwrap();
     assert_eq!(design.modules[0].inputs[0].name.as_str(), "x_v");
 }
@@ -290,36 +286,36 @@ fn invalid_name_and_params_attributes() {
 fn attributes_are_checked_where_they_are_written() {
     let source = "interface I { #[name(\"x\")] v: out bool }
         #[top]
-        module Top(a: in bool) -> (y: out bool) { y = a; }";
+        module Top(a: bool) -> (y: bool) { y = a; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::UnknownName("name".into())
     );
 
     let source = "#[top, params(A = 1)]
-        module Top(a: in bool) -> (y: out bool) { y = a; }";
+        module Top(a: bool) -> (y: bool) { y = a; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::UnknownName("params".into())
     );
 
-    let source = "extern module Ip(#[params(A = 1)] a: in bool) -> ();
+    let source = "extern module Ip(#[params(A = 1)] a: bool) -> ();
         #[top]
-        module Top(a: in bool) -> () { Ip(a); }";
+        module Top(a: bool) -> () { Ip(a); }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::UnknownName("params".into())
     );
 
-    let source = instantiated("", "#[top]", "(a: in u<8>, b: in u<8>) -> (y: out u<8>)");
+    let source = instantiated("", "#[top]", "(a: u<8>, b: u<8>) -> (y: u<8>)");
     assert_eq!(
         lower_error(&source),
         ElabErrorKind::UnknownName("top".into())
     );
 
-    let source = "extern module Ip(#[sim(M)] a: in bool) -> ();
+    let source = "extern module Ip(#[sim(M)] a: bool) -> ();
         #[top]
-        module Top(a: in bool) -> () { Ip(a); }";
+        module Top(a: bool) -> () { Ip(a); }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::UnknownName("sim".into())
@@ -329,9 +325,9 @@ fn attributes_are_checked_where_they_are_written() {
 #[test]
 fn an_external_name_may_not_be_an_emitted_modules() {
     let source = instantiated(
-        "module Helper(a: in u<8>) -> (y: out u<8>) { y = a; }",
+        "module Helper(a: u<8>) -> (y: u<8>) { y = a; }",
         r#"#[name("Top")]"#,
-        "(a: in u<8>, b: in u<8>) -> (y: out u<8>)",
+        "(a: u<8>, b: u<8>) -> (y: u<8>)",
     );
     assert_eq!(error_text(&source), "\"Top\"");
     assert_eq!(
@@ -348,11 +344,11 @@ fn an_external_name_may_not_be_an_emitted_modules() {
 
     // A generic module with two instances is named by its mangled name.
     let source = "
-        module Delay<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+        module Delay<const W: uint>(a: u<W>) -> (y: u<W>) { y = a; }
         #[name(\"Delay__W_8\")]
-        extern module Ip(a: in u<8>) -> (y: out u<8>);
+        extern module Ip(a: u<8>) -> (y: u<8>);
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>, z: out u<8>, w: out u<4>) {
+        module Top(a: u<8>) -> (y: u<8>, z: u<8>, w: u<4>) {
             y = Ip(a);
             z = Delay(a);
             w = Delay::<4>(a[3:0]);
@@ -371,16 +367,16 @@ fn an_external_name_may_not_be_an_emitted_modules() {
 
     // A model nothing else instantiates is not emitted.
     let source = instantiated(
-        "module Model(a: in u<8>, b: in u<8>) -> (y: out u<8>) { y = a; }",
+        "module Model(a: u<8>, b: u<8>) -> (y: u<8>) { y = a; }",
         r#"#[name("Model"), sim(Model)]"#,
-        "(a: in u<8>, b: in u<8>) -> (y: out u<8>)",
+        "(a: u<8>, b: u<8>) -> (y: u<8>)",
     );
     lower_source(&source).unwrap();
 }
 
 #[test]
 fn clock_inputs_take_no_argument() {
-    let ports = "(clk: in clock, a: in u<8>, rst: in reset, b: in u<8>) -> (y: out u<8>)";
+    let ports = "(clk: clock, a: u<8>, rst: reset, b: u<8>) -> (y: u<8>)";
     let source = instantiated("", "", ports);
     let design = lower_source(&source).unwrap();
     let (ip, definition) = extern_module(&design, "Ip");
@@ -390,9 +386,9 @@ fn clock_inputs_take_no_argument() {
     assert_eq!(design.top().clocked_domains(), [SYS]);
     assert_eq!(design.top().reset_domains(), [SYS]);
 
-    let source = "extern module Ip(clk: in clock, a: in u<8>) -> (y: out u<8>);
+    let source = "extern module Ip(clk: clock, a: u<8>) -> (y: u<8>);
         #[top]
-        module Top(a: in u<8>, c: in bool) -> (y: out u<8>) { y = Ip(clk: c, a: a); }";
+        module Top(a: u<8>, c: bool) -> (y: u<8>) { y = Ip(clk: c, a: a); }";
     assert_eq!(error_text(source), "clk");
     assert_eq!(
         lower_error(source),
@@ -417,7 +413,7 @@ fn clock_and_reset_outputs_are_not_values() {
     let source = format!(
         "{PLL}
         #[top]
-        module Top() -> (y: out bool) {{ let pll = Pll(); y = pll.clk_out; }}"
+        module Top() -> (y: bool) {{ let pll = Pll(); y = pll.clk_out; }}"
     );
     assert_eq!(error_text(&source), "pll.clk_out");
     assert_eq!(
@@ -429,9 +425,9 @@ fn clock_and_reset_outputs_are_not_values() {
     );
 
     let source = "domain Pix { clock: clk_pix, period_ps: 40_000 }
-        extern module Osc() -> (clk: out clock @Pix);
+        extern module Osc() -> (clk: clock @Pix);
         #[top]
-        module Top() -> (y: out bool) { y = Osc(); }";
+        module Top() -> (y: bool) { y = Osc(); }";
     assert!(matches!(
         lower_error(source),
         ElabErrorKind::NotAValue {
@@ -444,16 +440,16 @@ fn clock_and_reset_outputs_are_not_values() {
 #[test]
 fn clock_and_reset_are_only_extern_port_types() {
     let source = "#[top]
-        module Top(c: in clock) -> (y: out bool) { y = true; }";
+        module Top(c: clock) -> (y: bool) { y = true; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::NotPackable("clock".into())
     );
 
     // A normal module's `clock` input still takes an argument, so `b` binds `W`.
-    let source = "module Inner<const W: uint>(c: in clock, a: in u<W>) -> (y: out u<W>) { y = a; }
+    let source = "module Inner<const W: uint>(c: clock, a: u<W>) -> (y: u<W>) { y = a; }
         #[top]
-        module Top(a: in u<8>, b: in u<4>) -> (y: out bool) { let i = Inner(a, b); y = true; }";
+        module Top(a: u<8>, b: u<4>) -> (y: bool) { let i = Inner(a, b); y = true; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::NotPackable("clock".into())
@@ -464,7 +460,7 @@ fn clock_and_reset_are_only_extern_port_types() {
     );
 
     let source = "#[top]
-        module Top(a: in bool) -> (y: out bool) { let r: reset = a; y = a; }";
+        module Top(a: bool) -> (y: bool) { let r: reset = a; y = a; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::NotPackable("reset".into())
@@ -472,7 +468,7 @@ fn clock_and_reset_are_only_extern_port_types() {
 
     let source = "struct S { c: clock }
         #[top]
-        module Top(a: in S) -> (y: out bool) { y = true; }";
+        module Top(a: S) -> (y: bool) { y = true; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::NotPackable("clock".into())
@@ -480,7 +476,7 @@ fn clock_and_reset_are_only_extern_port_types() {
 
     let source = "struct clock { a: bool }
         #[top]
-        module Top(a: in bool) -> (y: out bool) { y = a; }";
+        module Top(a: bool) -> (y: bool) { y = a; }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::DuplicateName("clock".into())
@@ -491,7 +487,7 @@ fn clock_and_reset_are_only_extern_port_types() {
 fn a_reset_port_needs_a_domain_with_a_reset() {
     let source = format!(
         "{PLL}
-        extern module Ip(r: in reset @Fb) -> ();
+        extern module Ip(r: reset @Fb) -> ();
         #[top]
         module Top() -> () {{ Ip(); }}"
     );
@@ -508,7 +504,7 @@ fn a_sourced_clock_feeds_the_module_and_its_instances() {
     let source = format!(
         "{OSC}
         #[top]
-        module Top() -> (count: out u<4> @Pix) {{
+        module Top() -> (count: u<4> @Pix) {{
             let osc = Osc();
             count = Count();
         }}"
@@ -523,7 +519,7 @@ fn a_sourced_clock_feeds_the_module_and_its_instances() {
     let source = format!(
         "{PLL}
         #[top]
-        module Top() -> (locked: out bool) {{ locked = Pll().locked; }}"
+        module Top() -> (locked: bool) {{ locked = Pll().locked; }}"
     );
     lower_source(&source).unwrap();
 }
@@ -542,7 +538,7 @@ fn each_clock_and_reset_has_one_source() {
 
     // Two outputs of one extern module are two sources.
     let source = "domain Pix { clock: clk_pix, period_ps: 40_000 }
-        extern module Osc() -> (a: out clock @Pix, b: out clock @Pix);
+        extern module Osc() -> (a: clock @Pix, b: clock @Pix);
         #[top]
         module Top() -> () { let osc = Osc(); }";
     assert_eq!(error_text(source), "clock @Pix");
@@ -568,7 +564,7 @@ fn each_clock_and_reset_has_one_source() {
         "{OSC}
         module Gen() -> () {{ let osc = Osc(); }}
         #[top]
-        module Top() -> (count: out u<4> @Pix) {{ let g = Gen(); count = Count(); }}"
+        module Top() -> (count: u<4> @Pix) {{ let g = Gen(); count = Count(); }}"
     );
     assert_eq!(error_text(&source), "Count()");
     assert_eq!(
@@ -582,7 +578,7 @@ fn sourced_clock_names_clash_with_data_ports() {
     let source = format!(
         "{OSC}
         #[top]
-        module Top(clk_pix: in bool) -> (count: out u<4> @Pix) {{
+        module Top(clk_pix: bool) -> (count: u<4> @Pix) {{
             let osc = Osc();
             count = Count();
         }}"
@@ -599,12 +595,12 @@ fn modelled(model: &str, ports: &str) -> String {
     instantiated(model, "#[sim(Model)]", ports)
 }
 
-const IP_PORTS: &str = "(a: in u<8>, b: in u<8>) -> (y: out u<8>)";
+const IP_PORTS: &str = "(a: u<8>, b: u<8>) -> (y: u<8>)";
 
 #[test]
 fn a_model_stands_for_an_extern_module_in_simulation() {
     let source = modelled(
-        "module Model(b: in u<8>, a: in u<8>) -> (y: out u<8>) { y = a -% b; }",
+        "module Model(b: u<8>, a: u<8>) -> (y: u<8>) { y = a -% b; }",
         IP_PORTS,
     );
     let design = lower_source(&source).unwrap();
@@ -624,34 +620,34 @@ fn a_model_stands_for_an_extern_module_in_simulation() {
 
 #[test]
 fn a_models_generic_arguments_see_the_extern_modules_parameters() {
-    let source = "module Model<const W: uint, const K: uint = 1>(a: in u<W>) -> (y: out u<W>) {
+    let source = "module Model<const W: uint, const K: uint = 1>(a: u<W>) -> (y: u<W>) {
             y = a +% K;
         }
         #[sim(Model::<W>)]
-        extern module Ip<const W: uint>(a: in u<W>) -> (y: out u<W>);
+        extern module Ip<const W: uint>(a: u<W>) -> (y: u<W>);
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>) { y = Ip(a); }";
+        module Top(a: u<8>) -> (y: u<8>) { y = Ip(a); }";
     let design = lower_source(source).unwrap().simulation().unwrap();
     let mut simulator = Simulator::new(&design);
     simulator.set("a", Bits::from_u64(4, 8)).unwrap();
     assert_eq!(simulator.peek("y").unwrap().bits.to_u32(), Some(5));
 
-    let source = "module Model<const W: uint>(a: in u<W>) -> (y: out u<W>) { y = a; }
+    let source = "module Model<const W: uint>(a: u<W>) -> (y: u<W>) { y = a; }
         #[sim(Model)]
-        extern module Ip<const W: uint>(a: in u<W>) -> (y: out u<W>);
+        extern module Ip<const W: uint>(a: u<W>) -> (y: u<W>);
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>) { y = Ip(a); }";
+        module Top(a: u<8>) -> (y: u<8>) { y = Ip(a); }";
     assert_eq!(error_text(source), "Model");
     assert_eq!(
         lower_error(source),
         ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing("W".into()))
     );
 
-    let source = "module Model<domain D>(a: in u<8> @D) -> (y: out u<8> @D) { y = a; }
+    let source = "module Model<domain D>(a: u<8> @D) -> (y: u<8> @D) { y = a; }
         #[sim(Model)]
-        extern module Ip(a: in u<8>) -> (y: out u<8>);
+        extern module Ip(a: u<8>) -> (y: u<8>);
         #[top]
-        module Top(a: in u<8>) -> (y: out u<8>) { y = Ip(a); }";
+        module Top(a: u<8>) -> (y: u<8>) { y = Ip(a); }";
     assert_eq!(
         lower_error(source),
         ElabErrorKind::InvalidGenericArgument(GenericProblem::Missing("D".into()))
@@ -666,10 +662,7 @@ fn a_model_must_match_its_extern_module() {
     };
 
     assert_eq!(
-        incompatible(
-            "module Model(a: in u<8>) -> (y: out u<8>) { y = a; }",
-            IP_PORTS
-        ),
+        incompatible("module Model(a: u<8>) -> (y: u<8>) { y = a; }", IP_PORTS),
         ModelProblem::MissingPort {
             model: "Model".into(),
             port: "b".into(),
@@ -678,7 +671,7 @@ fn a_model_must_match_its_extern_module() {
     );
     assert_eq!(
         incompatible(
-            "module Model(a: in u<8>, b: in u<8>, c: in u<8>) -> (y: out u<8>) { y = a; }",
+            "module Model(a: u<8>, b: u<8>, c: u<8>) -> (y: u<8>) { y = a; }",
             IP_PORTS
         ),
         ModelProblem::ExtraPort {
@@ -688,7 +681,7 @@ fn a_model_must_match_its_extern_module() {
     );
     assert!(matches!(
         incompatible(
-            "module Model(a: in u<8>, b: in u<7>) -> (y: out u<8>) { y = a; }",
+            "module Model(a: u<8>, b: u<7>) -> (y: u<8>) { y = a; }",
             IP_PORTS
         ),
         ModelProblem::PortType { port, .. } if port.as_str() == "b"
@@ -696,7 +689,7 @@ fn a_model_must_match_its_extern_module() {
     assert_eq!(
         incompatible(
             "domain Fast { clock: fclk }
-            module Model(a: in u<8>, b: in u<8> @Fast) -> (y: out u<8>) { y = a; }",
+            module Model(a: u<8>, b: u<8> @Fast) -> (y: u<8>) { y = a; }",
             IP_PORTS
         ),
         ModelProblem::PortDomain {
@@ -707,12 +700,12 @@ fn a_model_must_match_its_extern_module() {
     );
     assert_eq!(
         incompatible(
-            "module Model(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+            "module Model(a: u<8>, b: u<8>) -> (y: u<8>) {
                 reg r: u<8> = 0;
                 r.next = a;
                 y = r;
             }",
-            "(clk: in clock, a: in u<8>, b: in u<8>) -> (y: out u<8>)"
+            "(clk: clock, a: u<8>, b: u<8>) -> (y: u<8>)"
         ),
         ModelProblem::Needs {
             model: "Model".into(),
@@ -722,12 +715,12 @@ fn a_model_must_match_its_extern_module() {
 
     // A register without a reset value needs only the clock.
     let source = modelled(
-        "module Model(a: in u<8>, b: in u<8>) -> (y: out u<8>) {
+        "module Model(a: u<8>, b: u<8>) -> (y: u<8>) {
             reg r: u<8>;
             r.next = a;
             y = r;
         }",
-        "(clk: in clock, a: in u<8>, b: in u<8>) -> (y: out u<8>)",
+        "(clk: clock, a: u<8>, b: u<8>) -> (y: u<8>)",
     );
     assert!(lower_source(&source).is_ok());
 
@@ -763,10 +756,7 @@ fn a_model_must_match_its_extern_module() {
 
 #[test]
 fn a_model_is_elaborated_with_its_extern_module() {
-    let source = modelled(
-        "module Model(a: in u<8>, b: in u<8>) -> (y: out u<8>) {}",
-        IP_PORTS,
-    );
+    let source = modelled("module Model(a: u<8>, b: u<8>) -> (y: u<8>) {}", IP_PORTS);
     let error = lower_source(&source).unwrap_err();
     assert_eq!(error.kind, ElabErrorKind::UndrivenSignal("y".into()));
     let sites: Vec<&str> = error
@@ -782,9 +772,9 @@ fn an_extern_modules_paths_are_its_models() {
     let looped = |model: &str| {
         let source = format!(
             "{model}
-            extern module Ip(clk: in clock, rst: in reset, a: in u<8>) -> (y: out u<8>);
+            extern module Ip(clk: clock, rst: reset, a: u<8>) -> (y: u<8>);
             #[top]
-            module Top() -> (y: out u<8>) {{ let ip = Ip(a: ip.y); y = ip.y; }}"
+            module Top() -> (y: u<8>) {{ let ip = Ip(a: ip.y); y = ip.y; }}"
         );
         lower_source(&source).err().map(|error| error.kind)
     };
@@ -799,12 +789,12 @@ fn an_extern_modules_paths_are_its_models() {
         Some(ElabErrorKind::CombinationalLoop { .. })
     ));
     assert!(matches!(
-        looped_with("module Model(a: in u<8>) -> (y: out u<8>) { y = a; }"),
+        looped_with("module Model(a: u<8>) -> (y: u<8>) { y = a; }"),
         Some(ElabErrorKind::CombinationalLoop { .. })
     ));
     assert_eq!(
         looped_with(
-            "module Model(a: in u<8>) -> (y: out u<8>) {
+            "module Model(a: u<8>) -> (y: u<8>) {
                 reg r: u<8> = 0;
                 r.next = a +% 1;
                 y = r;
@@ -832,7 +822,7 @@ fn a_sourced_clock_ticks_at_its_period_in_simulation() {
     let source = format!(
         "{OSC}
         #[top]
-        module Top() -> (count: out u<4> @Pix) {{ let osc = Osc(); count = Count(); }}"
+        module Top() -> (count: u<4> @Pix) {{ let osc = Osc(); count = Count(); }}"
     );
     let design = lower_source(&source).unwrap().simulation().unwrap();
     assert!(
@@ -864,7 +854,7 @@ fn por(model: &str, ports: &str) -> String {
         #[sim(Model)]
         extern module Por{ports};
         #[top]
-        module Top() -> (count: out u<4> @Pix) {{
+        module Top() -> (count: u<4> @Pix) {{
             let por = Por();
             reg c: u<4> @Pix = 0;
             c.next = c +% 1;
@@ -873,10 +863,10 @@ fn por(model: &str, ports: &str) -> String {
     )
 }
 
-const POR_PORTS: &str = "(clk: in clock @Pix) -> (rst: out reset @Pix)";
+const POR_PORTS: &str = "(clk: clock @Pix) -> (rst: reset @Pix)";
 
 /// A model of `Por` that holds `Pix` in reset for three edges.
-const POR_MODEL: &str = "module Model() -> (rst: out reset @Pix) {
+const POR_MODEL: &str = "module Model() -> (rst: reset @Pix) {
         #[reset(false)]
         reg n: u<2> @Pix = 0;
         n.next = if n == 3 { 3 } else { n +% 1 };
@@ -906,9 +896,9 @@ fn a_models_reset_outputs_match_the_extern_modules() {
     };
 
     // A reset output the extern module doesn't have.
-    let source = por(POR_MODEL, "(clk: in clock @Pix) -> ()");
+    let source = por(POR_MODEL, "(clk: clock @Pix) -> ()");
     assert_eq!(
-        incompatible(POR_MODEL, "(clk: in clock @Pix) -> ()"),
+        incompatible(POR_MODEL, "(clk: clock @Pix) -> ()"),
         ModelProblem::ExtraPort {
             model: "Model".into(),
             port: "rst".into()
@@ -919,7 +909,7 @@ fn a_models_reset_outputs_match_the_extern_modules() {
     // In another domain.
     assert_eq!(
         incompatible(
-            "module Model() -> (rst: out reset @Sys) { rst = false; }",
+            "module Model() -> (rst: reset @Sys) { rst = false; }",
             POR_PORTS
         ),
         ModelProblem::PortDomain {
@@ -930,7 +920,7 @@ fn a_models_reset_outputs_match_the_extern_modules() {
     );
 
     // A reset output for a data output, and a data output for a reset one.
-    let problem = incompatible(POR_MODEL, "(clk: in clock @Pix) -> (rst: out bool @Pix)");
+    let problem = incompatible(POR_MODEL, "(clk: clock @Pix) -> (rst: bool @Pix)");
     assert_eq!(
         problem,
         ModelProblem::ResetPort {
@@ -943,7 +933,7 @@ fn a_models_reset_outputs_match_the_extern_modules() {
         "`rst` of the model is a `reset` output, but the extern module's is not"
     );
     let problem = incompatible(
-        "module Model() -> (rst: out bool @Pix) { rst = false; }",
+        "module Model() -> (rst: bool @Pix) { rst = false; }",
         POR_PORTS,
     );
     assert_eq!(
@@ -971,9 +961,9 @@ fn a_models_reset_outputs_match_the_extern_modules() {
 /// `Io` with an `inout` port `io`.
 fn inout_program(pad: &str, body: &str) -> String {
     format!(
-        "extern module Io(a: in bool, io: inout u<2>) -> (y: out bool);
+        "extern module Io(a: bool, io: inout u<2>) -> (y: bool);
         #[top]
-        module Top(a: in bool, pad: {pad}) -> (y: out bool) {{ {body} }}"
+        module Top(a: bool, pad: {pad}) -> (y: bool) {{ {body} }}"
     )
 }
 
@@ -1007,7 +997,7 @@ fn invalid_inout_ports() {
         }
     );
     assert_eq!(
-        direction("in u<2>", "y = Io(a, pad);"),
+        direction("u<2>", "y = Io(a, pad);"),
         DirectionProblem::Argument("Io.io".into())
     );
 
@@ -1099,11 +1089,11 @@ fn an_inout_port_is_connected_once_and_is_not_a_value() {
 #[test]
 fn interface_ports_of_extern_modules_flatten() {
     let source = "interface Stream { valid: out bool, data: out u<4> }
-        module Model(s: in Stream) -> (y: out u<4>) { y = if s.valid { s.data } else { 0 }; }
+        module Model(s: Stream) -> (y: u<4>) { y = if s.valid { s.data } else { 0 }; }
         #[sim(Model)]
-        extern module Ip(s: in Stream) -> (y: out u<4>);
+        extern module Ip(s: Stream) -> (y: u<4>);
         #[top]
-        module Top(s: in Stream) -> (y: out u<4>) { y = Ip(s); }";
+        module Top(s: Stream) -> (y: u<4>) { y = Ip(s); }";
     let design = lower_source(source).unwrap();
     let (ip, definition) = extern_module(&design, "Ip");
     let names: Vec<&str> = ip.inputs.iter().map(|port| port.name.as_str()).collect();
@@ -1119,9 +1109,9 @@ fn interface_ports_of_extern_modules_flatten() {
 #[test]
 fn an_extern_modules_clock_domain_is_inferred_from_its_data() {
     let source = "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
-        extern module Flop<domain D>(clk: in clock @D, d: in bool @D) -> (q: out bool @D);
+        extern module Flop<domain D>(clk: clock @D, d: bool @D) -> (q: bool @D);
         #[top]
-        module Top(a: in bool @Fast) -> (y: out bool @Fast) { y = Flop(a); }";
+        module Top(a: bool @Fast) -> (y: bool @Fast) { y = Flop(a); }";
     let design = lower_source(source).unwrap();
     let (_, definition) = extern_module(&design, "Flop::<Fast>");
     assert_eq!(definition.clocks[0].clocking.domain, DomainId(1));

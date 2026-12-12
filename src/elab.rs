@@ -918,6 +918,15 @@ fn elaborate(
     }
 
     for declared in &declared {
+        let signature = match &declared.item.kind {
+            ast::ItemKind::Module(module) => &module.signature,
+            ast::ItemKind::ExternModule(signature) => signature,
+            _ => continue,
+        };
+        check_directions(signature, &mut errors);
+    }
+
+    for declared in &declared {
         let item = declared.item;
         let generics = match &item.kind {
             ast::ItemKind::Module(module) => &module.signature.generics,
@@ -2436,7 +2445,27 @@ fn declared_ports(signature: &ast::ModuleSignature) -> impl Iterator<Item = (&as
     inputs.chain(signature.outputs.iter().map(|port| (port, false)))
 }
 
-/// The direction of `port`, written in the first list if `listed`.
+/// Adds to `errors` an `InvalidDirection` for each port of `signature`
+/// written `in` or `out`, and for each `inout` port after `->`.
+fn check_directions(signature: &ast::ModuleSignature, errors: &mut Vec<ElabError>) {
+    for (port, listed) in declared_ports(signature) {
+        let Some(direction) = &port.direction else {
+            continue;
+        };
+        let problem = match direction.value {
+            ast::Direction::In => DirectionProblem::Written("in"),
+            ast::Direction::Out => DirectionProblem::Written("out"),
+            ast::Direction::Inout if listed => continue,
+            ast::Direction::Inout => DirectionProblem::Output(port.name.value.clone()),
+        };
+        let kind = ElabErrorKind::InvalidDirection(problem);
+        errors.push(error(kind, direction.span));
+    }
+}
+
+/// The direction of `port`, written in the first list if `listed`. A
+/// written `in` or `out` is an error reported apart from this, and stands
+/// so that the port's uses give no further errors.
 fn port_direction(port: &ast::Port, listed: bool) -> ast::Direction {
     match &port.direction {
         Some(direction) => direction.value,

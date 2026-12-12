@@ -600,7 +600,7 @@ pub mod scaffold {
 
     const ROOT: &str = "\
 #[top]
-module Top(en: in bool) -> (count: out u<8>) {
+module Top(en: bool) -> (count: u<8>) {
     reg c: u<8> = 0;
     c.next = if en { c +% 1 } else { c };
     count = c;

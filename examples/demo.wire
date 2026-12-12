@@ -49,9 +49,9 @@ interface Stream<T> {
 }
 
 #[verilog("PLLE2_BASE")]
-extern module Pll(clk_in: in clock) -> (clk_out: out clock, locked: out bool);
+extern module Pll(clk_in: clock) -> (clk_out: clock, locked: bool);
 
-module Alu<const W: uint = 8>(a: in u<W>, b: in u<W>, op: in Op) -> (y: out u<W>) {
+module Alu<const W: uint = 8>(a: u<W>, b: u<W>, op: Op) -> (y: u<W>) {
     y = match op {
         Op::Add => a +% b,
         Op::Sub => a -% b,
@@ -60,7 +60,7 @@ module Alu<const W: uint = 8>(a: in u<W>, b: in u<W>, op: in Op) -> (y: out u<W>
     };
 }
 
-module Counter<const W: uint, domain D>(en: in bool @D) -> (count: out u<W> @D, wrap: out bool) @D {
+module Counter<const W: uint, domain D>(en: bool @D) -> (count: u<W> @D, wrap: bool) @D {
     reg c: u<W> = 0;
     wrap = en && c == (1 << W) - 1;
     c.next = if en { c +% 1 } else { c };
@@ -69,7 +69,7 @@ module Counter<const W: uint, domain D>(en: in bool @D) -> (count: out u<W> @D, 
     cover wrap;
 }
 
-module Decoder(raw: in u<32>) -> (instr: out Instr) {
+module Decoder(raw: u<32>) -> (instr: Instr) {
     instr = match raw[6:0] {
         0b0110011 => Instr::Alu {
             op: Op::Add,
@@ -82,9 +82,7 @@ module Decoder(raw: in u<32>) -> (instr: out Instr) {
     };
 }
 
-module Fifo<T, const DEPTH: uint, domain D>(input: in flip Stream<T> @D) -> (
-    output: out Stream<T> @D,
-) @D {
+module Fifo<T, const DEPTH: uint, domain D>(input: flip Stream<T> @D) -> (output: Stream<T> @D) @D {
     #[read(sync)]
     #[rdw(old)]
     mem ram: [T; DEPTH];
@@ -112,7 +110,7 @@ module Fifo<T, const DEPTH: uint, domain D>(input: in flip Stream<T> @D) -> (
     }
 }
 
-module Top(btn: in bool @Sys, rgb: in Pixel) -> (leds: out u<8>) @Sys {
+module Top(btn: bool @Sys, rgb: Pixel) -> (leds: u<8>) @Sys {
     let ctr = Counter::<8, Sys>(en: btn);
     let lanes = [0; 4];
     let wide = ctr.count ++ 0b0000 ++ 0x0;

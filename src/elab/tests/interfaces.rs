@@ -170,7 +170,7 @@ fn nested_interfaces_and_flip() {
         module Echo(bus: flip Bus) -> () {
             bus.resp <> bus.req;
         }",
-        "(bus: Bus) -> (back: out Bus)",
+        "(bus: Bus) -> (back: Bus)",
         "back <> bus;",
     );
     let design = lower_source(&source).unwrap();
@@ -214,7 +214,7 @@ fn nested_interfaces_and_flip() {
 
     let source = program(
         "interface Bus { req: Stream<u<4>>, resp: in Stream<u<4>> }
-        module Echo(bus: in Bus) -> () {
+        module Echo(bus: Bus) -> () {
             bus.resp <> bus.req;
         }",
         "(bus: Bus) -> ()",
@@ -227,24 +227,7 @@ fn nested_interfaces_and_flip() {
 }
 
 #[test]
-fn written_directions_override_the_list() {
-    let source = "#[top]
-        module Top(a: u<4>, y: out u<4>) -> (b: in u<4>, z: u<4>) {
-            y = a;
-            z = b +% 1;
-        }";
-    let design = lower_source(source).unwrap();
-    assert_eq!(
-        port_names(&design),
-        (vec!["a".into(), "b".into()], vec!["y".into(), "z".into()])
-    );
-    assert_eq!(simulate(source, &[3, 4]), vec![3, 5]);
-
-    let source = "module Add(x: u<4>, s: out u<4>, y: u<4>) { s = x +% y; }
-        #[top]
-        module Top(a: u<4>) -> (y: u<4>) { y = Add(a, 2); }";
-    assert_eq!(simulate(source, &[3]), vec![5]);
-
+fn an_inout_port_is_written_in_the_first_list() {
     let source = "#[top]
         module Top(a: inout u<4>) -> () {}";
     let design = lower_source(source).unwrap();

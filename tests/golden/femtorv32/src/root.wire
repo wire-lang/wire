@@ -248,11 +248,11 @@ fn current(state: State) -> State {
 /// `ADDR_WIDTH` is the width of the program counter and of every address it
 /// computes. `reset` is active low and is sampled at the clock edge.
 pub module FemtoRV32<const RESET_ADDR: u<32> = 0, const ADDR_WIDTH: uint = 24, domain D>(
-    reset: in bool,
+    reset: bool,
 ) -> (
     /// Flattens to the original's ports: `mem_addr`, `mem_rdata`, ...
     #[name("mem")]
-    bus: out MemBus,
+    bus: MemBus,
 ) @D {
     assert ADDR_WIDTH >= 2 && ADDR_WIDTH <= 32, "ADDR_WIDTH is from 2 to 32";
 

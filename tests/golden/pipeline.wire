@@ -22,7 +22,7 @@ pipeline mul_add(a: u<8>, b: u<8>, c: s<4>) -> Sample latency 3 {
     Sample { sum: r, neg: c < 0 }
 }
 
-module Top(a: in u<8>, b: in u<8>, c: in s<4>) -> (sum: out u<17>, neg: out bool, d: out u<8>) {
+module Top(a: u<8>, b: u<8>, c: s<4>) -> (sum: u<17>, neg: bool, d: u<8>) {
     let s = mul_add(a, b, c);
     sum = s.sum;
     neg = s.neg;

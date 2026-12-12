@@ -5,8 +5,7 @@ use crate::sim::{Observation, SimError, Simulator, Value};
 #[test]
 fn a_register_may_have_no_reset_value() {
     let design =
-        lower_source("module M(d: in u<8>) -> (q: out u<8>) { reg r: u<8>; r.next = d; q = r; }")
-            .unwrap();
+        lower_source("module M(d: u<8>) -> (q: u<8>) { reg r: u<8>; r.next = d; q = r; }").unwrap();
 
     let registers: Vec<NodeKind> = design
         .top()
@@ -25,7 +24,7 @@ fn a_register_may_have_no_reset_value() {
 fn init_unknown_is_a_domain_setting() {
     let design = lower_source(
         "domain Cold { clock: clk, reset: rst sync high, init: unknown }
-        module M() -> (y: out bool) @Cold { reg r: bool = false; r.next = !r; y = r; }",
+        module M() -> (y: bool) @Cold { reg r: bool = false; r.next = !r; y = r; }",
     )
     .unwrap();
 
@@ -41,16 +40,13 @@ fn dontcare_takes_the_expected_type() {
         "y = if a { 3 } else { dontcare };",
         "comb { y = dontcare; }",
     ] {
-        let design = lower_source(&format!(
-            "module M(a: in bool) -> (y: out u<4>) {{ {body} }}"
-        ))
-        .unwrap();
+        let design = lower_source(&format!("module M(a: bool) -> (y: u<4>) {{ {body} }}")).unwrap();
         let mut simulator = Simulator::new(&design);
         assert_eq!(simulator.peek("y").unwrap(), Value::poison(4), "{body}");
     }
 
     assert_eq!(
-        lower_error("module M(a: in bool) -> (y: out u<4>) { let t = dontcare; y = t; }"),
+        lower_error("module M(a: bool) -> (y: u<4>) { let t = dontcare; y = t; }"),
         ElabErrorKind::UnsizedValue
     );
 }
@@ -58,7 +54,7 @@ fn dontcare_takes_the_expected_type() {
 #[test]
 fn division_by_zero_is_poison() {
     let design = lower_source(
-        "module M(a: in u<8>, b: in u<8>) -> (q: out u<8>, r: out u<8>) {
+        "module M(a: u<8>, b: u<8>) -> (q: u<8>, r: u<8>) {
             const Z: u<8> = 0;
             q = a / b;
             r = a % Z;
@@ -83,7 +79,7 @@ fn division_by_zero_is_poison() {
 #[test]
 fn reverse_carries_poison_bit_for_bit() {
     let design = lower_source(
-        "module M(d: in u<4>) -> (y: out u<8>) { reg r: u<4>; r.next = d; y = (r ++ d).reverse(); }",
+        "module M(d: u<4>) -> (y: u<8>) { reg r: u<4>; r.next = d; y = (r ++ d).reverse(); }",
     )
     .unwrap();
     let mut simulator = Simulator::new(&design);
@@ -133,7 +129,7 @@ fn observed<'s>(
 fn checked(body: &str) -> String {
     format!(
         "enum Opt {{ Some(u<4>), None }}
-        module M(v: in bool, s: in u<2>) -> (y: out u<4>) {{
+        module M(v: bool, s: u<2>) -> (y: u<4>) {{
             reg r: bool; r.next = r;
             reg q: u<4> = 0; y = q;
             {body}
@@ -145,7 +141,7 @@ fn checked(body: &str) -> String {
 /// that hold poison, a memory `m` with async reads, and `body`, which drives `y`.
 fn reading(body: &str) -> String {
     format!(
-        "module M(v: in bool) -> (y: out u<4>) {{
+        "module M(v: bool) -> (y: u<4>) {{
             reg r: bool; r.next = r;
             reg p: u<1>; p.next = p;
             #[read(async)] mem m: [u<4>; 2] = [1, 2];
@@ -274,7 +270,7 @@ fn a_poisoned_read_address_makes_the_read_poison() {
 fn one_poisoned_address_bit_makes_the_whole_read_poison() {
     // Every word `p ++ a` can address holds the same value.
     let design = lower_source(
-        "module M(a: in u<1>) -> (y: out u<4>) {
+        "module M(a: u<1>) -> (y: u<4>) {
             reg p: u<1>; p.next = p;
             #[read(async)] mem m: [u<4>; 4] = [5, 5, 5, 5];
             y = m.read(p ++ a);
@@ -410,7 +406,7 @@ fn assertions_under_a_poisoned_condition_stop_unless_they_hold() {
 
 #[test]
 fn compiler_built_multiplexers_are_not_observed() {
-    let source = "module M() -> (y: out Index<5>) {
+    let source = "module M() -> (y: Index<5>) {
         reg i: Index<5>; i.next = i;
         reg q: Index<5> = 0; q.next = i +% 1;
         y = q;
@@ -421,7 +417,7 @@ fn compiler_built_multiplexers_are_not_observed() {
 #[test]
 fn observation_waits_for_reset_to_release() {
     let source = "domain D { clock: clk, reset: rst sync high }
-        module M(v: in bool) -> (y: out u<4>) @D {
+        module M(v: bool) -> (y: u<4>) @D {
             reg r: bool; r.next = r;
             mem m: [u<4>; 2] = [1, 2];
             comb { if r { m.write(0, 3); } }

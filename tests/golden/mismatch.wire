@@ -1,5 +1,5 @@
 domain Board { clock: clk_n, reset: rst_n async low, edge: falling }
 
-module Mix(a: in u<4>, b: in u<4> @Board) -> (y: out u<4>) {
+module Mix(a: u<4>, b: u<4> @Board) -> (y: u<4>) {
     y = a +% b;
 }

@@ -1,5 +1,5 @@
 // sim: --cycles 6 --set d=5
-module Shift<const N: uint>(d: in u<8>) -> (q: out u<8>) {
+module Shift<const N: uint>(d: u<8>) -> (q: u<8>) {
     let taps: [u<8>; N + 1];
     taps[0] = d;
     for i in 0..N {
@@ -10,31 +10,31 @@ module Shift<const N: uint>(d: in u<8>) -> (q: out u<8>) {
     q = taps[N];
 }
 
-module Chain<const N: uint>(d: in u<8>) -> (q: out u<8>) {
+module Chain<const N: uint>(d: u<8>) -> (q: u<8>) {
     if N == 0 { q = d; } else { reg r: u<8> = 0; r.next = d; q = Chain::<N - 1>(r); }
 }
 
-module Pop<const N: uint>(a: in u<N>) -> (count: out u<8>) {
+module Pop<const N: uint>(a: u<N>) -> (count: u<8>) {
     comb {
         count = 0;
         for i in 0..N { count = count +% (a[i] as u<8>); }
     }
 }
 
-module Parity<const N: uint>(a: in u<N>) -> (odd: out bool) {
+module Parity<const N: uint>(a: u<N>) -> (odd: bool) {
     let ripple: [bool; N + 1];
     ripple[0] = false;
     for i in 0..N { ripple[i + 1] = ripple[i] ^ a[i]; }
     odd = ripple[N];
 }
 
-module Spread<const N: uint>(a: in u<8>) -> (y: out [u<8>; N]) {
+module Spread<const N: uint>(a: u<8>) -> (y: [u<8>; N]) {
     for i in 0..N { y[i] = a +% i; }
 }
 
 #[top]
-module Top(d: in u<8>) -> (
-    shifted: out u<8>, chained: out u<8>, ones: out u<8>, odd: out bool, spread: out [u<8>; 3]
+module Top(d: u<8>) -> (
+    shifted: u<8>, chained: u<8>, ones: u<8>, odd: bool, spread: [u<8>; 3]
 ) {
     shifted = Shift::<3>(d);
     chained = Chain::<2>(d);
