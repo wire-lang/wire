@@ -2903,18 +2903,141 @@ pub(crate) mod tests {
                 let w = [c[0], b];
                 #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
             }",
-            // Through an array repeat and a one-bit sign extension.
+            // A bit of an array repeat, an array, a concatenation, a slice, an
+            // extension or a reversal, which is `raw` or is not, and of a
+            // repeat of a value that is computed.
             "#[top]
-            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
-                let copies = [raw; 3];
-                #[reset(copies[2])] reg r: u<4> = 0; r.next = a; y = r;
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [raw; 3];
+                #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
                 reg q: bool = false; q.next = raw; z = q;
             }",
             "#[top]
-            module Top(raw: in u<1>, a: in u<4>) -> (y: out u<4>, z: out u<1>) {
-                let wide: u<3> = raw.sign_extend();
-                #[reset(wide[2])] reg r: u<4> = 0; r.next = a; y = r;
-                reg q: u<1> = 0; q.next = raw; z = q;
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [[c[0], raw]; 2];
+                #[reset(w[1][1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [[c[0], raw]; 2];
+                #[reset(w[1][0])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [c[0], raw];
+                #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [c[0], raw];
+                #[reset(w[0])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [raw; 2].bits() ++ c[0:0];
+                #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [raw; 2].bits() ++ c[0:0];
+                #[reset(w[0])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [c[0], raw, c[1]]; let s = w.bits()[2:1];
+                #[reset(s[0])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [c[0], raw, c[1]]; let s = w.bits()[2:1];
+                #[reset(s[1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = raw as u<3>;
+                #[reset(w[0])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = raw as u<3>;
+                #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w: u<3> = (raw as u<1>).sign_extend();
+                #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w: u<5> = (raw as u<1> ++ c[0:0]).sign_extend();
+                #[reset(w[4])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w: u<5> = (c[0:0] ++ raw as u<1>).sign_extend();
+                #[reset(w[4])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = (raw as u<1> ++ c).reverse();
+                #[reset(w[0])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = (raw as u<1> ++ c).reverse();
+                #[reset(w[2])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {
+                let w = [!raw; 2];
+                #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            // A field of a struct, and an element of a port.
+            "struct Pair { hi: bool, lo: bool }
+            #[top]
+            module Top(raw: in bool, a: in u<4>, c: in bool) -> (y: out u<4>, z: out bool) {
+                let w = Pair { hi: c, lo: raw };
+                #[reset(w.lo)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "struct Pair { hi: bool, lo: bool }
+            #[top]
+            module Top(raw: in bool, a: in u<4>, c: in bool) -> (y: out u<4>, z: out bool) {
+                let w = Pair { hi: c, lo: raw };
+                #[reset(w.hi)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "module Held(go: in [bool; 2], a: in u<4>) -> (y: out u<4>) {
+                #[reset(go[1])] reg r: u<4> = 0; r.next = a; y = r;
+            }
+            #[top]
+            module Top(raw: in bool, a: in u<4>, c: in bool) -> (y: out u<4>, z: out bool) {
+                y = Held([c, raw], a);
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "module Held(go: in [bool; 2], a: in u<4>) -> (y: out u<4>) {
+                #[reset(go[1])] reg r: u<4> = 0; r.next = a; y = r;
+            }
+            #[top]
+            module Top(raw: in bool, a: in u<4>, c: in bool) -> (y: out u<4>, z: out bool) {
+                y = Held([raw, c], a);
+                reg q: bool = false; q.next = raw; z = q;
             }",
             // Assertions in an async domain, and one that reads an own reset.
             "domain F { clock: fclk, reset: frst_n async low, period_ps: 5_000 }

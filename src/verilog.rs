@@ -165,8 +165,9 @@ fn clocked(module: &Module) -> impl Iterator<Item = DomainId> + '_ {
 /// directly or through combinational logic and instance ports.
 /// `emitted` marks the emitted modules.
 ///
-/// The asserting side follows only what passes a value on unchanged, as
-/// Verilator does: wires, slices, replications and ports. An extern
+/// The asserting side follows each bit through what passes it on unchanged,
+/// as Verilator does: wires, ports, slices, concatenations, replications,
+/// extensions and reversals. An extern
 /// instance's inputs count as read at an edge, since its blocks are not
 /// visible, and its async reset inputs as asserting.
 fn reset_read_as_data(design: &Design, emitted: &[bool]) -> bool {
@@ -195,9 +196,41 @@ fn reset_read_as_data(design: &Design, emitted: &[bool]) -> bool {
         }
         seen
     };
-    let asserting = reach(&graph.asserting, &graph.passes);
     let sampled = reach(&graph.sampled, &graph.reads);
-    asserting.iter().zip(&sampled).any(|(&a, &s)| a && s)
+    graph.asserts().iter().zip(&sampled).any(|(&a, &s)| a && s)
+}
+
+/// Which bit of an operand a bit of a value is, where the value passes the
+/// operand's bits on unchanged.
+#[derive(Debug, Clone, Copy)]
+enum Passed {
+    /// The same bit.
+    Same,
+    /// The bit this many above: a slice.
+    Above(u32),
+    /// The operand is bits `lo .. lo + width` of the value: an operand of a
+    /// concatenation, or the value an extension extends.
+    Part { lo: u32, width: u32 },
+    /// The operand, this wide, is repeated.
+    Copies(u32),
+    /// Every bit above the operand, this wide, is its top bit.
+    Sign(u32),
+    /// The value is the operand, this wide, in the opposite order.
+    Mirrored(u32),
+}
+
+impl Passed {
+    /// The operand's bit that `bit` of the value is, if it is one of them.
+    fn bit(self, bit: u32) -> Option<u32> {
+        match self {
+            Self::Same => Some(bit),
+            Self::Above(lo) => Some(bit + lo),
+            Self::Part { lo, width } => bit.checked_sub(lo).filter(|&bit| bit < width),
+            Self::Copies(width) => Some(bit % width),
+            Self::Sign(width) => (bit >= width).then_some(width - 1),
+            Self::Mirrored(width) => Some(width - 1 - bit),
+        }
+    }
 }
 
 /// The values of a design with its instances placed, as `reset_read_as_data`
@@ -206,17 +239,34 @@ fn reset_read_as_data(design: &Design, emitted: &[bool]) -> bool {
 /// lead to the node each operand prints as, so a node that prints as
 /// another is never reached.
 struct ResetGraph {
-    /// What each value passes on unchanged.
-    passes: Vec<Vec<usize>>,
+    /// The values whose bits each value passes on unchanged, and which bits.
+    passes: Vec<Vec<(usize, Passed)>>,
     /// What each value reads combinationally.
     reads: Vec<Vec<usize>>,
-    /// The values that assert an async reset.
+    /// The values that assert an async reset, each one bit wide.
     asserting: Vec<usize>,
     /// The values read at a clock edge.
     sampled: Vec<usize>,
 }
 
 impl ResetGraph {
+    /// Whether each value holds a bit that asserts an async reset.
+    fn asserts(&self) -> Vec<bool> {
+        let mut asserts = vec![false; self.passes.len()];
+        let mut seen = HashSet::new();
+        let mut stack: Vec<(usize, u32)> = self.asserting.iter().map(|&value| (value, 0)).collect();
+        while let Some((value, bit)) = stack.pop() {
+            if seen.insert((value, bit)) {
+                asserts[value] = true;
+                let operands = self.passes[value].iter();
+                stack.extend(
+                    operands.filter_map(|&(operand, passed)| Some((operand, passed.bit(bit)?))),
+                );
+            }
+        }
+        asserts
+    }
+
     /// Places the module `id`, whose `Input` nodes take `inputs`, and its
     /// instances. Returns its base.
     fn place(
@@ -247,7 +297,7 @@ impl ResetGraph {
             match node.kind {
                 NodeKind::Input(port) => {
                     if let Some(inputs) = inputs {
-                        self.passes[value].push(inputs[port]);
+                        self.passes[value].push((inputs[port], Passed::Same));
                         self.reads[value].push(inputs[port]);
                     }
                 }
@@ -269,30 +319,50 @@ impl ResetGraph {
                 }
                 NodeKind::InstanceOutput { .. } => {}
                 NodeKind::Reset(domain) => {
-                    self.passes[value].push(domain.0 as usize);
+                    self.passes[value].push((domain.0 as usize, Passed::Same));
                     self.reads[value].push(domain.0 as usize);
                 }
                 kind => {
-                    let operands: Vec<usize> = printing
-                        .operands(module, NodeId(index as u32))
-                        .into_iter()
-                        .map(at)
-                        .collect();
-                    // A sign extension of one bit prints as a replication.
-                    let passes = match kind {
-                        NodeKind::Wire { .. } | NodeKind::Slice { .. } | NodeKind::Repeat(_) => {
-                            true
+                    let width = |operand: NodeId| module.node(operand).width;
+                    let passed = match kind {
+                        NodeKind::Wire { driver } => vec![(driver, Passed::Same)],
+                        NodeKind::Slice { value, lo } => vec![(value, Passed::Above(lo))],
+                        NodeKind::Concat { high, low } => {
+                            let (lo, high_width) = (width(low), width(high));
+                            vec![
+                                (low, Passed::Part { lo: 0, width: lo }),
+                                (
+                                    high,
+                                    Passed::Part {
+                                        lo,
+                                        width: high_width,
+                                    },
+                                ),
+                            ]
                         }
+                        NodeKind::Repeat(operand) => {
+                            vec![(operand, Passed::Copies(width(operand)))]
+                        }
+                        NodeKind::Reverse(operand) => vec![(operand, Passed::Mirrored(node.width))],
                         NodeKind::Extend {
-                            value,
-                            signed: true,
-                        } => module.node(value).width == 1,
-                        _ => false,
+                            value: operand,
+                            signed,
+                        } => {
+                            let width = width(operand);
+                            let mut passed = vec![(operand, Passed::Part { lo: 0, width })];
+                            if signed {
+                                passed.push((operand, Passed::Sign(width)));
+                            }
+                            passed
+                        }
+                        _ => Vec::new(),
                     };
-                    if passes {
-                        self.passes[value].extend(&operands);
-                    }
-                    self.reads[value].extend(operands);
+                    let passed = passed.into_iter();
+                    self.passes[value]
+                        .extend(passed.map(|(operand, passed)| (at(operand), passed)));
+
+                    let operands = printing.operands(module, NodeId(index as u32));
+                    self.reads[value].extend(operands.into_iter().map(at));
                 }
             }
         }
@@ -309,7 +379,7 @@ impl ResetGraph {
             }
         }
         for &(domain, node) in &module.driven {
-            self.passes[domain.0 as usize].push(at(node));
+            self.passes[domain.0 as usize].push((at(node), Passed::Same));
             self.reads[domain.0 as usize].push(at(node));
         }
 
@@ -338,7 +408,7 @@ impl ResetGraph {
                 };
                 let driver = submodule.outputs[port].node();
                 let driver = child + child_printing.canon[driver.0 as usize].0 as usize;
-                self.passes[base + output.0 as usize].push(driver);
+                self.passes[base + output.0 as usize].push((driver, Passed::Same));
                 self.reads[base + output.0 as usize].push(driver);
             }
         }
@@ -5575,8 +5645,8 @@ b
         assert!(term.contains("wire q_reset = c[3] | raw;"), "{term}");
         assert!(!term.contains("SYNCASYNCNET"), "{term}");
 
-        // A bit of a concatenation of such a register: Verilator follows
-        // no concatenation.
+        // The other element of an array than the one such a register drives:
+        // Verilator follows each bit to its own operand.
         let concatenated = verilog(
             "module M(a: in u<4>, b: in bool) -> (y: out u<4>) {
                 reg c: u<2> = 0;
@@ -5596,40 +5666,63 @@ b
     }
 
     #[test]
-    fn an_async_reset_through_a_replication_waives_syncasyncnet() {
-        let own = |declarations: &str, reset: &str, port: &str, zero: &str| {
-            verilog(&format!(
-                "module M(raw: in {port}, a: in u<4>) -> (y: out u<4>, z: out {port}) {{
+    fn an_async_reset_is_followed_bit_by_bit() {
+        // `raw` is read at an edge and `c` is not. Whether the waiver is there says whether
+        // `reset`, a bit of what `declarations` build, is a bit of `raw`.
+        let waived = |declarations: &str, reset: &str| {
+            let out = verilog(&format!(
+                "struct Pair {{ hi: bool, lo: bool }}
+                module M(raw: in bool, a: in u<4>, c: in u<2>) -> (y: out u<4>, z: out bool) {{
                     {declarations}
                     #[reset({reset})]
                     reg q: u<4> = 0;
                     q.next = a;
                     y = q;
-                    reg seen: {port} = {zero};
+                    reg seen: bool = false;
                     seen.next = raw;
                     z = seen;
                 }}"
-            ))
+            ));
+            out.contains("lint_off SYNCASYNCNET")
         };
 
-        let repeated = own("let copies = [raw; 3];", "copies[2]", "bool", "false");
-        assert!(
-            repeated.contains("wire [2:0] copies = {3{raw}};"),
-            "{repeated}"
-        );
-        assert!(repeated.contains("lint_off SYNCASYNCNET"), "{repeated}");
-
-        let extended = own(
-            "let wide: u<3> = raw.sign_extend();",
-            "wide[2]",
-            "u<1>",
-            "0",
-        );
-        assert!(
-            extended.contains("wire [2:0] wide = {3{raw}};"),
-            "{extended}"
-        );
-        assert!(extended.contains("lint_off SYNCASYNCNET"), "{extended}");
+        // An array repeat, and a repeat of an array.
+        assert!(waived("let w = [raw; 3];", "w[2]"));
+        assert!(waived("let w = [[c[0], raw]; 2];", "w[1][1]"));
+        assert!(!waived("let w = [[c[0], raw]; 2];", "w[1][0]"));
+        // An array, a struct and a concatenation.
+        assert!(waived("let w = [c[0], raw];", "w[1]"));
+        assert!(!waived("let w = [c[0], raw];", "w[0]"));
+        assert!(waived("let w = Pair { hi: c[0], lo: raw };", "w.lo"));
+        assert!(!waived("let w = Pair { hi: c[0], lo: raw };", "w.hi"));
+        assert!(waived("let w = [raw; 2].bits() ++ c[0:0];", "w[2]"));
+        assert!(!waived("let w = [raw; 2].bits() ++ c[0:0];", "w[0]"));
+        // A slice of one, through a second wire.
+        assert!(waived(
+            "let w = [c[0], raw, c[1]]; let s = w.bits()[2:1];",
+            "s[0]"
+        ));
+        assert!(!waived(
+            "let w = [c[0], raw, c[1]]; let s = w.bits()[2:1];",
+            "s[1]"
+        ));
+        // Extensions: the value, the zeros above it, and the copies of its top bit.
+        assert!(waived("let w = raw as u<3>;", "w[0]"));
+        assert!(!waived("let w = raw as u<3>;", "w[2]"));
+        assert!(waived("let w: u<3> = (raw as u<1>).sign_extend();", "w[2]"));
+        assert!(waived(
+            "let w: u<5> = (raw as u<1> ++ c[0:0]).sign_extend();",
+            "w[4]"
+        ));
+        assert!(!waived(
+            "let w: u<5> = (c[0:0] ++ raw as u<1>).sign_extend();",
+            "w[4]"
+        ));
+        // A reversal.
+        assert!(waived("let w = (raw as u<1> ++ c).reverse();", "w[0]"));
+        assert!(!waived("let w = (raw as u<1> ++ c).reverse();", "w[2]"));
+        // No operator that computes is followed.
+        assert!(!waived("let w = [!raw; 2];", "w[1]"));
     }
 
     #[test]
