@@ -2281,6 +2281,9 @@ struct Printing {
     readers: Vec<usize>,
     /// The chains that print as a `case` statement, by their first `Mux`.
     cases: HashMap<NodeId, Case>,
+    /// For each `Mul` that multiplies two extensions of one kind, the
+    /// values they extend.
+    products: Vec<Option<Product>>,
 }
 
 impl Printing {
@@ -2304,14 +2307,22 @@ impl Printing {
             }
         }
 
+        let products = products(module, &canon);
+
         // Chains are found on the nodes as they print without them, and
         // then read what their `case` statements read.
-        let printing = Self::reading(module, literals, groups, canon, HashMap::new());
+        let printing = Self::reading(module, literals, groups, canon, HashMap::new(), products);
         let cases = chains(module, literals, &printing);
         if cases.is_empty() {
             return printing;
         }
-        Self::reading(module, literals, printing.groups, printing.canon, cases)
+        let Self {
+            groups,
+            canon,
+            products,
+            ..
+        } = printing;
+        Self::reading(module, literals, groups, canon, cases, products)
     }
 
     /// What is emitted, taken and read when `cases` print as `case` statements.
@@ -2321,9 +2332,10 @@ impl Printing {
         groups: Vec<EnumId>,
         canon: Vec<NodeId>,
         cases: HashMap<NodeId, Case>,
+        products: Vec<Option<Product>>,
     ) -> Self {
         let count = module.nodes.len();
-        let (live, memories) = live(module, &canon, &cases);
+        let (live, memories) = live(module, &canon, &cases, &products);
         let mut printing = Self {
             groups,
             canon,
@@ -2334,6 +2346,7 @@ impl Printing {
             memories,
             readers: vec![0; count],
             cases,
+            products,
         };
 
         // An emitted named wire takes the temporary its driver prints as,
@@ -2380,10 +2393,13 @@ impl Printing {
         {
             readers[printing.canon[operand.0 as usize].0 as usize] += 1;
         }
+        // A signed output takes a product that nothing else reads, since
+        // another reader would name the signed port.
         for (index, output) in module.outputs.iter().enumerate() {
             let temporary = printing.canon[output.node().0 as usize];
             let at = temporary.0 as usize;
-            if !output.signed
+            let product = printing.products[at].is_some() && readers[at] == 1;
+            if (!output.signed || product)
                 && temporary_kind(module, literals, temporary)
                 && printing.taker[at].is_none()
                 && printing.assigned[at].is_none()
@@ -2410,13 +2426,10 @@ impl Printing {
         self.canon[index] == id && self.live[index]
     }
 
-    /// What the Verilog of `id` reads: the operands of its node, or those
-    /// of its `case` statement.
+    /// What the Verilog of `id` reads: the operands of its node, those of
+    /// its `case` statement, or the values a product's extensions extend.
     fn operands(&self, module: &Module, id: NodeId) -> Vec<NodeId> {
-        match self.cases.get(&id) {
-            Some(case) => case.operands().collect(),
-            None => verilog_operands(module, module.node(id).kind).collect(),
-        }
+        operands(module, &self.cases, &self.products, id)
     }
 
     /// Whether the Verilog of `id` reads its operands: every emitted node
@@ -2627,6 +2640,56 @@ impl Case {
     }
 }
 
+/// What the Verilog of `id` reads: the operands of its node, those of its
+/// `case` statement, or the values a product's extensions extend.
+fn operands(
+    module: &Module,
+    cases: &HashMap<NodeId, Case>,
+    products: &[Option<Product>],
+    id: NodeId,
+) -> Vec<NodeId> {
+    if let Some(case) = cases.get(&id) {
+        return case.operands().collect();
+    }
+    if let Some(product) = products[id.0 as usize] {
+        return vec![product.left, product.right];
+    }
+    verilog_operands(module, module.node(id).kind).collect()
+}
+
+/// A `Mul` of two extensions of one kind, which prints as a multiply of
+/// the values they extend: `$signed(a) * $signed(b)` or `a * b`.
+#[derive(Debug, Clone, Copy)]
+struct Product {
+    signed: bool,
+    left: NodeId,
+    right: NodeId,
+}
+
+/// The product each node prints as, if it is one.
+fn products(module: &Module, canon: &[NodeId]) -> Vec<Option<Product>> {
+    let extension = |id: NodeId| match module.node(canon[id.0 as usize]).kind {
+        NodeKind::Extend { value, signed } => Some((value, signed)),
+        _ => None,
+    };
+    module
+        .nodes
+        .iter()
+        .map(|node| match node.kind {
+            NodeKind::Binary(BinaryOp::Mul, left, right) => {
+                let (left, signed) = extension(left)?;
+                let (right, right_signed) = extension(right)?;
+                (signed == right_signed).then_some(Product {
+                    signed,
+                    left,
+                    right,
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The fewest `Mux` nodes a chain has.
 const CHAIN_LENGTH: usize = 3;
 
@@ -2803,6 +2866,7 @@ fn live(
     module: &Module,
     canon: &[NodeId],
     cases: &HashMap<NodeId, Case>,
+    products: &[Option<Product>],
 ) -> (Vec<bool>, Vec<bool>) {
     let mut live = vec![false; module.nodes.len()];
     let mut memories = vec![false; module.memories.len()];
@@ -2822,10 +2886,7 @@ fn live(
             continue;
         }
         let node = module.node(id);
-        let operands: Vec<NodeId> = match cases.get(&id) {
-            Some(case) => case.operands().collect(),
-            None => verilog_operands(module, node.kind).collect(),
-        };
+        let operands = operands(module, cases, products, id);
         let operands = operands.into_iter().chain(edge_operand(module, node));
         stack.extend(operands.map(|operand| canon[operand.0 as usize]));
         if let NodeKind::MemRead { memory, .. } = node.kind
@@ -3271,6 +3332,7 @@ fn nesting(
             printing.emitted(id)
                 && temporary_kind(module, literals, id)
                 && !printing.cases.contains_key(&id)
+                && printing.products[index].is_none()
                 && printing.readers[index] == 1
                 && printing.taker[index].is_none()
                 && printing.assigned[index].is_none()
@@ -3514,6 +3576,16 @@ impl Printed {
         self.wrapped(parenthesized)
     }
 
+    /// The text as an operand of an unsigned product, which Verilog widens
+    /// to the product's width: an operator inside `$unsigned( )`, whose
+    /// argument keeps its own width.
+    fn own_width(self) -> String {
+        match self.top {
+            Top::Primary => self.text,
+            _ => format!("$unsigned({})", self.text),
+        }
+    }
+
     /// The text as the condition or the `then` arm of a `?:`.
     fn choice(self) -> String {
         let parenthesized = self.top == Top::Choice;
@@ -3751,6 +3823,19 @@ impl<'p> Printer<'p> {
                 Printed {
                     text: format!("$signed({left}) {} $signed({right})", op.token()),
                     top: Top::Infix(op),
+                }
+            }
+            NodeKind::Binary(BinaryOp::Mul, ..)
+                if let Some(product) = self.printing.products[id.0 as usize] =>
+            {
+                let (left, right) = (self.value(product.left), self.value(product.right));
+                let text = match product.signed {
+                    true => format!("$signed({}) * $signed({})", left.text, right.text),
+                    false => format!("{} * {}", left.own_width(), right.own_width()),
+                };
+                Printed {
+                    text,
+                    top: Top::Infix(Infix::Mul),
                 }
             }
             NodeKind::Binary(op @ (BinaryOp::DivS | BinaryOp::RemS), left, right) => {
@@ -4357,6 +4442,115 @@ mod tests {
         assert!(out.contains("= $signed(a_u) < $signed(b_u);"), "{out}");
         assert!(out.contains("= c < d;"), "{out}");
         assert!(out.contains("= $signed(b_u) < $signed(a_u);"), "{out}");
+    }
+
+    #[test]
+    fn a_product_multiplies_the_values_its_operands_extend() {
+        let out = verilog(
+            "module M(a: in s<18>, b: in s<18>, c: in u<16>, d: in u<16>, e: in s<25>)
+                -> (p: out s<36>, q: out u<32>, m: out s<43>, r: out s<35>, k: out s<23>) {
+                p = a * b;
+                q = c * d;
+                m = e * a;
+                r = a * (c as s<17>);
+                k = a * (-5 as s<5>);
+            }",
+        );
+        assert!(
+            out.contains("assign p = $signed(a_u) * $signed(b_u);"),
+            "{out}"
+        );
+        assert!(out.contains("assign q = c * d;"), "{out}");
+        assert!(
+            out.contains("assign m = $signed(e_u) * $signed(a_u);"),
+            "{out}"
+        );
+        assert!(
+            out.contains("assign r = $signed(a_u) * $signed({1'b0, c});"),
+            "{out}"
+        );
+        // A constant under a sign extension needs no wire for a select.
+        assert!(
+            out.contains("assign k = $signed(a_u) * $signed(5'h1b);"),
+            "{out}"
+        );
+        assert!(!out.contains("a_u[17]"), "{out}");
+        assert!(!out.contains("5'h1b;"), "{out}");
+    }
+
+    #[test]
+    fn a_product_never_prints_inside_another_expression() {
+        let out = verilog(
+            "module M(a: in s<16>, b: in s<16>, c: in u<8>, d: in u<8>, en: in bool)
+                -> (y: out u<17>, z: out s<32>) {
+                y = (c * d) + 1;
+                reg acc: s<32> = 0;
+                acc.next = if en { a * b } else { acc };
+                z = acc;
+            }",
+        );
+        assert!(out.contains("wire [15:0] y_t0 = c * d;"), "{out}");
+        assert!(
+            out.contains("assign y = {1'b0, y_t0} + {1'b0, 16'd1};"),
+            "{out}"
+        );
+        let line = out
+            .lines()
+            .find(|line| line.ends_with(" = $signed(a_u) * $signed(b_u);"))
+            .unwrap_or_else(|| panic!("{out}"));
+        let wire = line.trim().strip_prefix("wire [31:0] ").unwrap();
+        let wire = wire
+            .strip_suffix(" = $signed(a_u) * $signed(b_u);")
+            .unwrap();
+        assert!(out.contains(&format!("acc <= en ? {wire} : acc;")), "{out}");
+    }
+
+    #[test]
+    fn an_operator_under_an_unsigned_product_keeps_its_width() {
+        let out = verilog(
+            "module M(c: in u<8>, d: in u<8>) -> (y: out u<16>, z: out u<16>) {
+                y = (c +% d) * d;
+                z = !c * d;
+            }",
+        );
+        assert!(out.contains("assign y = $unsigned(c + d) * d;"), "{out}");
+        assert!(out.contains("assign z = $unsigned(~c) * d;"), "{out}");
+    }
+
+    #[test]
+    fn a_signed_output_takes_a_product_only_it_reads() {
+        let out = verilog(
+            "module M(a: in s<8>, b: in s<8>) -> (p: out s<16>, s: out s<16>, lt: out bool) {
+                p = a * b;
+                s = a * a;
+                lt = (a * b).bits() < (a * a).bits();
+            }",
+        );
+        assert!(
+            out.contains("wire [15:0] p_t0 = $signed(a_u) * $signed(b_u);"),
+            "{out}"
+        );
+        assert!(out.contains("assign p = $signed(p_t0);"), "{out}");
+        assert!(out.contains("assign lt = p_t0 < s_t0;"), "{out}");
+
+        let out = verilog("module M(a: in s<8>, b: in s<8>) -> (p: out s<16>) { p = a * b; }");
+        assert!(
+            out.contains("assign p = $signed(a_u) * $signed(b_u);"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_multiply_of_mixed_extensions_is_not_a_product() {
+        let out = verilog(
+            "module M(a: in s<8>, c: in u<8>) -> (y: out s<16>) {
+                y = (a as s<16>) *% (c as s<16>);
+            }",
+        );
+        assert!(
+            out.contains("assign y = $signed({{8{a_u[7]}}, a_u} * {8'd0, c});"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -6402,10 +6596,7 @@ b
                 y = (a * b).trunc::<8>();
             }",
         );
-        assert!(
-            out.contains("    wire [15:0] y_t0 = {8'd0, a} * {8'd0, b};\n"),
-            "{out}"
-        );
+        assert!(out.contains("    wire [15:0] y_t0 = a * b;\n"), "{out}");
         assert!(out.contains("    assign x = y ^ 8'd1;\n"), "{out}");
         assert!(out.contains("    assign y = y_t0[7:0];\n"), "{out}");
     }

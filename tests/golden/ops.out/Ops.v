@@ -28,6 +28,7 @@ module Ops (
     /* verilator lint_off UNUSEDSIGNAL */
     wire [8:0] y1_t2 = y1_t0 - y1_t1;
     /* verilator lint_on UNUSEDSIGNAL */
+    wire [16:0] y1_t3 = $unsigned(y1_t0 + y1_t1) * y1_t2[7:0];
     wire q_t0 = d_u == 8'd0;
     wire [8:0] q_t1 = {{1{c_u[7]}}, c_u};
     wire [8:0] q_t2 = {{1{d_u[7]}}, d_u};
@@ -40,7 +41,7 @@ module Ops (
     wire [15:0] y4_t0 = {a, b} >> n;
     /* verilator lint_on UNUSEDSIGNAL */
     assign y0 = y0_t0 ? (a + b) >> n : (a - b) << n;
-    assign y1 = {1'b0, {8'd0, y1_t0 + y1_t1} * {9'd0, y1_t2[7:0]}} + {1'b0, {9'd0, a}};
+    assign y1 = {1'b0, y1_t3} + {1'b0, {9'd0, a}};
     assign y2 = $signed($unsigned($signed(q[7:0] + r) >>> n));
     assign y3 = (y0_t0 != (a < b)) | (($signed(d_u) <= $signed(c_u)) & (a <= b));
     assign y4 = y4_t0[11:4] ^ ({b[7:4], a[3:0]} + ({a[n], 7'd0} | b >> 1));

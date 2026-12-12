@@ -20,7 +20,7 @@ module mul_add (
     inc__T_u17 inc_1 (.clk(clk), .x(s_s2), .out(inc_1_out));
     wire [3:0] c_u = $unsigned(c);
     wire [16:0] r = inc_1_out;
-    wire [15:0] p = {8'd0, a} * {8'd0, b};
+    wire [15:0] p = a * b;
     wire [7:0] n = inc_0_out;
     wire [16:0] s = {1'b0, p_s1} + {1'b0, {8'd0, n}};
     always @(posedge clk) begin

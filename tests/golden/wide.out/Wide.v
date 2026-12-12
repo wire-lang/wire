@@ -8,6 +8,6 @@ module Wide (
     output wire top
 );
     assign sum = {1'b0, a} + {1'b0, b};
-    assign product = {64'd0, a} * {64'd0, b};
+    assign product = a * b;
     assign top = product[127];
 endmodule

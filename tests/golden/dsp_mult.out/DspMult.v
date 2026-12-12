@@ -28,6 +28,7 @@ module DspMult (
     wire [15:0] input_a_tdata_u = $unsigned(input_a_tdata);
     wire [15:0] input_b_tdata_u = $unsigned(input_b_tdata);
     wire transfer = output_tvalid & output_tready;
+    wire [31:0] product_t0 = $signed(a1) * $signed(b1);
     always @(posedge clk) begin
         if (rst) begin
             a0 <= 16'd0;
@@ -41,7 +42,7 @@ module DspMult (
             a1 <= transfer ? a0 : a1;
             b0 <= transfer ? input_b_tdata_u : b0;
             b1 <= transfer ? b0 : b1;
-            product <= transfer ? {{16{a1[15]}}, a1} * {{16{b1[15]}}, b1} : product;
+            product <= transfer ? product_t0 : product;
             result <= transfer ? product : result;
         end
     end

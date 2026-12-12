@@ -839,6 +839,54 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn products_match_verilator() {
+        // Half of all stimuli are 0, 1, all ones or the most negative value.
+        differential(
+            "module Pass(x: in s<36>) -> (y: out s<36>) { y = x; }
+            enum Op { Mul, Add, Zero }
+            #[top]
+            module Products(a: in s<18>, b: in s<18>, c: in u<16>, d: in u<16>, e: in s<25>,
+                w: in u<40>, x: in u<40>, g: in u<64>, h: in u<64>, acc: in s<48>,
+                s1: in s<1>, s2: in s<1>, en: in bool, op: in Op) -> (
+                p: out s<36>, q: out u<32>, r: out s<35>, k: out s<23>, m: out s<43>,
+                t: out s<20>, l: out s<48>, wide: out u<80>, w128: out u<128>, tr: out s<30>,
+                sq: out s<36>, lt: out bool, sum: out u<32>, inv: out u<32>, one: out s<2>,
+                held: out s<36>, big: out s<40>, ubig: out u<40>, passed: out s<36>,
+                alu: out u<32>,
+            ) {
+                big = (a as s<40>) *% (b as s<40>);
+                ubig = (c as u<40>) *% (d as u<40>);
+                passed = Pass(x: a * b);
+                alu = match op {
+                    Op::Mul => c * d,
+                    Op::Add => (c + d) as u<32>,
+                    Op::Zero => 0,
+                };
+                p = a * b;
+                q = c * d;
+                r = a * (c as s<17>);
+                k = a * (-5 as s<5>);
+                m = e * a;
+                t = (a * b)[35:16].reinterpret::<s<20>>();
+                l = acc +% ((a * b) as s<48>);
+                wide = w * x;
+                w128 = g * h;
+                tr = (a as s<30>) *% (b as s<30>);
+                sq = a * a;
+                lt = (a * b).bits() < (a * a).bits();
+                sum = ((c +% d) * d) +% (c * d);
+                inv = !c * d;
+                one = s1 * s2;
+                reg product: s<36> = 0;
+                product.next = if en { a * b } else { product };
+                held = product;
+            }",
+            1000,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn nested_expressions_match_verilator() {
         differential(
             "module Nested(a: in u<8>, b: in u<8>, c: in u<8>, n: in u<3>, i: in u<3>,
