@@ -7,7 +7,7 @@ use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::ast::{self, PatternKind};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, NodeId, NodeKind, ObservedKind};
+use crate::ir::{BinaryOp, NodeId, NodeKind};
 use crate::lexer::{IntLiteral, Symbol};
 use crate::source::Span;
 
@@ -18,7 +18,7 @@ use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::types::{Form, Part, Ty};
 use super::unused::{Cover, Reads, unreachable_arm};
 use super::value;
-use super::{Control, Lowerer, Value, duplicate};
+use super::{Lowerer, Value, duplicate};
 
 /// A pattern checked against a type.
 #[derive(Debug, Clone)]
@@ -88,10 +88,10 @@ struct DeferredArm<'e> {
     path: Vec<(NodeId, bool)>,
 }
 
-/// Removes the observations whose indices are in `ranges`.
-fn drop_observed<T>(observed: &mut Vec<T>, ranges: &[std::ops::Range<usize>]) {
+/// Removes the decisions whose indices are in `ranges`.
+fn drop_decisions<T>(decisions: &mut Vec<T>, ranges: &[std::ops::Range<usize>]) {
     let mut index = 0;
-    observed.retain(|_| {
+    decisions.retain(|_| {
         let keep = !ranges.iter().any(|range| range.contains(&index));
         index += 1;
         keep
@@ -778,15 +778,13 @@ impl<'a> Lowerer<'a, '_> {
     /// What selects `arm` among the arms left: its pattern's condition and,
     /// where that holds, its guard, with the arm's bindings in scope. `None`
     /// if it takes every value that reaches it, as the `last` arm does
-    /// without a guard. In a statement, the pattern's condition and the
-    /// guard are observed.
+    /// without a guard.
     fn arm_test(
         &mut self,
         arm: &ast::MatchArm,
         checked: &Checked,
         scrutinee: Value,
         last: bool,
-        control: Control,
     ) -> ElabResult<Option<NodeId>> {
         let span = arm.pattern.span;
         let test = if last && arm.guard.is_none() {
@@ -795,15 +793,15 @@ impl<'a> Lowerer<'a, '_> {
             self.condition(&checked.pat, scrutinee, span)
         };
         if let Some(test) = test {
-            self.decide(test, ObservedKind::Test, span, control);
+            self.decide(test, span);
         }
         let Some(guard) = &arm.guard else {
             return Ok(test);
         };
         let Some(test) = test else {
-            return self.lower_guard(guard, control).map(Some);
+            return self.lower_guard(guard).map(Some);
         };
-        let guard = self.on_path(test, true, |this| this.lower_guard(guard, control))?;
+        let guard = self.on_path(test, true, |this| this.lower_guard(guard))?;
         let unmatched = self.push_const(Bits::from_bool(false), span);
         let select = NodeKind::Mux {
             select: test,
@@ -813,11 +811,11 @@ impl<'a> Lowerer<'a, '_> {
         Ok(Some(self.push(select, 1, span)))
     }
 
-    /// A guard that reads hardware, as a `bool`, observed in a statement.
-    fn lower_guard(&mut self, guard: &ast::Expr, control: Control) -> ElabResult<NodeId> {
+    /// A guard that reads hardware, as a `bool`.
+    fn lower_guard(&mut self, guard: &ast::Expr) -> ElabResult<NodeId> {
         let lowered = self.lower_expr(guard, Some(Ty::Bool))?;
         self.expect_type(lowered, Ty::Bool, guard.span)?;
-        self.decide(lowered.node, ObservedKind::Guard, guard.span, control);
+        self.decide(lowered.node, guard.span);
         Ok(lowered.node)
     }
 
@@ -847,12 +845,12 @@ impl<'a> Lowerer<'a, '_> {
         };
         let mut deferred = Vec::new();
         // Each arm runs where no earlier arm matched. Those after one that
-        // takes every value never run, so nothing in them is observed.
+        // takes every value never run, so nothing in them decides anything.
         let depth = self.path.len();
         let mut reached = None;
-        let mut observed = Vec::new();
+        let mut decided = Vec::new();
         for (index, (arm, checked)) in arms.iter().zip(&checked).enumerate() {
-            let start = self.observed.len();
+            let start = self.decisions.len();
             let bindings = self.arm_values(checked, value)?;
             let mark = self.open_locals();
             for (name, value) in &bindings {
@@ -861,7 +859,7 @@ impl<'a> Lowerer<'a, '_> {
             let last = index + 1 == arms.len();
             let arm_value = match index < typed {
                 true => self
-                    .arm_test(arm, checked, value, last, Control::Expression)
+                    .arm_test(arm, checked, value, last)
                     .map(|test| (test, None)),
                 false => self
                     .lower_arm(arm, checked, value, last, ty.or(expected))
@@ -896,28 +894,28 @@ impl<'a> Lowerer<'a, '_> {
                 ty.get_or_insert(body.ty);
             }
             lowered.push((test, body));
-            observed.push((index, start..self.observed.len()));
+            decided.push((index, start..self.decisions.len()));
 
             if index == typed {
                 let ty = ty.expect("the arm has a type of its own");
                 for arm in std::mem::take(&mut deferred) {
-                    let start = self.observed.len();
+                    let start = self.decisions.len();
                     let body = self
                         .lower_deferred_arm(&arm, ty)
                         .inspect_err(|_| self.path.truncate(depth))?;
                     lowered[arm.index].1 = Some(body);
-                    observed.push((arm.index, start..self.observed.len()));
+                    decided.push((arm.index, start..self.decisions.len()));
                 }
             }
         }
         self.path.truncate(depth);
         if let Some(reached) = reached {
-            let unreached: Vec<_> = observed
+            let unreached: Vec<_> = decided
                 .into_iter()
                 .filter(|(index, _)| *index > reached)
                 .map(|(_, range)| range)
                 .collect();
-            drop_observed(&mut self.observed, &unreached);
+            drop_decisions(&mut self.decisions, &unreached);
         }
         let lowered: Vec<(Option<NodeId>, Value)> = lowered
             .into_iter()
@@ -990,7 +988,7 @@ impl<'a> Lowerer<'a, '_> {
             }
             let arm_value = match index < typed {
                 true => guard
-                    .map(|guard| self.lower_guard(guard, Control::Expression))
+                    .map(|guard| self.lower_guard(guard))
                     .transpose()
                     .map(|guard| (guard, None)),
                 false => self
@@ -1105,9 +1103,7 @@ impl<'a> Lowerer<'a, '_> {
         body: &ast::Expr,
         expected: Option<Ty>,
     ) -> ElabResult<(Option<NodeId>, Value)> {
-        let guard = guard
-            .map(|guard| self.lower_guard(guard, Control::Expression))
-            .transpose()?;
+        let guard = guard.map(|guard| self.lower_guard(guard)).transpose()?;
         let body = match guard {
             Some(guard) => self.on_path(guard, true, |this| this.lower_expr(body, expected))?,
             None => self.lower_expr(body, expected)?,
@@ -1124,7 +1120,7 @@ impl<'a> Lowerer<'a, '_> {
         last: bool,
         expected: Option<Ty>,
     ) -> ElabResult<(Option<NodeId>, Value)> {
-        let test = self.arm_test(arm, checked, scrutinee, last, Control::Expression)?;
+        let test = self.arm_test(arm, checked, scrutinee, last)?;
         let body = match test {
             Some(test) => self.on_path(test, true, |this| this.lower_expr(&arm.body, expected))?,
             None => self.lower_expr(&arm.body, expected)?,
@@ -1172,7 +1168,7 @@ impl<'a> Lowerer<'a, '_> {
         self.comb().scopes.push(scope);
         let guard = chained.arm.guard.as_ref();
         let guard = guard.expect("an alternative's guard reads hardware");
-        let select = self.lower_guard(guard, Control::Statement)?;
+        let select = self.lower_guard(guard)?;
 
         let before = self.comb().env.clone();
         let held = self.comb().held.clone();
@@ -1242,7 +1238,7 @@ impl<'a> Lowerer<'a, '_> {
             .map(|(name, value)| (name, Local::Value(value)))
             .collect();
         self.comb().scopes.push(scope);
-        let select = self.arm_test(arm, checked, scrutinee, rest.is_empty(), Control::Statement)?;
+        let select = self.arm_test(arm, checked, scrutinee, rest.is_empty())?;
 
         let before = self.comb().env.clone();
         let held = self.comb().held.clone();
@@ -1258,12 +1254,12 @@ impl<'a> Lowerer<'a, '_> {
 
         let Some(select) = select else {
             // The arms after one that takes every value are checked, but
-            // never run, so nothing in them is observed or read.
+            // never run, so nothing in them decides or reads anything.
             if !rest.is_empty() {
-                let reached = self.observed.len();
+                let reached = self.decisions.len();
                 let reads = self.read_state();
                 self.lower_comb_arms(rest, scrutinee, span)?;
-                self.observed.truncate(reached);
+                self.decisions.truncate(reached);
                 self.restore_reads(reads);
             }
             let comb = self.comb();

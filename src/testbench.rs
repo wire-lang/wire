@@ -1550,6 +1550,34 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn poisoned_statement_conditions_match_verilator() {
+        // `loose` is poison until the first `go`. Until then the statements
+        // that decide on it make what they assign poison.
+        differential(
+            "domain Free { clock: clk }
+            module Decode(go: in u<3>, d: in u<4>) -> (kind: out u<8>, picked: out u<8>) @Free {
+                let load = go == 0;
+                reg loose: u<4>;
+                loose.next = if load { d } else { loose };
+                comb {
+                    kind = 0;
+                    match loose[1:0] {
+                        0b00 => { kind = 10; }
+                        0b01 if loose[2] => { kind = 11; }
+                        _ => {
+                            if loose[3] { kind = 12; }
+                        }
+                    }
+                    picked = 1;
+                    if load { picked = kind; }
+                }
+            }",
+            200,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn registers_without_reset_values_match_verilator() {
         differential(
             "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }
@@ -2517,7 +2545,7 @@ pub(crate) mod tests {
             }
 
             pipeline mix(a: u<8>, b: s<4>, sel: bool) -> Pair latency 3 {
-                // `sel` is observed in stage 0, where it is defined from the first cycle.
+                // `sel` selects in stage 0, where it is defined from the first cycle.
                 let wide = inc(a) ++ a;
                 let n = -b;
                 let lo = if sel { wide[11:4] } else { a ^ wide[7:0] };

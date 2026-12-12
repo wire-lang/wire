@@ -16,8 +16,6 @@ use super::system::{Binary, Sort, System, TermId, Unary};
 /// A check the simulator makes before an edge, which can fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
-    /// Poison at the observed value of this index.
-    Observed(usize),
     /// A poisoned enable of a write port.
     WriteEnable { memory: usize, port: usize },
     /// A poisoned address of an enabled write port.
@@ -1089,15 +1087,6 @@ impl<'m> Builder<'m> {
             }
             None => self.system.bool(true),
         };
-
-        for (index, observed) in self.module.observed.iter().enumerate() {
-            self.reader();
-            let runs = self.path_runs(&observed.path);
-            let mask = self.mask(observed.node);
-            let poisoned = self.system.any(mask);
-            let fails = self.system.all_of(&[checked, runs, poisoned]);
-            self.failures.push((Failure::Observed(index), fails));
-        }
 
         for (memory, definition) in self.module.memories.iter().enumerate() {
             for (port, write) in definition.writes.iter().enumerate() {

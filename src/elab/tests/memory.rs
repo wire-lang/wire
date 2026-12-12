@@ -215,7 +215,7 @@ fn poison_at_memory_ports_is_observed() {
         Some((Observation::WriteAddress, "m.write(r, wd)"))
     );
 
-    // The enable's poison comes from a condition, which is observed first.
+    // The enable's poison comes from the condition the write runs under.
     let enable = program(
         "reg r: bool; r.next = r; #[read(async)] mem m: [u<8>; 4] = [1, 2, 3, 4];
         comb { if r { m.write(wa, wd); } }
@@ -223,7 +223,7 @@ fn poison_at_memory_ports_is_observed() {
     );
     assert_eq!(
         observation(&enable, [0, 0, 0, 2]),
-        Some((Observation::Condition, "r"))
+        Some((Observation::WriteEnable, "m.write(wa, wd)"))
     );
 
     // A read address is not observed. Its poison is, where a write uses it.

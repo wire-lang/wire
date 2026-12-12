@@ -2,9 +2,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, UnaryOperator};
 use crate::bits::Bits;
-use crate::ir::{
-    BinaryOp, DomainId, NodeId, NodeKind, ObservedKind, ReduceOp, ResetPolarity, ShiftKind,
-};
+use crate::ir::{BinaryOp, DomainId, NodeId, NodeKind, ReduceOp, ResetPolarity, ShiftKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
@@ -21,7 +19,7 @@ use super::generics::{argument_span, uninferred};
 use super::types::{
     Part, Ty, array_type, integer, lower_type, named_type, tuple_type, width_argument,
 };
-use super::{Control, Lowerer, Value, is_next};
+use super::{Lowerer, Value, is_next};
 
 /// Whether `value` is or holds a comptime integer, which has no width of its own.
 fn holds_integer(value: &Comptime) -> bool {
@@ -297,12 +295,7 @@ impl<'a> Lowerer<'a, '_> {
 
                 let select = self.lower_expr(condition, Some(Ty::Bool))?;
                 self.expect_type(select, Ty::Bool, condition.span)?;
-                self.decide(
-                    select.node,
-                    ObservedKind::Condition,
-                    condition.span,
-                    Control::Expression,
-                );
+                self.decide(select.node, condition.span);
 
                 // A `then` branch without a type of its own takes the `else` branch's.
                 let swapped = expected.is_none()

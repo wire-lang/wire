@@ -327,7 +327,6 @@ pub(super) fn lower_extern<'a>(
         order: Vec::new(),
         constants: Vec::new(),
         memories: Vec::new(),
-        observed: Vec::new(),
         assertions: Vec::new(),
         instances: Vec::new(),
         summary,

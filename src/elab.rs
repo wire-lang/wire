@@ -33,8 +33,8 @@ use crate::bits::Bits;
 use crate::elab::generics::{NO_PARAMS, Params, Partial, Unbound, check_no_domains};
 use crate::ir::{
     self, Clocking, ConstId, Design, DomainId, EnumId, Instance, Label, Module, ModuleId,
-    ModuleKind, Node, NodeId, NodeKind, Observed, ObservedKind, Output, Port, ReadDuringWrite,
-    ReadKind, ResetKind, ResetPolarity, Signal as ClockSignal,
+    ModuleKind, Node, NodeId, NodeKind, Output, Port, ReadDuringWrite, ReadKind, ResetKind,
+    ResetPolarity, Signal as ClockSignal,
 };
 use crate::lexer::Symbol;
 use crate::resolve::{FileId, ItemId, Program, Resolver};
@@ -115,21 +115,15 @@ impl Drivers {
     }
 }
 
-/// How a hardware `if` or `match` is written. The condition, arm tests and
-/// guards of a statement are observed. Those of an expression only select
-/// its value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Control {
-    Expression,
-    Statement,
-}
-
-/// A value recorded where the code being lowered runs, and whether the
-/// backends check it for poison.
+/// A condition, arm test or guard of an `if` or `match`, recorded where the
+/// code being lowered runs.
 #[derive(Debug, Clone)]
-struct Recorded {
-    observed: Observed,
-    checked: bool,
+struct Decision {
+    node: NodeId,
+    /// The conditions and tests that must hold for it to run, each with its
+    /// required value.
+    path: Vec<(NodeId, bool)>,
+    span: Span,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -458,9 +452,8 @@ struct Lowerer<'a, 'd> {
     /// Where the code being lowered runs: each condition or arm test with
     /// the value it must hold, outermost first.
     path: Vec<(NodeId, bool)>,
-    /// The observed values, and the conditions, tests and guards of `if`
-    /// and `match` expressions.
-    observed: Vec<Recorded>,
+    /// The conditions, tests and guards of every `if` and `match`.
+    decisions: Vec<Decision>,
     assertions: Vec<ir::Assertion>,
     /// The pipeline whose body is being lowered.
     pipeline: Option<Pipeline>,
@@ -538,7 +531,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             budget,
             loop_span: None,
             path: Vec::new(),
-            observed: Vec::new(),
+            decisions: Vec::new(),
             assertions: Vec::new(),
             locals: Vec::new(),
             function: None,
@@ -1989,7 +1982,6 @@ fn lower<'a>(
         order: Vec::new(),
         constants: Vec::new(),
         memories: Vec::new(),
-        observed: Vec::new(),
         assertions: Vec::new(),
         instances: Vec::new(),
         summary: Vec::new(),
@@ -2254,15 +2246,9 @@ fn lower<'a>(
     let (summary, reset_summary) = schedule::summarize(&lowerer.nodes, &graph, &outputs);
 
     let decisions: Vec<(NodeId, Span)> = lowerer
-        .observed
+        .decisions
         .iter()
-        .map(|recorded| (recorded.observed.node, recorded.observed.span))
-        .collect();
-    let observed = lowerer
-        .observed
-        .into_iter()
-        .filter(|recorded| recorded.checked)
-        .map(|recorded| recorded.observed)
+        .map(|decision| (decision.node, decision.span))
         .collect();
     let module = Module {
         name,
@@ -2281,7 +2267,6 @@ fn lower<'a>(
             .into_iter()
             .map(|slot| slot.memory)
             .collect(),
-        observed,
         assertions: lowerer.assertions,
         instances,
         summary,
@@ -2734,19 +2719,11 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// Records `node`, a condition, arm test or guard of an `if` or `match`
-    /// written as `control`, where the code being lowered runs. Only a
-    /// statement's is checked for poison.
-    fn decide(&mut self, node: NodeId, kind: ObservedKind, span: Span, control: Control) {
-        let checked = control == Control::Statement;
+    /// Records `node`, a condition, arm test or guard of an `if` or `match`,
+    /// where the code being lowered runs.
+    fn decide(&mut self, node: NodeId, span: Span) {
         let (node, path) = self.aligned_path(node);
-        let observed = Observed {
-            node,
-            kind,
-            path,
-            span,
-        };
-        self.observed.push(Recorded { observed, checked });
+        self.decisions.push(Decision { node, path, span });
     }
 
     /// Runs `lower` where `condition` holds `value`.

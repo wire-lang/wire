@@ -213,22 +213,28 @@ fn assumptions_constrain_only_defined_conditions() {
 }
 
 #[test]
-fn poison_at_an_observed_value_fails() {
+fn a_poisoned_condition_fails_only_at_a_write_port() {
     let design = design(
         "module T() -> (y: out u<4>) {
             reg r: bool;
             r.next = r;
             reg n: u<4> = 0;
-            comb { n.next = n; if r { n.next = 1; } }
+            mem m: [u<4>; 2] = [1, 2];
+            comb { n.next = n; if r { n.next = 1; m.write(0, 3); } }
             y = n;
         }",
     );
     let (_, model) = built(&design);
-    let [(Failure::Observed(0), fails)] = model.failures[..] else {
-        panic!("one observed value");
+    let [
+        (Failure::WriteEnable { .. }, enable),
+        (Failure::WriteAddress { .. }, address),
+    ] = model.failures[..]
+    else {
+        panic!("one write port: {:?}", model.failures);
     };
     let witness = with_resets(&model, &[1, 0, 0]);
-    assert_eq!(holding(&model, &witness, fails), [1, 2]);
+    assert_eq!(holding(&model, &witness, enable), [1, 2]);
+    assert_eq!(holding(&model, &witness, address), [] as [usize; 0]);
 }
 
 #[test]
@@ -247,12 +253,11 @@ fn a_poisoned_read_address_fails_only_where_a_write_uses_it() {
     );
     let (_, model) = built(&design);
     let [
-        (Failure::Observed(0), condition),
         (Failure::WriteEnable { .. }, enable),
         (Failure::WriteAddress { .. }, address),
     ] = model.failures[..]
     else {
-        panic!("a condition and a write port: {:?}", model.failures);
+        panic!("one write port: {:?}", model.failures);
     };
 
     let input = position(&model, model.ports[0]);
@@ -261,7 +266,6 @@ fn a_poisoned_read_address_fails_only_where_a_write_uses_it() {
         witness.set_input(step, input, Data::Bits(Bits::from_u64(value, 1)));
     }
     let none: Vec<usize> = Vec::new();
-    assert_eq!(holding(&model, &witness, condition), none);
     assert_eq!(holding(&model, &witness, enable), none);
     assert_eq!(holding(&model, &witness, address), [2]);
 }
@@ -897,7 +901,8 @@ fn observed_poison_is_a_counterexample() {
             reg r: bool;
             r.next = r;
             reg n: u<4> = 0;
-            comb { n.next = n; if r { n.next = 1; } }
+            mem m: [u<4>; 2] = [1, 2];
+            comb { n.next = n; if r { n.next = 1; m.write(0, 3); } }
             y = n;
         }";
     let (lines, passed, _) = formal(source, 4, false);
@@ -907,7 +912,7 @@ fn observed_poison_is_a_counterexample() {
         [
             "        0 ps [Sys]: rst=1",
             "    10000 ps [Sys]: rst=0",
-            "PoisonObserved: the condition is poison at 10000 ps, in cycle 1 of `Sys`",
+            "PoisonObserved: the write enable is poison at 10000 ps, in cycle 1 of `Sys`",
             "formal result: FAILED. counterexample in cycle 1",
         ]
     );

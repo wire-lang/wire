@@ -2044,7 +2044,6 @@ mod tests {
                 nodes,
                 constants: Vec::new(),
                 memories,
-                observed: Vec::new(),
                 assertions: Vec::new(),
                 instances: Vec::new(),
                 summary: Vec::new(),

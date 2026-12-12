@@ -411,10 +411,6 @@ impl Check<'_> {
         };
         let write = |memory: usize, port: usize| self.module.memories[memory].writes[port].span;
         let error = match failure {
-            Failure::Observed(index) => {
-                let observed = &self.module.observed[index];
-                poison(observed.kind.into(), observed.span)
-            }
             Failure::WriteEnable { memory, port } => {
                 poison(Observation::WriteEnable, write(memory, port))
             }

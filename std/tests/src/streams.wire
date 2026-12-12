@@ -115,18 +115,8 @@ module Agree<const DEPTH: uint>(offer: in bool, take: in bool) -> (
     model.dst.ready = take;
     assert a.ready == b.ready, "`src.ready` agrees";
     assert fifo.dst.valid == model.dst.valid, "`dst.valid` agrees";
-    // The condition of an `if` statement is observed, so poison in
-    // `dst.data` while `dst.valid` fails the test instead of skipping the
-    // assertion.
-    let same: bool;
-    comb {
-        if !model.dst.valid || fifo.dst.data == model.dst.data {
-            same = true;
-        } else {
-            same = false;
-        }
-    }
-    assert same, "`dst.data` agrees";
+    // Poison in `dst.data` while `dst.valid` fails the test.
+    assert !model.dst.valid || fifo.dst.data == model.dst.data, "`dst.data` agrees";
     got = sink.got;
     full = !a.ready;
     empty = !fifo.dst.valid;

@@ -609,7 +609,6 @@ impl Builder<'_> {
             order,
             constants: self.constants,
             memories: self.memories,
-            observed: Vec::new(),
             assertions: Vec::new(),
             instances: self.instances,
             summary,

@@ -445,8 +445,8 @@ mod tests {
             module t() {
                 reg r: bool;
                 r.next = r;
-                reg n: u<4> = 0;
-                comb { n.next = n; if r { n.next = 1; } }
+                mem m: [u<4>; 2] = [1, 2];
+                comb { if r { m.write(0, 3); } }
             }";
         assert_eq!(failures(source), ["PoisonObserved"]);
     }
@@ -518,14 +518,14 @@ mod tests {
         assert_eq!(&source[span.start as usize..span.end as usize], "n == 0");
         assert_eq!(diagnostic.labels.len(), 1);
 
-        let assumed = "#[test(cycles = 3)]
+        let statement = "#[test(cycles = 3)]
             module t() {
                 reg r: bool;
                 r.next = r;
                 reg n: u<4> = 0;
-                n.next = if r { assume n == 0; 1 } else { 2 };
+                comb { n.next = n; if r { assume n == 0; } }
             }";
-        assert_eq!(failures(assumed), ["AssertionNotChecked"]);
+        assert_eq!(failures(statement), ["AssertionNotChecked"]);
     }
 
     #[test]

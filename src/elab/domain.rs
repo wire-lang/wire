@@ -1084,9 +1084,9 @@ impl Lowerer<'_, '_> {
             mark(assertion.condition);
             assertion.path.iter().for_each(|&(node, _)| mark(node));
         }
-        for observed in self.observed.iter().map(|recorded| &recorded.observed) {
-            mark(observed.node);
-            observed.path.iter().for_each(|&(node, _)| mark(node));
+        for decision in &self.decisions {
+            mark(decision.node);
+            decision.path.iter().for_each(|&(node, _)| mark(node));
         }
 
         // A choice used elsewhere is an ordinary node, and so are the choices it reads.

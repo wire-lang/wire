@@ -233,7 +233,6 @@ impl Design {
             order: Vec::new(),
             constants: Vec::new(),
             memories: Vec::new(),
-            observed: Vec::new(),
             assertions: Vec::new(),
             instances: Vec::new(),
             summary: top.summary.clone(),
@@ -317,17 +316,6 @@ impl Design {
                     })
                     .collect(),
                 ..memory.clone()
-            }
-        }));
-        flat.observed.extend(module.observed.iter().map(|observed| {
-            Observed {
-                node: at(observed.node),
-                path: observed
-                    .path
-                    .iter()
-                    .map(|&(node, value)| (at(node), value))
-                    .collect(),
-                ..observed.clone()
             }
         }));
         flat.assertions
@@ -497,8 +485,6 @@ pub struct Module {
     pub order: Vec<NodeId>,
     pub constants: Vec<Bits>,
     pub memories: Vec<Memory>,
-    /// The values the simulator checks for poison, besides write ports.
-    pub observed: Vec<Observed>,
     pub assertions: Vec<Assertion>,
     pub instances: Vec<Instance>,
     /// For each output, the inputs it reads combinationally, ascending.
@@ -812,16 +798,6 @@ pub struct WritePort {
     pub span: Span,
 }
 
-/// A value that must not hold poison where it runs.
-#[derive(Debug, Clone)]
-pub struct Observed {
-    pub node: NodeId,
-    pub kind: ObservedKind,
-    /// Where it runs: each node must hold the given value.
-    pub path: Vec<(NodeId, bool)>,
-    pub span: Span,
-}
-
 /// An `assert`, `assume` or `cover` with a hardware condition.
 #[derive(Debug, Clone)]
 pub struct Assertion {
@@ -854,16 +830,6 @@ impl AssertionKind {
             Self::Cover => "cover",
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObservedKind {
-    /// The condition of an `if`.
-    Condition,
-    /// Whether the pattern of a `match` arm matches.
-    Test,
-    /// A `match` guard.
-    Guard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

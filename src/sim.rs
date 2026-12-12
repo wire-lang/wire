@@ -7,8 +7,8 @@ use std::path::Path;
 
 use crate::bits::Bits;
 use crate::ir::{
-    Assertion, AssertionKind, Design, Domain, DomainId, Module, NodeId, ObservedKind, Placement,
-    ResetKind, ResetPolarity,
+    Assertion, AssertionKind, Design, Domain, DomainId, Module, NodeId, Placement, ResetKind,
+    ResetPolarity,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
@@ -135,9 +135,6 @@ fn placed(
 /// What held poison where the simulator observes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Observation {
-    Condition,
-    Test,
-    Guard,
     WriteEnable,
     WriteAddress,
 }
@@ -145,22 +142,9 @@ pub enum Observation {
 impl std::fmt::Display for Observation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Condition => "the condition",
-            Self::Test => "the test of this `match` arm",
-            Self::Guard => "the guard",
             Self::WriteEnable => "the write enable",
             Self::WriteAddress => "the write address",
         })
-    }
-}
-
-impl From<ObservedKind> for Observation {
-    fn from(kind: ObservedKind) -> Self {
-        match kind {
-            ObservedKind::Condition => Self::Condition,
-            ObservedKind::Test => Self::Test,
-            ObservedKind::Guard => Self::Guard,
-        }
     }
 }
 
@@ -508,7 +492,7 @@ impl Simulator {
         Ok(())
     }
 
-    /// Moves to the next active edge, checks the observed values and commits
+    /// Moves to the next active edge, checks its write ports and assertions and commits
     /// every domain with an edge then. Returns those domains.
     fn advance(&mut self) -> Result<Vec<DomainId>, SimError> {
         let (time, edges) = self.next_edge().expect("the top uses a domain");
@@ -541,10 +525,8 @@ impl Simulator {
         Ok(edges)
     }
 
-    /// Checks the observed values, write ports and assertions of the domains
-    /// in `edges` whose reset is deasserted, and counts their covers' hits.
-    /// A value without a domain is checked if any of them is, and counts
-    /// as in the first.
+    /// Checks the write ports and assertions of the domains in `edges`
+    /// whose reset is deasserted, and counts their covers' hits.
     fn observe(&mut self, edges: &[DomainId]) -> Result<(), SimError> {
         let checked: Vec<DomainId> = edges
             .iter()
@@ -554,18 +536,8 @@ impl Simulator {
         for domain in &checked {
             self.checked[domain.0 as usize] += 1;
         }
-        let Some(&first) = checked.first() else {
+        if checked.is_empty() {
             return Ok(());
-        };
-
-        for observed in &self.module.observed {
-            let domain = self.module.node(observed.node).domain.unwrap_or(first);
-            if !checked.contains(&domain) || self.runs(&observed.path) != Some(true) {
-                continue;
-            }
-            if !self.engine.is_defined(observed.node) {
-                return Err(self.observed(observed.kind.into(), observed.span, domain));
-            }
         }
 
         for memory in &self.module.memories {

@@ -154,29 +154,47 @@ fn reading(body: &str) -> String {
     )
 }
 
-#[test]
-fn poisoned_statement_conditions_stop_the_simulation() {
-    let source = checked("comb { q.next = 1; if r { q.next = 2; } }");
-    assert_eq!(
-        observed(&source, &[], 3),
-        Some((Observation::Condition, "r", 0))
-    );
-
-    let design = lower_source(&source).unwrap();
+/// `y` of `source` after one edge of its first domain with `inputs` held.
+fn after_an_edge(source: &str, inputs: &[(&str, u64)]) -> Value {
+    assert_eq!(observed(source, inputs, 1), None, "{source}");
+    let design = lower_source(source).unwrap();
     let mut simulator = Simulator::new(&design);
-    let error = simulator
-        .step(design.top().clocked_domains()[0])
-        .unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "the condition is poison at 0 ps, in cycle 0 of `Sys`"
-    );
+    for &(name, value) in inputs {
+        let port = design
+            .top()
+            .inputs
+            .iter()
+            .find(|port| port.name.as_str() == name);
+        let width = port.expect("an input of the top").width;
+        simulator.set(name, Bits::from_u64(value, width)).unwrap();
+    }
+    simulator.step(design.top().clocked_domains()[0]).unwrap();
+    simulator.peek("y").unwrap()
+}
 
-    let otherwise = checked("comb { if r { q.next = 1; } else { q.next = 2; } }");
-    assert_eq!(
-        observed(&otherwise, &[], 3),
-        Some((Observation::Condition, "r", 0))
-    );
+fn four(value: u64) -> Value {
+    Value::defined(Bits::from_u64(value, 4))
+}
+
+#[test]
+fn poisoned_statement_conditions_make_what_they_assign_poison() {
+    for body in [
+        "comb { q.next = 1; if r { q.next = 2; } }",
+        "comb { if r { q.next = 1; } else { q.next = 2; } }",
+        "comb { if r { q.next = 1; } else { q.next = 1; } }",
+    ] {
+        let source = checked(body);
+        assert_eq!(observed(&source, &[], 3), None, "{body}");
+        assert_eq!(after_an_edge(&source, &[]), Value::poison(4), "{body}");
+    }
+
+    let defined = checked("comb { q.next = 1; if v { q.next = 2; } }");
+    assert_eq!(after_an_edge(&defined, &[("v", 1)]), four(2));
+
+    // What neither branch assigns keeps its value.
+    let other =
+        checked("reg k: bool = false; comb { q.next = 5; k.next = k; if r { k.next = !k; } }");
+    assert_eq!(after_an_edge(&other, &[]), four(5));
 }
 
 #[test]
@@ -210,21 +228,18 @@ fn poisoned_expressions_make_their_value_poison() {
 }
 
 #[test]
-fn poison_from_an_expression_is_observed_where_a_statement_uses_it() {
+fn poison_from_an_expression_passes_through_a_statement() {
     let masked = checked(
         "let t: u<4> = match r { true => 1, false => 2 };
         q.next = if v { t } else { 0 };",
     );
-    assert_eq!(observed(&masked, &[("v", 0)], 4), None);
+    assert_eq!(after_an_edge(&masked, &[("v", 0)]), four(0));
 
     let tested = checked(
         "let t: u<4> = if r { 1 } else { 2 };
         comb { q.next = 0; if t == 1 { q.next = 1; } }",
     );
-    assert_eq!(
-        observed(&tested, &[], 4),
-        Some((Observation::Condition, "t == 1", 0))
-    );
+    assert_eq!(after_an_edge(&tested, &[]), Value::poison(4));
 }
 
 #[test]
@@ -271,72 +286,57 @@ fn one_poisoned_address_bit_makes_the_whole_read_poison() {
 }
 
 #[test]
-fn conditions_are_observed_only_where_they_run() {
+fn a_poisoned_condition_matters_only_where_it_runs() {
     let nested = checked("comb { q.next = 0; if v { if r { q.next = 1; } } }");
-    assert_eq!(observed(&nested, &[("v", 0)], 4), None);
-    assert_eq!(
-        observed(&nested, &[("v", 1)], 4),
-        Some((Observation::Condition, "r", 0))
-    );
+    assert_eq!(after_an_edge(&nested, &[("v", 0)]), four(0));
+    assert_eq!(after_an_edge(&nested, &[("v", 1)]), Value::poison(4));
 
     let otherwise =
         checked("comb { if v { q.next = 3; } else if r { q.next = 1; } else { q.next = 2; } }");
-    assert_eq!(observed(&otherwise, &[("v", 1)], 4), None);
-    assert!(observed(&otherwise, &[("v", 0)], 4).is_some());
+    assert_eq!(after_an_edge(&otherwise, &[("v", 1)]), four(3));
+    assert_eq!(after_an_edge(&otherwise, &[("v", 0)]), Value::poison(4));
 }
 
 #[test]
-fn match_arms_observe_what_their_patterns_test() {
+fn match_arms_are_poison_where_a_bit_their_patterns_compare_is() {
     let scrutinee = checked(
         "let x: u<2> = if v { s } else { dontcare };
         comb { match x { 0 => { q.next = 1; } 1 => { q.next = 2; } _ => { q.next = 3; } } }",
     );
-    assert_eq!(observed(&scrutinee, &[("v", 1)], 4), None);
-    assert_eq!(
-        observed(&scrutinee, &[("v", 0)], 4),
-        Some((Observation::Test, "0", 0))
-    );
+    assert_eq!(after_an_edge(&scrutinee, &[("v", 1)]), four(1));
+    assert_eq!(after_an_edge(&scrutinee, &[("v", 0)]), Value::poison(4));
 
-    // `Some(_)` compares only the tag, so a poisoned payload is not observed.
+    // `Some(_)` compares only the tag, so a poisoned payload changes nothing.
     let payload = checked(
         "let o: Opt = if v { Opt::Some(dontcare) } else { Opt::None };
         comb { match o { Opt::Some(_) => { q.next = 1; } Opt::None => { q.next = 2; } } }",
     );
-    assert_eq!(observed(&payload, &[("v", 1)], 4), None);
+    assert_eq!(after_an_edge(&payload, &[("v", 1)]), four(1));
 
     let compared = checked(
         "let o: Opt = Opt::Some(dontcare);
         comb { match o { Opt::Some(3) => { q.next = 1; } _ => { q.next = 2; } } }",
     );
-    assert_eq!(
-        observed(&compared, &[], 4),
-        Some((Observation::Test, "Opt::Some(3)", 0))
-    );
+    assert_eq!(after_an_edge(&compared, &[]), Value::poison(4));
 
     let comb = checked("comb { match r { true => { q.next = 1; } false => { q.next = 2; } } }");
-    assert_eq!(
-        observed(&comb, &[], 4),
-        Some((Observation::Test, "true", 0))
-    );
+    assert_eq!(after_an_edge(&comb, &[]), Value::poison(4));
 }
 
 #[test]
-fn guards_are_observed_where_their_pattern_matches() {
+fn guards_pass_on_poison_where_their_pattern_matches() {
     let guarded = checked("comb { q.next = 0; match s { 0 if r => { q.next = 1; } _ => {} } }");
-    assert_eq!(observed(&guarded, &[("s", 1)], 4), None);
-    assert_eq!(
-        observed(&guarded, &[("s", 0)], 4),
-        Some((Observation::Guard, "r", 0))
-    );
+    assert_eq!(after_an_edge(&guarded, &[("s", 1)]), four(0));
+    assert_eq!(after_an_edge(&guarded, &[("s", 0)]), Value::poison(4));
 
     // A false guard lets the later arms run.
     let later = checked(
         "comb { match s { 0 if v => { q.next = 1; } 0 if r => { q.next = 2; } _ => { q.next = 3; } } }",
     );
-    assert_eq!(observed(&later, &[("s", 0), ("v", 1)], 4), None);
+    assert_eq!(after_an_edge(&later, &[("s", 0), ("v", 1)]), four(1));
     assert_eq!(
-        observed(&later, &[("s", 0), ("v", 0)], 4),
-        Some((Observation::Guard, "r", 0))
+        after_an_edge(&later, &[("s", 0), ("v", 0)]),
+        Value::poison(4)
     );
 
     // In a generate `match`, a guard that reads hardware is an alternative.
@@ -344,17 +344,14 @@ fn guards_are_observed_where_their_pattern_matches() {
         "const K: u<2> = 1;
         comb { match K { 1 if v => { q.next = 1; } 1 if r => { q.next = 2; } _ => { q.next = 3; } } }",
     );
-    assert_eq!(observed(&generate, &[("v", 1)], 4), None);
-    assert_eq!(
-        observed(&generate, &[("v", 0)], 4),
-        Some((Observation::Guard, "r", 0))
-    );
+    assert_eq!(after_an_edge(&generate, &[("v", 1)]), four(1));
+    assert_eq!(after_an_edge(&generate, &[("v", 0)]), Value::poison(4));
 }
 
 #[test]
-fn arms_after_one_that_takes_every_value_are_not_observed() {
+fn arms_after_one_that_takes_every_value_do_not_run() {
     let comb = checked("comb { match s { _ => { q.next = 1; } 0 if r => { q.next = 2; } } }");
-    assert_eq!(observed(&comb, &[("s", 0)], 4), None);
+    assert_eq!(after_an_edge(&comb, &[("s", 0)]), four(1));
 }
 
 #[test]
@@ -371,6 +368,15 @@ fn assertions_under_a_poisoned_condition_are_skipped() {
 
     let defined =
         checked("let t: u<4> = if s == 0 { assert v, \"v holds\"; 1 } else { 2 }; q.next = t;");
+    assert!(matches!(
+        step(&defined),
+        Err(SimError::AssertionFailed { .. })
+    ));
+
+    let statement = checked("comb { q.next = 0; if r { assert v, \"v holds\"; } }");
+    assert!(step(&statement).is_ok());
+
+    let defined = checked("comb { q.next = 0; if s == 0 { assert v, \"v holds\"; } }");
     assert!(matches!(
         step(&defined),
         Err(SimError::AssertionFailed { .. })
@@ -392,27 +398,19 @@ fn observation_waits_for_reset_to_release() {
     let source = "domain D { clock: clk, reset: rst sync high }
         module M(v: in bool) -> (y: out u<4>) @D {
             reg r: bool; r.next = r;
-            reg q: u<4> = 0; y = q;
-            comb { q.next = 2; if r { q.next = 1; } }
+            mem m: [u<4>; 2] = [1, 2];
+            comb { if r { m.write(0, 3); } }
+            y = m.read(0);
         }";
     let design = lower_source(source).unwrap();
     let domain = design.top().clocked_domains()[0];
     let mut simulator = Simulator::new(&design);
     simulator.reset(domain, 3).unwrap();
-    let Err(SimError::PoisonObserved { cycle, time, .. }) = simulator.step(domain) else {
-        panic!("the condition is poison after reset");
+    let Err(error) = simulator.step(domain) else {
+        panic!("the write enable is poison after reset");
     };
-    assert_eq!((cycle, time), (3, 30_000));
-}
-
-#[test]
-fn values_without_a_domain_are_observed_at_every_edge() {
-    let source = "module M() -> (y: out u<4>) {
-        reg q: u<4> = 0; y = q;
-        comb { q.next = 2; if dontcare { q.next = 1; } }
-    }";
     assert_eq!(
-        observed(source, &[], 1),
-        Some((Observation::Condition, "dontcare", 0))
+        error.to_string(),
+        "the write enable is poison at 30000 ps, in cycle 3 of `D`"
     );
 }
