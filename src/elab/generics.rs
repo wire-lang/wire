@@ -742,7 +742,8 @@ impl<'g> Partial<'g> {
     /// Binds the unbound parameters in `declared` from compile-time `value`
     /// at `span`, whose hardware type is `ty` if it names a constant with one.
     /// A comptime array binds an array's length and its elements, a comptime
-    /// tuple its elements, and a constant of a hardware type its type.
+    /// tuple its elements, a constant of a hardware type its type, and a
+    /// comptime `bool` the type `bool`.
     pub(super) fn infer_comptime(
         &mut self,
         declared: &ast::Type,
@@ -756,6 +757,7 @@ impl<'g> Partial<'g> {
         }
         match (&declared.kind, value) {
             (_, Comptime::Constant { ty, .. }) => self.infer(declared, *ty, span, resolver),
+            (_, Comptime::Bool(_)) => self.infer(declared, Ty::Bool, span, resolver),
             (TypeKind::Domain { ty, .. }, _) => {
                 self.infer_comptime(ty, value, None, span, resolver)
             }

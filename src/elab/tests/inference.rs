@@ -393,14 +393,63 @@ fn comptime_array_arguments_bind_their_length() {
         }";
     assert_eq!(simulate(module, &[]), [3, 4, 0]);
 
-    // A comptime `bool` binds nothing, and nothing else gives `T`.
+    // A comptime integer binds nothing, and nothing else gives `T`.
     let unbound = "module Last<T, const N: uint>(values: [T; N]) -> (y: T) {
             y = values[N - 1];
         }
         #[top]
-        module Top() -> (c: bool) {
-            let v = Last([true, false]);
+        module Top() -> (c: u<8>) {
+            let v = Last([1, 2]);
             c = v;
         }";
     assert_eq!(lower_error(unbound), uninferred("T"));
+}
+
+#[test]
+fn a_comptime_bool_binds_bool() {
+    let source = "module Last<T, const N: uint>(values: [T; N]) -> (y: T) {
+            y = values[N - 1];
+        }
+        fn pick<T>(a: T, b: T, first: bool) -> T { if first { a } else { b } }
+        fn same<T>(const x: T) -> T { x }
+        struct Pair<T> { a: T, b: T }
+        #[top]
+        module Top(f: bool) -> (c: bool, d: bool, e: bool, g: bool) {
+            let v = Last([false, true]);
+            c = v;
+            let picked = pick(true, false, f);
+            d = picked;
+            let kept = same(true);
+            e = kept;
+            let pair = Pair { a: true, b: f };
+            g = pair.a && pair.b;
+        }";
+    assert_eq!(simulate(source, &[1]), [1, 1, 1, 1]);
+    assert_eq!(simulate(source, &[0]), [1, 0, 1, 0]);
+
+    // The expected type binds first, and the `bool` is checked against it.
+    let expected = "fn pick<T>(a: T, b: T) -> T { a }
+        #[top]
+        module Top() -> (y: u<8>) { y = pick(true, false); }";
+    assert_eq!(
+        lower_error(expected),
+        ElabErrorKind::TypeMismatch {
+            expected: Ty::U(8),
+            actual: Ty::Bool,
+        }
+    );
+    let span = lower_source(expected).unwrap_err().span;
+    assert_eq!(&expected[span.start as usize..span.end as usize], "true");
+
+    // So does a hardware argument.
+    let hardware = "fn pick<T>(a: T, b: T) -> T { a }
+        #[top]
+        module Top(n: u<8>) -> (y: u<8>) { y = pick(true, n); }";
+    assert_eq!(
+        lower_error(hardware),
+        ElabErrorKind::TypeMismatch {
+            expected: Ty::U(8),
+            actual: Ty::Bool,
+        }
+    );
 }
