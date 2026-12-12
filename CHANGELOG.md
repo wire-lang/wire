@@ -6,6 +6,44 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.8.0](https://github.com/wire-lang/wire/compare/v0.7.0...v0.8.0) (2026-12-12)
+
+### Breaking Changes
+
+* verilog: name a generic module with one set of arguments as declared
+* cli: hold each reset for one edge in wire sim
+* elab: reserve names Verilator rejects as signals
+* sim: fail an assertion whose condition is poison
+* sim: fail an assertion that poison in an enclosing condition decides
+* verilog: hash a module name longer than 120 characters
+
+### Features
+
+* lsp: complete by position from a parse of the text before the cursor
+* elab: warn about a match arm no value reaches
+* lsp: keep the last diagnostics that parsed while a file does not
+* lsp: hover on built-in methods, built-in types and enum variants
+* elab: read a domain's reset as a value with D.in_reset
+* sim: fail a test whose assertions were only skipped for poison
+* elab: add sign_extend, signed and reinterpret methods
+
+### Bug Fixes
+
+* formal: fill a memory's initial array with its most common word
+* formal: read contents of a memory's first words from an overlay
+* verilog: escape randomize, which Verilator lexes as a keyword
+* elab: check reserved names in declarations nothing elaborates
+* lsp: hover a built-in method only where it is called
+* verilog: waive SYNCASYNCNET for an async reset behind a concatenation
+
+### Improvements
+
+* elab: stop observing poison in if and match expressions
+* elab: stop observing poison in memory read addresses
+* elab: stop observing poison in if and match statements
+* verilog: print an array repeat as a replication
+* verilog: print a widening multiply at its operands' widths
+
 ## [v0.7.0](https://github.com/wire-lang/wire/compare/v0.6.0...v0.7.0) (2026-12-11)
 
 ### Features
