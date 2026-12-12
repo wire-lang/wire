@@ -27,7 +27,8 @@ mod verilog;
 use std::{
     collections::HashSet,
     error::Error,
-    fs,
+    fmt, fs,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
     process::ExitCode,
     str::FromStr,
@@ -46,6 +47,57 @@ use crate::source::{SourceMap, Span};
 use crate::spool::{Spool, TopName, TopRequest};
 use crate::testbench::level;
 use crate::testing::{Failure as TestFailure, Held, missing_model, run_test, sim_diagnostic};
+
+/// `print!` that ends the run if standard output is closed.
+macro_rules! out {
+    ($($arguments:tt)*) => {
+        write_to(Stream::Out, format_args!($($arguments)*))
+    };
+}
+
+/// `println!` that ends the run if standard output is closed.
+macro_rules! outln {
+    ($($arguments:tt)*) => {
+        out!("{}\n", format_args!($($arguments)*))
+    };
+}
+
+/// `eprint!` that ends the run if standard error is closed.
+macro_rules! err {
+    ($($arguments:tt)*) => {
+        write_to(Stream::Err, format_args!($($arguments)*))
+    };
+}
+
+/// `eprintln!` that ends the run if standard error is closed.
+macro_rules! errln {
+    ($($arguments:tt)*) => {
+        err!("{}\n", format_args!($($arguments)*))
+    };
+}
+
+/// Writes `text` to `stream`. A stream whose reader closed it, as `head`
+/// does once it has its lines, ends the run with status 0.
+fn write_to(stream: Stream, text: fmt::Arguments) {
+    // The test harness captures only what the standard macros print.
+    if cfg!(test) {
+        match stream {
+            Stream::Out => print!("{text}"),
+            Stream::Err => eprint!("{text}"),
+        }
+        return;
+    }
+
+    let written = match stream {
+        Stream::Out => std::io::stdout().write_fmt(text),
+        Stream::Err => std::io::stderr().write_fmt(text),
+    };
+    match written {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::BrokenPipe => std::process::exit(0),
+        Err(error) => panic!("cannot print: {error}"),
+    }
+}
 
 /// Compile and simulate wire designs
 #[derive(Debug, Clone, Bpaf)]
@@ -363,8 +415,8 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(error) => {
             match error.downcast_ref::<Rendered>() {
-                Some(Rendered(text)) => eprint!("{text}"),
-                None => eprintln!("{}", error_line(&error.to_string(), color::stderr())),
+                Some(Rendered(text)) => err!("{text}"),
+                None => errln!("{}", error_line(&error.to_string(), color::stderr())),
             }
             ExitCode::FAILURE
         }
@@ -375,13 +427,13 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
     match command {
         Command::New { name, path } => {
             let name = spool::scaffold::new(&path, name.as_deref())?;
-            println!("Created spool `{name}`");
+            outln!("Created spool `{name}`");
             Ok(ExitCode::SUCCESS)
         }
         Command::Init { name, path } => {
             let path = path.unwrap_or_else(|| PathBuf::from("."));
             let name = spool::scaffold::init(&path, name.as_deref())?;
-            println!("Created spool `{name}`");
+            outln!("Created spool `{name}`");
             Ok(ExitCode::SUCCESS)
         }
         Command::Check {
@@ -393,7 +445,7 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         Command::Fmt { check, sources, .. } => fmt(&sources, check),
         Command::Help { command } => Ok(help(command.as_deref())),
         Command::Version | Command::VersionFlag => {
-            println!("wire {}", env!("CARGO_PKG_VERSION"));
+            outln!("wire {}", env!("CARGO_PKG_VERSION"));
             Ok(ExitCode::SUCCESS)
         }
         Command::Lsp => {
@@ -426,8 +478,8 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
                 false => None,
             };
             let mut print = |stream, text: String| match stream {
-                Stream::Out => println!("{text}"),
-                Stream::Err => eprintln!("{text}"),
+                Stream::Out => outln!("{text}"),
+                Stream::Err => errln!("{text}"),
             };
             let run = Run {
                 cycles,
@@ -746,7 +798,7 @@ fn fmt(from: &Sources, check: bool) -> Result<ExitCode, Box<dyn Error>> {
             Ok(text) => text,
             Err(error) => {
                 let text = format!("cannot read `{}`: {error}", path.display());
-                eprintln!("{}", error_line(&text, color::stderr()));
+                errln!("{}", error_line(&text, color::stderr()));
                 failed = true;
                 continue;
             }
@@ -756,18 +808,18 @@ fn fmt(from: &Sources, check: bool) -> Result<ExitCode, Box<dyn Error>> {
         match format::format_source(id, text) {
             Err(error) => {
                 let diagnostic = Diagnostic::from(error);
-                eprint!("{}", diagnostic.render(&sources, color::stderr()));
+                err!("{}", diagnostic.render(&sources, color::stderr()));
                 failed = true;
             }
             Ok(formatted) if formatted == *text => {}
             Ok(_) if check => {
-                println!("{}", path.display());
+                outln!("{}", path.display());
                 failed = true;
             }
             Ok(formatted) => {
                 if let Err(error) = fs::write(&path, formatted) {
                     let text = format!("cannot write `{}`: {error}", path.display());
-                    eprintln!("{}", error_line(&text, color::stderr()));
+                    errln!("{}", error_line(&text, color::stderr()));
                     failed = true;
                 }
             }
@@ -883,7 +935,7 @@ fn rendered(
 /// Prints `warnings` to standard error, sorted and each once.
 fn print_warnings(warnings: impl IntoIterator<Item = Diagnostic>, sources: &SourceMap) {
     for warning in sorted(warnings, sources) {
-        eprint!("{}", warning.render(sources, color::stderr()));
+        err!("{}", warning.render(sources, color::stderr()));
     }
 }
 
@@ -897,7 +949,7 @@ fn check(
 ) -> Result<ExitCode, Box<dyn Error>> {
     let diagnostics = check_diagnostics(from, target)?;
     for (_, text) in &diagnostics {
-        eprint!("{text}");
+        err!("{text}");
     }
     match diagnostics.iter().any(|&(error, _)| error || deny_warnings) {
         true => Ok(ExitCode::FAILURE),
@@ -947,18 +999,18 @@ fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<d
         };
         let palette = color::stdout();
         if failures.is_empty() {
-            println!("test {} ... {}", test.name, palette.paint(color::OK, "ok"));
+            outln!("test {} ... {}", test.name, palette.paint(color::OK, "ok"));
             passed += 1;
             continue;
         }
         let failed_word = palette.paint(color::FAILED, "FAILED");
-        println!("test {} ... {failed_word}", test.name);
+        outln!("test {} ... {failed_word}", test.name);
         for failure in failures {
             match failure {
                 TestFailure::Diagnostic(diagnostic) => {
-                    print!("{}", diagnostic.render(&sources, palette))
+                    out!("{}", diagnostic.render(&sources, palette))
                 }
-                TestFailure::Verilator(output) => println!("{}", output.trim_end()),
+                TestFailure::Verilator(output) => outln!("{}", output.trim_end()),
             }
         }
         failed += 1;
@@ -969,7 +1021,7 @@ fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<d
         0 => (palette.paint(color::OK, "ok"), ExitCode::SUCCESS),
         _ => (palette.paint(color::FAILED, "FAILED"), ExitCode::FAILURE),
     };
-    println!("test result: {result}. {passed} passed; {failed} failed");
+    outln!("test result: {result}. {passed} passed; {failed} failed");
     Ok(code)
 }
 
@@ -986,7 +1038,7 @@ fn emit(design: &Design, out: Option<&Path>, build: Option<&Path>) -> Result<(),
     };
     let Some(directory) = directory else {
         for (_, text) in &modules {
-            print!("{text}");
+            out!("{text}");
         }
         return Ok(());
     };
@@ -1008,7 +1060,7 @@ fn emit(design: &Design, out: Option<&Path>, build: Option<&Path>) -> Result<(),
         1 => "module",
         _ => "modules",
     };
-    println!("Wrote {} {noun} to {}", modules.len(), directory.display());
+    outln!("Wrote {} {noun} to {}", modules.len(), directory.display());
     Ok(())
 }
 
@@ -1061,13 +1113,13 @@ fn formal(
     let palette = color::stdout();
     for line in &report.lines {
         match line {
-            formal::Line::Text(text) => println!("{text}"),
+            formal::Line::Text(text) => outln!("{text}"),
             formal::Line::Diagnostic(diagnostic) => {
-                print!("{}", diagnostic.render(sources, palette))
+                out!("{}", diagnostic.render(sources, palette))
             }
-            formal::Line::At(span, text) => println!("{}", located(sources, *span, text)),
+            formal::Line::At(span, text) => outln!("{}", located(sources, *span, text)),
             formal::Line::Result { passed, summary } => {
-                println!("{}", formal_result(*passed, summary, palette))
+                outln!("{}", formal_result(*passed, summary, palette))
             }
         }
     }
@@ -1105,7 +1157,7 @@ fn formal_paths(loaded: &Loaded, from: &Sources) -> Result<(PathBuf, PathBuf), B
     }
 }
 
-/// Where `wire sim` prints a line.
+/// Standard output or standard error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stream {
     Out,
