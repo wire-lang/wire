@@ -916,6 +916,17 @@ impl Place<'_> {
             for (name, member) in &found_item.members {
                 found.extend(self.declared(name, *member, 1));
             }
+            // The fields of a single interface output, after the ports.
+            let fields = model
+                .index
+                .single_interface(found_item)
+                .and_then(|interface| model.index.declarations.get(&interface))
+                .map_or(&[][..], |interface| &interface.members);
+            for (name, field) in fields {
+                if found_item.members.iter().all(|(port, _)| port != name) {
+                    found.extend(self.declared(name, *field, 1));
+                }
+            }
         }
         for method in methods(model, declaration) {
             found.push(Completion::new(method, Completed::Method, 2));

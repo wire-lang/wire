@@ -455,7 +455,13 @@ impl<'a> Lowerer<'a, '_> {
                     let ast::FieldName::Named(port) = &field.value else {
                         return Ok(None);
                     };
-                    return Ok(self.instance_interface(instance, port));
+                    if let Some(output) = self.instance_interface(instance, port) {
+                        return Ok(Some(output));
+                    }
+                    return Ok(match self.instance_member(instance, port) {
+                        Some((Member::Interface(value), _)) => Some(value),
+                        _ => None,
+                    });
                 }
                 match self.interface_member(expr, instantiate)? {
                     Some((Member::Interface(value), _)) => Ok(Some(value)),
@@ -641,15 +647,25 @@ impl<'a> Lowerer<'a, '_> {
         let ExprKind::Field { value, field } = &expr.kind else {
             return Ok(None);
         };
-        if self.is_instance(value) {
-            return Ok(None);
-        }
-        let Some(base) = self.resolve_interface(value, instantiate)? else {
-            return Ok(None);
-        };
         let name = match &field.value {
             ast::FieldName::Named(name) => name.clone(),
             ast::FieldName::Index(index) => Symbol::from(index.to_string().as_str()),
+        };
+        if self.is_instance(value) {
+            let ExprKind::Path(path) = &value.kind else {
+                unreachable!("an instance is a single name");
+            };
+            let instance = path.as_single().expect("an instance is a single name");
+            if self.shadowed(instance) {
+                return Ok(None);
+            }
+            let Some(index) = self.instance_binding(self.binding(&instance.value))? else {
+                return Ok(None);
+            };
+            return Ok(self.instance_member(index, &name));
+        }
+        let Some(base) = self.resolve_interface(value, instantiate)? else {
+            return Ok(None);
         };
         match base.fields.iter().find(|(field, _)| *field == name) {
             Some((_, member)) => {

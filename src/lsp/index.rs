@@ -322,14 +322,35 @@ impl Index {
         names
     }
 
-    /// The member `name` of the item named at `item`.
+    /// The member `name` of the item named at `item`. A module whose
+    /// single output is an interface has that interface's fields too,
+    /// after its ports.
     pub fn member(&self, item: Span, name: &Symbol) -> Option<Span> {
         let declaration = self.declarations.get(&item)?;
-        declaration
+        let own = declaration
             .members
             .iter()
             .find(|(member, _)| member == name)
-            .map(|&(_, span)| span)
+            .map(|&(_, span)| span);
+        own.or_else(|| self.member(self.single_interface(declaration)?, name))
+    }
+
+    /// Where the interface of `module`'s single output is named, if it has
+    /// exactly one output and that is an interface.
+    pub fn single_interface(&self, module: &Declaration) -> Option<Span> {
+        if !matches!(module.kind, Kind::Module | Kind::ExternModule) {
+            return None;
+        }
+        let mut outputs = module
+            .members
+            .iter()
+            .filter_map(|(_, port)| self.declarations.get(port))
+            .filter(|port| port.kind == Kind::Output);
+        let (Some(output), None) = (outputs.next(), outputs.next()) else {
+            return None;
+        };
+        let item = output.item?;
+        (self.declarations.get(&item)?.kind == Kind::Interface).then_some(item)
     }
 }
 

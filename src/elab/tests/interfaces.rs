@@ -164,6 +164,122 @@ fn instance_output_fields_are_driven_by_the_parent() {
 }
 
 #[test]
+fn a_single_interface_output_gives_the_instance_its_fields() {
+    const SOURCE: &str = "module Source() -> (out: Stream<u<8>>) {
+            out.valid = true;
+            out.data = 5;
+        }";
+    let ports = "(go: bool) -> (y: u<8>, taken: bool, low: bool)";
+    let reads = "y = p.data; taken = p.valid && p.ready; low = p.data[0];";
+
+    let bodies = [
+        format!("let p = Source(); p.ready = go; {reads}"),
+        format!(
+            "let p = Source(); comb {{ p.ready = false; if go {{ p.ready = true; }} }} {reads}"
+        ),
+        // The output's own name still works, next to the short form.
+        format!("let p = Source(); p.out.ready = go; {reads}"),
+        "let p = Source(); p.ready = go; y = p.out.data; taken = p.out.valid && p.ready; \
+         low = p.data[0];"
+            .to_string(),
+    ];
+    for body in &bodies {
+        let source = program(SOURCE, ports, body);
+        assert_eq!(simulate(&source, &[1]), vec![5, 1, 1], "{body}");
+        assert_eq!(simulate(&source, &[0]), vec![5, 0, 1], "{body}");
+    }
+
+    // A call reads a field too.
+    let call = program(
+        "module Offer() -> (out: Stream<u<8>>) { out.valid = true; out.data = 5; }
+        module Take(src: Stream<u<8>>) -> (seen: Stream<u<8>>) { seen <> src; }",
+        "() -> (y: u<8>)",
+        "let p = Take(Offer()); p.ready = true; y = Take(Offer()).data;",
+    );
+    assert_eq!(
+        lower_error(&call),
+        ElabErrorKind::UndrivenSignal("Take.seen.ready".into())
+    );
+
+    // A nested interface is reached the same way.
+    let nested = program(
+        "interface Bus { req: Stream<u<4>>, resp: in Stream<u<4>> }
+        module Host() -> (bus: Bus) {
+            bus.req.valid = true;
+            bus.req.data = 9;
+            bus.resp.ready = true;
+        }",
+        "(back: Stream<u<4>>) -> (y: u<4>)",
+        "let h = Host(); h.req.ready = true; h.resp <> back; y = h.req.data;",
+    );
+    // The outputs are `back.ready`, which `Host` drives through `h.resp`, and `y`.
+    assert_eq!(simulate(&nested, &[1, 3]), vec![1, 9]);
+
+    let errors = [
+        (
+            "let p = Source(); p.ready = true; y = p.nope;",
+            ElabErrorKind::UnknownOutput {
+                module: "Source".into(),
+                port: "nope".into(),
+            },
+            "nope",
+        ),
+        (
+            "let p = Source(); p.ready = true; p.ready = false; y = p.data;",
+            ElabErrorKind::MultipleDrivers("p.ready".into()),
+            "p.ready",
+        ),
+        (
+            "let p = Source(); p.ready = true; p.valid = false; y = p.data;",
+            ElabErrorKind::NotAssignable("p.valid".into()),
+            "p.valid",
+        ),
+        (
+            "let p = Source(); p.ready = true; p.data[0] = false; y = p.data;",
+            ElabErrorKind::NotAssignable("p.data".into()),
+            "p.data[0]",
+        ),
+        (
+            "let p = Source(); y = p.data;",
+            ElabErrorKind::UndrivenSignal("p.out.ready".into()),
+            "Source()",
+        ),
+    ];
+    for (body, kind, text) in errors {
+        let source = program(SOURCE, "() -> (y: u<8>)", body);
+        assert_eq!(lower_error(&source), kind, "{body}");
+        assert_eq!(error_text(&source), text, "{body}");
+    }
+
+    // A field with the output's own name names the output.
+    let named = "interface Loop { out: out bool, more: out bool }
+        module Source() -> (out: Loop) { out.out = true; out.more = false; }
+        #[top]
+        module Top() -> (y: bool, z: bool) {
+            let p = Source();
+            y = p.out.out;
+            z = p.more;
+        }";
+    assert_eq!(simulate(named, &[]), vec![1, 0]);
+    let whole = named.replace("y = p.out.out;", "y = p.out;");
+    assert!(matches!(lower_error(&whole), ElabErrorKind::NotPackable(_)));
+
+    // With a second output, the instance has only its outputs.
+    let two = program(
+        "module Two() -> (a: Stream<u<8>>, b: bool) { a.valid = true; a.data = 5; b = true; }",
+        "() -> (y: u<8>)",
+        "let t = Two(); t.a.ready = true; y = t.data;",
+    );
+    assert_eq!(
+        lower_error(&two),
+        ElabErrorKind::UnknownOutput {
+            module: "Two".into(),
+            port: "data".into(),
+        }
+    );
+}
+
+#[test]
 fn nested_interfaces_and_flip() {
     let source = program(
         "interface Bus { req: Stream<u<4>>, resp: in Stream<u<4>> }

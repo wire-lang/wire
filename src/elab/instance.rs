@@ -15,7 +15,7 @@ use super::error::{
 };
 use super::extern_module::clock_type;
 use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
-use super::interface::{DeclaredPort, InterfaceValue, Shape, not_a_value};
+use super::interface::{DeclaredPort, InterfaceValue, Member, Shape, not_a_value};
 use super::types::Ty;
 use super::{
     Binding, Drivers, InstanceSlot, Lowerer, PendingInstance, Signal, Value, item_inputs,
@@ -738,6 +738,28 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
+    /// Field `name` of the single interface output of instance `index`,
+    /// with its name as written: `s.valid`. `None` if the instance has an
+    /// output of that name, which comes first, or no such field.
+    pub(super) fn instance_member(&self, index: usize, name: &Symbol) -> Option<(Member, Symbol)> {
+        let instance = &self.instances[index];
+        let inout = |declared: &DeclaredPort| matches!(declared.shape, Shape::Inout { .. });
+        let port = |declared: &&DeclaredPort| !declared.input || inout(declared);
+        if instance
+            .signature
+            .ports
+            .iter()
+            .filter(port)
+            .any(|declared| declared.name == *name)
+        {
+            return None;
+        }
+        let output = self.single_interface_output(index)?;
+        let (_, member) = output.fields.iter().find(|(field, _)| field == name)?;
+        let written = format!("{}.{name}", self.instance_name(index));
+        Some((member.clone(), Symbol::from(written.as_str())))
+    }
+
     /// `ctr.count`, or `Counter(...).count`.
     pub(super) fn lower_instance_field(
         &mut self,
@@ -781,13 +803,17 @@ impl<'a> Lowerer<'a, '_> {
             .find(|output| output.name == *port)
         {
             Some(output) => self.instance_output(index, output, span),
-            None => Err(error(
-                ElabErrorKind::UnknownOutput {
-                    module: instance.module_name.clone(),
-                    port: port.clone(),
-                },
-                field.span,
-            )),
+            None => match self.instance_member(index, port) {
+                Some((Member::Interface(value), _)) => Err(not_a_value(value.ty, span)),
+                Some((member, written)) => self.read_member(member, written, span),
+                None => Err(error(
+                    ElabErrorKind::UnknownOutput {
+                        module: self.instances[index].module_name.clone(),
+                        port: port.clone(),
+                    },
+                    field.span,
+                )),
+            },
         }
     }
 

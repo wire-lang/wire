@@ -2098,6 +2098,53 @@ fn every_name_of_the_corpus_answers() {
 }
 
 #[test]
+fn fields_of_a_single_interface_output_resolve_on_the_instance() {
+    let text = "\
+interface Stream<T> { valid: out bool, ready: in bool, data: out T }
+
+module Source() -> (out: Stream<u<8>>) {
+    out.valid = out.ready;
+    out.data = 5;
+}
+
+#[top]
+module Top(go: bool) -> (y: u<8>, seen: bool) {
+    let p = Source();
+    p.ready = go;
+    y = p.data;
+    seen = p.out.valid;
+}
+";
+    let fixture = Fixture::new(text);
+    assert!(
+        fixture.analysis.diagnostics.is_empty(),
+        "{:?}",
+        fixture.analysis.diagnostics
+    );
+    let field = |needle, nth| {
+        let at = fixture.find(needle, nth) + needle.find('.').unwrap() as u32 + 1;
+        let span = features::definition(fixture.model(), fixture.source, at).unwrap();
+        line_of(&fixture.text, span.start).to_owned() + " @ " + fixture.written(span)
+    };
+    let stream = "interface Stream<T> { valid: out bool, ready: in bool, data: out T }";
+    assert_eq!(field("p.ready", 0), format!("{stream} @ ready"));
+    assert_eq!(field("p.data", 0), format!("{stream} @ data"));
+    assert_eq!(
+        field("p.out", 0),
+        "module Source() -> (out: Stream<u<8>>) { @ out"
+    );
+
+    let typing = text.replacen("y = p.data;", "y = p.", 1);
+    let cursor = find(text, "y = p.data;", 0) as usize + "y = p.".len();
+    let offered: Vec<String> = fixture
+        .complete_at(&typing, cursor, true)
+        .into_iter()
+        .map(|completion| completion.label)
+        .collect();
+    assert_eq!(offered, ["data", "out", "ready", "valid"]);
+}
+
+#[test]
 fn fields_of_structs_and_interfaces_resolve() {
     let text = "\
 struct Point { x: u<8>, y: u<8> }
