@@ -80,6 +80,8 @@ pub enum ElabErrorKind {
     InvalidCast { from: Ty, to: Ty },
     #[error("cannot truncate {from} to {width} bits")]
     InvalidTruncation { from: Ty, width: u32 },
+    #[error("cannot sign-extend {from} to {width} bits{}", narrow_hint(*.width))]
+    InvalidExtension { from: Ty, width: u32 },
     #[error("an integer cannot be a bool; use true or false")]
     IntegerAsBool,
     #[error("cannot mix {left} and {right}{}", widen_hint(*.left, *.right))]
@@ -200,8 +202,13 @@ pub enum ElabErrorKind {
     /// `ty` is the rendered type of the value matched.
     #[error("this match doesn't cover every value of `{ty}`")]
     NonExhaustiveMatch { ty: Symbol },
-    #[error("expected {expected} bits, found {actual}")]
-    WidthMismatch { expected: u32, actual: u32 },
+    /// The widths, and the type that sets the expected one where a type does.
+    #[error("{}", width_mismatch(*.expected, *.actual, *.ty))]
+    WidthMismatch {
+        expected: u32,
+        actual: u32,
+        ty: Option<Ty>,
+    },
     #[error("a function cannot {0}")]
     NotInFunction(&'static str),
     #[error("a value block cannot {0}")]
@@ -605,6 +612,21 @@ fn not_a_value(name: &Symbol, what: &Valueless) -> String {
 
 /// Signed can't be cast to unsigned, so suggest widening the unsigned side.
 /// The widest `u` has no wider signed type.
+fn width_mismatch(expected: u32, actual: u32, ty: Option<Ty>) -> String {
+    match ty {
+        Some(ty) => format!("expected {expected} bits for {ty}, found {actual}"),
+        None => format!("expected {expected} bits, found {actual}"),
+    }
+}
+
+/// No type is 0 bits wide, so `trunc` can't give one either.
+fn narrow_hint(width: u32) -> &'static str {
+    match width {
+        0 => "",
+        _ => "; use `trunc` to narrow it",
+    }
+}
+
 fn widen_hint(left: Ty, right: Ty) -> String {
     match (left, right) {
         (Ty::U(width), _) | (_, Ty::U(width)) if width < MAX_WIDTH => {

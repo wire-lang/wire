@@ -151,15 +151,39 @@ pub(super) fn range(ty: Ty) -> String {
     }
 }
 
-pub const INTEGER: [&str; 10] = [
-    "trunc", "bits", "to_index", "sat_add", "sat_sub", "sat_mul", "any", "all", "parity", "reverse",
+pub const INTEGER: [&str; 13] = [
+    "trunc",
+    "sign_extend",
+    "bits",
+    "signed",
+    "reinterpret",
+    "to_index",
+    "sat_add",
+    "sat_sub",
+    "sat_mul",
+    "any",
+    "all",
+    "parity",
+    "reverse",
 ];
 pub const SIGNED: [&str; 9] = [
     "trunc", "bits", "sat_add", "sat_sub", "sat_mul", "any", "all", "parity", "reverse",
 ];
-pub const UNSIGNED_REGISTER: [&str; 11] = [
-    "trunc", "bits", "to_index", "sat_add", "sat_sub", "sat_mul", "any", "all", "parity",
-    "reverse", "next",
+pub const UNSIGNED_REGISTER: [&str; 14] = [
+    "trunc",
+    "sign_extend",
+    "bits",
+    "signed",
+    "reinterpret",
+    "to_index",
+    "sat_add",
+    "sat_sub",
+    "sat_mul",
+    "any",
+    "all",
+    "parity",
+    "reverse",
+    "next",
 ];
 pub const SIGNED_REGISTER: [&str; 10] = [
     "trunc", "bits", "sat_add", "sat_sub", "sat_mul", "any", "all", "parity", "reverse", "next",

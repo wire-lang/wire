@@ -354,6 +354,37 @@ module Top() -> (y: out bool) {
 }
 
 #[test]
+fn hover_describes_sign_extend_signed_and_reinterpret() {
+    let fixture = Fixture::new(
+        "\
+#[top]
+module Top(a: in u<8>) -> (w: out u<32>, n: out s<8>, e: out [u<2>; 4]) {
+    w = a.sign_extend();
+    n = a.signed();
+    e = a.reinterpret();
+}
+",
+    );
+    assert!(fixture.analysis.diagnostics.is_empty());
+
+    let (form, description) = super::builtin::method("sign_extend");
+    assert_eq!(
+        fixture.hover("sign_extend", 0),
+        described(form, description) + "\n```wire\nresult: u<32> @Sys\n```\n32 bits\n"
+    );
+    let (form, description) = super::builtin::method("signed");
+    assert_eq!(
+        fixture.hover("signed", 0),
+        described(form, description) + "\n```wire\nresult: s<8> @Sys\n```\n8 bits\n"
+    );
+    let (form, description) = super::builtin::method("reinterpret");
+    assert_eq!(
+        fixture.hover("reinterpret", 0),
+        described(form, description) + "\n```wire\nresult: [u<2>; 4] @Sys\n```\n8 bits\n"
+    );
+}
+
+#[test]
 fn a_field_named_like_a_method_hovers_as_the_field() {
     let fixture = Fixture::new(
         "\
@@ -974,8 +1005,20 @@ fn members_paths_fields_and_inputs() {
     assert_eq!(
         at(&fixture, assigned, "let q = c.|"),
         [
-            "all", "any", "bits", "next", "parity", "reverse", "sat_add", "sat_mul", "sat_sub",
-            "to_index", "trunc"
+            "all",
+            "any",
+            "bits",
+            "next",
+            "parity",
+            "reinterpret",
+            "reverse",
+            "sat_add",
+            "sat_mul",
+            "sat_sub",
+            "sign_extend",
+            "signed",
+            "to_index",
+            "trunc"
         ]
     );
     assert_eq!(at(&fixture, assigned, "let q = Op::|"), ["Add", "Sub"]);

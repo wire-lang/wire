@@ -935,6 +935,28 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn sign_extension_and_reinterpretation_match_verilator() {
+        differential(
+            "struct Pair<T> { first: T, second: T }
+
+            module Reinterpret(a: in u<8>, b: in bool, i: in u<3>) -> (
+                wide: out u<32>, bit: out u<4>, number: out s<16>, first: out u<4>,
+                element: out u<2>, index: out Index<5>
+            ) {
+                wide = a.sign_extend();
+                bit = (b as u<1>).sign_extend();
+                number = a.signed() as s<16>;
+                first = a.reinterpret::<Pair<u<4>>>().first;
+                let words: [u<2>; 4] = a.reinterpret();
+                element = words[2];
+                index = i.reinterpret();
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn wide_values_match_verilator() {
         differential(
             "module Wide(a: in u<64>, b: in u<64>, c: in s<70>, n: in u<7>) -> (

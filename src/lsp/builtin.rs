@@ -7,7 +7,16 @@ pub fn method(method: &str) -> (&'static str, &'static str) {
             "x.trunc::<M>()",
             "The low M bits of `x`: a `u<M>` from a `u`, an `s<M>` from an `s`. Left out, M is inferred from the expected type.",
         ),
+        "sign_extend" => (
+            "x.sign_extend::<M>()",
+            "`x`, a `u<N>`, as a `u<M>` whose new bits each copy the top bit of `x`. Left out, M is inferred from the expected type.",
+        ),
         "bits" => ("x.bits()", "The layout of `x` as a `u<width>`."),
+        "signed" => ("x.signed()", "The bits of `x`, a `u<N>`, as an `s<N>`."),
+        "reinterpret" => (
+            "x.reinterpret::<T>()",
+            "The `T` whose layout is `x`, a `u<width(T)>`, as `T::from_bits(x)` gives it. Poison on an invalid encoding. Left out, T is inferred from the expected type.",
+        ),
         "from_bits" => (
             "T::from_bits(x)",
             "The `T` whose layout is `x`, a `u<width(T)>`. Poison on an invalid encoding.",

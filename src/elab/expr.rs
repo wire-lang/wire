@@ -15,7 +15,7 @@ use super::comptime::{
     evaluate, no_value, require,
 };
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error, unsupported};
-use super::generics::{argument_span, uninferred};
+use super::generics::{argument_span, type_argument, uninferred};
 use super::types::{
     Part, Ty, array_type, integer, lower_type, named_type, tuple_type, width_argument,
 };
@@ -50,6 +50,21 @@ fn integer_parts(value: Value, span: Span) -> ElabResult<(bool, u32)> {
         Ty::U(width) => Ok((false, width)),
         Ty::S(width) => Ok((true, width)),
         Ty::Bool => Err(error(ElabErrorKind::NotInteger(Ty::Bool), span)),
+        other => Err(error(ElabErrorKind::NotInteger(other), span)),
+    }
+}
+
+/// The width of `value`, which must be a `u`.
+fn unsigned_width(value: Value, span: Span) -> ElabResult<u32> {
+    match value.ty {
+        Ty::U(width) => Ok(width),
+        Ty::S(width) => Err(error(
+            ElabErrorKind::TypeMismatch {
+                expected: Ty::U(width),
+                actual: value.ty,
+            },
+            span,
+        )),
         other => Err(error(ElabErrorKind::NotInteger(other), span)),
     }
 }
@@ -137,9 +152,21 @@ fn builtin_method(callee: &ast::Expr) -> Option<Span> {
 }
 
 /// The built-in methods called on a hardware value.
-const BUILTIN_METHODS: [&str; 11] = [
-    "trunc", "bits", "to_index", "sat_add", "sat_sub", "sat_mul", "any", "all", "parity",
-    "reverse", "read",
+const BUILTIN_METHODS: [&str; 14] = [
+    "trunc",
+    "sign_extend",
+    "bits",
+    "signed",
+    "reinterpret",
+    "to_index",
+    "sat_add",
+    "sat_sub",
+    "sat_mul",
+    "any",
+    "all",
+    "parity",
+    "reverse",
+    "read",
 ];
 
 impl<'a> Lowerer<'a, '_> {
@@ -786,7 +813,8 @@ impl<'a> Lowerer<'a, '_> {
         };
 
         let count = match method.as_str() {
-            "trunc" | "to_index" | "bits" | "any" | "all" | "parity" | "reverse" => 0,
+            "trunc" | "sign_extend" | "bits" | "signed" | "reinterpret" | "to_index" | "any"
+            | "all" | "parity" | "reverse" => 0,
             "sat_add" | "sat_sub" | "sat_mul" => 1,
             "read" | "write" => {
                 return self.lower_memory_method(
@@ -831,6 +859,19 @@ impl<'a> Lowerer<'a, '_> {
                 let width = self.method_argument("trunc", "M", generic_arguments, width, span)?;
                 self.lower_trunc(span, receiver, width)
             }
+            "sign_extend" => {
+                let width = expected.and_then(|ty| match ty {
+                    Ty::U(width) | Ty::S(width) => Some(width),
+                    _ => None,
+                });
+                let width =
+                    self.method_argument("sign_extend", "M", generic_arguments, width, span)?;
+                self.lower_sign_extend(span, receiver, width)
+            }
+            "reinterpret" => {
+                let ty = self.reinterpret_type(generic_arguments, expected, span)?;
+                self.lower_reinterpret(ty, receiver, span)
+            }
             "to_index" => {
                 let bound = expected.and_then(|ty| match ty {
                     Ty::Index(bound) => Some(bound),
@@ -848,6 +889,7 @@ impl<'a> Lowerer<'a, '_> {
                 span,
             )),
             "bits" => self.lower_bits(receiver),
+            "signed" => self.lower_signed(receiver, span),
             "any" | "all" | "parity" => self.lower_reduction(method.as_str(), receiver, span),
             "reverse" => self.lower_reverse(receiver, span),
             _ => self.lower_saturating(method.as_str(), receiver, &arguments[0].value, span),
@@ -898,6 +940,69 @@ impl<'a> Lowerer<'a, '_> {
 
         let ty = integer(signed, width, span)?;
         Ok(self.slice(receiver, 0, ty, span))
+    }
+
+    /// `x.sign_extend::<M>()`: `x` in `width` bits, its top bit filling the new ones.
+    fn lower_sign_extend(
+        &mut self,
+        span: Span,
+        receiver: &ast::Expr,
+        width: u32,
+    ) -> ElabResult<Value> {
+        let receiver = self.lower_expr(receiver, None)?;
+        let from = unsigned_width(receiver, span)?;
+        if width < from {
+            return Err(error(
+                ElabErrorKind::InvalidExtension {
+                    from: receiver.ty,
+                    width,
+                },
+                span,
+            ));
+        }
+
+        let ty = integer(false, width, span)?;
+        let signed = Value {
+            node: receiver.node,
+            ty: Ty::S(from),
+        };
+        Ok(Value {
+            node: self.extend(signed, width, span),
+            ty,
+        })
+    }
+
+    /// `x.signed()`: the bits of `x` as an `s` of the same width.
+    fn lower_signed(&mut self, receiver: &ast::Expr, span: Span) -> ElabResult<Value> {
+        let receiver = self.lower_expr(receiver, None)?;
+        let width = unsigned_width(receiver, span)?;
+        Ok(Value {
+            node: receiver.node,
+            ty: Ty::S(width),
+        })
+    }
+
+    /// The type `x.reinterpret::<T>()` gives: written, else the expected type.
+    fn reinterpret_type(
+        &self,
+        generic_arguments: &[GenericArg],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> ElabResult<Ty> {
+        let parameter = Symbol::from("T");
+        match (generic_arguments, expected) {
+            ([argument], _) => type_argument(&parameter, argument, self.names(), false),
+            ([], Some(expected)) => Ok(expected),
+            ([], None) => Err(uninferred(&parameter, span)),
+            ([_, extra, ..], _) => {
+                let problem = GenericProblem::TooMany {
+                    module: Symbol::from("reinterpret"),
+                    count: 1,
+                };
+                let kind = ElabErrorKind::InvalidGenericArgument(problem);
+                Err(error(kind, argument_span(extra)))
+            }
+        }
     }
 
     fn lower_bits(&mut self, receiver: &ast::Expr) -> ElabResult<Value> {
@@ -1032,19 +1137,7 @@ impl<'a> Lowerer<'a, '_> {
         let index_width = ty.width();
 
         let receiver = self.lower_expr(receiver, None)?;
-        let width = match receiver.ty {
-            Ty::U(width) => width,
-            Ty::S(width) => {
-                return Err(error(
-                    ElabErrorKind::TypeMismatch {
-                        expected: Ty::U(width),
-                        actual: receiver.ty,
-                    },
-                    span,
-                ));
-            }
-            other => return Err(error(ElabErrorKind::NotInteger(other), span)),
-        };
+        let width = unsigned_width(receiver, span)?;
 
         // Every value is below the bound: only the width changes.
         if width < 32 && (1u64 << width) <= u64::from(bound) {
@@ -1458,9 +1551,24 @@ impl<'a> Lowerer<'a, '_> {
             ));
         };
 
-        let bits = Ty::U(ty.width());
-        let x = self.lower_expr(&argument.value, Some(bits))?;
-        self.expect_type(x, bits, argument.value.span)?;
+        self.lower_reinterpret(ty, &argument.value, span)
+    }
+
+    /// `bits` as a `ty`, with each out-of-range `Index` part and invalid enum tag poison.
+    fn lower_reinterpret(&mut self, ty: Ty, bits: &ast::Expr, span: Span) -> ElabResult<Value> {
+        let layout = Ty::U(ty.width());
+        let x = self.lower_expr(bits, Some(layout))?;
+        if let Ty::U(actual) = x.ty
+            && actual != ty.width()
+        {
+            let kind = ElabErrorKind::WidthMismatch {
+                expected: ty.width(),
+                actual,
+                ty: Some(ty),
+            };
+            return Err(error(kind, span));
+        }
+        self.expect_type(x, layout, bits.span)?;
         let node = self.valid_parts(Value { node: x.node, ty }, span);
         Ok(Value { node, ty })
     }

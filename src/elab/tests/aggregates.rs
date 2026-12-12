@@ -184,14 +184,24 @@ fn from_bits() {
         module M(x: in u<8>) -> (y: out u<8>) { y = Byte::from_bits(x); }";
     assert_eq!(simulate(byte, &[0xa5]), [0xa5]);
 
+    let narrow = format!("{cmd} module M(a: in u<4>) -> (c: out C) {{ c = C::from_bits(a); }}");
+    let error = lower_source(&narrow).unwrap_err();
+    assert!(
+        matches!(
+            error.kind,
+            ElabErrorKind::WidthMismatch {
+                expected: 8,
+                actual: 4,
+                ty: Some(_),
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(error.to_string(), "expected 8 bits for C, found 4");
+    let span = error.span;
     assert_eq!(
-        lower_error(&format!(
-            "{cmd} module M(a: in u<4>) -> (c: out C) {{ c = C::from_bits(a); }}"
-        )),
-        ElabErrorKind::TypeMismatch {
-            expected: Ty::U(8),
-            actual: Ty::U(4),
-        }
+        &narrow[span.start as usize..span.end as usize],
+        "C::from_bits(a)"
     );
 }
 

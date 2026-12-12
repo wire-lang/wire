@@ -299,6 +299,7 @@ impl<'a> Lowerer<'a, '_> {
                         ElabErrorKind::WidthMismatch {
                             expected: ty.width(),
                             actual: written.width,
+                            ty: None,
                         },
                         pattern.span,
                     ));

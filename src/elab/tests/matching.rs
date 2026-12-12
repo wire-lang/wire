@@ -422,6 +422,7 @@ fn pattern_errors() {
             ElabErrorKind::WidthMismatch {
                 expected: 2,
                 actual: 3,
+                ty: None,
             },
         ),
         (

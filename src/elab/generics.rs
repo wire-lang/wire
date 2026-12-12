@@ -883,7 +883,7 @@ fn is_domain(generic: &GenericParam) -> bool {
 
 /// The hardware type `argument` names for type parameter `param`.
 /// An interface only if `interfaces` allows one.
-fn type_argument(
+pub(super) fn type_argument(
     param: &Symbol,
     argument: &GenericArg,
     caller: Names,
