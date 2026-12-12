@@ -56,6 +56,31 @@ fn hex_literals_have_their_written_width() {
 }
 
 #[test]
+fn a_one_bit_integer_and_a_bool_convert_both_ways() {
+    let source = "module M(x: u<1>, b: bool) -> (y: bool, n: u<1>, wide: u<4>) {
+        y = x as bool;
+        n = b as u<1>;
+        wide = (x as bool) as u<4>;
+    }";
+    assert_eq!(simulate(source, &[1, 0]), vec![1, 0, 1]);
+    assert_eq!(simulate(source, &[0, 1]), vec![0, 1, 0]);
+
+    for (source, from) in [
+        (
+            "module M(x: u<2>) -> (y: bool) { y = x as bool; }",
+            Ty::U(2),
+        ),
+        (
+            "module M(x: s<1>) -> (y: bool) { y = x as bool; }",
+            Ty::S(1),
+        ),
+    ] {
+        let to = Ty::Bool;
+        assert_eq!(lower_error(source), ElabErrorKind::InvalidCast { from, to });
+    }
+}
+
+#[test]
 fn rejects_lossy_or_untyped_conversions() {
     let cases = [
         (

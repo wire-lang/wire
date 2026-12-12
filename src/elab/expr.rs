@@ -722,7 +722,7 @@ impl<'a> Lowerer<'a, '_> {
             (from, target) if from == target => return Ok(value),
             (Ty::U(from), Ty::U(width) | Ty::S(width)) => width > from,
             (Ty::S(from), Ty::S(width)) => width > from,
-            (Ty::Bool, Ty::U(_)) => true,
+            (Ty::Bool, Ty::U(_)) | (Ty::U(1), Ty::Bool) => true,
             (Ty::Index(_), Ty::U(width)) => width >= value.ty.width(),
             _ => false,
         };
