@@ -235,10 +235,7 @@ fn allow_takes_unused() {
     let source = "#[top] module Top(a: u<8>) -> (y: u<8>) {
         comb { #[allow(unused)] if a == 0 { y = 1; } else { y = 2; } }
     }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::UnknownName(Symbol::from("allow"))
-    );
+    assert_eq!(lower_error(source), misplaced("allow"));
 }
 
 #[test]

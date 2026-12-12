@@ -1365,13 +1365,56 @@ fn check_attributes(
         {
             return Err(unsupported(feature, attribute.span));
         } else {
-            return Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                name.span,
-            ));
+            return Err(unknown_attribute(name, name.span));
         }
     }
     check_unique(attributes)
+}
+
+/// Each attribute, and what it is defined on.
+const ATTRIBUTES: [(&str, &str); 14] = [
+    ("top", "a module"),
+    ("test", "a module without ports"),
+    ("formal", "a module"),
+    ("crossing", "a module"),
+    (
+        "encoding",
+        "an enum with no tag type, no discriminants and no payloads",
+    ),
+    (
+        "name",
+        "an extern module, a port of a module or an extern module, and a `let`, `reg` or `mem` \
+         statement of a module body",
+    ),
+    ("params", "an extern module"),
+    ("sim", "an extern module"),
+    (
+        "allow",
+        "a port of a module, a `let`, `reg` or `mem` statement of a module body, a `let` of a \
+         pipeline or a value block, and a `let` or an assignment of a `comb` block",
+    ),
+    ("reset", "a `reg` statement with a reset value"),
+    ("read", "a `mem` statement"),
+    ("read_during_write", "a `mem` statement with sync reads"),
+    ("trace", "a `mem` statement"),
+    ("init_file", "a `mem` statement"),
+];
+
+/// `UnknownName` at `span` for the attribute `name`, which is not defined
+/// where it is written. For a defined attribute, it says what it is
+/// defined on.
+fn unknown_attribute(name: &ast::Ident, span: Span) -> ElabError {
+    let defined = ATTRIBUTES
+        .iter()
+        .find(|(attribute, _)| *attribute == name.value.as_str());
+    let kind = match defined {
+        Some(&(_, place)) => ElabErrorKind::MisplacedAttribute {
+            name: name.value.clone(),
+            place,
+        },
+        None => ElabErrorKind::UnknownName(name.value.clone()),
+    };
+    error(kind, span)
 }
 
 /// The name of `attribute`. No attribute has a qualified name: one is `UnknownName`.
@@ -4022,6 +4065,18 @@ mod tests {
         lower_source(source)
             .expect_err("source should fail to lower")
             .kind
+    }
+
+    /// The error for the defined attribute `name` written where it is not defined.
+    fn misplaced(name: &str) -> ElabErrorKind {
+        let (_, place) = ATTRIBUTES
+            .iter()
+            .find(|(attribute, _)| *attribute == name)
+            .expect("a defined attribute");
+        ElabErrorKind::MisplacedAttribute {
+            name: Symbol::from(name),
+            place,
+        }
     }
 
     fn simulate(source: &str, inputs: &[u64]) -> Vec<u64> {

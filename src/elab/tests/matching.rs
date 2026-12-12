@@ -108,7 +108,7 @@ fn encodings() {
 
     assert_eq!(
         enum_error("#[encoding(one_hot)] enum E { A(bool) }"),
-        ElabErrorKind::UnknownName(Symbol::from("encoding"))
+        misplaced("encoding")
     );
     assert_eq!(
         enum_error("#[encoding(sideways)] enum E { A, B }"),

@@ -331,10 +331,7 @@ fn own_resets_are_only_for_registers_with_a_reset_value() {
         "module Top(go: bool, d: bool) -> (y: bool) { #[reset(go)] let k = d; y = k; }",
     ];
     for source in sources {
-        assert_eq!(
-            lower_error(source),
-            ElabErrorKind::UnknownName("reset".into())
-        );
+        assert_eq!(lower_error(source), misplaced("reset"));
         assert_eq!(error_text(source), "reset");
     }
 

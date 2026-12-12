@@ -300,7 +300,7 @@ fn name_is_defined_only_on_module_body_declarations() {
         let source = format!("module Top(a: u<4>) -> (b: u<4>) {{ {body} }}");
         lower_error(&source)
     };
-    let name = ElabErrorKind::UnknownName(Symbol::from("name"));
+    let name = misplaced("name");
     assert_eq!(unknown("#[name(\"k\")] const K: uint = 1; b = a;"), name);
     assert_eq!(unknown("#[name(\"k\")] b = a;"), name);
     assert_eq!(unknown("#[name(\"k\")] assert a == a; b = a;"), name);

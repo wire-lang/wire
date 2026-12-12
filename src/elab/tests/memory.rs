@@ -723,16 +723,10 @@ fn memory_declarations_are_checked() {
     assert_eq!(error_text(&repeated), "read(async)");
 
     let policy = program("#[read(async), read_during_write(new)] mem m: [u<8>; 4]; y = 0;");
-    assert_eq!(
-        lower_error(&policy),
-        ElabErrorKind::UnknownName(Symbol::from("read_during_write"))
-    );
+    assert_eq!(lower_error(&policy), misplaced("read_during_write"));
 
     let elsewhere = program("#[read(sync)] reg r: u<8>; r.next = r; y = r;");
-    assert_eq!(
-        lower_error(&elsewhere),
-        ElabErrorKind::UnknownName(Symbol::from("read"))
-    );
+    assert_eq!(lower_error(&elsewhere), misplaced("read"));
 
     let in_function = "fn f() -> u<8> { mem m: [u<8>; 4]; 0 }
         module M() -> (y: u<8>) { y = f(); }";
@@ -1019,8 +1013,5 @@ fn trace_takes_one_comptime_bool() {
     assert_eq!(error_text(&twice), "trace(false)");
 
     let elsewhere = program("#[trace] reg r: u<8>; r.next = r; y = r;");
-    assert_eq!(
-        lower_error(&elsewhere),
-        ElabErrorKind::UnknownName(Symbol::from("trace"))
-    );
+    assert_eq!(lower_error(&elsewhere), misplaced("trace"));
 }

@@ -132,8 +132,17 @@ fn rejects_unknown_attributes() {
     );
     assert_eq!(
         lower_error(&format!("#[top] domain D {{ clock: c }} {module}")),
-        ElabErrorKind::UnknownName(Symbol::from("top"))
+        misplaced("top")
     );
+    let misplaced_encoding = "#[encoding(one_hot)] enum E: u<4> { A, B }
+        module M() -> (y: E) { y = E::A; }";
+    let error = lower_source(misplaced_encoding).unwrap_err();
+    assert_eq!(
+        error.message,
+        "`#[encoding]` is defined only on an enum with no tag type, no discriminants and no payloads"
+    );
+    let kind: &'static str = (&error.kind).into();
+    assert_eq!(kind, "UnknownName");
     assert_eq!(
         lower_error("module M() -> (y: bool) { #[keep] y = true; }"),
         ElabErrorKind::UnknownName(Symbol::from("keep"))

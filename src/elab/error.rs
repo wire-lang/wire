@@ -48,6 +48,11 @@ pub enum ElabErrorKind {
     Unsupported(&'static str),
     #[error("unknown name `{0}`")]
     UnknownName(Symbol),
+    /// A defined attribute written where it is not defined, and what it is
+    /// defined on. It is reported as `UnknownName`.
+    #[strum(to_string = "UnknownName")]
+    #[error("`#[{name}]` is defined only on {place}")]
+    MisplacedAttribute { name: Symbol, place: &'static str },
     #[error("`#[{0}]` takes no arguments")]
     UnexpectedArguments(Symbol),
     /// The attribute, and the arguments it takes.

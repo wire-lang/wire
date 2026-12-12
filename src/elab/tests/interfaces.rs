@@ -610,10 +610,7 @@ fn interface_items_are_checked() {
     );
 
     let source = program("#[top] interface Bad { a: bool }", "(b: Bad) -> ()", "");
-    assert_eq!(
-        lower_error(&source),
-        ElabErrorKind::UnknownName("top".into())
-    );
+    assert_eq!(lower_error(&source), misplaced("top"));
 
     let source = program("interface Bad { a: uint }", "(b: Bad) -> ()", "");
     assert_eq!(

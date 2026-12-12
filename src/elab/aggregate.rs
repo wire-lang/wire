@@ -642,10 +642,7 @@ fn encoding(item: &ast::EnumItem, attributes: &[ast::Attribute]) -> ElabResult<O
                     }
             });
         if !free {
-            return Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                attribute.span,
-            ));
+            return Err(super::unknown_attribute(name, attribute.span));
         }
         if let Some((_, first)) = found {
             return Err(duplicate(&name.value, first, attribute.span));

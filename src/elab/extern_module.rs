@@ -80,10 +80,7 @@ pub(super) fn check_names(attributes: &[ast::Attribute], defined: &[&str]) -> El
     for attribute in attributes {
         let name = attribute_name(attribute)?;
         if !defined.contains(&name.value.as_str()) {
-            return Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                name.span,
-            ));
+            return Err(super::unknown_attribute(name, name.span));
         }
     }
     super::check_unique(attributes)

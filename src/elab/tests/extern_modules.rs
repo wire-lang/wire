@@ -287,39 +287,24 @@ fn attributes_are_checked_where_they_are_written() {
     let source = "interface I { #[name(\"x\")] v: out bool }
         #[top]
         module Top(a: bool) -> (y: bool) { y = a; }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::UnknownName("name".into())
-    );
+    assert_eq!(lower_error(source), misplaced("name"));
 
     let source = "#[top, params(A = 1)]
         module Top(a: bool) -> (y: bool) { y = a; }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::UnknownName("params".into())
-    );
+    assert_eq!(lower_error(source), misplaced("params"));
 
     let source = "extern module Ip(#[params(A = 1)] a: bool) -> ();
         #[top]
         module Top(a: bool) -> () { Ip(a); }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::UnknownName("params".into())
-    );
+    assert_eq!(lower_error(source), misplaced("params"));
 
     let source = instantiated("", "#[top]", "(a: u<8>, b: u<8>) -> (y: u<8>)");
-    assert_eq!(
-        lower_error(&source),
-        ElabErrorKind::UnknownName("top".into())
-    );
+    assert_eq!(lower_error(&source), misplaced("top"));
 
     let source = "extern module Ip(#[sim(M)] a: bool) -> ();
         #[top]
         module Top(a: bool) -> () { Ip(a); }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::UnknownName("sim".into())
-    );
+    assert_eq!(lower_error(source), misplaced("sim"));
 }
 
 #[test]

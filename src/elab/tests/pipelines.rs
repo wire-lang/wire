@@ -598,10 +598,7 @@ fn pipeline_names() {
     // No attribute is defined on a pipeline: it is never the top module.
     let source = "#[top] pipeline p(a: u<8>) -> u<8> latency 0 { a }
         module M() -> (y: u<8>) { y = 0; }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::UnknownName(Symbol::from("top"))
-    );
+    assert_eq!(lower_error(source), misplaced("top"));
     assert_eq!(error_text(source), "top");
 }
 

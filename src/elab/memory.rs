@@ -81,10 +81,7 @@ impl<'a> Lowerer<'a, '_> {
 
         let kind = match (settings.sync, settings.policy) {
             (Some((false, _)), Some((_, policy))) => {
-                return Err(error(
-                    ElabErrorKind::UnknownName(policy.value.clone()),
-                    policy.span,
-                ));
+                return Err(super::unknown_attribute(policy, policy.span));
             }
             (Some((false, _)), None) => ReadKind::Async,
             (_, policy) => {
