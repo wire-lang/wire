@@ -203,6 +203,21 @@ pub fn concat(dst: &mut [u64], high: &[u64], low: &[u64], low_width: u32) {
     }
 }
 
+/// `src`, `from` bits wide, as many times as fill `dst`, `to` bits wide.
+pub fn repeat(dst: &mut [u64], src: &[u64], from: u32, to: u32) {
+    dst.fill(0);
+    for lo in (0..to).step_by(from as usize) {
+        let shift = (lo / 64) as usize;
+        let offset = lo % 64;
+        for (index, &word) in src.iter().enumerate() {
+            dst[index + shift] |= word << offset;
+            if offset != 0 && index + shift + 1 < dst.len() {
+                dst[index + shift + 1] |= word >> (64 - offset);
+            }
+        }
+    }
+}
+
 /// The bits of `src` in the opposite order: the limbs mirrored, then the
 /// padding above `width`, now at the bottom, dropped.
 pub fn reverse(dst: &mut [u64], src: &[u64], width: u32) {

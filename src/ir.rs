@@ -1023,6 +1023,8 @@ pub enum NodeKind {
         high: NodeId,
         low: NodeId,
     },
+    /// The operand, as many times as fill the node's width, one after another.
+    Repeat(NodeId),
     /// The bits of the operand in the opposite order.
     Reverse(NodeId),
     Mux {
@@ -1076,6 +1078,7 @@ impl NodeKind {
             } => [Some(reset), None, None],
             NodeKind::Not(operand)
             | NodeKind::Reduce(_, operand)
+            | NodeKind::Repeat(operand)
             | NodeKind::Reverse(operand)
             | NodeKind::Wire { driver: operand }
             | NodeKind::Extend { value: operand, .. }
@@ -1109,6 +1112,7 @@ impl NodeKind {
             | Self::InstanceOutput { .. } => self,
             Self::Not(operand) => Self::Not(f(operand)),
             Self::Reduce(op, operand) => Self::Reduce(op, f(operand)),
+            Self::Repeat(operand) => Self::Repeat(f(operand)),
             Self::Reverse(operand) => Self::Reverse(f(operand)),
             Self::Binary(op, left, right) => Self::Binary(op, f(left), f(right)),
             Self::Extend { value, signed } => Self::Extend {

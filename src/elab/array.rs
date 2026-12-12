@@ -120,27 +120,15 @@ impl<'a> Lowerer<'a, '_> {
         let element = self.lower_expr(value, expected_element(expected))?;
         let ty = array_type(element.ty, length, span)?;
 
-        let mut result: Option<Value> = None;
-        let mut power = element;
-        let mut remaining = length;
-        loop {
-            if remaining & 1 == 1 {
-                result = Some(match result {
-                    Some(low) => self.concat(power, low, span),
-                    None => power,
-                });
-            }
-            remaining >>= 1;
-            if remaining == 0 {
-                break;
-            }
-            power = self.concat(power, power, span);
+        // An array of one element is the element.
+        if length == 1 {
+            return Ok(Value {
+                node: element.node,
+                ty,
+            });
         }
 
-        Ok(Value {
-            node: result.expect("an array has at least one element").node,
-            ty,
-        })
+        Ok(self.push_value(NodeKind::Repeat(element.node), ty, span))
     }
 
     /// Checks an index into `value`. Returns the element type and where it points.

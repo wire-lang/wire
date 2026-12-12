@@ -224,6 +224,7 @@ fn trace(
             NodeKind::Input(port) => reached.push((port, bit, need)),
             NodeKind::Wire { driver } => stack.push((driver, bit, need)),
             NodeKind::Slice { value, lo } => stack.push((value, lo + bit, need)),
+            NodeKind::Repeat(value) => stack.push((value, bit % width(value), need)),
             NodeKind::Reverse(value) => stack.push((value, node.width - 1 - bit, need)),
             NodeKind::Concat { high, low } => match bit < width(low) {
                 true => stack.push((low, bit, need)),

@@ -373,6 +373,14 @@ impl Check<'_> {
                                 poison: Bits::concat(&high.poison, &low.poison),
                             }
                         }
+                        NodeKind::Repeat(value) => {
+                            let value = get(value);
+                            let count = width / value.bits.width();
+                            Value {
+                                bits: value.bits.repeat(count),
+                                poison: value.poison.repeat(count),
+                            }
+                        }
                         NodeKind::Reverse(value) => {
                             let value = get(value);
                             Value {

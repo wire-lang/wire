@@ -326,6 +326,15 @@ impl Bits {
         }
     }
 
+    /// `self`, `count` times, one after another.
+    pub fn repeat(&self, count: u32) -> Self {
+        let mut repeated = Self::zero(self.width * count);
+        for index in 0..count {
+            repeated.set_slice(index * self.width, self);
+        }
+        repeated
+    }
+
     /// `high` above `low`.
     pub fn concat(high: &Self, low: &Self) -> Self {
         let width = high.width + low.width;
@@ -352,6 +361,24 @@ pub fn fits(value: &BigInt, width: u32, signed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeat_lays_copies_side_by_side() {
+        for width in [1, 7, 63, 64, 65, 130] {
+            let value = Bits::from_bigint(&BigInt::from(0x5a5a_5a5a_5a5a_5a5a_5a5a_u128), width);
+            for count in [1, 2, 3, 5] {
+                let repeated = value.repeat(count);
+                assert_eq!(repeated.width(), width * count);
+                for index in 0..count {
+                    assert_eq!(
+                        repeated.slice(index * width, width),
+                        value,
+                        "copy {index} of {count}, {width} bits wide"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn set_slice_writes_only_its_range() {

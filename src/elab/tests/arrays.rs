@@ -220,3 +220,44 @@ fn each_compilation_names_its_own_array_types() {
 fn array_types_only_exist_during_elaboration() {
     Ty::array(Ty::Bool, 2);
 }
+
+#[test]
+fn an_array_repeat_is_one_node() {
+    let source = "module M(a: in u<8>, b: in bool) -> (
+            words: out [u<8>; 5],
+            mask: out u<8>,
+            fives: out [u<4>; 3],
+            wide: out [u<40>; 3],
+            one: out [u<8>; 1],
+        ) {
+            words = [a; 5];
+            mask = [b; 8].bits();
+            fives = [5; 3];
+            wide = [a ++ a ++ a ++ a ++ a; 3];
+            one = [a; 1];
+        }";
+
+    let design = lower_source(source).unwrap();
+    let count = |matches: fn(&NodeKind) -> bool| {
+        design
+            .top()
+            .nodes
+            .iter()
+            .filter(|node| matches(&node.kind))
+            .count()
+    };
+    // One per array of two or more elements. The concatenations are those of `++`.
+    assert_eq!(count(|kind| matches!(kind, NodeKind::Repeat(_))), 4);
+    assert_eq!(count(|kind| matches!(kind, NodeKind::Concat { .. })), 4);
+
+    let mut simulator = crate::sim::Simulator::new(&design);
+    simulator.set("a", Bits::from_u64(0xA5, 8)).unwrap();
+    simulator.set("b", Bits::from_bool(true)).unwrap();
+    let mut peek = |name: &str| simulator.peek(name).unwrap().bits.to_biguint();
+    let hex = |text: &str| num_bigint::BigUint::parse_bytes(text.as_bytes(), 16).unwrap();
+    assert_eq!(peek("words"), hex("a5a5a5a5a5"));
+    assert_eq!(peek("mask"), hex("ff"));
+    assert_eq!(peek("fives"), hex("555"));
+    assert_eq!(peek("wide"), hex(&"a5".repeat(15)));
+    assert_eq!(peek("one"), hex("a5"));
+}

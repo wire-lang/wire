@@ -166,7 +166,7 @@ fn clocked(module: &Module) -> impl Iterator<Item = DomainId> + '_ {
 /// `emitted` marks the emitted modules.
 ///
 /// The asserting side follows only what passes a value on unchanged, as
-/// Verilator does: wires, slices and ports. An extern
+/// Verilator does: wires, slices, replications and ports. An extern
 /// instance's inputs count as read at an edge, since its blocks are not
 /// visible, and its async reset inputs as asserting.
 fn reset_read_as_data(design: &Design, emitted: &[bool]) -> bool {
@@ -278,7 +278,18 @@ impl ResetGraph {
                         .into_iter()
                         .map(at)
                         .collect();
-                    if matches!(kind, NodeKind::Wire { .. } | NodeKind::Slice { .. }) {
+                    // A sign extension of one bit prints as a replication.
+                    let passes = match kind {
+                        NodeKind::Wire { .. } | NodeKind::Slice { .. } | NodeKind::Repeat(_) => {
+                            true
+                        }
+                        NodeKind::Extend {
+                            value,
+                            signed: true,
+                        } => module.node(value).width == 1,
+                        _ => false,
+                    };
+                    if passes {
                         self.passes[value].extend(&operands);
                     }
                     self.reads[value].extend(operands);
@@ -615,6 +626,16 @@ fn emit_module(
     if ordering {
         writeln!(out, "    /* verilator lint_off CMPCONST */").unwrap();
         writeln!(out, "    /* verilator lint_off UNSIGNED */").unwrap();
+    }
+
+    // Verilator reports a replication of more copies once it proves the
+    // operand constant, which it may do from another module.
+    let replicating = module.nodes.iter().enumerate().any(|(index, node)| {
+        printing.live[index]
+            && replicated(module, node).is_some_and(|copies| copies > REPLICATION_LIMIT)
+    });
+    if replicating {
+        writeln!(out, "    /* verilator lint_off WIDTHCONCAT */").unwrap();
     }
 
     for localparam in &enums.localparams {
@@ -1120,6 +1141,9 @@ fn emit_module(
             writeln!(out, "    {}", printer.fit(4, line)).unwrap();
         }
 
+        if replicating {
+            writeln!(out, "    /* verilator lint_on WIDTHCONCAT */").unwrap();
+        }
         if ordering {
             writeln!(out, "    /* verilator lint_on UNSIGNED */").unwrap();
             writeln!(out, "    /* verilator lint_on CMPCONST */").unwrap();
@@ -2997,6 +3021,7 @@ fn with_operands(kind: NodeKind, f: impl Fn(NodeId) -> NodeId) -> NodeKind {
             high: f(high),
             low: f(low),
         },
+        NodeKind::Repeat(operand) => NodeKind::Repeat(f(operand)),
         NodeKind::Reverse(operand) => NodeKind::Reverse(f(operand)),
         NodeKind::Mux {
             select,
@@ -3067,6 +3092,7 @@ fn temporary_kind(module: &Module, literals: &[Option<String>], id: NodeId) -> b
             | NodeKind::Slice { .. }
             | NodeKind::Shift { .. }
             | NodeKind::Concat { .. }
+            | NodeKind::Repeat(_)
             | NodeKind::Reverse(_)
             | NodeKind::Mux { .. } => true,
         }
@@ -3119,6 +3145,29 @@ fn select_bases(module: &Module, literals: &[Option<String>], printing: &Printin
         }
     }
     bases
+}
+
+/// The most copies of a constant Verilator takes in one replication
+/// without a report.
+const REPLICATION_LIMIT: u32 = 8192;
+
+/// The copies in the replication `node` prints as, if it prints as one.
+fn replicated(module: &Module, node: &Node) -> Option<u32> {
+    match node.kind {
+        NodeKind::Poison => Some(node.width),
+        NodeKind::Repeat(value) => Some(node.width / module.node(value).width),
+        NodeKind::Extend {
+            value,
+            signed: true,
+        } => {
+            let source = module.node(value).width;
+            Some(match source {
+                1 => node.width,
+                _ => node.width - source,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// The most columns a line holds while a nested temporary in it can go on a
@@ -3612,6 +3661,11 @@ impl<'p> Printer<'p> {
             NodeKind::Concat { high, low } => {
                 let (high, low) = (self.value(high).text, self.value(low).text);
                 Printed::primary(format!("{{{high}, {low}}}"))
+            }
+            NodeKind::Repeat(value) => {
+                let count = node.width / module.node(value).width;
+                let value = self.value(value).text;
+                Printed::primary(format!("{{{count}{{{value}}}}}"))
             }
             NodeKind::Reverse(value) if node.width == 1 => self.value(value),
             NodeKind::Reverse(value) => {
@@ -5542,6 +5596,43 @@ b
     }
 
     #[test]
+    fn an_async_reset_through_a_replication_waives_syncasyncnet() {
+        let own = |declarations: &str, reset: &str, port: &str, zero: &str| {
+            verilog(&format!(
+                "module M(raw: in {port}, a: in u<4>) -> (y: out u<4>, z: out {port}) {{
+                    {declarations}
+                    #[reset({reset})]
+                    reg q: u<4> = 0;
+                    q.next = a;
+                    y = q;
+                    reg seen: {port} = {zero};
+                    seen.next = raw;
+                    z = seen;
+                }}"
+            ))
+        };
+
+        let repeated = own("let copies = [raw; 3];", "copies[2]", "bool", "false");
+        assert!(
+            repeated.contains("wire [2:0] copies = {3{raw}};"),
+            "{repeated}"
+        );
+        assert!(repeated.contains("lint_off SYNCASYNCNET"), "{repeated}");
+
+        let extended = own(
+            "let wide: u<3> = raw.sign_extend();",
+            "wide[2]",
+            "u<1>",
+            "0",
+        );
+        assert!(
+            extended.contains("wire [2:0] wide = {3{raw}};"),
+            "{extended}"
+        );
+        assert!(extended.contains("lint_off SYNCASYNCNET"), "{extended}");
+    }
+
+    #[test]
     fn a_reset_read_as_a_value_prints_as_its_port() {
         let out = verilog(
             "module M(we: in bool) -> (y: out u<8>, r: out bool) {
@@ -6880,6 +6971,69 @@ b
         let line = format!("    assign y = {name} + {name}_too;");
         assert!(line.len() > LINE_LIMIT);
         assert!(out.contains(&line), "{out}");
+    }
+
+    #[test]
+    fn an_array_repeat_is_a_replication() {
+        let out = verilog(
+            "module M(a: in u<8>, b: in bool) -> (
+                extended: out u<32>, words: out [u<8>; 5], masked: out u<8>,
+                fives: out [u<4>; 6], sums: out [u<8>; 2], one: out [u<8>; 1]
+            ) {
+                extended = [a[7]; 24].bits() ++ a;
+                words = [a; 5];
+                masked = a & [b; 8].bits();
+                fives = [3; 6];
+                sums = [a +% 1; 2];
+                one = [a; 1];
+            }",
+        );
+        for line in [
+            "assign extended = {{24{a[7]}}, a};",
+            "assign words = {5{a}};",
+            "assign masked = a & {8{b}};",
+            "assign fives = {6{4'd3}};",
+            "assign sums = {2{a + 8'd1}};",
+            "assign one = a;",
+        ] {
+            assert!(out.contains(line), "{line}\n{out}");
+        }
+    }
+
+    #[test]
+    fn a_module_with_a_replication_above_8192_copies_waives_widthconcat() {
+        let waived = |body: &str| {
+            let out = verilog(&format!(
+                "module M(a: in u<4>, b: in s<1>, c: in s<4>, d: in u<4>) -> (
+                    y: out u<36000>, z: out bool
+                ) {{
+                    y = {body};
+                    z = a < d;
+                }}"
+            ));
+            let lines: Vec<&str> = out.lines().map(str::trim).collect();
+            let header = lines.iter().position(|line| *line == ");").unwrap();
+            let end = lines.len() - 1;
+            // Inside the pragmas for orderings.
+            let opens = lines[header + 3] == "/* verilator lint_off WIDTHCONCAT */";
+            let closes = lines[end - 3] == "/* verilator lint_on WIDTHCONCAT */";
+            assert_eq!(opens, closes, "{out}");
+            assert_eq!(out.matches("WIDTHCONCAT").count(), 2 * opens as usize);
+            (opens, out)
+        };
+
+        let (repeated, out) = waived("[a; 9000].bits()");
+        assert!(repeated, "{out}");
+        assert!(out.contains("assign y = {9000{a}};"), "{out}");
+        assert!(waived("[0 as u<4>; 9000].bits()").0);
+        assert!(waived("dontcare").0);
+        assert!(waived("(b as s<36000>).bits()").0);
+        assert!(waived("(c as s<36000>).bits()").0);
+
+        // At most 8192 copies need none.
+        assert!(!waived("[a ++ a ++ a; 3000].bits()").0);
+        assert!(!waived("[a; 8192].bits() ++ [a; 808].bits()").0);
+        assert!(!waived("d as u<36000>").0);
     }
 
     #[test]

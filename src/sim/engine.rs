@@ -191,6 +191,12 @@ enum Instr {
         low: u32,
         low_width: u32,
     },
+    /// Copies of `a` side by side: `ones` has a 1 at the lowest bit of each.
+    Repeat {
+        dst: u32,
+        a: u32,
+        ones: u64,
+    },
     Reverse {
         dst: u32,
         a: u32,
@@ -251,6 +257,7 @@ enum WideOp {
         lo: u32,
     },
     Concat,
+    Repeat,
     Reverse,
     Mux,
     MemRead {
@@ -1061,6 +1068,16 @@ fn instruction(
             low_width: width_of(low),
         },
         NodeKind::Concat { high, low } => wide(WideOp::Concat, &[high, low]),
+        NodeKind::Repeat(a) if narrow => {
+            let from = width_of(a);
+            let ones = (0..width).step_by(from as usize).map(|lo| 1 << lo).sum();
+            Instr::Repeat {
+                dst,
+                a: slot(a),
+                ones,
+            }
+        }
+        NodeKind::Repeat(a) => wide(WideOp::Repeat, &[a]),
         NodeKind::Reverse(a) if narrow => Instr::Reverse {
             dst,
             a: slot(a),
@@ -1358,6 +1375,11 @@ fn execute(s: &mut [u64], memories: &[Contents], instruction: &Instr) {
             let ((h, ph), (l, pl)) = (get(s, high), get(s, low));
             put(s, dst, (h << low_width) | l, (ph << low_width) | pl);
         }
+        // The copies don't overlap, so the products carry nothing.
+        Instr::Repeat { dst, a, ones } => {
+            let (x, p) = get(s, a);
+            put(s, dst, x.wrapping_mul(ones), p.wrapping_mul(ones));
+        }
         Instr::Reverse { dst, a, width } => {
             let (x, p) = get(s, a);
             let unused = 64 - width;
@@ -1530,6 +1552,11 @@ fn execute_wide(s: &mut [u64], memories: &[Contents], wide: &Wide) {
             let ((h, ph), (l, pl)) = (rest.value(a, a_width), rest.value(b, b_width));
             limbs::concat(bits, h, l, b_width);
             limbs::concat(poison, ph, pl, b_width);
+        }
+        WideOp::Repeat => {
+            let (x, p) = rest.value(a, a_width);
+            limbs::repeat(bits, x, a_width, width);
+            limbs::repeat(poison, p, a_width, width);
         }
         WideOp::Reverse => {
             let (x, p) = rest.value(a, width);
@@ -1815,6 +1842,14 @@ mod tests {
                     Value {
                         bits: Bits::concat(&high.bits, &low.bits),
                         poison: Bits::concat(&high.poison, &low.poison),
+                    }
+                }
+                NodeKind::Repeat(value) => {
+                    let value = get(value);
+                    let count = width / value.bits.width();
+                    Value {
+                        bits: value.bits.repeat(count),
+                        poison: value.poison.repeat(count),
                     }
                 }
                 NodeKind::Reverse(value) => {
@@ -2245,6 +2280,30 @@ mod tests {
                 case.check(&[rng.value(3)]);
             }
         }
+    }
+
+    #[test]
+    fn repeats_match_the_reference() {
+        let mut rng = Rng(0xD6E8_FEB8_6659_FD93);
+        for from in WIDTHS {
+            for count in [2, 3, 5, 64] {
+                let mut case = Case::new(NodeKind::Repeat(A), from * count, &[from], Vec::new());
+                for _ in 0..TRIALS {
+                    case.check(&[rng.value(from)]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeat_copies_poison_with_each_bit() {
+        let mut case = Case::new(NodeKind::Repeat(A), 12, &[4], Vec::new());
+        case.engine.poke(A, &value(0b1001, 0b0100, 4));
+        case.engine.run();
+        assert_eq!(
+            case.engine.value(B),
+            value(0b1001_1001_1001, 0b0100_0100_0100, 12)
+        );
     }
 
     #[test]

@@ -785,3 +785,24 @@ fn only_an_async_reset_is_a_term_of_an_async_reset() {
     assert_eq!(lower_error(sync), ElabErrorKind::ResetGlitch);
     assert_eq!(error_text(sync), "Sys.in_reset");
 }
+
+#[test]
+fn an_async_reset_is_traced_through_an_array_repeat() {
+    let module = |element: &str| {
+        format!(
+            "module Top(a: in bool, b: in bool) -> (y: out bool) {{
+                let copies = [{element}; 3];
+                #[reset(copies[2])]
+                reg r: bool = false;
+                r.next = !r;
+                y = r;
+            }}"
+        )
+    };
+
+    lower_source(&module("a")).unwrap();
+
+    let glitching = module("a & b");
+    assert_eq!(lower_error(&glitching), ElabErrorKind::ResetGlitch);
+    assert_eq!(error_text(&glitching), "a & b");
+}

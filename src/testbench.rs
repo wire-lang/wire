@@ -1085,6 +1085,29 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn array_repeats_match_verilator() {
+        differential(
+            "module Repeats(a: in u<8>, b: in bool, c: in u<40>, s: in s<5>) -> (
+                extended: out u<32>, words: out [u<8>; 5], masked: out u<8>,
+                fives: out [u<4>; 6], wide: out [u<40>; 3], bits: out [bool; 70],
+                signed: out [s<5>; 4], sums: out [u<8>; 2], one: out [u<8>; 1]
+            ) {
+                extended = [a[7]; 24].bits() ++ a;
+                words = [a; 5];
+                masked = a & [b; 8].bits();
+                fives = [3; 6];
+                wide = [c; 3];
+                bits = [b; 70];
+                signed = [s; 4];
+                sums = [a +% 1; 2];
+                one = [a; 1];
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn instance_named_clk_matches_verilator() {
         differential(
             "module Counter(en: in bool) -> (count: out u<4>) {
@@ -2880,6 +2903,19 @@ pub(crate) mod tests {
                 let w = [c[0], b];
                 #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
             }",
+            // Through an array repeat and a one-bit sign extension.
+            "#[top]
+            module Top(raw: in bool, a: in u<4>) -> (y: out u<4>, z: out bool) {
+                let copies = [raw; 3];
+                #[reset(copies[2])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = raw; z = q;
+            }",
+            "#[top]
+            module Top(raw: in u<1>, a: in u<4>) -> (y: out u<4>, z: out u<1>) {
+                let wide: u<3> = raw.sign_extend();
+                #[reset(wide[2])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: u<1> = 0; q.next = raw; z = q;
+            }",
             // Assertions in an async domain, and one that reads an own reset.
             "domain F { clock: fclk, reset: frst_n async low, period_ps: 5_000 }
             #[top]
@@ -3341,6 +3377,36 @@ pub(crate) mod tests {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn replications_above_8192_copies_lint_clean() {
+        let source = "module Fill(b: in bool, k: in u<4>) -> (
+                bits: out [bool; 20000], words: out [u<4>; 9000]
+            ) {
+                bits = [b; 20000];
+                words = [k; 9000];
+            }
+            #[top]
+            module Top(b: in s<1>, c: in s<4>) -> (
+                zeros: out [u<4>; 9000], free: out u<9000>, ones: out s<9000>,
+                wide: out s<8200>, bits: out [bool; 20000], words: out [u<4>; 9000]
+            ) {
+                zeros = [0; 9000];
+                free = dontcare;
+                ones = b as s<9000>;
+                wide = c as s<8200>;
+                let fill = Fill(false, 3);
+                bits = fill.bits;
+                words = fill.words;
+            }";
+        let design = compile(SourceId::new(0), source).expect("source compiles");
+        let files: Vec<(String, String)> = emit_verilog(&design)
+            .into_iter()
+            .map(|(name, text)| (format!("{name}.v"), text))
+            .collect();
+        lint(&files).unwrap();
     }
 
     /// Runs `verilator --lint-only -Wall` on `files` in a scratch directory.

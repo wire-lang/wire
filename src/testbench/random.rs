@@ -244,7 +244,7 @@ impl Builder<'_> {
 
     fn operation_in(&mut self, domain: DomainId) {
         let some = Some(domain);
-        match self.rng().below(13) {
+        match self.rng().below(14) {
             0 => {
                 let value = self.operand(domain);
                 let width = self.width(value);
@@ -333,6 +333,14 @@ impl Builder<'_> {
                 let driver = self.operand(domain);
                 let width = self.width(driver);
                 self.push(NodeKind::Wire { driver }, width, some);
+            }
+            12 => {
+                let value = self.operand(domain);
+                let count = 2 + self.rng().below(3) as u32;
+                let width = self.width(value) * count;
+                if width <= 160 {
+                    self.push(NodeKind::Repeat(value), width, some);
+                }
             }
             _ => {
                 if self.memories.is_empty() || self.rng().chance(50) {

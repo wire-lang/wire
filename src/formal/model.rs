@@ -419,6 +419,10 @@ impl<'m> Builder<'m> {
                 let (high, low) = (self.read(high), self.read(low));
                 self.system.concat(high, low)
             }
+            NodeKind::Repeat(value) => {
+                let value = self.read(value);
+                self.repeat(value, width)
+            }
             NodeKind::Reverse(value) => {
                 let value = self.read(value);
                 self.reverse(value)
@@ -452,6 +456,29 @@ impl<'m> Builder<'m> {
         reversed
     }
 
+    /// `value`, as many times as fill `width` bits, in a number of
+    /// concatenations that grows with the logarithm of the count.
+    fn repeat(&mut self, value: TermId, width: u32) -> TermId {
+        let s = &mut self.system;
+        let mut remaining = width / s.width(value);
+        let mut power = value;
+        let mut repeated = None;
+        loop {
+            if remaining & 1 == 1 {
+                repeated = Some(match repeated {
+                    Some(low) => s.concat(power, low),
+                    None => power,
+                });
+            }
+            remaining >>= 1;
+            if remaining == 0 {
+                break;
+            }
+            power = s.concat(power, power);
+        }
+        repeated.expect("a repeat holds its operand at least once")
+    }
+
     /// The value and mask of `node`, from its operands'.
     fn node(&mut self, node: NodeId) {
         self.reader();
@@ -464,6 +491,7 @@ impl<'m> Builder<'m> {
             NodeKind::Wire { .. }
             | NodeKind::Slice { .. }
             | NodeKind::Concat { .. }
+            | NodeKind::Repeat(_)
             | NodeKind::Extend { .. }
             | NodeKind::Reverse(_) => kind.operands().any(|operand| self.passes(operand)),
             _ => false,
@@ -484,6 +512,10 @@ impl<'m> Builder<'m> {
             NodeKind::Concat { high, low } => {
                 let (high, low) = (self.mask(high), self.mask(low));
                 self.system.concat(high, low)
+            }
+            NodeKind::Repeat(operand) => {
+                let mask = self.mask(operand);
+                self.repeat(mask, width)
             }
             NodeKind::Reverse(operand) => {
                 let mask = self.mask(operand);
@@ -544,6 +576,10 @@ impl<'m> Builder<'m> {
             NodeKind::Concat { high, low } => {
                 let (high, low) = (self.read(high), self.read(low));
                 (self.system.concat(high, low), mask)
+            }
+            NodeKind::Repeat(operand) => {
+                let value = self.read(operand);
+                (self.repeat(value, width), mask)
             }
             NodeKind::Reverse(operand) => {
                 let value = self.read(operand);
