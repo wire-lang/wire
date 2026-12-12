@@ -1755,14 +1755,15 @@ pub(crate) mod tests {
                 let n = Neg(first);
                 assert n +% first == 0, \"negation\";
                 assert r ^ b == y, \"shared\";
-                mem m: [u<4>; 4];
+                mem m: [u<4>; 4] = [0; 4];
                 m.write(a[1:0], b);
                 z = m.read(a[1:0]);
                 let ahead = m.read(a[1:0] +% 1);
-                mem log: [u<4>; 4];
+                mem log: [u<4>; 4] = [0; 4];
                 log.write(a[1:0], b);
                 let logged = log.read(a[1:0]);
-                assert ahead == ahead && logged == logged, \"reads\";
+                // A sync read is poison until its first edge.
+                assert !elapsed() || (ahead == ahead && logged == logged), \"reads\";
             }";
         let design = compile(SourceId::new(0), source).expect("source compiles");
         let verilog: String = emit_verilog(&design)

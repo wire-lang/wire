@@ -1127,7 +1127,9 @@ fn run_sim(
         .map_err(|missing| Rendered(missing_model(&missing).render(sources, color::stderr())))?;
     simulate(&design, run, vcd, print).map_err(|error| match error {
         Failure::Sim(
-            error @ (SimError::PoisonObserved { .. } | SimError::AssertionFailed { .. }),
+            error @ (SimError::PoisonObserved { .. }
+            | SimError::PoisonedAssertion { .. }
+            | SimError::AssertionFailed { .. }),
         ) => {
             let rendered = sim_diagnostic(&error).render(sources, color::stderr());
             Box::new(Rendered(rendered)) as Box<dyn Error>

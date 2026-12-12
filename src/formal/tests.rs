@@ -105,40 +105,85 @@ fn an_assert_fails_where_its_condition_is_false_outside_reset() {
         }",
     );
     let (_, model) = built(&design);
-    let [(Failure::Assert(0), fails)] = model.failures[..] else {
+    let [
+        (Failure::Poisoned(0), poisoned),
+        (Failure::Assert(0), fails),
+    ] = model.failures[..]
+    else {
         panic!("one assert");
     };
     let released = with_resets(&model, &[1, 0, 0, 0, 0, 0]);
     assert_eq!(holding(&model, &released, fails), [4, 5]);
+    assert_eq!(holding(&model, &released, poisoned), [] as [usize; 0]);
     let again = with_resets(&model, &[1, 0, 0, 0, 1, 0]);
     assert_eq!(holding(&model, &again, fails), [] as [usize; 0]);
 }
 
 #[test]
-fn asserts_use_chosen_values_and_covers_need_defined_ones() {
+fn a_poisoned_condition_is_observed_at_an_assert_and_hits_no_cover() {
+    // `r` holds poison, whatever value the model chooses for it.
     let design = design(
         "module T() -> (y: out bool) {
             reg r: bool;
             r.next = r;
             y = r;
             assert r;
+            assume r;
             cover r;
         }",
     );
     let (module, model) = built(&design);
-    let [(Failure::Assert(0), fails)] = model.failures[..] else {
-        panic!("one assert");
+    let [
+        (Failure::Poisoned(0), poisoned),
+        (Failure::Assert(0), fails),
+        (Failure::Poisoned(1), assumed),
+    ] = model.failures[..]
+    else {
+        panic!("one assert and one assume: {:?}", model.failures);
     };
-    let [(1, hit)] = model.covers[..] else {
+    let [(2, hit)] = model.covers[..] else {
         panic!("one cover");
     };
     let state = position(&model, register(&module, &model, "r"));
-    for (chosen, failing) in [(0, vec![1, 2]), (1, vec![])] {
+    let none: Vec<usize> = Vec::new();
+    for chosen in [0, 1] {
+        let mut witness = with_resets(&model, &[1, 0, 0]);
+        witness.set_state(0, state, Data::Bits(Bits::from_u64(chosen, 1)));
+        assert_eq!(holding(&model, &witness, poisoned), [1, 2], "r = {chosen}");
+        assert_eq!(holding(&model, &witness, assumed), [1, 2], "r = {chosen}");
+        assert_eq!(holding(&model, &witness, fails), none, "r = {chosen}");
+        assert_eq!(holding(&model, &witness, hit), none, "r = {chosen}");
+        assert_eq!(broken(&model, &witness), none, "r = {chosen}");
+    }
+}
+
+#[test]
+fn an_assert_under_a_poisoned_condition_uses_the_chosen_value() {
+    // `k` is a defined `false`. Whether its assertion runs is poison.
+    let design = design(
+        "module T() -> (y: out bool) {
+            reg r: bool;
+            r.next = r;
+            reg k: bool = false;
+            k.next = k;
+            y = if r { assert k; true } else { false };
+        }",
+    );
+    let (module, model) = built(&design);
+    let [
+        (Failure::Poisoned(0), poisoned),
+        (Failure::Assert(0), fails),
+    ] = model.failures[..]
+    else {
+        panic!("one assert");
+    };
+    let state = position(&model, register(&module, &model, "r"));
+    for (chosen, failing) in [(0, vec![]), (1, vec![1, 2])] {
         let mut witness = with_resets(&model, &[1, 0, 0]);
         witness.set_state(0, state, Data::Bits(Bits::from_u64(chosen, 1)));
         assert_eq!(holding(&model, &witness, fails), failing, "r = {chosen}");
         assert_eq!(
-            holding(&model, &witness, hit),
+            holding(&model, &witness, poisoned),
             [] as [usize; 0],
             "r = {chosen}"
         );
@@ -787,7 +832,7 @@ const MEMORY: &str = "module T(a: in u<2>, we: in bool, d: in u<4>) -> (q: out u
 
 #[test]
 #[ignore = "needs Pono"]
-fn a_counterexample_can_start_from_any_memory_contents() {
+fn an_assert_that_reads_words_without_contents_observes_poison() {
     let source = format!(
         "{MEMORY}
         let b = a +% 1;
@@ -799,7 +844,7 @@ fn a_counterexample_can_start_from_any_memory_contents() {
     assert_eq!(
         lines[lines.len() - 2..],
         [
-            "AssertionFailed: `assert` failed at 10000 ps, in cycle 1 of `Sys`: not both",
+            "PoisonObserved: the condition of this `assert` is poison at 10000 ps, in cycle 1 of `Sys`: not both",
             "formal result: FAILED. counterexample in cycle 1",
         ]
     );
@@ -892,7 +937,7 @@ fn contents_of_the_first_words_hold_and_the_rest_take_any_value() {
         [
             "        0 ps [Sys]: rst=1 a=0",
             "    10000 ps [Sys]: rst=0 a=0",
-            "AssertionFailed: `assert` failed at 10000 ps, in cycle 1 of `Sys`",
+            "PoisonObserved: the condition of this `assert` is poison at 10000 ps, in cycle 1 of `Sys`",
             "formal result: FAILED. counterexample in cycle 1",
         ]
     );

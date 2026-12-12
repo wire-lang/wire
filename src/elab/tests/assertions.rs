@@ -358,7 +358,7 @@ fn a_failed_assertion_stops_the_simulation_and_names_its_instance() {
 }
 
 #[test]
-fn assertions_wait_for_reset_and_skip_poison() {
+fn assertions_wait_for_reset_and_stop_on_poison() {
     let source = "module M(a: in u<4>) -> (y: out u<4>) {
         reg r: u<4>;
         r.next = a;
@@ -370,11 +370,16 @@ fn assertions_wait_for_reset_and_skip_poison() {
     let mut simulator = Simulator::new(&design);
     let domain = design.top().clocked_domains()[0];
 
-    // `r` is poison before its first write, so its assertion is skipped.
+    // `r` is poison before its first write, so its assertion stops the run.
     simulator.set("a", Bits::from_u64(7, 4)).unwrap();
-    simulator.step(domain).unwrap();
+    let error = simulator.step(domain).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "the condition of this `assert` is poison at 0 ps, in cycle 0 of `Sys`"
+    );
 
-    // In reset, neither is checked.
+    // In reset, neither is checked, and `r` takes `a`.
+    let mut simulator = Simulator::new(&design);
     simulator.set("a", Bits::from_u64(9, 4)).unwrap();
     simulator.reset(domain, 2).unwrap();
 

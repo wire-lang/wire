@@ -52,6 +52,32 @@ pub enum SimError {
         domain: String,
         cycle: u64,
     },
+    /// Poison in the condition of an `assert` or `assume` where it runs.
+    #[error("{}", poisoned(*.kind, message.as_deref(), instances, &format!("at {time} ps, in cycle {cycle} of `{domain}`")))]
+    PoisonedAssertion {
+        /// `Assert` or `Assume`.
+        kind: AssertionKind,
+        message: Option<Box<str>>,
+        /// The condition.
+        span: Span,
+        /// The instances from the top module down to the assertion's module, with their sites.
+        instances: Vec<(Option<Symbol>, Span)>,
+        time: u64,
+        domain: String,
+        cycle: u64,
+    },
+}
+
+/// What an assertion with a poisoned condition says: `` the condition of
+/// this `assert` is poison at 20 ps, in cycle 2 of `Sys`, in `dut`: message ``.
+pub fn poisoned(
+    kind: AssertionKind,
+    message: Option<&str>,
+    instances: &[(Option<Symbol>, Span)],
+    when: &str,
+) -> String {
+    let text = format!("the condition of this `{}` is poison", kind.keyword());
+    placed(text, message, instances, when)
 }
 
 /// What a failed assertion says: `` `assert` failed at 20 ps, in cycle 2 of `Sys`, in `dut`: message ``.
@@ -78,7 +104,18 @@ pub fn reported(
     instances: &[(Option<Symbol>, Span)],
     when: &str,
 ) -> String {
-    let mut text = format!("`{}` {verb}", kind.keyword());
+    let text = format!("`{}` {verb}", kind.keyword());
+    placed(text, message, instances, when)
+}
+
+/// `text`, then when it happened, the instances it happened in and the
+/// assertion's message, each if there is one.
+fn placed(
+    mut text: String,
+    message: Option<&str>,
+    instances: &[(Option<Symbol>, Span)],
+    when: &str,
+) -> String {
     if !when.is_empty() {
         text = format!("{text} {when}");
     }
@@ -203,7 +240,8 @@ pub struct Simulator {
     /// The edges at which each cover held and each `assert` and `assume`
     /// was checked, by index.
     hits: Vec<u64>,
-    /// Whether poison kept each assertion from being checked at an edge, by index.
+    /// Whether poison in what decides if it runs kept each assertion from
+    /// being checked at an edge, by index.
     skipped: Vec<bool>,
     /// Where each module instance's nodes are in `module`.
     placements: Vec<Placement>,
@@ -546,33 +584,48 @@ impl Simulator {
             }
         }
 
-        // Poison in the condition, or in what decides whether it runs, skips it.
         for (index, assertion) in self.module.assertions.iter().enumerate() {
             if !checked.contains(&assertion.domain) {
                 continue;
             }
-            let holds = match self.runs(&assertion.path) {
-                Some(true) => self.engine.flag(assertion.condition),
+            // Poison in what decides whether it runs skips it.
+            match self.runs(&assertion.path) {
+                Some(true) => {}
                 Some(false) => continue,
-                None => None,
-            };
-            let Some(holds) = holds else {
-                self.skipped[index] = true;
-                continue;
-            };
-            match assertion.kind {
-                AssertionKind::Cover => self.hits[index] += u64::from(holds),
-                _ if holds => self.hits[index] += 1,
-                kind => {
-                    let domain = assertion.domain.0 as usize;
+                None => {
+                    self.skipped[index] = true;
+                    continue;
+                }
+            }
+            let holds = self.engine.flag(assertion.condition);
+            let domain = assertion.domain.0 as usize;
+            let (time, cycle) = (self.time, self.cycles[domain]);
+            let domain = self.domains[domain].name.to_string();
+            let (message, span) = (assertion.message.clone(), assertion.span);
+            let instances = assertion.instances.clone();
+            match (assertion.kind, holds) {
+                (AssertionKind::Cover, holds) => self.hits[index] += u64::from(holds == Some(true)),
+                (_, Some(true)) => self.hits[index] += 1,
+                (kind, Some(false)) => {
                     return Err(SimError::AssertionFailed {
                         kind,
-                        message: assertion.message.clone(),
-                        span: assertion.span,
-                        instances: assertion.instances.clone(),
-                        time: self.time,
-                        domain: self.domains[domain].name.to_string(),
-                        cycle: self.cycles[domain],
+                        message,
+                        span,
+                        instances,
+                        time,
+                        domain,
+                        cycle,
+                    });
+                }
+                (kind, None) => {
+                    return Err(SimError::PoisonedAssertion {
+                        kind,
+                        message,
+                        span,
+                        instances,
+                        time,
+                        domain,
+                        cycle,
                     });
                 }
             }

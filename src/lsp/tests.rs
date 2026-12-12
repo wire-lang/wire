@@ -692,9 +692,9 @@ fn at(fixture: &Fixture, written: &str, typed: &str) -> Vec<String> {
 }
 
 /// The items, functions and packages of `PLACES`' file scope.
-const SCOPE: [&str; 20] = [
-    "Alu", "LIMIT", "Op", "Pair", "Sys", "Top", "clog2", "delay", "double", "fell", "max", "min",
-    "past", "pow", "pow2", "root", "rose", "stable", "std", "twice",
+const SCOPE: [&str; 21] = [
+    "Alu", "LIMIT", "Op", "Pair", "Sys", "Top", "clog2", "delay", "double", "elapsed", "fell",
+    "max", "min", "past", "pow", "pow2", "root", "rose", "stable", "std", "twice",
 ];
 
 /// A whole completion list: `locals`, then the names of `SCOPE`, then
@@ -983,8 +983,8 @@ fn members_paths_fields_and_inputs() {
     assert_eq!(
         at(&fixture, assigned, "let q = std::|"),
         [
-            "Sys", "cdc", "delay", "fell", "fsm", "math", "past", "prelude", "reduce", "reset",
-            "rose", "stable", "stream", "test"
+            "Sys", "cdc", "delay", "elapsed", "fell", "fsm", "math", "past", "prelude", "reduce",
+            "reset", "rose", "stable", "stream", "test"
         ]
     );
 
@@ -1097,8 +1097,8 @@ fn use_paths_and_lists_offer_package_members() {
     scope.sort_unstable();
     assert_eq!(at(&fixture, first, &format!("use |\n{first}")), scope);
     let library = [
-        "Sys", "cdc", "delay", "fell", "fsm", "math", "past", "prelude", "reduce", "reset", "rose",
-        "stable", "stream", "test",
+        "Sys", "cdc", "delay", "elapsed", "fell", "fsm", "math", "past", "prelude", "reduce",
+        "reset", "rose", "stable", "stream", "test",
     ];
     assert_eq!(
         at(&fixture, first, &format!("use std::|\n{first}")),

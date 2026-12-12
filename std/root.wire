@@ -37,6 +37,19 @@ pub module past<const N: uint = 1, T, domain D>(x: in T) -> (y: out T) @D {
     }
 }
 
+/// Whether `N` active edges have passed since power-on and, in a domain
+/// with a reset, since the last reset. Where it holds, `past::<N>` is not
+/// poison, so an assertion can read `past` behind it.
+pub module elapsed<const N: uint = 1, domain D>() -> (y: out bool) @D {
+    if N == 0 {
+        y = true;
+    } else {
+        reg age: u<clog2(N + 1)> = 0;
+        age.next = if age == N { age } else { age +% 1 };
+        y = age == N;
+    }
+}
+
 /// Whether `x` went from `false` to `true` at the last edge. In a domain
 /// with a reset it is `false` at the first edge after power-on and after
 /// each reset.

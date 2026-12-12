@@ -424,8 +424,8 @@ fn steps(reset: u64, again: &[u64], edges: u64) -> Result<(), crate::sim::SimErr
         "module Top() -> (y: out u<4>) {
             reg n: u<4> = 0;
             n.next = n +% 1;
-            assert n == past(n) +% 1, \"steps by one\";
-            assert n == past::<2>(n) +% 2, \"steps by two in two edges\";
+            assert !elapsed() || n == past(n) +% 1, \"steps by one\";
+            assert !elapsed::<2>() || n == past::<2>(n) +% 2, \"steps by two in two edges\";
             y = n;
         }",
     )
@@ -441,7 +441,7 @@ fn steps(reset: u64, again: &[u64], edges: u64) -> Result<(), crate::sim::SimErr
 }
 
 #[test]
-fn past_skips_the_edges_after_each_sync_reset() {
+fn elapsed_guards_past_after_each_sync_reset() {
     // The first reset, as `wire test` gives it.
     steps(1, &[], 6).unwrap();
     // One edge and three edges of reset in mid-run.

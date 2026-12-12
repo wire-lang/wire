@@ -195,6 +195,12 @@ pub fn sim_diagnostic(error: &SimError) -> Diagnostic {
         SimError::PoisonObserved { span, .. } => {
             Diagnostic::new("PoisonObserved", error.to_string(), *span)
         }
+        SimError::PoisonedAssertion {
+            span, instances, ..
+        } => with_instances(
+            Diagnostic::new("PoisonObserved", error.to_string(), *span),
+            instances,
+        ),
         SimError::AssertionFailed {
             span, instances, ..
         } => with_instances(
@@ -446,49 +452,95 @@ mod tests {
     }
 
     #[test]
-    fn an_assertion_only_skipped_for_poison_fails_the_test() {
+    fn a_poisoned_assertion_fails_the_test() {
         // `r` holds poison for the whole run.
-        let condition = "module Check(x: in bool) { assert x, \"x holds\"; }
+        let source = "module Check(x: in bool) { assert x, \"x holds\"; }
             #[test(cycles = 3)]
             module t() {
                 reg r: bool;
                 r.next = r;
                 let check = Check(x: r);
             }";
-        assert_eq!(failures(condition), ["AssertionNotChecked"]);
-        let (design, settings) = test(condition);
+        assert_eq!(failures(source), ["PoisonObserved"]);
+        let (design, settings) = test(source);
         let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
             panic!("the simulator reports it");
         };
         assert_eq!(
             diagnostic.message,
-            "`assert` was never checked, only skipped for poison, in `check`: x holds"
+            "the condition of this `assert` is poison at 10000 ps, in cycle 1 of `Sys`, in `check`: x holds"
         );
         let span = diagnostic.span;
-        assert_eq!(&condition[span.start as usize..span.end as usize], "x");
+        assert_eq!(&source[span.start as usize..span.end as usize], "x");
         assert_eq!(diagnostic.labels.len(), 1);
 
-        // The condition that encloses it is poison, so it never runs.
-        let enclosing = "#[test(cycles = 3)]
+        let assumed = "#[test(cycles = 3)]
+            module t() { reg r: bool; r.next = r; assume r; }";
+        assert_eq!(failures(assumed), ["PoisonObserved"]);
+
+        // `past` is poison at the first edge after reset.
+        let unguarded = "#[test(cycles = 3)]
+            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n == past(n) +% 1; }";
+        assert_eq!(failures(unguarded), ["PoisonObserved"]);
+        let guarded = "#[test(cycles = 3)]
+            module t() {
+                reg n: u<4> = 0;
+                n.next = n +% 1;
+                assert !elapsed() || n == past(n) +% 1;
+            }";
+        assert!(failures(guarded).is_empty());
+    }
+
+    #[test]
+    fn an_assertion_only_skipped_for_poison_fails_the_test() {
+        // `r` holds poison for the whole run, so the assertion never runs.
+        let source = "module Check(r: in bool, n: in u<4>) -> (y: out u<4>) {
+                y = if r { assert n == 0, \"n holds\"; 1 } else { 2 };
+            }
+            #[test(cycles = 3)]
+            module t() {
+                reg r: bool;
+                r.next = r;
+                reg n: u<4> = 0;
+                n.next = n;
+                let check = Check(r: r, n: n);
+            }";
+        assert_eq!(failures(source), ["AssertionNotChecked"]);
+        let (design, settings) = test(source);
+        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+            panic!("the simulator reports it");
+        };
+        assert_eq!(
+            diagnostic.message,
+            "`assert` was never checked, only skipped for poison, in `check`: n holds"
+        );
+        let span = diagnostic.span;
+        assert_eq!(&source[span.start as usize..span.end as usize], "n == 0");
+        assert_eq!(diagnostic.labels.len(), 1);
+
+        let assumed = "#[test(cycles = 3)]
             module t() {
                 reg r: bool;
                 r.next = r;
                 reg n: u<4> = 0;
                 n.next = if r { assume n == 0; 1 } else { 2 };
             }";
-        assert_eq!(failures(enclosing), ["AssertionNotChecked"]);
-
-        // `past::<3>` is poison at every edge of a run this short.
-        let short = "#[test(cycles = 3)]
-            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n == past::<3>(n) +% 3; }";
-        assert_eq!(failures(short), ["AssertionNotChecked"]);
+        assert_eq!(failures(assumed), ["AssertionNotChecked"]);
     }
 
     #[test]
     fn an_assertion_checked_once_or_never_run_passes() {
-        // Skipped at the first edge, where `past` is poison, and checked from then on.
-        let warming = "#[test(cycles = 3)]
-            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n == past(n) +% 1; }";
+        // `r` is poison at the first edge only, so the assertion is skipped
+        // there and checked from then on.
+        let warming = "#[test(cycles = 3, reset_cycles = 0)]
+            module t() {
+                reg r: bool;
+                r.next = true;
+                reg n: u<4> = 0;
+                n.next = n;
+                reg q: u<4> = 0;
+                q.next = if r { assert n == 0; 1 } else { 2 };
+            }";
         assert!(failures(warming).is_empty());
 
         // Its condition is poison, but a defined condition keeps it from running.

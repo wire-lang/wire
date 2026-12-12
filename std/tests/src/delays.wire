@@ -1,17 +1,16 @@
 use std::test::{expect, stimuli};
 
-// A delayed value is poison until the stages fill. The simulator skips an
-// assertion whose condition is poison, so the values for those edges are
-// what Verilator computes there, with its registers starting at 0. With
-// `reset_cycles = 0` no edge is a reset edge. Where
-// only standard library modules meet, `@Sys` gives them their domain.
+// A delayed value is poison until the stages fill, so `expect` starts at
+// the first edge where it is defined. With `reset_cycles = 0` no edge is a
+// reset edge. Where only standard library modules meet, `@Sys` gives them
+// their domain.
 
 #[test(cycles = 6, reset_cycles = 0)]
 module delay_by_n() {
     let x: u<8> @Sys = stimuli([10, 11, 12, 13, 14, 15]);
     expect(delay::<0>(x), [10, 11, 12, 13, 14, 15]);
-    expect(delay::<1>(x), [0, 10, 11, 12, 13, 14]);
-    expect(delay::<3>(x), [0, 0, 0, 10, 11, 12]);
+    expect::<1>(delay::<1>(x), [10, 11, 12, 13, 14]);
+    expect::<3>(delay::<3>(x), [10, 11, 12]);
 }
 
 #[test(cycles = 4, reset_cycles = 2)]
@@ -25,14 +24,30 @@ module delay_shifts_during_reset() {
 #[test(cycles = 3, reset_cycles = 0)]
 module delay_carries_any_type() {
     let x: (bool, [u<4>; 2]) @Sys = stimuli([(true, [1, 2]), (false, [3, 4]), (true, [5, 6])]);
-    expect(delay::<1>(x), [(false, [0, 0]), (true, [1, 2]), (false, [3, 4])]);
+    expect::<1>(delay::<1>(x), [(true, [1, 2]), (false, [3, 4])]);
 }
 
 #[test(cycles = 4, reset_cycles = 0)]
 module past_defaults_to_one_edge() {
     let x: u<4> @Sys = stimuli([1, 2, 3, 4]);
-    expect(past(x), [0, 1, 2, 3]);
-    expect(past::<2>(x), [0, 0, 1, 2]);
+    expect::<1>(past(x), [1, 2, 3]);
+    expect::<2>(past::<2>(x), [1, 2]);
+}
+
+#[test(cycles = 4, reset_cycles = 0)]
+module elapsed_counts_edges() {
+    let none: bool @Sys = elapsed::<0>();
+    let one: bool @Sys = elapsed();
+    let two: bool @Sys = elapsed::<2>();
+    expect(none, [true, true, true, true]);
+    expect(one, [false, true, true, true]);
+    expect(two, [false, false, true, true]);
+}
+
+#[test(cycles = 4, reset_cycles = 2)]
+module elapsed_counts_from_the_reset() {
+    let two: bool @Sys = elapsed::<2>();
+    expect(two, [false, false, true, true]);
 }
 
 #[test(cycles = 6, reset_cycles = 0)]
@@ -53,7 +68,7 @@ module Counter(en: in bool) -> (count: out u<8>) {
 module counter_moves_after_enabled_edges() {
     let en: bool = stimuli([false, true, true, false, true]);
     let dut = Counter(en: en);
-    assert stable(dut.count) == !past(en), "moves exactly after an enabled edge";
+    assert !elapsed() || stable(dut.count) == !past(en), "moves exactly after an enabled edge";
     cover rose(en);
     cover fell(en);
 }
@@ -68,8 +83,8 @@ domain Fast {
 module helpers_follow_their_domain() {
     reg n: u<4> @Fast = 0;
     n.next = n +% 1;
-    expect(past(n), [0, 0, 1, 2]);
-    expect(delay::<2>(n), [0, 0, 0, 1]);
+    expect::<1>(past(n), [0, 1, 2]);
+    expect::<2>(delay::<2>(n), [0, 1]);
 
     let k: u<4> @Fast = stimuli([5, 6]);
     expect(k, [5, 6, 6, 6]);

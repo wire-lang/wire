@@ -22,6 +22,8 @@ pub enum Failure {
     WriteEnable { memory: usize, port: usize },
     /// A poisoned address of an enabled write port.
     WriteAddress { memory: usize, port: usize },
+    /// Poison in the condition of the `assert` or `assume` of this index.
+    Poisoned(usize),
     /// The `assert` of this index.
     Assert(usize),
 }
@@ -1121,10 +1123,17 @@ impl<'m> Builder<'m> {
             match assertion.kind {
                 AssertionKind::Assert => {
                     let holds = self.path_holds(&assertion.path);
+                    let runs = self.path_runs(&assertion.path);
                     let condition = self.flag(assertion.condition);
+                    let mask = self.mask(assertion.condition);
                     let s = &mut self.system;
+                    let unknown = s.any(mask);
+                    let poisoned = s.all_of(&[checked, runs, unknown]);
+                    self.failures.push((Failure::Poisoned(index), poisoned));
+                    // Poison observed at the condition is the failure there.
+                    let clear = s.not(poisoned);
                     let broken = s.not(condition);
-                    let fails = s.all_of(&[checked, holds, broken]);
+                    let fails = s.all_of(&[checked, holds, broken, clear]);
                     self.failures.push((Failure::Assert(index), fails));
                 }
                 AssertionKind::Assume => {
@@ -1132,6 +1141,9 @@ impl<'m> Builder<'m> {
                     let condition = self.flag(assertion.condition);
                     let mask = self.mask(assertion.condition);
                     let s = &mut self.system;
+                    let unknown = s.any(mask);
+                    let poisoned = s.all_of(&[checked, runs, unknown]);
+                    self.failures.push((Failure::Poisoned(index), poisoned));
                     let defined = s.none(mask);
                     let broken = s.not(condition);
                     let fails = s.all_of(&[checked, runs, defined, broken]);
