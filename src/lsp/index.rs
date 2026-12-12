@@ -167,6 +167,9 @@ pub const BUILTIN_METHODS: [&str; 21] = [
     "in_reset",
 ];
 
+/// The names in `BUILTIN_METHODS` that are read as fields, not called.
+const BUILTIN_FIELDS: [&str; 4] = ["next", "has_reset", "async_reset", "in_reset"];
+
 pub const BUILTIN_TYPES: [&str; 9] = [
     "bool", "u", "s", "Index", "uint", "int", "str", "clock", "reset",
 ];
@@ -1193,6 +1196,24 @@ impl<'i, 'p> Walker<'i, 'p> {
         }
     }
 
+    /// Records the built-in method `callee` names, as in `x.trunc::<4>`.
+    /// A field of that name that is only read is no method.
+    fn called_method(&mut self, callee: &Expr) {
+        let target = match &callee.kind {
+            ExprKind::Generic { target, .. } => target,
+            _ => callee,
+        };
+        if let ExprKind::Field { field, .. } = &target.kind
+            && let ast::FieldName::Named(name) = &field.value
+            && !BUILTIN_FIELDS.contains(&name.as_str())
+            && let Some(&method) = BUILTIN_METHODS
+                .iter()
+                .find(|&&method| name.as_str() == method)
+        {
+            self.index.builtin(field.span, Builtin::Method(method));
+        }
+    }
+
     /// What a callee names: a path, possibly with generic arguments.
     fn callee(&mut self, callee: &Expr) -> Option<Span> {
         match &callee.kind {
@@ -1290,6 +1311,7 @@ impl<'i, 'p> Walker<'i, 'p> {
             }
             ExprKind::Call { callee, arguments } => {
                 self.walk_expr(callee, Order::Ordered);
+                self.called_method(callee);
                 let target = self.callee(callee);
                 for argument in arguments {
                     if let Some(name) = &argument.name
@@ -1308,11 +1330,11 @@ impl<'i, 'p> Walker<'i, 'p> {
             ExprKind::Field { value, field } => {
                 self.walk_expr(value, Order::Ordered);
                 if let ast::FieldName::Named(name) = &field.value {
-                    if let Some(&method) = BUILTIN_METHODS
+                    if let Some(&field_name) = BUILTIN_FIELDS
                         .iter()
-                        .find(|&&method| name.as_str() == method)
+                        .find(|&&builtin| name.as_str() == builtin)
                     {
-                        self.index.builtin(field.span, Builtin::Method(method));
+                        self.index.builtin(field.span, Builtin::Method(field_name));
                     }
                     let base = self.base(value);
                     self.index.accesses.push(Access {

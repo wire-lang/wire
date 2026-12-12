@@ -403,6 +403,34 @@ module Top(p: in Packet) -> (y: out u<4>) {
 }
 
 #[test]
+fn a_field_read_from_a_call_or_an_element_is_no_built_in_method() {
+    let fixture = Fixture::new(
+        "\
+struct Flags { signed: bool, pad: u<2> }
+
+fn flags(x: u<3>) -> Flags {
+    x.reinterpret()
+}
+
+#[top]
+module Top(a: in u<3>, each: in [Flags; 2]) -> (y: out bool, z: out bool) {
+    y = flags(a).signed;
+    z = each[0].signed;
+}
+",
+    );
+    assert!(fixture.analysis.diagnostics.is_empty());
+
+    for nth in 0..2 {
+        let offset = fixture.find("signed;", nth);
+        assert_eq!(
+            features::hover(fixture.model(), fixture.source, offset),
+            None
+        );
+    }
+}
+
+#[test]
 fn hover_on_built_in_types_shows_each_lowered_type_and_its_range() {
     let fixture = Fixture::new(
         "\
