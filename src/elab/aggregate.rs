@@ -208,6 +208,19 @@ impl<'a> TypeItems<'a> {
         }
     }
 
+    /// Lowers the item `key` if it is a struct, enum, alias or interface
+    /// without generic parameters, so that one nothing uses is checked too.
+    pub(super) fn check_plain(&self, key: &Symbol, names: Names) -> ElabResult<()> {
+        let Some(&(_, item)) = self.items.get(key) else {
+            return Ok(());
+        };
+        if !item.generics().is_empty() {
+            return Ok(());
+        }
+        let name = item.name();
+        self.resolve(key, name, &[], name.span, names).map(|_| ())
+    }
+
     /// The generic struct or enum `key`, or `None` if it is something else.
     pub(super) fn generic(&self, key: &Symbol) -> Option<GenericItem<'a>> {
         let (key, item) = *self.items.get(key)?;

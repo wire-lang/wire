@@ -903,6 +903,20 @@ fn elaborate(
     };
     constants.evaluate_all(names, &mut errors);
 
+    // The types of the spool's own files that nothing uses are checked too.
+    if let Choice::Unreached(_) = choice {
+        for (_, info) in resolver.spool_items() {
+            let Err(failure) = types.check_plain(&info.key, names) else {
+                continue;
+            };
+            let found =
+                |other: &ElabError| other.span == failure.span && other.kind == failure.kind;
+            if failure.kind != ElabErrorKind::Reported && !errors.iter().any(found) {
+                errors.push(failure);
+            }
+        }
+    }
+
     let mut periods = Vec::new();
     for declared in &declared {
         let ast::ItemKind::Domain(domain) = &declared.item.kind else {

@@ -417,3 +417,35 @@ fn an_enum_whose_encoding_has_an_error_is_still_declared() {
         }";
     assert_eq!(errors(source), found(&[("UnknownName", "sideways")]));
 }
+
+#[test]
+fn types_nothing_uses_are_checked() {
+    let source = "type A = Nope;
+        type Wide = u<4> @Sys;
+        struct P { x: Missing }
+        enum E { V(Lost) }
+        interface I { v: out Gone }
+        interface Stream<T> { valid: out bool, data: out T }
+        type Words = Stream<u<4>>;
+        type Fine = [u<4>; 2];
+        struct Pair<T> { a: T, b: Unknown }
+        #[top]
+        module Top(a: u<4>) -> (y: u<4>) { y = a; }";
+    assert_eq!(
+        errors(source),
+        found(&[
+            ("UnknownName", "Nope"),
+            ("UnexpectedDomain", "u<4> @Sys"),
+            ("UnknownName", "Missing"),
+            ("UnknownName", "Lost"),
+            ("UnknownName", "Gone"),
+            ("NotPackable", "Stream<u<4>>"),
+        ])
+    );
+
+    // A type that is used reports its error once.
+    let used = "struct P { x: Missing }
+        #[top]
+        module Top(a: P) -> (y: P) { y = a; }";
+    assert_eq!(errors(used), found(&[("UnknownName", "Missing")]));
+}

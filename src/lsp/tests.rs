@@ -599,6 +599,8 @@ enum Maybe<T> {
 
 enum Unused { A, B = 3 }
 
+enum Open<T> { C(T), D = 3 }
+
 module Wrap<const W: uint>(x: u<W>) -> (y: Maybe<u<W>>) {
     y = if x == 0 { Maybe::None } else { Maybe::Pair { a: x, b: true } };
 }
@@ -642,9 +644,14 @@ module Top(x: u<4>) -> (op: Op, st: State, z: Signed, m: Maybe<u<4>>, n: Maybe<u
          Maybe<u<8>>::Pair { a: u<8>, b: bool }  // tag 2 (0b10): u<2>, 11 bits\n\
          ```\n"
     );
+    // An enum without generic parameters is lowered though nothing uses it.
     assert_eq!(
         fixture.hover("B = 3", 0),
-        "```wire\nenum Unused {\n    B = 3\n}\n```\n"
+        "```wire\nUnused::B\n```\ntag 3 (0b11): u<2>, 2 bits\n"
+    );
+    assert_eq!(
+        fixture.hover("D = 3", 0),
+        "```wire\nenum Open<T> {\n    D = 3\n}\n```\n"
     );
 }
 
