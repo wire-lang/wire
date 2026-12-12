@@ -459,6 +459,118 @@ fn mangled_names() {
     assert_eq!(simulate(&source, &[5]), [6, 5, 7, 5, 5 + 61, 6]);
 }
 
+/// `Name__h` and the hash of `mangled`: FNV-1a, then MurmurHash3's
+/// finalizer.
+fn hashed_name(name: &str, mangled: &str) -> String {
+    let hash = mangled
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    let hash = (hash ^ (hash >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    format!("{name}__h{:016x}", hash ^ (hash >> 33))
+}
+
+/// The mangled form of a string argument.
+fn mangled_str(text: &str) -> String {
+    let hex: String = text.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("s{}_{hex}", text.len())
+}
+
+#[test]
+fn long_module_names_are_hashed() {
+    let strings = ["a", "b", "c", "d"].map(|letter| letter.repeat(30));
+    let arguments = strings.each_ref().map(|text| format!("\"{text}\""));
+    let source = format!(
+        "module Leaf<const A: str, const B: str, const C: str, const D: str, const N: uint>(x: in u<8>) -> (y: out u<8>) {{
+            y = x ^ (N as u<8>);
+        }}
+        #[top]
+        module Top(x: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+            y = Leaf::<{list}, 1>(x);
+            z = Leaf::<{list}, 2>(x);
+        }}",
+        list = arguments.join(", ")
+    );
+    let unhashed = |n: u32| {
+        let mut name = "Leaf".to_owned();
+        for (param, text) in ["A", "B", "C", "D"].iter().zip(&strings) {
+            name.push_str(&format!("__{param}_{}", mangled_str(text)));
+        }
+        format!("{name}__N_{n}")
+    };
+    assert_eq!(unhashed(1).len(), 281);
+    let names = module_names(&source);
+    assert_eq!(
+        names[..2],
+        [
+            hashed_name("Leaf", &unhashed(1)),
+            hashed_name("Leaf", &unhashed(2))
+        ]
+    );
+    assert_ne!(names[0], names[1]);
+    assert_eq!(names[0].len(), "Leaf__h".len() + 16);
+    assert_eq!(simulate(&source, &[0x10]), [0x11, 0x12]);
+}
+
+#[test]
+fn a_hashed_argument_counts_as_its_hash() {
+    // Two arguments of 100 characters each hash to 17, so the name fits.
+    let text = "x".repeat(50);
+    let source = format!(
+        "module Leaf<const A: str, const B: str, const N: uint>(x: in u<8>) -> (y: out u<8>) {{
+            y = x ^ (N as u<8>);
+        }}
+        #[top]
+        module Top(x: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+            y = Leaf::<\"{text}\", \"{text}\", 1>(x);
+            z = Leaf::<\"{text}\", \"{text}\", 2>(x);
+        }}"
+    );
+    let names = module_names(&source);
+    assert!(names[0].starts_with("Leaf__A_h"), "{}", names[0]);
+    assert!(names[0].contains("__B_h"), "{}", names[0]);
+    assert!(names[0].ends_with("__N_1"), "{}", names[0]);
+}
+
+#[test]
+fn names_are_hashed_from_121_characters() {
+    // A module name of `length` characters with one argument of 64.
+    let name_of = |length: usize| format!("M{}", "m".repeat(length - 1));
+    let source = |length: usize| {
+        let name = name_of(length);
+        let a = "a".repeat(30);
+        let b = "b".repeat(30);
+        format!(
+            "module {name}<const S: str>(x: in u<8>) -> (y: out u<8>) {{ y = x +% S.len(); }}
+            #[top]
+            module Top(x: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+                y = {name}::<\"{a}\">(x);
+                z = {name}::<\"{b}\">(x);
+            }}"
+        )
+    };
+    let unhashed = |length: usize, letter: &str| {
+        format!("{}__S_{}", name_of(length), mangled_str(&letter.repeat(30)))
+    };
+
+    assert_eq!(unhashed(52, "a").len(), 120);
+    assert_eq!(
+        module_names(&source(52))[..2],
+        [unhashed(52, "a"), unhashed(52, "b")]
+    );
+
+    assert_eq!(unhashed(53, "a").len(), 121);
+    assert_eq!(
+        module_names(&source(53))[..2],
+        [
+            hashed_name(&name_of(53), &unhashed(53, "a")),
+            hashed_name(&name_of(53), &unhashed(53, "b"))
+        ]
+    );
+}
+
 #[test]
 fn growing_values_count_against_the_budget() {
     let source = "fn grow(const s: str, const k: uint) -> uint {

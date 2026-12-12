@@ -22,6 +22,9 @@ use crate::resolve::{Resolved, Resolver, Target};
 /// Mangled arguments longer than this are hashed.
 const MAX_MANGLED: usize = 64;
 
+/// Mangled module names longer than this are hashed.
+const MAX_MANGLED_NAME: usize = 120;
+
 /// What a generic parameter is bound to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Bound {
@@ -44,7 +47,7 @@ impl Bound {
     }
 
     /// The bound value in a Verilog name. One longer than `MAX_MANGLED` is
-    /// `h` and the FNV-1a hash of its mangled form.
+    /// `h` and the hash of its mangled form.
     pub(super) fn mangled(&self, domains: &Domains) -> String {
         let mangled = match self {
             Bound::Value(value) => value::mangled(value, domains),
@@ -53,7 +56,7 @@ impl Bound {
             Bound::Inferred => "_".to_owned(),
         };
         match mangled.len() > MAX_MANGLED {
-            true => format!("h{:016x}", fnv1a(mangled.as_bytes())),
+            true => format!("h{:016x}", name_hash(mangled.as_bytes())),
             false => mangled,
         }
     }
@@ -171,11 +174,16 @@ impl Params {
         Symbol::from(format!("{name}{open}{}>", arguments.join(", ")).as_str())
     }
 
-    /// `Name__W_8__T_u4__D_Board`, a module instance's Verilog name.
+    /// `Name__W_8__T_u4__D_Board`, a module instance's Verilog name. One
+    /// longer than `MAX_MANGLED_NAME` is `Name__h` and the hash of that
+    /// name.
     pub(super) fn mangled(&self, name: &Symbol, domains: &Domains) -> Symbol {
         let mut mangled = name.to_string();
         for (param, bound) in &self.0 {
             write!(mangled, "__{param}_{}", bound.mangled(domains)).unwrap();
+        }
+        if mangled.len() > MAX_MANGLED_NAME {
+            mangled = format!("{name}__h{:016x}", name_hash(mangled.as_bytes()));
         }
         Symbol::from(mangled.as_str())
     }
@@ -190,11 +198,15 @@ impl Params {
     }
 }
 
-/// The 64-bit FNV-1a hash of `bytes`.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+/// The 64-bit FNV-1a hash of `bytes`, passed through MurmurHash3's 64-bit
+/// finalizer, so that texts that differ in one byte get unrelated digits.
+fn name_hash(bytes: &[u8]) -> u64 {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    })
+    });
+    let hash = (hash ^ (hash >> 33)).wrapping_mul(0xff51_afd7_ed55_8ccd);
+    let hash = (hash ^ (hash >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    hash ^ (hash >> 33)
 }
 
 /// The name a type-shaped argument consists of: `W` in `u<W>`.

@@ -735,6 +735,28 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn hashed_module_names_match_verilator() {
+        let a = "a".repeat(30);
+        let b = "b".repeat(30);
+        differential(
+            &format!(
+                "module Leaf<const A: str, const B: str, const C: str, const D: str, const N: uint>(x: in u<8>) -> (y: out u<8>) {{
+                    reg r: u<8> = N;
+                    r.next = r +% x;
+                    y = r;
+                }}
+                #[top]
+                module Top(x: in u<8>) -> (y: out u<8>, z: out u<8>) {{
+                    y = Leaf::<\"{a}\", \"{b}\", \"{a}\", \"{b}\", 1>(x);
+                    z = Leaf::<\"{a}\", \"{b}\", \"{a}\", \"{b}\", 2>(x);
+                }}"
+            ),
+            40,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn a_top_module_with_generic_arguments_matches_verilator() {
         let root = "const STEP: uint = 3;
             struct Pair<const N: uint> { a: u<N>, b: u<N> }
