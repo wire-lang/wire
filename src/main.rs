@@ -42,8 +42,9 @@ use crate::color::{Palette, When};
 use crate::compile::{CompileError, check_sources, compile_spool, source_tests, spool_sources};
 use crate::diagnostics::{Diagnostic, error_line, located, sorted, warning};
 use crate::ir::{Design, Port};
+use crate::lexer::Token;
 use crate::sim::{SimError, Value, shown};
-use crate::source::{SourceMap, Span};
+use crate::source::{SourceId, SourceMap, Span};
 use crate::spool::{Spool, TopName, TopRequest};
 use crate::testbench::level;
 use crate::testing::{Failure as TestFailure, Held, missing_model, run_test, sim_diagnostic};
@@ -383,7 +384,27 @@ impl FromStr for Shell {
 #[derive(Debug, Clone)]
 struct Assignment {
     name: String,
+    /// The value as written.
+    written: String,
     value: BigInt,
+    /// Whether it is written `true` or `false`.
+    boolean: bool,
+}
+
+/// The value `text` writes: an integer literal, one after a `-`, or `true`
+/// or `false`, which are 1 and 0. The flag says whether it is one of those.
+fn set_value(text: &str) -> Option<(BigInt, bool)> {
+    let tokens = lexer::lex(SourceId::COMMAND_LINE, text).ok()?;
+    let tokens: Vec<&Token> = tokens.iter().map(|token| &token.value).collect();
+    match tokens.as_slice() {
+        [Token::Int(literal), Token::Eof] => Some((BigInt::from(literal.value.clone()), false)),
+        [Token::Minus, Token::Int(literal), Token::Eof] => {
+            Some((-BigInt::from(literal.value.clone()), false))
+        }
+        [Token::True, Token::Eof] => Some((BigInt::from(1), true)),
+        [Token::False, Token::Eof] => Some((BigInt::from(0), true)),
+        _ => None,
+    }
 }
 
 impl FromStr for Assignment {
@@ -394,13 +415,15 @@ impl FromStr for Assignment {
             .split_once('=')
             .ok_or_else(|| format!("`{text}` is not of the form PORT=VALUE"))?;
 
-        let value = value
-            .parse()
-            .map_err(|_| format!("`{value}` is not a number (port `{name}`)"))?;
+        let (number, boolean) = set_value(value).ok_or_else(|| {
+            format!("`{value}` is not an integer, `true` or `false` (port `{name}`)")
+        })?;
 
         Ok(Assignment {
             name: name.to_owned(),
-            value,
+            written: value.to_owned(),
+            value: number,
+            boolean,
         })
     }
 }
@@ -1230,14 +1253,20 @@ fn simulate(
     let module = design.top();
     let mut simulator = sim::Simulator::new(design);
 
-    for Assignment { name, value } in run.set {
+    for assignment in run.set {
+        let Assignment {
+            name,
+            written,
+            value,
+            boolean,
+        } = assignment;
         if simulator.is_reset_port(name) {
-            let level = match u8::try_from(value) {
-                Ok(0) => false,
-                Ok(1) => true,
+            let level = match (u8::try_from(value), boolean) {
+                (Ok(0), false) => false,
+                (Ok(1), false) => true,
                 _ => {
                     return Err(Failure::Other(format!(
-                        "`{value}` is not a level for `{name}`; use 0 or 1"
+                        "`{written}` is not a level for `{name}`; use 0 or 1"
                     )));
                 }
             };
@@ -1251,13 +1280,20 @@ fn simulate(
             .find(|port| port.name.as_str() == name)
             .ok_or_else(|| Failure::Other(format!("no input named `{name}`")))?;
 
+        if *boolean && port.width != 1 {
+            return Err(Failure::Other(format!(
+                "`{written}` sets only an input of one bit, and `{name}` has {}",
+                port.width
+            )));
+        }
+
         let (bits, fits) = input_bits(port, value);
 
         if !fits {
             let shown = shown(&Value::defined(bits.clone()), port.signed);
             let text = format!(
-                "`{name}={value}` does not fit in {}, using {shown}",
-                port_type(port),
+                "`{name}={written}` does not fit in {}, using {shown}",
+                port_bits(port),
             );
             print(Stream::Err, warning(&text, color::stderr()));
         }
@@ -1375,9 +1411,13 @@ fn input_bits(port: &Port, value: &BigInt) -> (Bits, bool) {
     )
 }
 
-fn port_type(port: &Port) -> String {
-    let prefix = if port.signed { 's' } else { 'u' };
-    format!("{prefix}<{}>", port.width)
+/// The bits of `port`, counted: `1 bit`, `8 bits`, `8 signed bits`.
+fn port_bits(port: &Port) -> String {
+    match (port.width, port.signed) {
+        (1, false) => "1 bit".to_owned(),
+        (width, false) => format!("{width} bits"),
+        (width, true) => format!("{width} signed bits"),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1984,8 +2024,66 @@ module bad() { let t: u<4> = 400; }
     fn set(name: &str, value: u8) -> Assignment {
         Assignment {
             name: name.to_string(),
+            written: value.to_string(),
             value: BigInt::from(value),
+            boolean: false,
         }
+    }
+
+    #[test]
+    fn set_takes_integer_literals_and_bools() {
+        let value = |text: &str| {
+            let assignment: Assignment = text.parse().unwrap();
+            (assignment.value, assignment.boolean)
+        };
+        assert_eq!(value("a=31"), (BigInt::from(31), false));
+        assert_eq!(value("a=0x1f"), (BigInt::from(31), false));
+        assert_eq!(value("a=0b1_0000"), (BigInt::from(16), false));
+        assert_eq!(value("a=0o17"), (BigInt::from(15), false));
+        assert_eq!(value("a=-3"), (BigInt::from(-3), false));
+        assert_eq!(value("b=true"), (BigInt::from(1), true));
+        assert_eq!(value("b=false"), (BigInt::from(0), true));
+
+        for text in ["a=", "a=0x", "a=12abc", "a=1 2", "a=x", "a=--1", "a=0b1?"] {
+            let error = text.parse::<Assignment>().unwrap_err();
+            assert!(
+                error.contains("is not an integer, `true` or `false` (port `a`)"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_fits_a_value_to_its_input() {
+        let source = "module Top(a: s<8>, b: bool) -> (y: s<8>) { y = if b { a } else { 0 }; }";
+        let design = crate::compile::compile(crate::source::SourceId::new(0), source).unwrap();
+        let printed = |set: &[&str]| {
+            let set: Vec<Assignment> = set.iter().map(|text| text.parse().unwrap()).collect();
+            let mut lines = Vec::new();
+            let mut print = |_, line: String| lines.push(line.trim_start().to_string());
+            let result = simulate(&design, run(1, 1, &set), None, &mut print);
+            (lines, result.map_err(|failure| failure.to_string()))
+        };
+
+        let (lines, result) = printed(&["a=-0x10", "b=true"]);
+        assert_eq!(lines, ["y=-16"]);
+        assert!(result.is_ok());
+
+        let (lines, _) = printed(&["a=200", "b=2"]);
+        assert_eq!(
+            lines,
+            [
+                "warning: `a=200` does not fit in 8 signed bits, using -56",
+                "warning: `b=2` does not fit in 1 bit, using 0",
+                "y=0",
+            ]
+        );
+
+        let (_, result) = printed(&["a=true"]);
+        assert_eq!(
+            result.unwrap_err(),
+            "`true` sets only an input of one bit, and `a` has 8"
+        );
     }
 
     /// `count` resets. `writes` counts every edge, in reset or not.

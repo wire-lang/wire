@@ -1,4 +1,4 @@
-warning: `input_b_tdata=65533` does not fit in s<16>, using -3
+warning: `input_b_tdata=65533` does not fit in 16 signed bits, using -3
         0 ps [Sys]: rst=1 input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=0
     10000 ps [Sys]: rst=0 input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=0
     20000 ps [Sys]: rst=0 input_a_tready=1 input_b_tready=1 output_tvalid=1 output_tdata=0
