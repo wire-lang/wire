@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast;
-use crate::ir::{DomainId, Instance, Module, ModuleId, NodeId, NodeKind, ResetKind};
+use crate::ir::{Domain, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, ResetKind};
 use crate::source::Span;
 
 use super::domain::Domains;
@@ -12,6 +12,102 @@ use super::error::{ElabError, ElabErrorKind, ElabResult, error};
 use super::extern_module::find;
 use super::types::Ty;
 use super::{Binding, Elaborator, Lowerer, attribute_argument};
+
+/// The modules and domains a loop's labels are read from.
+pub(super) struct Wired<'a> {
+    pub(super) nodes: &'a [Node],
+    pub(super) instances: &'a [Instance],
+    /// The resets the instances drive, each with the node that holds it.
+    pub(super) driven: &'a [(DomainId, NodeId)],
+    pub(super) modules: &'a [Module],
+    pub(super) domains: &'a [Domain],
+}
+
+/// Labels for the loop `cycle`, in data-flow order, where it closes
+/// through a reset that an instance drives: the `reset` output that
+/// drives it, and the first register it resets asynchronously inside an
+/// instance that reads it.
+pub(super) fn loop_labels(cycle: &[NodeId], wired: &Wired) -> Vec<(Span, String)> {
+    let module = |instance: crate::ir::InstanceId| {
+        &wired.modules[wired.instances[instance.0 as usize].module.0 as usize]
+    };
+    let mut labels = Vec::new();
+    for (index, &read) in cycle.iter().enumerate() {
+        let reader = cycle[(index + 1) % cycle.len()];
+        let Some(&(domain, _)) = wired.driven.iter().find(|(_, node)| *node == read) else {
+            continue;
+        };
+        let Some(reset) = &wired.domains[domain.0 as usize].reset else {
+            continue;
+        };
+        let name = &reset.name;
+
+        let registers = match wired.nodes.get(reader.0 as usize).map(|node| node.kind) {
+            Some(NodeKind::InstanceOutput { instance, port }) => {
+                let submodule = module(instance);
+                if !submodule.reset_summary[port].contains(&domain) {
+                    continue;
+                }
+                reset_registers(submodule, port, domain, wired.modules)
+            }
+            Some(NodeKind::Reg { reset: None, .. } | NodeKind::Reset(_)) => Vec::new(),
+            _ => continue,
+        };
+        if let Some(&first) = registers.first() {
+            let text = match registers.len() - 1 {
+                0 => format!("`{name}` resets this register asynchronously"),
+                more => format!("`{name}` resets this register and {more} more asynchronously"),
+            };
+            labels.push((first, text));
+        }
+
+        if let NodeKind::InstanceOutput { instance, port } = wired.nodes[read.0 as usize].kind
+            && let submodule = module(instance)
+            && let Some(driver) = submodule.outputs[port].driver
+        {
+            let declared = submodule.nodes[driver.0 as usize].span;
+            labels.push((declared, format!("this output drives `{name}`")));
+        }
+    }
+    labels
+}
+
+/// The registers of `module` that `domain`'s reset resets asynchronously
+/// and that output `port` reads combinationally, in node order. Those
+/// inside its instances are not among them.
+fn reset_registers(
+    module: &Module,
+    port: usize,
+    domain: DomainId,
+    modules: &[Module],
+) -> Vec<Span> {
+    let mut seen = vec![false; module.nodes.len()];
+    let mut stack = vec![module.outputs[port].node()];
+    let mut found = Vec::new();
+    while let Some(id) = stack.pop() {
+        let index = id.0 as usize;
+        if std::mem::replace(&mut seen[index], true) {
+            continue;
+        }
+        let node = &module.nodes[index];
+        match node.kind {
+            NodeKind::Reg {
+                domain: own,
+                init: Some(_),
+                reset: None,
+                ..
+            } if own == domain => found.push((index, node.span)),
+            NodeKind::InstanceOutput { instance, port } => {
+                let instance = &module.instances[instance.0 as usize];
+                let summary = &modules[instance.module.0 as usize].summary[port];
+                stack.extend(summary.iter().map(|&input| instance.inputs[input]));
+            }
+            kind => stack.extend(kind.operands()),
+        }
+    }
+    found.sort_unstable_by_key(|&(index, _)| index);
+    found.into_iter().map(|(_, span)| span).collect()
+}
 
 /// What `#[reset]` takes.
 const RESET_ARGUMENTS: &str = "one `bool`, the register's own reset";

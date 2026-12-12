@@ -499,6 +499,47 @@ fn a_path_from_a_register_to_its_own_async_reset_is_a_loop() {
         ElabErrorKind::CombinationalLoop { .. }
     ));
     assert_eq!(error_text(source), "Gen(go)");
+    assert_eq!(
+        lower_source(source).unwrap_err().message,
+        "combinational loop through 1 node"
+    );
+    assert_eq!(
+        labels(source),
+        [
+            (
+                "reg fire: bool @A = false;",
+                "`arst` resets this register asynchronously".to_string()
+            ),
+            ("r: reset @A", "this output drives `arst`".to_string()),
+        ]
+    );
+
+    // A register outside the instance is a step of the loop.
+    let outside = "domain A { clock: aclk, reset: arst async high }
+        module Gen(go: bool @A) -> (r: reset @A) { r = go; }
+        #[top]
+        module Top() -> () {
+            reg fire: bool @A = false;
+            reg more: bool @A = false;
+            fire.next = more;
+            more.next = fire;
+            Gen(fire);
+        }";
+    assert_eq!(
+        lower_source(outside).unwrap_err().message,
+        "combinational loop through 3 nodes"
+    );
+    assert_eq!(
+        labels(outside),
+        [
+            (
+                "reg fire: bool @A = false;",
+                "step 2 of the loop".to_string()
+            ),
+            ("fire", "step 3 of the loop".to_string()),
+            ("r: reset @A", "this output drives `arst`".to_string()),
+        ]
+    );
 
     // The same with a sync reset is a register's reset value at the next edge.
     let sync = source.replace("async", "sync");

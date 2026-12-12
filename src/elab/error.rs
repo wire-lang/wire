@@ -99,7 +99,7 @@ pub enum ElabErrorKind {
     DuplicateName(Symbol),
     #[error("{}", reserved(.0))]
     ReservedName(Symbol),
-    #[error("combinational loop through {} nodes", path.len())]
+    #[error("combinational loop through {}", counted(&path.len(), "node"))]
     CombinationalLoop { path: Vec<Span> },
     #[error(
         "this value asserts an async reset and can glitch; use an `||` of bits of registers, top-level inputs, extern module outputs, constants or the `in_reset` of a domain with an async reset, each negated or not"

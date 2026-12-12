@@ -2288,7 +2288,18 @@ fn lower<'a>(
                 instances[source.instance.0 as usize].span
             }
         };
-        loop_error(cycle.iter().map(span).collect())
+        let wired = reset::Wired {
+            nodes: &lowerer.nodes,
+            instances: &instances,
+            driven: &driven,
+            modules: &elaborator.modules,
+            domains: &elaborator.domains.list,
+        };
+        let labels = reset::loop_labels(&cycle, &wired);
+        let failure = loop_error(cycle.iter().map(span).collect());
+        labels.into_iter().fold(failure, |failure, (span, label)| {
+            failure.with_label(span, label)
+        })
     });
     let order: Vec<NodeId> = checked!(lowerer, order)
         .into_iter()
