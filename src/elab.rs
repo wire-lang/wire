@@ -2256,9 +2256,7 @@ fn lower<'a>(
     let decisions: Vec<(NodeId, Span)> = lowerer
         .observed
         .iter()
-        .map(|recorded| &recorded.observed)
-        .filter(|observed| observed.kind != ObservedKind::ReadAddress)
-        .map(|observed| (observed.node, observed.span))
+        .map(|recorded| (recorded.observed.node, recorded.observed.span))
         .collect();
     let observed = lowerer
         .observed
@@ -2736,19 +2734,11 @@ impl<'a> Lowerer<'a, '_> {
         }
     }
 
-    /// Checks `node` for poison where the code being lowered runs.
-    fn observe(&mut self, node: NodeId, kind: ObservedKind, span: Span) {
-        self.record_observed(node, kind, span, true);
-    }
-
     /// Records `node`, a condition, arm test or guard of an `if` or `match`
     /// written as `control`, where the code being lowered runs. Only a
     /// statement's is checked for poison.
     fn decide(&mut self, node: NodeId, kind: ObservedKind, span: Span, control: Control) {
-        self.record_observed(node, kind, span, control == Control::Statement);
-    }
-
-    fn record_observed(&mut self, node: NodeId, kind: ObservedKind, span: Span, checked: bool) {
+        let checked = control == Control::Statement;
         let (node, path) = self.aligned_path(node);
         let observed = Observed {
             node,

@@ -210,7 +210,7 @@ fn poisoned_expressions_make_their_value_poison() {
 }
 
 #[test]
-fn poison_from_an_expression_is_observed_where_a_statement_or_read_uses_it() {
+fn poison_from_an_expression_is_observed_where_a_statement_uses_it() {
     let masked = checked(
         "let t: u<4> = match r { true => 1, false => 2 };
         q.next = if v { t } else { 0 };",
@@ -225,12 +225,49 @@ fn poison_from_an_expression_is_observed_where_a_statement_or_read_uses_it() {
         observed(&tested, &[], 4),
         Some((Observation::Condition, "t == 1", 0))
     );
+}
 
-    let address = reading("let a: u<1> = if r { 1 } else { 0 }; y = m.read(a);");
+#[test]
+fn a_poisoned_read_address_makes_the_read_poison() {
+    for body in [
+        "y = m.read(p);",
+        "let a: u<1> = if r { 1 } else { 0 }; y = m.read(a);",
+        "let t = m.read(p); y = if v { t } else { 0 };",
+        "y = if v { m.read(p) } else { 0 };",
+    ] {
+        let source = reading(body);
+        assert_eq!(observed(&source, &[("v", 1)], 4), None, "{body}");
+
+        let design = lower_source(&source).unwrap();
+        let mut simulator = Simulator::new(&design);
+        simulator.set("v", Bits::from_bool(true)).unwrap();
+        assert_eq!(simulator.peek("y").unwrap(), Value::poison(4), "{body}");
+    }
+
+    // A read that runs every cycle and is not selected leaves `y` defined.
+    let unused = reading("let t = m.read(p); y = if v { t } else { 0 };");
+    assert_eq!(observed(&unused, &[("v", 0)], 4), None);
+    let design = lower_source(&unused).unwrap();
+    let mut simulator = Simulator::new(&design);
     assert_eq!(
-        observed(&address, &[], 1),
-        Some((Observation::ReadAddress, "m.read(a)", 0))
+        simulator.peek("y").unwrap(),
+        Value::defined(Bits::from_u64(0, 4))
     );
+}
+
+#[test]
+fn one_poisoned_address_bit_makes_the_whole_read_poison() {
+    // Every word `p ++ a` can address holds the same value.
+    let design = lower_source(
+        "module M(a: in u<1>) -> (y: out u<4>) {
+            reg p: u<1>; p.next = p;
+            #[read(async)] mem m: [u<4>; 4] = [5, 5, 5, 5];
+            y = m.read(p ++ a);
+        }",
+    )
+    .unwrap();
+    let mut simulator = Simulator::new(&design);
+    assert_eq!(simulator.peek("y").unwrap(), Value::poison(4));
 }
 
 #[test]
@@ -246,23 +283,6 @@ fn conditions_are_observed_only_where_they_run() {
         checked("comb { if v { q.next = 3; } else if r { q.next = 1; } else { q.next = 2; } }");
     assert_eq!(observed(&otherwise, &[("v", 1)], 4), None);
     assert!(observed(&otherwise, &[("v", 0)], 4).is_some());
-
-    // What a poisoned condition encloses does not run.
-    let enclosed = reading("y = if r { m.read(p) } else { 0 };");
-    assert_eq!(observed(&enclosed, &[], 4), None);
-    let selected = reading("y = if v { m.read(p) } else { 0 };");
-    assert_eq!(observed(&selected, &[("v", 0)], 4), None);
-    assert_eq!(
-        observed(&selected, &[("v", 1)], 4),
-        Some((Observation::ReadAddress, "m.read(p)", 0))
-    );
-
-    // A `let` runs where it is declared, not where it is read.
-    let lazy = reading("let t = m.read(p); y = if v { t } else { 0 };");
-    assert_eq!(
-        observed(&lazy, &[("v", 0)], 4),
-        Some((Observation::ReadAddress, "m.read(p)", 0))
-    );
 }
 
 #[test]

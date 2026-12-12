@@ -1527,6 +1527,29 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn poisoned_read_addresses_match_verilator() {
+        // `ir` is poison until the first load. Both reads run every cycle
+        // and are poison until then.
+        differential(
+            "domain Free { clock: clk }
+            module Core(load: in u<3>, d: in u<2>) -> (y: out u<8>, late: out u<8>) @Free {
+                #[read(async)]
+                mem regs: [u<8>; 4] = [1, 2, 3, 4];
+                mem rom: [u<8>; 4] = [5, 6, 7, 8];
+                let go = load == 0;
+                reg ir: u<2>;
+                let i = if go { d } else { ir };
+                ir.next = i;
+                let x = regs.read(i);
+                y = if go { x } else { 0 };
+                late = rom.read(ir);
+            }",
+            200,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn registers_without_reset_values_match_verilator() {
         differential(
             "domain Hot { clock: hclk, reset: hrst_n async low, period_ps: 5_000 }

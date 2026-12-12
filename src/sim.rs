@@ -101,7 +101,6 @@ pub enum Observation {
     Condition,
     Test,
     Guard,
-    ReadAddress,
     WriteEnable,
     WriteAddress,
 }
@@ -112,7 +111,6 @@ impl std::fmt::Display for Observation {
             Self::Condition => "the condition",
             Self::Test => "the test of this `match` arm",
             Self::Guard => "the guard",
-            Self::ReadAddress => "the read address",
             Self::WriteEnable => "the write enable",
             Self::WriteAddress => "the write address",
         })
@@ -125,7 +123,6 @@ impl From<ObservedKind> for Observation {
             ObservedKind::Condition => Self::Condition,
             ObservedKind::Test => Self::Test,
             ObservedKind::Guard => Self::Guard,
-            ObservedKind::ReadAddress => Self::ReadAddress,
         }
     }
 }

@@ -226,17 +226,43 @@ fn poison_at_memory_ports_is_observed() {
         Some((Observation::Condition, "r"))
     );
 
-    let read = program("reg r: u<2>; r.next = r; mem m: [u<8>; 4] = [1, 2, 3, 4]; y = m.read(r);");
+    // A read address is not observed. Its poison is, where a write uses it.
+    for kind in ["sync", "async"] {
+        let read = program(&format!(
+            "reg r: u<2>; r.next = r; #[read({kind})] mem m: [u<8>; 4] = [1, 2, 3, 4];
+            y = m.read(r);"
+        ));
+        assert_eq!(observation(&read, [0, 0, 0, 0]), None, "{kind}");
+    }
+
+    let used = program(
+        "reg r: u<2>; r.next = r; #[read(async)] mem m: [u<2>; 4] = [1, 2, 3, 0];
+        mem n: [u<8>; 4] = [1, 2, 3, 4];
+        comb { if we { n.write(m.read(r), wd); } }
+        y = n.read(ra);",
+    );
+    assert_eq!(observation(&used, [0, 0, 0, 0]), None);
     assert_eq!(
-        observation(&read, [0, 0, 0, 0]),
-        Some((Observation::ReadAddress, "m.read(r)"))
+        observation(&used, [1, 0, 0, 0]),
+        Some((Observation::WriteAddress, "n.write(m.read(r), wd)"))
+    );
+}
+
+#[test]
+fn a_sync_read_of_a_poisoned_address_is_poison_until_a_defined_one_is_sampled() {
+    // `r` is poison at the first edge and holds `ra` from then on.
+    let source =
+        program("reg r: u<2>; r.next = ra; mem m: [u<8>; 4] = [1, 2, 3, 4]; y = m.read(r);");
+    let values = run(&source, &[[0, 0, 0, 2]; 4]);
+    assert_eq!(
+        values,
+        [Value::poison(8), Value::poison(8), defined(3), defined(3)]
     );
 
-    let untaken = program(
-        "reg r: u<2>; r.next = r; mem m: [u<8>; 4] = [1, 2, 3, 4];
-        y = if we { m.read(r) } else { 0 };",
-    );
-    assert_eq!(observation(&untaken, [0, 0, 0, 0]), None);
+    // With a defined address at the first edge, only the first cycle is poison.
+    let source = program("mem m: [u<8>; 4] = [1, 2, 3, 4]; y = m.read(ra);");
+    let values = run(&source, &[[0, 0, 0, 2]; 3]);
+    assert_eq!(values, [Value::poison(8), defined(3), defined(3)]);
 }
 
 /// `source` in domain `D`, whose reset `rst` is asserted for one edge with

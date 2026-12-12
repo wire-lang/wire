@@ -34,7 +34,7 @@ module Top(we: in bool, wa: in u<3>, wd: in u<8>, ra: in u<3>, sel: in Index<6>)
     glyph = font.read(n[1:0]);
     count = n;
 
-    // `shadow` holds poison until written, so only the arms that run read it.
-    // Words of `shadow` are poison until written: here it addresses `squares`.
+    // Words of `shadow` are poison until written. A read of `squares` at
+    // such an address is poison too.
     picked = squares.read(latest[2:0]);
 }

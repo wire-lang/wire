@@ -187,6 +187,41 @@ fn poison_at_an_observed_value_fails() {
 }
 
 #[test]
+fn a_poisoned_read_address_fails_only_where_a_write_uses_it() {
+    // `r` holds poison, so both reads of `m` are poison.
+    let design = design(
+        "module T(we: in bool) -> (y: out u<2>) {
+            reg r: u<2>;
+            r.next = r;
+            #[read(async)]
+            mem m: [u<2>; 4] = [1, 2, 3, 0];
+            mem n: [u<2>; 4] = [1, 2, 3, 0];
+            comb { if we { n.write(m.read(r), 1); } }
+            y = m.read(r);
+        }",
+    );
+    let (_, model) = built(&design);
+    let [
+        (Failure::Observed(0), condition),
+        (Failure::WriteEnable { .. }, enable),
+        (Failure::WriteAddress { .. }, address),
+    ] = model.failures[..]
+    else {
+        panic!("a condition and a write port: {:?}", model.failures);
+    };
+
+    let input = position(&model, model.ports[0]);
+    let mut witness = with_resets(&model, &[1, 0, 0, 0]);
+    for (step, value) in [1, 0, 1, 0].into_iter().enumerate() {
+        witness.set_input(step, input, Data::Bits(Bits::from_u64(value, 1)));
+    }
+    let none: Vec<usize> = Vec::new();
+    assert_eq!(holding(&model, &witness, condition), none);
+    assert_eq!(holding(&model, &witness, enable), none);
+    assert_eq!(holding(&model, &witness, address), [2]);
+}
+
+#[test]
 fn the_reset_is_held_for_its_cycles() {
     let design = design(
         "#[formal(reset_cycles = 2)]

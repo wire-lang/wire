@@ -864,8 +864,6 @@ pub enum ObservedKind {
     Test,
     /// A `match` guard.
     Guard,
-    /// The address of a memory read.
-    ReadAddress,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

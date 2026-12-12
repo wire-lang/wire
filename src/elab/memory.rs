@@ -5,8 +5,7 @@ use num_bigint::{BigInt, BigUint, Sign};
 use crate::ast::{self, ExprKind, GenericArg, TypeKind};
 use crate::bits::Bits;
 use crate::ir::{
-    self, BinaryOp, Contents, MemoryId, NodeId, NodeKind, ObservedKind, ReadDuringWrite, ReadKind,
-    WritePort,
+    self, BinaryOp, Contents, MemoryId, NodeId, NodeKind, ReadDuringWrite, ReadKind, WritePort,
 };
 use crate::lexer::Symbol;
 use crate::source::Span;
@@ -373,7 +372,6 @@ impl<'a> Lowerer<'a, '_> {
             address,
             kind,
         };
-        self.observe(address, ObservedKind::ReadAddress, span);
         Ok(self.push_value(read, element, span))
     }
 
