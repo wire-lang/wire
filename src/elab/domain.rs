@@ -15,7 +15,6 @@ use super::error::{
     ClockClash, DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported,
 };
 use super::extern_module::clocking_name;
-use super::generics::uninferred;
 use super::types::{Ty, lower_type};
 use super::value::Comptime;
 use super::{Lowerer, Value, check_reserved_word};
@@ -818,16 +817,21 @@ impl Lowerer<'_, '_> {
             }
         }
 
+        // A domain parameter that nothing determines is the module's default domain.
+        let own = Term::Domain(self.domain);
         let variables = self
             .variables
             .iter()
             .enumerate()
             .map(|(index, variable)| {
-                unifier
-                    .resolve(Term::Var(Var(index as u32)))
-                    .ok_or_else(|| uninferred(&variable.param, variable.site))
+                let var = Term::Var(Var(index as u32));
+                if unifier.resolve(var).is_none() {
+                    let bound = unifier.unify(var, own, variable.site);
+                    bound.expect("an unbound variable takes any domain");
+                }
+                unifier.resolve(var).expect("the variable is bound")
             })
-            .collect::<ElabResult<_>>()?;
+            .collect();
         let nodes = terms
             .iter()
             .map(|term| unifier.resolve(term.expect("every node is visited")))

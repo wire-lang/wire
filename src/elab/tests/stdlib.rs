@@ -1,5 +1,4 @@
 use super::*;
-use crate::elab::error::GenericProblem;
 use crate::ir::{DomainId, ReadDuringWrite, ReadKind};
 
 /// The text `source` holds under the span of `source`'s error.
@@ -95,16 +94,32 @@ fn std_items_follow_visibility() {
 }
 
 #[test]
-fn a_std_domain_that_nothing_determines_is_an_error() {
-    let source = "module T(a: u<4>) -> (y: u<4>) {
+fn a_std_domain_that_nothing_determines_is_the_modules_default() {
+    let source = "domain Board { clock: bclk, reset: brst sync high }
+        module T(a: u<4>) -> (y: u<4>) @Board {
             let unused: u<4> = std::test::stimuli([1, 2]);
             y = a;
         }";
-    assert_eq!(
-        lower_error(source),
-        ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred(Symbol::from("D")))
+    let design = lower_source(source).unwrap();
+    let written: Vec<&str> = design
+        .modules
+        .iter()
+        .map(|module| module.written.as_str())
+        .collect();
+    assert_eq!(written, ["stimuli::<u<4>, 2, Board>", "T"]);
+
+    // Instances that connect only to each other take it too.
+    let chained = "module T() -> () {
+            let button = std::test::stimuli([false, true, true]);
+            std::test::expect(button, [false, true, true]);
+        }";
+    let design = lower_source(chained).unwrap();
+    assert!(
+        design
+            .modules
+            .iter()
+            .any(|module| module.written.as_str() == "stimuli::<bool, 3, Sys>")
     );
-    assert_eq!(error_text(source), "std::test::stimuli");
 }
 
 #[test]

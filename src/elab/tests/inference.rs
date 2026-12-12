@@ -117,14 +117,13 @@ fn instances_feeding_each_other() {
         )
     };
 
+    // Nothing else determines their domain, so it is the module's default.
     let alone = source("", "");
-    let error = lower_source(&alone).unwrap_err();
-    assert_eq!(error.kind, uninferred("D"));
-    let callee = alone.find("Flop(g.y)").unwrap() as u32;
-    assert_eq!(
-        (error.span.start, error.span.end),
-        (callee, callee + "Flop".len() as u32)
-    );
+    let design = lower_source(&alone).unwrap();
+    assert_eq!(written(&design), ["Flop::<Sys>", "Top"]);
+    let board = alone.replace("Top() -> ()", "Top() -> () @Board");
+    let design = lower_source(&board).unwrap();
+    assert_eq!(written(&design), ["Flop::<Board>", "Top"]);
 
     let read = source("z: bool @Board", "z = f.y;");
     let design = lower_source(&read).unwrap();
@@ -288,20 +287,36 @@ fn constant_lets_have_no_domain() {
 }
 
 #[test]
-fn undetermined_domains_are_uninferred() {
+fn an_undetermined_domain_is_the_modules_default() {
     for callee in ["Inv", "Inv::<_>"] {
         let source = format!(
-            "{INV}
+            "{BOARD} {INV}
             #[top] module Top() -> (y: bool) {{ let unused = {callee}(true); y = true; }}"
         );
-        let error = lower_source(&source).unwrap_err();
-        assert_eq!(error.kind, uninferred("D"), "{callee}");
-        assert_eq!(text(&source, error.span), callee);
-        assert_eq!(
-            error.kind.to_string(),
-            "cannot infer `D`; give it with `::<…>`"
-        );
+        let design = lower_source(&source).unwrap();
+        assert_eq!(written(&design), ["Inv::<Sys>", "Top"], "{callee}");
+
+        let board = source.replace("(y: bool)", "(y: bool) @Board");
+        let design = lower_source(&board).unwrap();
+        assert_eq!(written(&design), ["Inv::<Board>", "Top"], "{callee}");
     }
+
+    // Instances that only connect to each other share the default.
+    let chained = format!(
+        "{BOARD} {INV}
+        #[top] module Top() -> () @Board {{ let a = Inv(true); let b = Inv(a); }}"
+    );
+    let design = lower_source(&chained).unwrap();
+    assert_eq!(written(&design), ["Inv::<Board>", "Top"]);
+    assert_eq!(design.top().instances.len(), 2);
+
+    // A value of another domain still decides.
+    let decided = format!(
+        "{BOARD} {INV}
+        #[top] module Top(x: bool @Board) -> (y: bool @Board) {{ y = Inv(x); }}"
+    );
+    let design = lower_source(&decided).unwrap();
+    assert_eq!(written(&design), ["Inv::<Board>", "Top"]);
 }
 
 #[test]
