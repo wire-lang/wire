@@ -29,7 +29,7 @@ use std::{
     error::Error,
     fmt, fs,
     io::{ErrorKind, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::ExitCode,
     str::FromStr,
 };
@@ -765,7 +765,7 @@ fn spool_directory(from: &Sources) -> Result<Option<PathBuf>, Box<dyn Error>> {
                 let shown = directory.display();
                 return Err(format!("`{shown}` has no `{}`", spool::MANIFEST).into());
             }
-            Ok(Some(directory.clone()))
+            Ok(Some(path_prefix(directory)))
         }
         (None, None) => {
             let current = std::env::current_dir()
@@ -779,6 +779,15 @@ fn spool_directory(from: &Sources) -> Result<Option<PathBuf>, Box<dyn Error>> {
                 .into()),
             }
         }
+    }
+}
+
+/// `directory` as the paths of the files under it start: empty for the
+/// current directory, so that `.` adds no `./` to them.
+fn path_prefix(directory: &Path) -> PathBuf {
+    match directory.components().all(|part| part == Component::CurDir) {
+        true => PathBuf::new(),
+        false => directory.to_path_buf(),
     }
 }
 
@@ -1429,6 +1438,20 @@ mod tests {
         let _ = fs::remove_dir_all(&directory);
         fs::create_dir_all(&directory).unwrap();
         directory
+    }
+
+    #[test]
+    fn the_current_directory_adds_nothing_to_paths() {
+        for current in [".", "./", "./."] {
+            assert_eq!(path_prefix(Path::new(current)), PathBuf::new(), "{current}");
+        }
+        for other in ["sp", "./sp", "..", "/tmp/sp"] {
+            assert_eq!(
+                path_prefix(Path::new(other)),
+                PathBuf::from(other),
+                "{other}"
+            );
+        }
     }
 
     #[test]
