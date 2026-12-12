@@ -478,6 +478,16 @@ mod tests {
             module t() { reg r: bool; r.next = r; assume r; }";
         assert_eq!(failures(assumed), ["PoisonObserved"]);
 
+        // `r` decides whether it runs, and its condition does not hold.
+        let enclosed = "#[test(cycles = 3)]
+            module t() {
+                reg r: bool;
+                r.next = r;
+                reg n: u<4> = 0;
+                comb { n.next = n; if r { assert n == 1; } }
+            }";
+        assert_eq!(failures(enclosed), ["PoisonObserved"]);
+
         // `past` is poison at the first edge after reset.
         let unguarded = "#[test(cycles = 3)]
             module t() { reg n: u<4> = 0; n.next = n +% 1; assert n == past(n) +% 1; }";
@@ -489,6 +499,40 @@ mod tests {
                 assert !elapsed() || n == past(n) +% 1;
             }";
         assert!(failures(guarded).is_empty());
+    }
+
+    #[test]
+    fn a_pipeline_assertion_needs_a_reset_as_long_as_its_stage_is_deep() {
+        // The assertion reads a register of stage 2, which two edges load.
+        let source = |attribute: &str| {
+            format!(
+                "pipeline p(a: u<8>) -> u<8> latency 2 {{
+                    let b = a +% 1;
+                  stage;
+                    let c = b +% 1;
+                  stage;
+                    assert c != 0;
+                    c
+                }}
+                #[test({attribute})]
+                module t() {{
+                    let a: u<8> = 3;
+                    let y = p(a);
+                }}"
+            )
+        };
+        assert_eq!(failures(&source("cycles = 4")), ["PoisonObserved"]);
+        assert!(failures(&source("cycles = 4, reset_cycles = 2")).is_empty());
+
+        // The caller checks the result once the pipeline has filled.
+        let outside = "pipeline p(a: u<8>) -> u<8> latency 2 { stage; stage; a +% 2 }
+            #[test(cycles = 4, reset_cycles = 0)]
+            module t() {
+                let a: u<8> = 3;
+                let y = p(a);
+                assert !elapsed::<2>() || y == 5;
+            }";
+        assert!(failures(outside).is_empty());
     }
 
     #[test]

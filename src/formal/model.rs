@@ -9,6 +9,7 @@ use crate::ir::{
     AssertionKind, BinaryOp, Contents, Design, DomainId, Init, Limit, Module, NodeId, NodeKind,
     ReadDuringWrite, ReadKind, ReduceOp, ResetKind, ResetPolarity, ShiftKind,
 };
+use crate::sim::AssertionPoison;
 
 use super::eval::Replay;
 use super::system::{Binary, Sort, System, TermId, Unary};
@@ -20,8 +21,8 @@ pub enum Failure {
     WriteEnable { memory: usize, port: usize },
     /// A poisoned address of an enabled write port.
     WriteAddress { memory: usize, port: usize },
-    /// Poison in the condition of the `assert` or `assume` of this index.
-    Poisoned(usize),
+    /// Poison that decides whether the `assert` or `assume` of this index fails.
+    Poisoned(usize, AssertionPoison),
     /// The `assert` of this index.
     Assert(usize),
 }
@@ -1047,17 +1048,54 @@ impl<'m> Builder<'m> {
         }
     }
 
-    /// Whether every node of `path` holds its value, as the model chose them.
-    fn path_holds(&mut self, path: &[(NodeId, bool)]) -> TermId {
+    /// Whether no node of `path` is defined and holds another value, so
+    /// that nothing but poison keeps what it guards from running.
+    fn path_open(&mut self, path: &[(NodeId, bool)]) -> TermId {
         let mut all = Vec::new();
         for &(node, required) in path {
             let value = self.flag(node);
-            all.push(match required {
+            let mask = self.mask(node);
+            let s = &mut self.system;
+            let unknown = s.any(mask);
+            let holds = match required {
                 true => value,
-                false => self.system.not(value),
-            });
+                false => s.not(value),
+            };
+            all.push(s.or(unknown, holds));
         }
         self.system.all_of(&all)
+    }
+
+    /// The failures of the `assert` or `assume` of this index at a step that
+    /// is `checked`: poison that decides it, in what encloses it and in its
+    /// condition, and, for an `assert`, a condition that is a defined false.
+    fn assertion_failures(&mut self, index: usize, checked: TermId) {
+        let assertion = &self.module.assertions[index];
+        let (kind, condition, path) = (assertion.kind, assertion.condition, &assertion.path);
+        let open = self.path_open(path);
+        let runs = self.path_runs(path);
+        let mask = self.mask(condition);
+        let condition = self.flag(condition);
+        let s = &mut self.system;
+
+        let defined = s.none(mask);
+        let holds = s.and(defined, condition);
+        let unsure = s.not(runs);
+        let unheld = s.not(holds);
+        let enclosing = s.all_of(&[checked, open, unsure, unheld]);
+        let unknown = s.not(defined);
+        let poisoned = s.all_of(&[checked, runs, unknown]);
+        let broken = s.not(condition);
+        let fails = s.all_of(&[checked, runs, defined, broken]);
+
+        let poison = |poison| Failure::Poisoned(index, poison);
+        self.failures
+            .push((poison(AssertionPoison::Enclosing), enclosing));
+        self.failures
+            .push((poison(AssertionPoison::Condition), poisoned));
+        if kind == AssertionKind::Assert {
+            self.failures.push((Failure::Assert(index), fails));
+        }
     }
 
     /// Whether every node of `path` is defined and holds its value, so that
@@ -1110,29 +1148,14 @@ impl<'m> Builder<'m> {
         for (index, assertion) in self.module.assertions.iter().enumerate() {
             self.reader();
             match assertion.kind {
-                AssertionKind::Assert => {
-                    let holds = self.path_holds(&assertion.path);
-                    let runs = self.path_runs(&assertion.path);
-                    let condition = self.flag(assertion.condition);
-                    let mask = self.mask(assertion.condition);
-                    let s = &mut self.system;
-                    let unknown = s.any(mask);
-                    let poisoned = s.all_of(&[checked, runs, unknown]);
-                    self.failures.push((Failure::Poisoned(index), poisoned));
-                    // Poison observed at the condition is the failure there.
-                    let clear = s.not(poisoned);
-                    let broken = s.not(condition);
-                    let fails = s.all_of(&[checked, holds, broken, clear]);
-                    self.failures.push((Failure::Assert(index), fails));
-                }
+                AssertionKind::Assert => self.assertion_failures(index, checked),
                 AssertionKind::Assume => {
+                    self.assertion_failures(index, checked);
+                    let assertion = &self.module.assertions[index];
                     let runs = self.path_runs(&assertion.path);
                     let condition = self.flag(assertion.condition);
                     let mask = self.mask(assertion.condition);
                     let s = &mut self.system;
-                    let unknown = s.any(mask);
-                    let poisoned = s.all_of(&[checked, runs, unknown]);
-                    self.failures.push((Failure::Poisoned(index), poisoned));
                     let defined = s.none(mask);
                     let broken = s.not(condition);
                     let fails = s.all_of(&[checked, runs, defined, broken]);

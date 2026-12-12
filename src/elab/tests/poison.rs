@@ -355,32 +355,57 @@ fn arms_after_one_that_takes_every_value_do_not_run() {
 }
 
 #[test]
-fn assertions_under_a_poisoned_condition_are_skipped() {
-    let step = |source: &str| {
+fn assertions_under_a_poisoned_condition_stop_unless_they_hold() {
+    // The first edge's result, with `v` and `s` set.
+    let step = |source: &str, v: bool, s: u64| {
         let design = lower_source(source).unwrap();
         let mut simulator = Simulator::new(&design);
+        simulator.set("v", Bits::from_bool(v)).unwrap();
+        simulator.set("s", Bits::from_u64(s, 2)).unwrap();
         simulator.step(design.top().clocked_domains()[0])
     };
+    let expression = |condition: &str| {
+        checked(&format!(
+            "let t: u<4> = if {condition} {{ assert v, \"v holds\"; 1 }} else {{ 2 }}; q.next = t;"
+        ))
+    };
+    let statement = |condition: &str| {
+        checked(&format!(
+            "comb {{ q.next = 0; if {condition} {{ assert v, \"v holds\"; }} }}"
+        ))
+    };
 
-    let poisoned =
-        checked("let t: u<4> = if r { assert v, \"v holds\"; 1 } else { 2 }; q.next = t;");
-    assert!(step(&poisoned).is_ok());
+    for form in [expression, statement] {
+        // Whether it runs is poison.
+        let error = step(&form("r"), false, 0).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "whether this `assert` runs is poison at 0 ps, in cycle 0 of `Sys`: v holds"
+        );
+        assert!(step(&form("r"), true, 0).is_ok());
 
-    let defined =
-        checked("let t: u<4> = if s == 0 { assert v, \"v holds\"; 1 } else { 2 }; q.next = t;");
-    assert!(matches!(
-        step(&defined),
-        Err(SimError::AssertionFailed { .. })
-    ));
+        // A defined condition decides it, whatever the poisoned one is.
+        assert!(step(&form("r && s == 1"), false, 0).is_ok());
+        let error = step(&form("r || s == 0"), false, 0).unwrap_err();
+        assert!(matches!(error, SimError::AssertionFailed { .. }));
 
-    let statement = checked("comb { q.next = 0; if r { assert v, \"v holds\"; } }");
-    assert!(step(&statement).is_ok());
+        let error = step(&form("s == 0"), false, 0).unwrap_err();
+        assert!(matches!(error, SimError::AssertionFailed { .. }));
+        assert!(step(&form("s == 0"), false, 1).is_ok());
+    }
 
-    let defined = checked("comb { q.next = 0; if s == 0 { assert v, \"v holds\"; } }");
-    assert!(matches!(
-        step(&defined),
-        Err(SimError::AssertionFailed { .. })
-    ));
+    // An enclosing condition is defined and selects the other branch.
+    let nested = checked("comb { q.next = 0; if r { if s == 1 { assert v, \"v holds\"; } } }");
+    assert!(step(&nested, false, 0).is_ok());
+    let error = step(&nested, false, 1).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "whether this `assert` runs is poison at 0 ps, in cycle 0 of `Sys`: v holds"
+    );
+
+    // A `cover` under a poisoned condition is not hit.
+    let cover = checked("comb { q.next = 0; if r { cover v; } }");
+    assert!(step(&cover, true, 0).is_ok());
 }
 
 #[test]

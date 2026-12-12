@@ -3,6 +3,7 @@ use std::fs;
 use super::*;
 use crate::bits::Bits;
 use crate::compile::compile;
+use crate::sim::AssertionPoison::{Condition, Enclosing};
 use crate::sim::Simulator;
 use crate::source::SourceId;
 use crate::testbench::random::random_design;
@@ -106,7 +107,8 @@ fn an_assert_fails_where_its_condition_is_false_outside_reset() {
     );
     let (_, model) = built(&design);
     let [
-        (Failure::Poisoned(0), poisoned),
+        (Failure::Poisoned(0, Enclosing), enclosing),
+        (Failure::Poisoned(0, Condition), poisoned),
         (Failure::Assert(0), fails),
     ] = model.failures[..]
     else {
@@ -115,6 +117,7 @@ fn an_assert_fails_where_its_condition_is_false_outside_reset() {
     let released = with_resets(&model, &[1, 0, 0, 0, 0, 0]);
     assert_eq!(holding(&model, &released, fails), [4, 5]);
     assert_eq!(holding(&model, &released, poisoned), [] as [usize; 0]);
+    assert_eq!(holding(&model, &released, enclosing), [] as [usize; 0]);
     let again = with_resets(&model, &[1, 0, 0, 0, 1, 0]);
     assert_eq!(holding(&model, &again, fails), [] as [usize; 0]);
 }
@@ -134,9 +137,11 @@ fn a_poisoned_condition_is_observed_at_an_assert_and_hits_no_cover() {
     );
     let (module, model) = built(&design);
     let [
-        (Failure::Poisoned(0), poisoned),
+        (Failure::Poisoned(0, Enclosing), _),
+        (Failure::Poisoned(0, Condition), poisoned),
         (Failure::Assert(0), fails),
-        (Failure::Poisoned(1), assumed),
+        (Failure::Poisoned(1, Enclosing), _),
+        (Failure::Poisoned(1, Condition), assumed),
     ] = model.failures[..]
     else {
         panic!("one assert and one assume: {:?}", model.failures);
@@ -158,35 +163,48 @@ fn a_poisoned_condition_is_observed_at_an_assert_and_hits_no_cover() {
 }
 
 #[test]
-fn an_assert_under_a_poisoned_condition_uses_the_chosen_value() {
-    // `k` is a defined `false`. Whether its assertion runs is poison.
+fn an_assert_under_a_poisoned_condition_is_observed_unless_it_holds() {
+    // `r` holds poison and `k` is a defined `false`. `n` is 2 at step 3.
     let design = design(
-        "module T() -> (y: out bool) {
+        "module T() -> (y: out u<2>) {
             reg r: bool;
             r.next = r;
             reg k: bool = false;
             k.next = k;
-            y = if r { assert k; true } else { false };
+            reg n: u<2> = 0;
+            n.next = n +% 1;
+            y = n;
+            comb {
+                if r {
+                    assert n != 2;
+                    if k {
+                        assert n != 2;
+                    }
+                }
+            }
         }",
     );
     let (module, model) = built(&design);
     let [
-        (Failure::Poisoned(0), poisoned),
+        (Failure::Poisoned(0, Enclosing), enclosing),
+        (Failure::Poisoned(0, Condition), poisoned),
         (Failure::Assert(0), fails),
+        (Failure::Poisoned(1, Enclosing), stopped),
+        (Failure::Poisoned(1, Condition), _),
+        (Failure::Assert(1), _),
     ] = model.failures[..]
     else {
-        panic!("one assert");
+        panic!("two asserts: {:?}", model.failures);
     };
     let state = position(&model, register(&module, &model, "r"));
-    for (chosen, failing) in [(0, vec![]), (1, vec![1, 2])] {
-        let mut witness = with_resets(&model, &[1, 0, 0]);
+    let none: Vec<usize> = Vec::new();
+    for chosen in [0, 1] {
+        let mut witness = with_resets(&model, &[1, 0, 0, 0, 0]);
         witness.set_state(0, state, Data::Bits(Bits::from_u64(chosen, 1)));
-        assert_eq!(holding(&model, &witness, fails), failing, "r = {chosen}");
-        assert_eq!(
-            holding(&model, &witness, poisoned),
-            [] as [usize; 0],
-            "r = {chosen}"
-        );
+        assert_eq!(holding(&model, &witness, enclosing), [3], "r = {chosen}");
+        assert_eq!(holding(&model, &witness, poisoned), none, "r = {chosen}");
+        assert_eq!(holding(&model, &witness, fails), none, "r = {chosen}");
+        assert_eq!(holding(&model, &witness, stopped), none, "r = {chosen}");
     }
 }
 
@@ -916,6 +934,57 @@ fn observed_poison_is_a_counterexample() {
             "formal result: FAILED. counterexample in cycle 1",
         ]
     );
+}
+
+#[test]
+#[ignore = "needs Pono"]
+fn an_assert_that_poison_decides_fails_as_in_the_simulator() {
+    // `r` holds poison, and `n` is 2 in cycle 3.
+    let source = |check: &str| {
+        format!(
+            "module T() -> (y: out u<2>) {{
+                reg r: bool;
+                r.next = r;
+                reg n: u<2> = 0;
+                n.next = n +% 1;
+                y = n;
+                comb {{ {check} }}
+            }}"
+        )
+    };
+    let result = |check: &str| {
+        let (lines, passed, _) = formal(&source(check), 4, false);
+        assert!(!passed);
+        lines[lines.len() - 2..].to_vec()
+    };
+    let simulated = |check: &str| {
+        let design = compile(SourceId::new(0), &source(check)).expect("source compiles");
+        let mut simulator = Simulator::new(&design);
+        let sys = design.top().clocked_domains()[0];
+        simulator.reset(sys, 1).unwrap();
+        let error = (0..4).find_map(|_| simulator.step(sys).err());
+        format!("PoisonObserved: {}", error.expect("poison is observed"))
+    };
+
+    let statement = "if r || n == 0 { assert n != 2; }";
+    assert_eq!(
+        result(statement),
+        [
+            "PoisonObserved: whether this `assert` runs is poison at 30000 ps, in cycle 3 of `Sys`",
+            "formal result: FAILED. counterexample in cycle 3",
+        ]
+    );
+    assert_eq!(result(statement)[0], simulated(statement));
+
+    let expression = "assert !(r || n == 0) || n != 2;";
+    assert_eq!(
+        result(expression),
+        [
+            "PoisonObserved: the condition of this `assert` is poison at 30000 ps, in cycle 3 of `Sys`",
+            "formal result: FAILED. counterexample in cycle 3",
+        ]
+    );
+    assert_eq!(result(expression)[0], simulated(expression));
 }
 
 #[test]

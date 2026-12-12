@@ -417,10 +417,11 @@ impl Check<'_> {
             Failure::WriteAddress { memory, port } => {
                 poison(Observation::WriteAddress, write(memory, port))
             }
-            Failure::Poisoned(index) => {
+            Failure::Poisoned(index, poison) => {
                 let assertion = &self.module.assertions[index];
                 SimError::PoisonedAssertion {
                     kind: assertion.kind,
+                    poison,
                     message: assertion.message.clone(),
                     span: assertion.span,
                     instances: assertion.instances.clone(),

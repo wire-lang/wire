@@ -52,11 +52,12 @@ pub enum SimError {
         domain: String,
         cycle: u64,
     },
-    /// Poison in the condition of an `assert` or `assume` where it runs.
-    #[error("{}", poisoned(*.kind, message.as_deref(), instances, &format!("at {time} ps, in cycle {cycle} of `{domain}`")))]
+    /// Poison that decides whether an `assert` or `assume` fails.
+    #[error("{}", poisoned(*.kind, *.poison, message.as_deref(), instances, &format!("at {time} ps, in cycle {cycle} of `{domain}`")))]
     PoisonedAssertion {
         /// `Assert` or `Assume`.
         kind: AssertionKind,
+        poison: AssertionPoison,
         message: Option<Box<str>>,
         /// The condition.
         span: Span,
@@ -68,15 +69,30 @@ pub enum SimError {
     },
 }
 
-/// What an assertion with a poisoned condition says: `` the condition of
-/// this `assert` is poison at 20 ps, in cycle 2 of `Sys`, in `dut`: message ``.
+/// Where the poison that decides whether an assertion fails is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssertionPoison {
+    /// In its condition, where it runs.
+    Condition,
+    /// In a condition, test or guard that encloses it, where its condition
+    /// is not a defined true.
+    Enclosing,
+}
+
+/// What an assertion that poison decides says: `` the condition of this
+/// `assert` is poison at 20 ps, in cycle 2 of `Sys`, in `dut`: message ``.
 pub fn poisoned(
     kind: AssertionKind,
+    poison: AssertionPoison,
     message: Option<&str>,
     instances: &[(Option<Symbol>, Span)],
     when: &str,
 ) -> String {
-    let text = format!("the condition of this `{}` is poison", kind.keyword());
+    let keyword = kind.keyword();
+    let text = match poison {
+        AssertionPoison::Condition => format!("the condition of this `{keyword}` is poison"),
+        AssertionPoison::Enclosing => format!("whether this `{keyword}` runs is poison"),
+    };
     placed(text, message, instances, when)
 }
 
@@ -224,8 +240,8 @@ pub struct Simulator {
     /// The edges at which each cover held and each `assert` and `assume`
     /// was checked, by index.
     hits: Vec<u64>,
-    /// Whether poison in what decides if it runs kept each assertion from
-    /// being checked at an edge, by index.
+    /// Whether each assertion held at an edge where poison decided if it
+    /// runs, by index.
     skipped: Vec<bool>,
     /// Where each module instance's nodes are in `module`.
     placements: Vec<Placement>,
@@ -560,60 +576,72 @@ impl Simulator {
             if !checked.contains(&assertion.domain) {
                 continue;
             }
-            // Poison in what decides whether it runs skips it.
-            match self.runs(&assertion.path) {
-                Some(true) => {}
-                Some(false) => continue,
-                None => {
+            let Some(runs) = self.runs(&assertion.path) else {
+                continue;
+            };
+            let holds = self.engine.flag(assertion.condition);
+            let kind = assertion.kind;
+            if kind == AssertionKind::Cover {
+                self.hits[index] += u64::from(runs && holds == Some(true));
+                continue;
+            }
+            let poison = match (runs, holds) {
+                (true, Some(true)) => {
+                    self.hits[index] += 1;
+                    continue;
+                }
+                // It holds whether it runs or not, which is no check of it.
+                (false, Some(true)) => {
                     self.skipped[index] = true;
                     continue;
                 }
-            }
-            let holds = self.engine.flag(assertion.condition);
+                (true, Some(false)) => None,
+                (true, None) => Some(AssertionPoison::Condition),
+                (false, _) => Some(AssertionPoison::Enclosing),
+            };
+
             let domain = assertion.domain.0 as usize;
             let (time, cycle) = (self.time, self.cycles[domain]);
             let domain = self.domains[domain].name.to_string();
             let (message, span) = (assertion.message.clone(), assertion.span);
             let instances = assertion.instances.clone();
-            match (assertion.kind, holds) {
-                (AssertionKind::Cover, holds) => self.hits[index] += u64::from(holds == Some(true)),
-                (_, Some(true)) => self.hits[index] += 1,
-                (kind, Some(false)) => {
-                    return Err(SimError::AssertionFailed {
-                        kind,
-                        message,
-                        span,
-                        instances,
-                        time,
-                        domain,
-                        cycle,
-                    });
-                }
-                (kind, None) => {
-                    return Err(SimError::PoisonedAssertion {
-                        kind,
-                        message,
-                        span,
-                        instances,
-                        time,
-                        domain,
-                        cycle,
-                    });
-                }
-            }
+            return Err(match poison {
+                Some(poison) => SimError::PoisonedAssertion {
+                    kind,
+                    poison,
+                    message,
+                    span,
+                    instances,
+                    time,
+                    domain,
+                    cycle,
+                },
+                None => SimError::AssertionFailed {
+                    kind,
+                    message,
+                    span,
+                    instances,
+                    time,
+                    domain,
+                    cycle,
+                },
+            });
         }
         Ok(())
     }
 
-    /// Whether every node of `path` holds its value. `None` if the first
-    /// that doesn't is poison.
+    /// Whether every node of `path` holds its value, or `false` if poison
+    /// in one of them decides that. `None` if a defined one doesn't.
     fn runs(&self, path: &[(NodeId, bool)]) -> Option<bool> {
+        let mut defined = true;
         for &(node, value) in path {
-            if self.engine.flag(node)? != value {
-                return Some(false);
+            match self.engine.flag(node) {
+                Some(flag) if flag != value => return None,
+                Some(_) => {}
+                None => defined = false,
             }
         }
-        Some(true)
+        Some(defined)
     }
 
     fn observed(&self, what: Observation, span: Span, domain: DomainId) -> SimError {

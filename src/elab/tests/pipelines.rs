@@ -13,6 +13,11 @@ const MUL_ADD: &str = "pipeline mul_add(a: u<16>, b: u<16>, c: u<32>) -> u<33> l
 /// The value of `source`'s output `y` before each edge, with its inputs
 /// set to each row of `cycles` in turn. Poison is `None`.
 fn trace(source: &str, cycles: &[&[u64]]) -> Vec<Option<u64>> {
+    trace_after(0, source, cycles)
+}
+
+/// `trace`, after `reset` edges of reset with the inputs of the first row.
+fn trace_after(reset: u64, source: &str, cycles: &[&[u64]]) -> Vec<Option<u64>> {
     let design = lower_source(source).unwrap();
     let mut simulator = Simulator::new(&design);
     let top = design.top();
@@ -22,6 +27,12 @@ fn trace(source: &str, cycles: &[&[u64]]) -> Vec<Option<u64>> {
         .map(|port| (port.name.to_string(), port.width))
         .collect();
     let domain = top.clocked_domains().first().copied();
+    if reset > 0 {
+        for ((name, width), &value) in ports.iter().zip(cycles[0]) {
+            simulator.set(name, Bits::from_u64(value, *width)).unwrap();
+        }
+        simulator.reset(domain.unwrap(), reset).unwrap();
+    }
 
     let mut values = Vec::new();
     for inputs in cycles {
@@ -643,8 +654,10 @@ fn conditions_are_delayed_to_what_they_guard() {
     );
     assert_eq!(assertion.path.len(), 1);
 
-    let ys = trace(&source, &[&[0, 255], &[0, 1], &[1, 1]]);
-    assert_eq!(ys, [None, Some(1), Some(2)]);
+    // The stage's registers are poison until an edge loads them, and the
+    // assertion reads them, so the run starts with an edge of reset.
+    let ys = trace_after(1, &source, &[&[0, 255], &[0, 1], &[1, 1]]);
+    assert_eq!(ys, [Some(1), Some(1), Some(2)]);
 }
 
 #[test]
