@@ -200,8 +200,11 @@ pub struct Simulator {
     cycles: Vec<u64>,
     /// The edges at which each domain was checked, by id.
     checked: Vec<u64>,
-    /// How often each assertion was a hit, by index: only covers count.
+    /// The edges at which each cover held and each `assert` and `assume`
+    /// was checked, by index.
     hits: Vec<u64>,
+    /// Whether poison kept each assertion from being checked at an edge, by index.
+    skipped: Vec<bool>,
     /// Where each module instance's nodes are in `module`.
     placements: Vec<Placement>,
     trace: Option<Tracer>,
@@ -232,6 +235,7 @@ impl Simulator {
 
         Self {
             hits: vec![0; module.assertions.len()],
+            skipped: vec![false; module.assertions.len()],
             module,
             domains: design.domains.clone(),
             engine,
@@ -408,6 +412,17 @@ impl Simulator {
         Ok(())
     }
 
+    /// Each `assert` and `assume` of the flattened design that poison kept
+    /// from being checked at an edge, and that no edge checked so far.
+    pub fn unchecked(&self) -> Vec<&Assertion> {
+        let assertions = self.module.assertions.iter().enumerate();
+        assertions
+            .filter(|(_, assertion)| assertion.kind != AssertionKind::Cover)
+            .filter(|&(index, _)| self.skipped[index] && self.hits[index] == 0)
+            .map(|(_, assertion)| assertion)
+            .collect()
+    }
+
     /// Each cover of the flattened design, with the edges at which it held so far.
     pub fn covers(&self) -> Vec<(&Assertion, u64)> {
         self.module
@@ -507,7 +522,7 @@ impl Simulator {
 
         for observed in &self.module.observed {
             let domain = self.module.node(observed.node).domain.unwrap_or(first);
-            if !checked.contains(&domain) || !self.runs(&observed.path) {
+            if !checked.contains(&domain) || self.runs(&observed.path) != Some(true) {
                 continue;
             }
             if !self.engine.is_defined(observed.node) {
@@ -531,17 +546,24 @@ impl Simulator {
             }
         }
 
-        // A poisoned condition is skipped.
+        // Poison in the condition, or in what decides whether it runs, skips it.
         for (index, assertion) in self.module.assertions.iter().enumerate() {
-            if !checked.contains(&assertion.domain) || !self.runs(&assertion.path) {
+            if !checked.contains(&assertion.domain) {
                 continue;
             }
-            let Some(holds) = self.engine.flag(assertion.condition) else {
+            let holds = match self.runs(&assertion.path) {
+                Some(true) => self.engine.flag(assertion.condition),
+                Some(false) => continue,
+                None => None,
+            };
+            let Some(holds) = holds else {
+                self.skipped[index] = true;
                 continue;
             };
             match assertion.kind {
                 AssertionKind::Cover => self.hits[index] += u64::from(holds),
-                kind if !holds => {
+                _ if holds => self.hits[index] += 1,
+                kind => {
                     let domain = assertion.domain.0 as usize;
                     return Err(SimError::AssertionFailed {
                         kind,
@@ -553,16 +575,20 @@ impl Simulator {
                         cycle: self.cycles[domain],
                     });
                 }
-                _ => {}
             }
         }
         Ok(())
     }
 
-    /// Whether every node of `path` holds its value.
-    fn runs(&self, path: &[(NodeId, bool)]) -> bool {
-        path.iter()
-            .all(|&(node, value)| self.engine.flag(node) == Some(value))
+    /// Whether every node of `path` holds its value. `None` if the first
+    /// that doesn't is poison.
+    fn runs(&self, path: &[(NodeId, bool)]) -> Option<bool> {
+        for &(node, value) in path {
+            if self.engine.flag(node)? != value {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
 
     fn observed(&self, what: Observation, span: Span, domain: DomainId) -> SimError {

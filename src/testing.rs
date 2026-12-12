@@ -9,7 +9,7 @@ use crate::diagnostics::Diagnostic;
 use crate::elab::TestSettings;
 use crate::ir::{Assertion, AssertionKind, Design, DomainId, MissingModel};
 use crate::lexer::Symbol;
-use crate::sim::{SimError, Simulator, failed};
+use crate::sim::{SimError, Simulator, failed, reported};
 use crate::source::Span;
 use crate::testbench::{Event, level, run, scratch_directory, testbench};
 use crate::verilog::emit_verilog;
@@ -44,6 +44,9 @@ pub fn run_test(design: &Design, settings: TestSettings, verilator: bool) -> Vec
     }
     let covers = simulator.covers();
     if failures.is_empty() {
+        for assertion in simulator.unchecked() {
+            failures.push(Failure::Diagnostic(never_checked(assertion)));
+        }
         for (cover, _) in covers.iter().filter(|(_, hits)| *hits == 0) {
             failures.push(Failure::Diagnostic(never_hit(cover)));
         }
@@ -209,6 +212,21 @@ pub fn not_released(domain: &Symbol, span: Span) -> Diagnostic {
         "this instance drives the reset of `{domain}`, which is never released at an edge of `{domain}`, so nothing in `{domain}` was checked"
     );
     Diagnostic::new("ResetNotReleased", message, span)
+}
+
+/// `AssertionNotChecked` for `assertion`, which poison skipped and no edge checked.
+pub fn never_checked(assertion: &Assertion) -> Diagnostic {
+    let message = reported(
+        assertion.kind,
+        "was never checked, only skipped for poison",
+        assertion.message.as_deref(),
+        &assertion.instances,
+        "",
+    );
+    with_instances(
+        Diagnostic::new("AssertionNotChecked", message, assertion.span),
+        &assertion.instances,
+    )
 }
 
 /// `CoverNotHit` for `cover`.
@@ -425,6 +443,68 @@ mod tests {
                 comb { n.next = n; if r { n.next = 1; } }
             }";
         assert_eq!(failures(source), ["PoisonObserved"]);
+    }
+
+    #[test]
+    fn an_assertion_only_skipped_for_poison_fails_the_test() {
+        // `r` holds poison for the whole run.
+        let condition = "module Check(x: in bool) { assert x, \"x holds\"; }
+            #[test(cycles = 3)]
+            module t() {
+                reg r: bool;
+                r.next = r;
+                let check = Check(x: r);
+            }";
+        assert_eq!(failures(condition), ["AssertionNotChecked"]);
+        let (design, settings) = test(condition);
+        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+            panic!("the simulator reports it");
+        };
+        assert_eq!(
+            diagnostic.message,
+            "`assert` was never checked, only skipped for poison, in `check`: x holds"
+        );
+        let span = diagnostic.span;
+        assert_eq!(&condition[span.start as usize..span.end as usize], "x");
+        assert_eq!(diagnostic.labels.len(), 1);
+
+        // The condition that encloses it is poison, so it never runs.
+        let enclosing = "#[test(cycles = 3)]
+            module t() {
+                reg r: bool;
+                r.next = r;
+                reg n: u<4> = 0;
+                n.next = if r { assume n == 0; 1 } else { 2 };
+            }";
+        assert_eq!(failures(enclosing), ["AssertionNotChecked"]);
+
+        // `past::<3>` is poison at every edge of a run this short.
+        let short = "#[test(cycles = 3)]
+            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n == past::<3>(n) +% 3; }";
+        assert_eq!(failures(short), ["AssertionNotChecked"]);
+    }
+
+    #[test]
+    fn an_assertion_checked_once_or_never_run_passes() {
+        // Skipped at the first edge, where `past` is poison, and checked from then on.
+        let warming = "#[test(cycles = 3)]
+            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n == past(n) +% 1; }";
+        assert!(failures(warming).is_empty());
+
+        // Its condition is poison, but a defined condition keeps it from running.
+        let untaken = "#[test(cycles = 3)]
+            module t() {
+                reg r: bool;
+                r.next = r;
+                reg n: u<4> = 0;
+                comb { n.next = n; if n == 1 { assert r; } }
+            }";
+        assert!(failures(untaken).is_empty());
+
+        // A cover that poison skips is `CoverNotHit` alone.
+        let cover = "#[test(cycles = 3)]
+            module t() { reg r: bool; r.next = r; cover r; }";
+        assert_eq!(failures(cover), ["CoverNotHit"]);
     }
 
     #[test]
