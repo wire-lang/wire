@@ -1057,52 +1057,58 @@ fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<d
     Ok(code)
 }
 
-/// Writes each module to `out/Name.v`, or prints them if `out` is `-`.
-/// Without `out`, writes them to `build` and then deletes every other `.v`
-/// file there, or prints them if there is no build directory.
+/// Writes each module to `out/Name.v` and each memory file beside it, or
+/// prints the modules if `out` is `-`. Without `out`, writes them to `build`
+/// and then deletes every other `.v` and `.mem` file there, or prints the
+/// modules if there is no build directory.
 fn emit(design: &Design, out: Option<&Path>, build: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let modules = verilog::emit_verilog(design);
-
     let directory = match (out, build) {
         (Some(out), _) if out == Path::new("-") => None,
         (Some(out), _) => Some(out),
         (None, build) => build,
     };
     let Some(directory) = directory else {
-        for (_, text) in &modules {
+        for (_, text) in &verilog::emit_verilog(design) {
             out!("{text}");
         }
         return Ok(());
     };
 
+    let files = verilog::emit_files(design);
     fs::create_dir_all(directory)
         .map_err(|error| format!("cannot create `{}`: {error}", directory.display()))?;
     let mut written = HashSet::new();
-    for (name, text) in &modules {
-        let path = directory.join(format!("{name}.v"));
+    for (name, text) in &files {
+        let path = directory.join(name);
         fs::write(&path, text)
             .map_err(|error| format!("cannot write `{}`: {error}", path.display()))?;
         written.insert(path);
     }
     if out.is_none() {
-        remove_verilog(directory, &written)?;
+        remove_output(directory, &written)?;
     }
 
-    let noun = match modules.len() {
+    let modules = files
+        .iter()
+        .filter(|(name, _)| name.ends_with(".v"))
+        .count();
+    let noun = match modules {
         1 => "module",
         _ => "modules",
     };
-    outln!("Wrote {} {noun} to {}", modules.len(), directory.display());
+    outln!("Wrote {modules} {noun} to {}", directory.display());
     Ok(())
 }
 
-/// Deletes the `.v` files in `directory` other than those in `kept`.
-fn remove_verilog(directory: &Path, kept: &HashSet<PathBuf>) -> Result<(), Box<dyn Error>> {
+/// Deletes the `.v` and `.mem` files in `directory` other than those in `kept`.
+fn remove_output(directory: &Path, kept: &HashSet<PathBuf>) -> Result<(), Box<dyn Error>> {
     let cannot = |error: std::io::Error| format!("cannot clean `{}`: {error}", directory.display());
     for entry in fs::read_dir(directory).map_err(cannot)? {
         let path = entry.map_err(cannot)?.path();
-        let verilog = path.extension().is_some_and(|extension| extension == "v");
-        if verilog && path.is_file() && !kept.contains(&path) {
+        let output = path
+            .extension()
+            .is_some_and(|extension| extension == "v" || extension == "mem");
+        if output && path.is_file() && !kept.contains(&path) {
             fs::remove_file(&path)
                 .map_err(|error| format!("cannot delete `{}`: {error}", path.display()))?;
         }
@@ -1951,6 +1957,27 @@ module bad() { let t: u<4> = 400; }
         fs::write(out.join("Kept.v"), "").unwrap();
         emit(&design, Some(&out), Some(&build)).unwrap();
         assert!(out.join("Kept.v").is_file() && out.join("Top.v").is_file());
+
+        // A memory file is written beside its module, and a stale one goes.
+        let words: Vec<String> = (0..512).map(|word| word.to_string()).collect();
+        let rom = crate::compile::compile(
+            crate::source::SourceId::new(0),
+            &format!(
+                "module Top(a: u<9>) -> (q: u<9>) {{
+                    #[read(async)]
+                    mem rom: [u<9>; 512] = [{}];
+                    q = rom.read(a);
+                }}",
+                words.join(", ")
+            ),
+        )
+        .unwrap();
+        fs::write(build.join("Top.old.mem"), "").unwrap();
+        emit(&rom, None, Some(&build)).unwrap();
+        assert!(build.join("Top.rom.mem").is_file());
+        assert!(!build.join("Top.old.mem").exists());
+        emit(&design, None, Some(&build)).unwrap();
+        assert!(!build.join("Top.rom.mem").exists() && build.join("notes.txt").is_file());
 
         // `--out -` prints and writes nothing.
         fs::remove_file(build.join("Top.v")).unwrap();

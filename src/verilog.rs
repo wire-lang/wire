@@ -23,8 +23,42 @@ pub const TIMESCALE: &str = "`timescale 1ns / 1ns";
 /// top module reaches through instances, other than extern modules. A
 /// module comes after every module it instantiates. Each text starts with
 /// `TIMESCALE`.
+///
+/// Every memory's contents are in its module, as where the modules are
+/// printed and there is no directory for memory files.
 pub fn emit_verilog(design: &Design) -> Vec<(Symbol, String)> {
-    emit(design, true).0
+    emit(design, Form::Printed).modules
+}
+
+/// The files of the Verilog output, by name: `Name.v` for each module of
+/// `emit_verilog`, and after them the memory files that the modules read.
+pub fn emit_files(design: &Design) -> Vec<(String, String)> {
+    let emitted = emit(design, Form::Files);
+    let modules = emitted
+        .modules
+        .into_iter()
+        .map(|(name, text)| (format!("{name}.v"), text));
+    modules.chain(emitted.memory_files).collect()
+}
+
+/// Where memory contents go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// Nowhere: the texts only give the names.
+    Names,
+    /// Into the modules.
+    Printed,
+    /// Into memory files where single assignments would be too many.
+    Files,
+}
+
+/// What `emit` returns.
+struct Emitted {
+    modules: Vec<(Symbol, String)>,
+    /// The memory files, by name.
+    memory_files: Vec<(String, String)>,
+    /// The names in each module, by module id.
+    signals: Vec<Option<SignalNames>>,
 }
 
 /// The names of a module's nodes, instances and memories in its Verilog,
@@ -40,12 +74,12 @@ pub struct SignalNames {
 /// The names in the Verilog of each emitted module of `design`, by module
 /// id, or `None` for a module that is not emitted.
 pub fn signal_names(design: &Design) -> Vec<Option<SignalNames>> {
-    emit(design, false).1
+    emit(design, Form::Names).signals
 }
 
-/// The emitted modules, and the names in each, by module id. Without
-/// `contents`, the texts leave out memory contents, which name nothing.
-fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<SignalNames>>) {
+/// The emitted modules, their memory files, and the names in each module.
+/// Memory contents go where `form` says, and they name nothing.
+fn emit(design: &Design, form: Form) -> Emitted {
     let mut emitted = vec![false; design.modules.len()];
     let mut stack = vec![design.top];
     while let Some(id) = stack.pop() {
@@ -76,12 +110,13 @@ fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<S
     // The names each emitted module declares, which its instances avoid.
     let mut declared: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
     let mut modules = Vec::new();
+    let mut memory_files = Vec::new();
     let mut signals: Vec<Option<SignalNames>> = (0..design.modules.len()).map(|_| None).collect();
     for (index, module) in design.modules.iter().enumerate() {
         if let Some(definition) = module.as_extern() {
             declared[index] = extern_names(module, definition);
         } else if emitted[index] {
-            let (text, names, signal) = emit_module(
+            let (text, names, signal, files) = emit_module(
                 design,
                 module,
                 &declared,
@@ -92,14 +127,19 @@ fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<S
                     resets: &flopped.resets,
                     flopped: &flopped.modules[index],
                 },
-                contents,
+                form,
             );
+            memory_files.extend(files);
             declared[index] = names;
             signals[index] = Some(signal);
             modules.push((module.name.clone(), text));
         }
     }
-    (modules, signals)
+    Emitted {
+        modules,
+        memory_files,
+        signals,
+    }
 }
 
 /// Whether each module is an extern module or instantiates one, at any depth.
@@ -559,8 +599,8 @@ impl ResetGraph {
     }
 }
 
-/// The text of `module`, every name it declares, and the names of its
-/// nodes and instances. `declarations` holds the names of the modules
+/// The text of `module`, every name it declares, the names of its nodes
+/// and instances, and its memory files. `declarations` holds the names of the modules
 /// before it in the design, and `reserved` the pinned names of the
 /// module's instances, which no name inside it takes.
 fn emit_module(
@@ -570,9 +610,10 @@ fn emit_module(
     reserved: &HashSet<String>,
     externs: &[bool],
     waivers: &Waivers,
-    contents: bool,
-) -> (String, HashSet<String>, SignalNames) {
+    form: Form,
+) -> (String, HashSet<String>, SignalNames, Vec<(String, String)>) {
     let mut out = String::new();
+    let mut memory_files = Vec::new();
 
     let mut taken: HashSet<String> = module
         .inputs
@@ -867,6 +908,7 @@ fn emit_module(
         writeln!(region_head, "    {localparam}").unwrap();
     }
 
+    let file_names = memory_file_names(&memory_names);
     for (index, memory) in module.memories.iter().enumerate() {
         if !printing.memories[index] {
             continue;
@@ -883,7 +925,20 @@ fn emit_module(
             memory.depth - 1
         )
         .unwrap();
-        if contents && !memory.init.is_empty() {
+        if form == Form::Names || memory.init.is_empty() {
+            continue;
+        }
+
+        if form == Form::Files && in_file(&memory.init) {
+            let file = format!("{}.{}.mem", module.name, file_names[index]);
+            let last = memory.init.len() - 1;
+            writeln!(
+                out,
+                "    initial $readmemh(\"{file}\", {memory_name}, 0, {last});"
+            )
+            .unwrap();
+            memory_files.push((file, memory_file(&memory.init)));
+        } else {
             let variables = &loop_variables[index];
             for variable in variables {
                 writeln!(out, "    integer {variable};").unwrap();
@@ -1506,7 +1561,7 @@ fn emit_module(
         memories: memory_names,
         tags: enums.tags,
     };
-    (out, taken, signals)
+    (out, taken, signals, memory_files)
 }
 
 /// Verilog names of nodes, instances and memories: pinned names first, then
@@ -1918,6 +1973,52 @@ const LOOP_BLOCK: u32 = 1024;
 
 /// The suffixes of a memory's loop variables, outermost first.
 const LOOP_VARIABLES: [&str; 3] = ["i", "j", "k"];
+
+/// The most words of a memory's contents that are assigned on their own
+/// lines. With more, the contents go to a memory file.
+const FILE_WORDS: u32 = 256;
+
+/// Whether `contents` go to a memory file.
+fn in_file(contents: &Contents) -> bool {
+    let mut words = 0u32;
+    fills(contents, &mut |fill| {
+        if let Fill::Word(_) = fill {
+            words += 1;
+        }
+    });
+    words > FILE_WORDS
+}
+
+/// The name each memory of a module has in the name of its memory file:
+/// its name without the escape, or with the first of `__2`, `__3`, ... that
+/// is free if an earlier memory took it. Names that differ only in ASCII
+/// case are one name, as they may be one file.
+fn memory_file_names(memory_names: &[String]) -> Vec<String> {
+    let mut taken = HashSet::new();
+    let mut names = Vec::new();
+    for name in memory_names {
+        let base = unescaped(name);
+        let mut name = base.to_string();
+        let mut suffix = 2;
+        while !taken.insert(name.to_ascii_lowercase()) {
+            name = format!("{base}__{suffix}");
+            suffix += 1;
+        }
+        names.push(name);
+    }
+    names
+}
+
+/// The text of a memory file: the words of `contents` from address 0, one
+/// per line, in hex digits enough for a word.
+fn memory_file(contents: &Contents) -> String {
+    let mut text = String::new();
+    for word in contents.iter() {
+        let digits = word.width().div_ceil(4) as usize;
+        writeln!(text, "{:0digits$x}", word.to_biguint()).unwrap();
+    }
+    text
+}
 
 /// One step of the `initial` block that assigns a memory's contents.
 #[derive(Clone, Copy)]
@@ -6353,6 +6454,190 @@ b
             "{out}"
         );
         assert!(out.contains("        ram[127] = 8'd0;\n    end\n"), "{out}");
+    }
+
+    /// The files of `M`, whose memory `ram` holds `words`.
+    fn files(depth: u32, width: u32, words: &[u32]) -> Vec<(String, String)> {
+        let address = crate::ir::address_width(depth);
+        let init: Vec<String> = words.iter().map(u32::to_string).collect();
+        let design = compile(
+            SourceId::new(0),
+            &format!(
+                "module M(a: u<{address}>) -> (q: u<{width}>) {{
+                    #[read(async)]
+                    mem ram: [u<{width}>; {depth}] = [{}];
+                    q = ram.read(a);
+                }}",
+                init.join(", ")
+            ),
+        )
+        .unwrap();
+        emit_files(&design)
+    }
+
+    #[test]
+    fn many_single_words_go_to_a_memory_file() {
+        // 256 words on their own lines stay in the module.
+        let words: Vec<u32> = (0..512).map(|i| if i < 256 { i } else { 600 }).collect();
+        let inline = files(512, 10, &words);
+        assert_eq!(inline.len(), 1);
+        assert!(inline[0].1.contains("        ram[255] = 10'hff;\n"));
+
+        // With 257 the contents go to a file, the run included.
+        let words: Vec<u32> = (0..512).map(|i| if i < 257 { i } else { 600 }).collect();
+        let filed = files(512, 10, &words);
+        let names: Vec<&str> = filed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["M.v", "M.ram.mem"]);
+        let module = &filed[0].1;
+        assert!(
+            module.contains(
+                "    reg [9:0] ram [0:511];\n    initial $readmemh(\"M.ram.mem\", ram, 0, 511);\n"
+            ),
+            "{module}"
+        );
+        assert!(!module.contains("initial begin"), "{module}");
+        assert!(!module.contains("integer"), "{module}");
+        // Each word has the digits its width needs.
+        assert!(filed[1].1.starts_with("000\n001\n"));
+        assert_eq!(filed[1].1.lines().nth(256), Some("100"));
+        assert_eq!(filed[1].1.lines().last(), Some("258"));
+        assert_eq!(filed[1].1.lines().count(), 512);
+    }
+
+    #[test]
+    fn memory_file_names_differ_in_more_than_case() {
+        let names = |memories: &[&str]| {
+            let memories: Vec<String> = memories.iter().map(|name| name.to_string()).collect();
+            memory_file_names(&memories)
+        };
+        assert_eq!(names(&["rom", "Rom", "ROM"]), ["rom", "Rom__2", "ROM__3"]);
+        // A memory really named as a suffixed one shares no file with it,
+        // whichever comes first.
+        assert_eq!(
+            names(&["rom", "Rom", "Rom__2"]),
+            ["rom", "Rom__2", "Rom__2__2"]
+        );
+        assert_eq!(
+            names(&["rom", "rom__2", "Rom"]),
+            ["rom", "rom__2", "Rom__3"]
+        );
+        assert_eq!(names(&["\\table ", "Table"]), ["table", "Table__2"]);
+    }
+
+    #[test]
+    fn memories_named_alike_but_for_case_have_files_of_their_own() {
+        // `Rom__2` is a real name, and it comes after the memory that takes
+        // it as its file name.
+        let words = |offset: u32| -> String {
+            let words: Vec<String> = (0..512).map(|i| ((i + offset) % 512).to_string()).collect();
+            words.join(", ")
+        };
+        let design = compile(
+            SourceId::new(0),
+            &format!(
+                "module M(a: u<9>) -> (q: u<9>) {{
+                    #[read(async)]
+                    mem rom: [u<9>; 512] = [{}];
+                    #[read(async)]
+                    mem Rom: [u<9>; 512] = [{}];
+                    #[read(async)]
+                    mem Rom__2: [u<9>; 512] = [{}];
+                    q = rom.read(a) ^ Rom.read(a) ^ Rom__2.read(a);
+                }}",
+                words(0),
+                words(1),
+                words(2)
+            ),
+        )
+        .unwrap();
+        let filed = emit_files(&design);
+        let names: Vec<&str> = filed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["M.v", "M.rom.mem", "M.Rom__2.mem", "M.Rom__2__2.mem"]
+        );
+        let module = &filed[0].1;
+        for read in [
+            "initial $readmemh(\"M.rom.mem\", rom, 0, 511);",
+            "initial $readmemh(\"M.Rom__2.mem\", Rom, 0, 511);",
+            "initial $readmemh(\"M.Rom__2__2.mem\", Rom__2, 0, 511);",
+        ] {
+            assert!(module.contains(read), "{module}");
+        }
+        // Each file holds its own memory's words.
+        for (file, first) in filed[1..].iter().zip(["000", "001", "002"]) {
+            assert!(file.1.starts_with(first), "{}", file.0);
+        }
+    }
+
+    #[test]
+    fn printed_modules_hold_every_memory() {
+        let init: Vec<String> = (0..512).map(|i| i.to_string()).collect();
+        let out = verilog(&format!(
+            "module M(a: u<9>) -> (q: u<9>) {{
+                #[read(async)]
+                mem ram: [u<9>; 512] = [{}];
+                q = ram.read(a);
+            }}",
+            init.join(", ")
+        ));
+        assert!(!out.contains("$readmemh"), "{out}");
+        assert!(out.contains("        ram[511] = 9'h1ff;\n"), "{out}");
+    }
+
+    #[test]
+    fn a_memory_file_keeps_the_names_of_the_printed_form() {
+        // The file's run would need `ram_i`, which the wire named so avoids
+        // in both forms.
+        let words: Vec<String> = (0..512)
+            .map(|i| {
+                if i < 20 {
+                    "7".to_string()
+                } else {
+                    i.to_string()
+                }
+            })
+            .collect();
+        let source = format!(
+            "module M(a: u<9>, ram_i: u<9>) -> (q: u<9>) {{
+                #[read(async)]
+                mem ram: [u<9>; 512] = [{}];
+                q = ram.read(a) ^ ram_i;
+            }}",
+            words.join(", ")
+        );
+        let design = compile(SourceId::new(0), &source).unwrap();
+        let printed = verilog(&source);
+        assert!(printed.contains("    integer ram_i_1;\n"), "{printed}");
+        let filed = emit_files(&design);
+        assert_eq!(filed.len(), 2);
+        assert!(!filed[0].1.contains("ram_i_1"), "{}", filed[0].1);
+    }
+
+    #[test]
+    fn a_memory_file_is_named_without_the_escape() {
+        let init: Vec<String> = (0..257).map(|i| i.to_string()).collect();
+        let design = compile(
+            SourceId::new(0),
+            &format!(
+                "module M(a: u<9>) -> (q: u<9>) {{
+                    #[read(async)]
+                    mem table: [u<9>; 512] = [{}] ++ [0; 255];
+                    q = table.read(a);
+                }}",
+                init.join(", ")
+            ),
+        )
+        .unwrap();
+        let filed = emit_files(&design);
+        assert_eq!(filed[1].0, "M.table.mem");
+        assert!(
+            filed[0]
+                .1
+                .contains("    initial $readmemh(\"M.table.mem\", \\table , 0, 511);\n"),
+            "{}",
+            filed[0].1
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use crate::spool;
-use crate::verilog::emit_verilog;
+use crate::verilog::emit_files;
 use crate::{Command, Rendered, Run, Sources, Stream, command, load, run_sim};
 
 const CORPUS: &str = "tests/golden";
@@ -112,9 +112,7 @@ fn outputs(case: &Case) -> BTreeMap<String, String> {
         }
     };
 
-    for (name, text) in emit_verilog(&loaded.design) {
-        files.insert(format!("{name}.v"), text);
-    }
+    files.extend(emit_files(&loaded.design));
 
     let mut transcript = String::new();
     let mut print = |_: Stream, line: String| {

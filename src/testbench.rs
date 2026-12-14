@@ -344,8 +344,18 @@ pub fn waiver_failures(
     failures
 }
 
-/// Lints `files` with `-Wall`, builds them with `testbench`, and returns
-/// what the simulation prints. Each file is named after its module.
+/// The names of the Verilog sources among `files`, which hold memory files too.
+pub fn sources(files: &[(String, String)]) -> Vec<&str> {
+    files
+        .iter()
+        .map(|(file, _)| file.as_str())
+        .filter(|file| file.ends_with(".v"))
+        .collect()
+}
+
+/// Lints the Verilog of `files` with `-Wall`, builds it with `testbench`,
+/// and returns what the simulation prints. Each module's file is named
+/// after it. The simulation runs in `directory`, where the memory files are.
 pub fn run(
     directory: &Path,
     files: &[(String, String)],
@@ -355,7 +365,7 @@ pub fn run(
         fs::write(directory.join(file), text).map_err(|error| error.to_string())?;
     }
     fs::write(directory.join("testbench.v"), testbench).map_err(|error| error.to_string())?;
-    let names: Vec<&str> = files.iter().map(|(file, _)| file.as_str()).collect();
+    let names = sources(files);
 
     let mut lint = vec!["--lint-only", "-Wall"];
     lint.extend(&names);
@@ -405,10 +415,14 @@ pub fn run(
     verilator(directory, &build)?;
 
     let output = Command::new(directory.join("obj_dir/testbench"))
+        .current_dir(directory)
         .output()
         .map_err(|error| format!("cannot run the testbench: {error}"))?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    if output.status.success() {
+    // Verilator only warns of a memory file it cannot find.
+    let missing = String::from_utf8_lossy(&output.stderr).contains("$readmem file not found")
+        || stdout.contains("$readmem file not found");
+    if output.status.success() && !missing {
         Ok(stdout)
     } else {
         Err(format!(
@@ -435,7 +449,7 @@ pub(crate) mod tests {
     use crate::lexer::Symbol;
     use crate::sim::Simulator;
     use crate::source::SourceId;
-    use crate::verilog::emit_verilog;
+    use crate::verilog::{emit_files, emit_verilog};
 
     /// `f` of each of `items`, in order, computed on one thread per core.
     pub(crate) fn parallel_map<T: Send, R: Send>(
@@ -599,17 +613,14 @@ pub(crate) mod tests {
             .collect();
 
         let directory = scratch_directory();
-        let files: Vec<(String, String)> = emit_verilog(&design)
-            .into_iter()
-            .map(|(name, text)| (format!("{name}.v"), text))
-            .collect();
+        let files: Vec<(String, String)> = emit_files(&design);
         let result = run(&directory, &files, &testbench(&design, &events));
         // The Verilog lints clean with `SYNTHESIS` defined too. A module
         // that only the region instantiates is then a second top.
         let result = result.and_then(|output| {
             let top = design.top().name.as_str();
             let mut lint = vec!["--lint-only", "-Wall", "-DSYNTHESIS", "--top-module", top];
-            lint.extend(files.iter().map(|(file, _)| file.as_str()));
+            lint.extend(sources(&files));
             verilator(&directory, &lint).map(|()| output)
         });
 
@@ -2422,6 +2433,57 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn contents_in_a_memory_file_match_verilator() {
+        // 3000 unequal words of 100 bits, a run of 500, and 596 words
+        // without contents, in a memory with a write port and both reads.
+        let directory = scratch_directory();
+        let file = directory.join("rom.hex");
+        let mut words = String::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for index in 0..3500 {
+            if (1000..1500).contains(&index) {
+                words.push_str("abc\n");
+                continue;
+            }
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            writeln!(words, "{:x}{state:016x}", state & 0xf_ffff_ffff).unwrap();
+        }
+        fs::write(&file, words).unwrap();
+        let source = format!(
+            "module Rom(we: bool, wa: u<12>, wd: u<100>, ra: u<12>, lo: u<4>)
+                -> (q: u<100>, s: u<100>, run: u<100>, end: u<100>)
+            {{
+                #[read(async), init_file(\"{}\")]
+                mem rom: [u<100>; 4096];
+                comb {{ if we {{ rom.write(wa, wd); }} }}
+                let in_run: u<8> = 0x3e;
+                let last: u<8> = 0xda;
+                q = rom.read(ra);
+                s = rom.read(ra +% 1);
+                run = rom.read(in_run ++ lo);
+                end = rom.read(last ++ lo);
+            }}",
+            file.display()
+        );
+        let design = compile(SourceId::new(0), &source).expect("source compiles");
+        let files = emit_files(&design);
+        let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["Rom.v", "Rom.rom.mem"]);
+        assert!(
+            files[0]
+                .1
+                .contains("initial $readmemh(\"Rom.rom.mem\", rom, 0, 3499);"),
+            "{}",
+            files[0].1
+        );
+        differential_design(design, 400);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn memories_in_other_domains_match_verilator() {
         differential(
             "domain Fast { clock: fclk, reset: frst async low, edge: falling, period_ps: 4_000 }
@@ -2619,10 +2681,7 @@ pub(crate) mod tests {
         }
 
         let directory = scratch_directory();
-        let files: Vec<(String, String)> = emit_verilog(&design)
-            .into_iter()
-            .map(|(name, text)| (format!("{name}.v"), text))
-            .collect();
+        let files: Vec<(String, String)> = emit_files(&design);
         match run(&directory, &files, &testbench(&design, &events)) {
             Ok(output) if output.lines().any(|line| line == "PASS") => {
                 let _ = fs::remove_dir_all(&directory);

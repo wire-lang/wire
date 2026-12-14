@@ -12,7 +12,7 @@ use crate::lexer::Symbol;
 use crate::sim::{SimError, Simulator, failed, reported};
 use crate::source::Span;
 use crate::testbench::{Event, level, run, scratch_directory, testbench};
-use crate::verilog::emit_verilog;
+use crate::verilog::emit_files;
 
 /// Why a test failed.
 pub enum Failure {
@@ -253,10 +253,7 @@ pub fn never_hit(cover: &Assertion) -> Diagnostic {
 /// an assertion fires, or if fewer than `covers` covers report a hit.
 fn run_verilator(design: &Design, events: &[Event], covers: usize) -> Result<(), String> {
     let directory = scratch_directory();
-    let files: Vec<(String, String)> = emit_verilog(design)
-        .into_iter()
-        .map(|(name, text)| (format!("{name}.v"), text))
-        .collect();
+    let files: Vec<(String, String)> = emit_files(design);
     let kept = |failure: String| format!("{failure}files kept in {}", directory.display());
 
     let output = run(&directory, &files, &testbench(design, events)).map_err(kept)?;
