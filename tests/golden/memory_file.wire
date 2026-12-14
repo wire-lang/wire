@@ -1,0 +1,14 @@
+// sim: --cycles 3 --set a=299 --set t=7
+module Top(a: u<9>, t: u<3>) -> (q: u<12>, next_q: u<12>, small: u<12>) {
+    // 260 words on their own lines and a run of 40: the contents go to a
+    // memory file. The 212 words after the file's last have no contents.
+    #[read(async), init_file("memory_file.hex")]
+    mem rom: [u<12>; 512];
+    // Too few words for a file.
+    #[read(async)]
+    mem table: [u<12>; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
+
+    q = rom.read(a);
+    next_q = rom.read(a +% 1);
+    small = table.read(t);
+}

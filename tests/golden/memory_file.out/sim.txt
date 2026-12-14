@@ -1,0 +1,2 @@
+warning: output `next_q` holds poison
+q=2876 next_q=x small=128
