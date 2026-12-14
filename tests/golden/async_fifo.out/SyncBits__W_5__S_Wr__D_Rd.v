@@ -1,7 +1,6 @@
 // SyncBits::<5, Wr, Rd>  (<std>/cdc.wire)
 `timescale 1ns / 1ns
 module SyncBits__W_5__S_Wr__D_Rd (
-    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     input wire wrst_n,
     input wire rclk,
@@ -42,5 +41,4 @@ module SyncBits__W_5__S_Wr__D_Rd (
     end
 `endif
     assign y = second;
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

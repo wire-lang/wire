@@ -1,11 +1,14 @@
 // AsyncFifo::<8, 4>  (src/root.wire)
 `timescale 1ns / 1ns
 module AsyncFifo (
-    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
+    /* verilator lint_off SYNCASYNCNET */
     input wire wrst_n,
+    /* verilator lint_on SYNCASYNCNET */
     input wire rclk,
+    /* verilator lint_off SYNCASYNCNET */
     input wire rrst_n,
+    /* verilator lint_on SYNCASYNCNET */
     input wire winc,
     input wire [7:0] wdata,
     input wire rinc,
@@ -77,5 +80,4 @@ module AsyncFifo (
     assign rdata = FifoMem_0_rdata;
     assign rempty = r_stop;
     assign arempty = r_near;
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

@@ -6,8 +6,6 @@ module Step__F_4down__LIMIT_250 (
     input wire [7:0] x,
     output wire [7:0] y
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [7:0] r;
     initial r = 8'd1;
     /* verilator lint_off UNUSEDSIGNAL */
@@ -21,6 +19,4 @@ module Step__F_4down__LIMIT_250 (
         end
     end
     assign y = r;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

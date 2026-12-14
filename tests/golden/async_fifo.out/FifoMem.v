@@ -1,7 +1,6 @@
 // FifoMem::<8, 4>  (src/root.wire)
 `timescale 1ns / 1ns
 module FifoMem (
-    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     input wire we,
     input wire [3:0] waddr,
@@ -14,5 +13,4 @@ module FifoMem (
         if (we ? 1'b1 : 1'b0) words[waddr] <= wdata;
     end
     assign rdata = words[raddr];
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

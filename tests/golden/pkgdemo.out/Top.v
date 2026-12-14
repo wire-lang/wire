@@ -10,8 +10,6 @@ module Top (
     output wire [3:0] fast,
     output wire [3:0] slow
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     localparam [1:0] Op_Add = 2'd0;
     localparam [1:0] Op_Sub = 2'd1;
     localparam [1:0] Op_Xor = 2'd2;
@@ -28,6 +26,4 @@ module Top (
     assign diff = op_is_Sub ? (op == Op_Add ? sum_t0 : op_is_Sub ? sum_t1 : sum_t2) : 8'd0;
     assign fast = Counter_0_n;
     assign slow = Counter_1_n;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

@@ -1,7 +1,6 @@
 // Top  (reset_sources.wire)
 `timescale 1ns / 1ns
 module Top (
-    /* verilator lint_off SYNCASYNCNET */
     input wire fclk,
     input wire sclk,
     input wire raw,
@@ -14,7 +13,9 @@ module Top (
 );
     wire frst;
     wire srst_n;
+    /* verilator lint_off SYNCASYNCNET */
     reg [1:0] phase;
+    /* verilator lint_on SYNCASYNCNET */
     initial phase = 2'd0;
     reg [3:0] h;
     initial h = 4'd0;
@@ -46,5 +47,4 @@ module Top (
     assign held = h;
     assign fast_async = f_async_reset;
     assign slow_async = s_async_reset;
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

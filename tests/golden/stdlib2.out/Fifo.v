@@ -10,8 +10,6 @@ module Fifo (
     output wire dst_valid,
     output wire [7:0] dst_data
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [7:0] words [0:2];
     reg [1:0] words_raddr;
     reg [1:0] head;
@@ -43,6 +41,4 @@ module Fifo (
     assign src_ready = count != 2'd3;
     assign dst_valid = count != 2'd0;
     assign dst_data = words_rdata;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

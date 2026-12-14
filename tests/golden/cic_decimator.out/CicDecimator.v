@@ -11,8 +11,6 @@ module CicDecimator (
     output wire output_tvalid,
     output wire signed [17:0] output_tdata
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [1:0] cycle;
     initial cycle = 2'd0;
     reg [35:0] sums;
@@ -53,6 +51,4 @@ module CicDecimator (
     assign input_tready = output_tready | (cycle != 2'd0);
     assign output_tvalid = input_tvalid & (cycle == 2'd0);
     assign output_tdata = $signed(output_tdata_t0);
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

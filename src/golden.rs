@@ -293,10 +293,8 @@ fn lint(top: &str, files: &[PathBuf], defines: &[&str]) -> process::Output {
 
 #[test]
 #[ignore = "needs Verilator 5"]
-fn golden_syncasyncnet_waivers_are_needed() {
-    // Verilator takes the waiver at a signal's declaration or at a use that
-    // reads it at a clock edge, so one module's waiver can stand in for
-    // another's. Without all of them, a design that has them is reported.
+fn golden_waivers_are_needed() {
+    // Every `lint_off` and its `lint_on` waive a report between them.
     let mut failures = Vec::new();
     for case in cases() {
         let Command::Sim { target, .. } = sim_command(&case) else {
@@ -305,50 +303,24 @@ fn golden_syncasyncnet_waivers_are_needed() {
         let Ok(loaded) = load(&case.sources, target.as_deref()) else {
             continue;
         };
-        let directory = expected_directory(&case);
-        let mut texts: Vec<(PathBuf, String)> = fs::read_dir(&directory)
+        let named = |path: PathBuf| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, fs::read_to_string(&path).unwrap())
+        };
+        let mut files: Vec<(String, String)> = fs::read_dir(expected_directory(&case))
             .unwrap()
             .map(|entry| entry.unwrap().path())
             .filter(|path| path.extension().is_some_and(|extension| extension == "v"))
-            .map(|path| {
-                let text = fs::read_to_string(&path).unwrap();
-                (path, text)
-            })
+            .map(named)
             .collect();
-        if !texts
-            .iter()
-            .any(|(_, text)| text.contains("lint_off SYNCASYNCNET"))
-        {
-            continue;
-        }
+        files.sort();
         let stubs = Path::new(CORPUS).join(format!("{}.stubs.v", case.name));
-        if stubs.is_file() {
-            let text = fs::read_to_string(&stubs).unwrap();
-            texts.push((stubs, text));
+        let stubs: Vec<(String, String)> =
+            stubs.is_file().then(|| named(stubs)).into_iter().collect();
+        let top = loaded.design.top().name.as_str();
+        for failure in crate::testbench::waiver_failures(top, &files, &stubs) {
+            failures.push(format!("{}: {failure}", case.name));
         }
-        let scratch = crate::testbench::scratch_directory();
-        let files: Vec<PathBuf> = texts
-            .iter()
-            .map(|(path, text)| {
-                let kept = text.lines().filter(|line| !line.contains(" SYNCASYNCNET "));
-                let text: String = kept.map(|line| format!("{line}\n")).collect();
-                let file = scratch.join(path.file_name().unwrap());
-                fs::write(&file, text).unwrap();
-                file
-            })
-            .collect();
-        let reported = [&[][..], &["-DSYNTHESIS"]].iter().any(|defines| {
-            let output = lint(loaded.design.top().name.as_str(), &files, defines);
-            String::from_utf8_lossy(&output.stderr).contains("Warning-SYNCASYNCNET")
-        });
-        if !reported {
-            failures.push(case.name.clone());
-        }
-        let _ = fs::remove_dir_all(&scratch);
     }
-    assert!(
-        failures.is_empty(),
-        "waived without need: {}",
-        failures.join(", ")
-    );
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

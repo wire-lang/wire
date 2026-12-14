@@ -15,8 +15,6 @@ module Top (
     output wire [3:0] count,
     output wire [7:0] picked
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [7:0] squares [0:7];
     initial begin
         squares[0] = 8'd0;
@@ -76,6 +74,4 @@ module Top (
     assign glyph = font[n[1:0]];
     assign count = n;
     assign picked = sel == 3'd0 ? square : sel < 3'd3 ? ram_rdata : we ? shadow_rdata : 8'd0;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

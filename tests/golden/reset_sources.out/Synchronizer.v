@@ -1,12 +1,13 @@
 // Synchronizer::<Fast, Sys, 2>  (<std>/reset.wire)
 `timescale 1ns / 1ns
 module Synchronizer (
-    /* verilator lint_off SYNCASYNCNET */
     input wire fclk,
     input wire raw,
     output wire rst
 );
+    /* verilator lint_off SYNCASYNCNET */
     reg [1:0] stages;
+    /* verilator lint_on SYNCASYNCNET */
     initial stages = 2'd3;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [1:0] stages_t0 = {rst, 1'b0};
@@ -19,5 +20,4 @@ module Synchronizer (
         end
     end
     assign rst = stages[1];
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

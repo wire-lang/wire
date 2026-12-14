@@ -8,8 +8,6 @@ module Updown (
     output wire [3:0] count,
     output wire full
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [3:0] c;
     initial c = 4'd0;
     wire c_t0 = up & (c != 4'hf);
@@ -37,6 +35,4 @@ module Updown (
 `endif
     assign count = c;
     assign full = c == 4'hf;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

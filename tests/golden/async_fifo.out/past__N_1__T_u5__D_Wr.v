@@ -1,7 +1,6 @@
 // past::<1, u<5>, Wr>  (<std>/root.wire)
 `timescale 1ns / 1ns
 module past__N_1__T_u5__D_Wr (
-    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     input wire wrst_n,
     input wire [4:0] x,
@@ -19,5 +18,4 @@ module past__N_1__T_u5__D_Wr (
         end
     end
     assign y = y_t0 ? held_y : {5{1'bx}};
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

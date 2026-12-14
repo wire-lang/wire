@@ -71,7 +71,7 @@ fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<S
             reserved[instance.module.0 as usize].insert(name.to_string());
         }
     }
-    let asynchronous = reset_read_as_data(design, &emitted);
+    let flopped = reset_read_as_data(design, &emitted);
     let externs = extern_below(design);
     // The names each emitted module declares, which its instances avoid.
     let mut declared: Vec<HashSet<String>> = vec![HashSet::new(); design.modules.len()];
@@ -87,7 +87,11 @@ fn emit(design: &Design, contents: bool) -> (Vec<(Symbol, String)>, Vec<Option<S
                 &declared,
                 &reserved[index],
                 &externs,
-                asynchronous,
+                &Waivers {
+                    top: ModuleId(index as u32) == design.top,
+                    resets: &flopped.resets,
+                    flopped: &flopped.modules[index],
+                },
                 contents,
             );
             declared[index] = names;
@@ -160,44 +164,194 @@ fn clocked(module: &Module) -> impl Iterator<Item = DomainId> + '_ {
         .map(|clocking| clocking.domain)
 }
 
-/// Whether `design` has a value that both asserts an async reset and is
-/// read at a clock edge, by an emitted register, memory port or assertion,
-/// directly or through combinational logic and instance ports.
-/// `emitted` marks the emitted modules.
+/// What decides the waivers of one module.
+struct Waivers<'w> {
+    /// Whether the module is the design's top.
+    top: bool,
+    /// The domains whose reset Verilator reports as `SYNCASYNCNET`.
+    resets: &'w HashSet<DomainId>,
+    flopped: &'w Flopped,
+}
+
+/// The declarations of one module that Verilator reports as `SYNCASYNCNET`.
+#[derive(Default)]
+struct Flopped {
+    /// Nodes, each by the node whose name is declared.
+    nodes: HashSet<NodeId>,
+    inputs: HashSet<usize>,
+    outputs: HashSet<usize>,
+    /// The values Verilator would report if they did not print inside their
+    /// readers. One that a long line puts on a wire of its own is reported.
+    nested: HashSet<NodeId>,
+}
+
+/// The declarations of a design that Verilator reports as `SYNCASYNCNET`.
+struct FloppedDesign {
+    resets: HashSet<DomainId>,
+    /// By module.
+    modules: Vec<Flopped>,
+}
+
+/// The declarations of the signals of `design` that both assert an async
+/// reset and are read at a clock edge, by an emitted register, memory port
+/// or assertion, directly or through combinational logic and instance
+/// ports. `emitted` marks the emitted modules.
 ///
 /// The asserting side follows each bit through what passes it on unchanged,
 /// as Verilator does: wires, ports, slices, concatenations, replications,
 /// extensions and reversals. An extern
 /// instance's inputs count as read at an edge, since its blocks are not
-/// visible, and its async reset inputs as asserting.
-fn reset_read_as_data(design: &Design, emitted: &[bool]) -> bool {
-    let printings: Vec<Option<Printing>> = design
+/// visible, and its async reset inputs as asserting. Verilator reports the
+/// signal at the last declared value that way.
+fn reset_read_as_data(design: &Design, emitted: &[bool]) -> FloppedDesign {
+    let printings: Vec<Option<Declared>> = design
         .modules
         .iter()
         .zip(emitted)
-        .map(|(module, &emitted)| emitted.then(|| Printing::new(design, module, &literals(module))))
+        .map(|(module, &emitted)| emitted.then(|| Declared::new(design, module)))
         .collect();
     // One value per domain's reset, then each placed module's nodes.
+    let domains = design.domains.len();
     let mut graph = ResetGraph {
-        passes: vec![Vec::new(); design.domains.len()],
-        reads: vec![Vec::new(); design.domains.len()],
+        passes: vec![Vec::new(); domains],
+        reads: vec![Vec::new(); domains],
+        owners: vec![None; domains],
         asserting: Vec::new(),
         sampled: Vec::new(),
     };
     graph.place(design, &printings, design.top, None);
 
-    let reach = |seeds: &[usize], edges: &[Vec<usize>]| {
-        let mut seen = vec![false; edges.len()];
-        let mut stack = seeds.to_vec();
-        while let Some(value) = stack.pop() {
-            if !std::mem::replace(&mut seen[value], true) {
-                stack.extend(&edges[value]);
-            }
+    let mut sampled = vec![false; graph.reads.len()];
+    let mut stack = graph.sampled.clone();
+    while let Some(value) = stack.pop() {
+        if !std::mem::replace(&mut sampled[value], true) {
+            stack.extend(&graph.reads[value]);
         }
-        seen
+    }
+
+    let mut flopped = FloppedDesign {
+        resets: HashSet::new(),
+        modules: design.modules.iter().map(|_| Flopped::default()).collect(),
     };
-    let sampled = reach(&graph.sampled, &graph.reads);
-    graph.asserts().iter().zip(&sampled).any(|(&a, &s)| a && s)
+    for &seed in &graph.asserting {
+        // The values that hold the bit, from the reset back to its origin.
+        let mut way = vec![seed];
+        let mut seen = HashSet::from([(seed, 0)]);
+        let (mut value, mut bit) = (seed, 0);
+        while let Some(next) = graph.passes[value]
+            .iter()
+            .find_map(|&(operand, passed)| Some((operand, passed.bit(bit)?)))
+            && seen.insert(next)
+        {
+            (value, bit) = next;
+            way.push(value);
+        }
+        if !way.iter().any(|&value| sampled[value]) {
+            continue;
+        }
+        // Verilator reports the origin if it is declared. If the origin
+        // prints inside a wider value, it reports the first value after it
+        // that is the bit alone, since it looks no wider value up.
+        for (position, &value) in way.iter().rev().enumerate() {
+            let Some((id, node)) = graph.owners[value] else {
+                flopped.resets.insert(DomainId(value as u32));
+                break;
+            };
+            let declared = printings[id.0 as usize]
+                .as_ref()
+                .expect("a placed module is emitted");
+            let alone = position == 0 || design.module(id).node(node).width == 1;
+            let module = &mut flopped.modules[id.0 as usize];
+            match declared.declaration(design, design.module(id), node) {
+                Declaration::Nested => {
+                    module.nested.insert(node);
+                    continue;
+                }
+                Declaration::None => continue,
+                _ if !alone => continue,
+                Declaration::Node(node) => module.nodes.insert(node),
+                Declaration::Input(port) => module.inputs.insert(port),
+                Declaration::Output(port) => module.outputs.insert(port),
+            };
+            break;
+        }
+    }
+    flopped
+}
+
+/// Where a value is declared.
+enum Declaration {
+    /// On a line of its own, under the name of this node.
+    Node(NodeId),
+    /// As an input port.
+    Input(usize),
+    /// As the output port that takes it.
+    Output(usize),
+    /// Nowhere: it prints inside its reader.
+    Nested,
+    /// Nowhere: it prints as a literal or as another signal's name.
+    None,
+}
+
+/// How a module's nodes print, and which of them are declared.
+struct Declared {
+    printing: Printing,
+    literals: Vec<Option<String>>,
+    nested: Vec<bool>,
+    /// For each node, the first output it drives.
+    drives: HashMap<NodeId, usize>,
+}
+
+impl Declared {
+    fn new(design: &Design, module: &Module) -> Self {
+        let literals = literals(module);
+        let printing = Printing::new(design, module, &literals);
+        let nested = nesting(design, module, &literals, &printing).nested;
+        let mut drives = HashMap::new();
+        for (index, output) in module.outputs.iter().enumerate() {
+            drives
+                .entry(printing.canon[output.node().0 as usize])
+                .or_insert(index);
+        }
+        Self {
+            printing,
+            literals,
+            nested,
+            drives,
+        }
+    }
+
+    /// Where `id`, a node that prints as itself, is declared.
+    fn declaration(&self, design: &Design, module: &Module, id: NodeId) -> Declaration {
+        let index = id.0 as usize;
+        let printing = &self.printing;
+        if self.literals[index].is_some() || !printing.live[index] {
+            return Declaration::None;
+        }
+        match module.node(id).kind {
+            NodeKind::Input(port) => Declaration::Input(port),
+            NodeKind::Reset(_) => Declaration::None,
+            NodeKind::MemRead {
+                kind: ReadKind::Sync(ReadDuringWrite::New),
+                ..
+            } => Declaration::None,
+            NodeKind::InstanceOutput { instance, port } => {
+                let submodule = module.instances[instance.0 as usize].module;
+                match design.module(submodule).outputs[port].reset {
+                    true => Declaration::None,
+                    false => Declaration::Node(id),
+                }
+            }
+            _ if let Some(&output) = printing.assigned[index].as_ref() => {
+                Declaration::Output(output)
+            }
+            _ if self.nested[index] => match self.drives.get(&id) {
+                Some(&output) => Declaration::Output(output),
+                None => Declaration::Nested,
+            },
+            _ => Declaration::Node(printing.shown(id)),
+        }
+    }
 }
 
 /// Which bit of an operand a bit of a value is, where the value passes the
@@ -243,6 +397,8 @@ struct ResetGraph {
     passes: Vec<Vec<(usize, Passed)>>,
     /// What each value reads combinationally.
     reads: Vec<Vec<usize>>,
+    /// The module and node of each value that is a node.
+    owners: Vec<Option<(ModuleId, NodeId)>>,
     /// The values that assert an async reset, each one bit wide.
     asserting: Vec<usize>,
     /// The values read at a clock edge.
@@ -250,29 +406,12 @@ struct ResetGraph {
 }
 
 impl ResetGraph {
-    /// Whether each value holds a bit that asserts an async reset.
-    fn asserts(&self) -> Vec<bool> {
-        let mut asserts = vec![false; self.passes.len()];
-        let mut seen = HashSet::new();
-        let mut stack: Vec<(usize, u32)> = self.asserting.iter().map(|&value| (value, 0)).collect();
-        while let Some((value, bit)) = stack.pop() {
-            if seen.insert((value, bit)) {
-                asserts[value] = true;
-                let operands = self.passes[value].iter();
-                stack.extend(
-                    operands.filter_map(|&(operand, passed)| Some((operand, passed.bit(bit)?))),
-                );
-            }
-        }
-        asserts
-    }
-
     /// Places the module `id`, whose `Input` nodes take `inputs`, and its
     /// instances. Returns its base.
     fn place(
         &mut self,
         design: &Design,
-        printings: &[Option<Printing>],
+        printings: &[Option<Declared>],
         id: ModuleId,
         inputs: Option<&[usize]>,
     ) -> usize {
@@ -284,12 +423,15 @@ impl ResetGraph {
                 .is_some_and(|reset| reset.kind == ResetKind::Async)
         };
         let module = design.module(id);
-        let printing = printings[id.0 as usize]
+        let printing = &printings[id.0 as usize]
             .as_ref()
-            .expect("an instantiated module is emitted");
+            .expect("an instantiated module is emitted")
+            .printing;
         let base = self.passes.len();
         self.passes.resize(base + module.nodes.len(), Vec::new());
         self.reads.resize(base + module.nodes.len(), Vec::new());
+        self.owners
+            .extend((0..module.nodes.len() as u32).map(|node| Some((id, NodeId(node)))));
         let at = |node: NodeId| base + printing.canon[node.0 as usize].0 as usize;
 
         for (index, node) in module.nodes.iter().enumerate() {
@@ -399,9 +541,10 @@ impl ResetGraph {
                 continue;
             }
             let child = self.place(design, printings, instance.module, Some(&connected));
-            let child_printing = printings[instance.module.0 as usize]
+            let child_printing = &printings[instance.module.0 as usize]
                 .as_ref()
-                .expect("an instantiated module is emitted");
+                .expect("an instantiated module is emitted")
+                .printing;
             for &output in &instance.outputs {
                 let NodeKind::InstanceOutput { port, .. } = module.node(output).kind else {
                     unreachable!("an instance output is an `InstanceOutput` node");
@@ -419,16 +562,14 @@ impl ResetGraph {
 /// The text of `module`, every name it declares, and the names of its
 /// nodes and instances. `declarations` holds the names of the modules
 /// before it in the design, and `reserved` the pinned names of the
-/// module's instances, which no name inside it takes. `asynchronous` says
-/// whether the design reads a value that asserts an async reset at a clock
-/// edge.
+/// module's instances, which no name inside it takes.
 fn emit_module(
     design: &Design,
     module: &Module,
     declarations: &[HashSet<String>],
     reserved: &HashSet<String>,
     externs: &[bool],
-    asynchronous: bool,
+    waivers: &Waivers,
     contents: bool,
 ) -> (String, HashSet<String>, SignalNames) {
     let mut out = String::new();
@@ -615,38 +756,54 @@ fn emit_module(
     };
     let unread = |clocking: Clocking| !clocking_read(clocking);
 
-    // Each port's declaration, whether nothing reads it, and its name.
-    let mut ports: Vec<(String, bool, &Symbol)> = Vec::new();
+    // Each port's declaration, whether nothing reads it, whether it is an
+    // async reset that is also read at a clock edge, and its name.
+    let flopped = waivers.flopped;
+    let flopped_reset = |clocking: Clocking| {
+        clocking.signal == Signal::Reset && waivers.resets.contains(&clocking.domain)
+    };
+    let mut ports: Vec<(String, bool, bool, &Symbol)> = Vec::new();
 
     for clocking in module.clock_ports() {
         let name = clocking_name(design, clocking);
         let declaration = format!("input wire {}", ident(name));
-        ports.push((declaration, unread(clocking), name));
+        let flopped = waivers.top && flopped_reset(clocking);
+        ports.push((declaration, unread(clocking), flopped, name));
     }
 
-    for (port, &unread) in module.inputs.iter().zip(&unread_inputs) {
+    for (index, (port, &unread)) in module.inputs.iter().zip(&unread_inputs).enumerate() {
         let declaration = format!(
             "input wire {}{}{}",
             signedness(port.signed),
             range(port.width),
             ident(&port.name)
         );
-        ports.push((declaration, unread, &port.name));
+        ports.push((
+            declaration,
+            unread,
+            flopped.inputs.contains(&index),
+            &port.name,
+        ));
     }
 
-    for output in &module.outputs {
+    for (index, output) in module.outputs.iter().enumerate() {
         let declaration = format!(
             "output wire {}{}{}",
             signedness(output.signed),
             range(output.width),
             ident(&output.name)
         );
-        ports.push((declaration, false, &output.name));
+        ports.push((
+            declaration,
+            false,
+            flopped.outputs.contains(&index),
+            &output.name,
+        ));
     }
 
     for inout in &module.inouts {
         let declaration = format!("inout wire {}{}", range(inout.width), ident(&inout.name));
-        ports.push((declaration, false, &inout.name));
+        ports.push((declaration, false, false, &inout.name));
     }
 
     match module.file.as_str().is_empty() {
@@ -656,14 +813,7 @@ fn emit_module(
     writeln!(out, "{TIMESCALE}").unwrap();
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
 
-    // Verilator reports a signal that is both an async reset and data at
-    // its declaration or a use, wherever inlining leaves them, and a use
-    // through a wire at the declaration, which for a port is in the port list.
-    if asynchronous {
-        writeln!(out, "    /* verilator lint_off SYNCASYNCNET */").unwrap();
-    }
-
-    for (index, (port, unread, name)) in ports.iter().enumerate() {
+    for (index, (port, unread, flopped, name)) in ports.iter().enumerate() {
         // An escaped name's terminating space is redundant before a line break.
         let line = if index + 1 == ports.len() {
             port.trim_end().to_string()
@@ -671,32 +821,16 @@ fn emit_module(
             format!("{port},")
         };
         // Verilator reserves these names in the C++ model of a top module.
-        let reserved = VERILATOR_RESERVED.binary_search(&name.as_str()).is_ok();
+        let reserved = waivers.top && VERILATOR_RESERVED.binary_search(&name.as_str()).is_ok();
         if reserved {
             writeln!(out, "    /* verilator lint_off SYMRSVDWORD */").unwrap();
         }
-        declare(&mut out, *unread, &line);
+        declare_flopped(&mut out, *flopped, *unread, &line);
         if reserved {
             writeln!(out, "    /* verilator lint_on SYMRSVDWORD */").unwrap();
         }
     }
     writeln!(out, ");").unwrap();
-
-    // Verilator reports orderings it proves constant.
-    let ordering = module.nodes.iter().enumerate().any(|(index, node)| {
-        printing.emitted(NodeId(index as u32))
-            && matches!(
-                node.kind,
-                NodeKind::Binary(
-                    BinaryOp::LtU | BinaryOp::LeU | BinaryOp::LtS | BinaryOp::LeS,
-                    ..
-                )
-            )
-    });
-    if ordering {
-        writeln!(out, "    /* verilator lint_off CMPCONST */").unwrap();
-        writeln!(out, "    /* verilator lint_off UNSIGNED */").unwrap();
-    }
 
     // Verilator reports a replication of more copies once it proves the
     // operand constant, which it may do from another module.
@@ -722,7 +856,8 @@ fn emit_module(
                 .any(|source| source.clocking == clocking)
         {
             let declaration = format!("wire {};", ident(clocking_name(design, clocking)));
-            declare(&mut out, unread(clocking), &declaration);
+            let flopped = flopped_reset(clocking);
+            declare_flopped(&mut out, flopped, unread(clocking), &declaration);
         }
     }
 
@@ -863,7 +998,7 @@ fn emit_module(
             );
             let mut line = format!("{head}{});", connections.join(", "));
             // A line too long has one connection per line.
-            if line.len() > LINE_LIMIT {
+            if columns(&line) > LINE_LIMIT {
                 line = format!(
                     "{head}\n        {}\n    );",
                     connections.join(",\n        ")
@@ -922,7 +1057,8 @@ fn emit_module(
                 let declared = printing.shown(id);
                 let target = printer.name(declared);
                 let declaration = format!("reg {}{target};", range(node.width));
-                declare(out, waived(declared, in_region), &declaration);
+                let unread = waived(declared, in_region);
+                declare_flopped(out, flopped.nodes.contains(&declared), unread, &declaration);
                 print_case(out, printer, case, target.trim_end());
                 lines[in_region as usize].push(Line {
                     text,
@@ -950,13 +1086,15 @@ fn emit_module(
                 NodeKind::InstanceOutput { .. } if !read[index] => continue,
                 NodeKind::InstanceOutput { .. } => match signed_outputs.get(&id) {
                     Some(signed) => {
-                        writeln!(out, "    wire signed {}{signed};", range(node.width)).unwrap();
+                        let declaration = format!("wire signed {}{signed};", range(node.width));
+                        declare_flopped(out, flopped.nodes.contains(&id), false, &declaration);
                         format!("$unsigned({signed})")
                     }
                     None => {
                         let declaration =
                             format!("wire {}{};", range(node.width), printer.name(id));
-                        declare(out, waived(id, in_region), &declaration);
+                        let unread = waived(id, in_region);
+                        declare_flopped(out, flopped.nodes.contains(&id), unread, &declaration);
                         pending.insert(id, text);
                         continue;
                     }
@@ -972,7 +1110,15 @@ fn emit_module(
                 printer.name(declared).trim_end()
             );
             let declaration = printer.fit(4, declaration);
-            declare(out, waived(declared, in_region), &declaration);
+            // A value a long line put on this wire is declared here. A
+            // signed port or instance output is declared above its conversion.
+            let converted = matches!(
+                node.kind,
+                NodeKind::Input(_) | NodeKind::InstanceOutput { .. }
+            );
+            let flopped =
+                !converted && (flopped.nodes.contains(&declared) || flopped.nested.contains(&id));
+            declare_flopped(out, flopped, waived(declared, in_region), &declaration);
             match node.kind {
                 NodeKind::InstanceOutput { .. } => {
                     pending.insert(id, text);
@@ -1214,13 +1360,6 @@ fn emit_module(
         if replicating {
             writeln!(out, "    /* verilator lint_on WIDTHCONCAT */").unwrap();
         }
-        if ordering {
-            writeln!(out, "    /* verilator lint_on UNSIGNED */").unwrap();
-            writeln!(out, "    /* verilator lint_on CMPCONST */").unwrap();
-        }
-        if asynchronous {
-            writeln!(out, "    /* verilator lint_on SYNCASYNCNET */").unwrap();
-        }
         writeln!(out, "endmodule").unwrap();
         (outside, inside, checks, tail)
     };
@@ -1229,6 +1368,7 @@ fn emit_module(
     // its own, and the body prints again, until every line fits. Each print
     // names the temporaries it declares, which the split ones join.
     let owners = owners(module, &printing, &names, &memory_names, &instance_names);
+    let proved = proved_orderings(module, &printing);
     let mut split = HashSet::new();
     let mut wide = HashSet::new();
     let (body, names, taken) = loop {
@@ -1251,6 +1391,7 @@ fn emit_module(
             printing: &printing,
             registered: &registered,
             nesting: &nesting,
+            proved: &proved,
             split: RefCell::new(std::mem::take(&mut split)),
             wide: RefCell::new(std::mem::take(&mut wide)),
             reads_wide: Cell::default(),
@@ -1298,7 +1439,8 @@ fn emit_module(
             match policy {
                 ReadDuringWrite::Old => {
                     let declaration = format!("reg {}{};", range(node.width), name(id));
-                    declare(out, waived(id, in_region), &declaration);
+                    let unread = waived(id, in_region);
+                    declare_flopped(out, flopped.nodes.contains(&id), unread, &declaration);
                 }
                 ReadDuringWrite::New => {
                     let width = module.node(address).width;
@@ -1324,8 +1466,9 @@ fn emit_module(
                 false => &mut out,
             };
             let reg = name(id);
-            declare(
+            declare_flopped(
                 out,
+                flopped.nodes.contains(&id),
                 waived(id, in_region),
                 &format!("reg {}{reg};", range(node.width)),
             );
@@ -1355,7 +1498,7 @@ fn emit_module(
         writeln!(out, "`endif").unwrap();
     }
     out.push_str(&tail);
-    let out = merge_waivers(&out);
+    let out = merge_waivers(&waive_orderings(&out));
 
     let signals = SignalNames {
         nodes: names,
@@ -3301,6 +3444,501 @@ fn replicated(module: &Module, node: &Node) -> Option<u32> {
     }
 }
 
+/// Marks, in an expression's text, an ordering comparison that Verilator
+/// reports as `CMPCONST`. `waive_orderings` replaces it with the pragmas.
+const LIMITED: char = '\u{1}';
+
+/// The same for `UNSIGNED`.
+const UNSIGNED: char = '\u{2}';
+
+/// The columns `text` takes once its marks are gone.
+fn columns(text: &str) -> usize {
+    text.len() - text.matches([LIMITED, UNSIGNED]).count()
+}
+
+/// Puts each line that holds a marked comparison between the pragmas of
+/// its kinds, indented as the line is, and removes the marks.
+fn waive_orderings(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        if !line.contains([LIMITED, UNSIGNED]) {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let kinds = [(LIMITED, "CMPCONST"), (UNSIGNED, "UNSIGNED")];
+        let kinds = kinds.map(|(mark, kind)| line.contains(mark).then_some(kind));
+        let indent = &line[..line.len() - line.trim_start().len()];
+        for kind in kinds.iter().flatten() {
+            writeln!(out, "{indent}/* verilator lint_off {kind} */").unwrap();
+        }
+        writeln!(out, "{}", line.replace([LIMITED, UNSIGNED], "")).unwrap();
+        for kind in kinds.iter().rev().flatten() {
+            writeln!(out, "{indent}/* verilator lint_on {kind} */").unwrap();
+        }
+    }
+    out
+}
+
+/// Why Verilator proves an unsigned ordering comparison constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Proved {
+    /// An operand is all ones: `CMPCONST`.
+    Limited,
+    /// An operand is zero and Verilator does not fold the other one: `UNSIGNED`.
+    Unsigned,
+}
+
+/// The bits of a value that are the same whatever the module's ports,
+/// registers, memories and instances hold.
+#[derive(Clone)]
+struct Known {
+    /// Which bits are known.
+    mask: Bits,
+    /// Their values, with 0 for every other bit.
+    value: Bits,
+}
+
+impl Known {
+    fn none(width: u32) -> Self {
+        Self {
+            mask: Bits::zero(width),
+            value: Bits::zero(width),
+        }
+    }
+
+    fn all(value: Bits) -> Self {
+        Self {
+            mask: Bits::zero(value.width()).not(),
+            value,
+        }
+    }
+
+    fn bool(value: bool) -> Self {
+        Self::all(Bits::from_bool(value))
+    }
+
+    fn width(&self) -> u32 {
+        self.mask.width()
+    }
+
+    /// Whether every bit is known.
+    fn full(&self) -> bool {
+        self.mask.count_ones() == self.width()
+    }
+
+    fn zero(&self) -> bool {
+        self.full() && self.value.is_zero()
+    }
+
+    fn ones(&self) -> bool {
+        self.full() && self.value.count_ones() == self.width()
+    }
+
+    /// The bits of `mask`, with the values `value` has there.
+    fn masked(mask: Bits, value: &Bits) -> Self {
+        Self {
+            value: value.and(&mask),
+            mask,
+        }
+    }
+}
+
+/// How many bits of `known`, from bit 0 up, are known without a gap.
+fn prefix(known: &Known) -> u32 {
+    (0..known.width())
+        .take_while(|&bit| known.mask.bit(bit))
+        .count() as u32
+}
+
+/// The unsigned ordering comparisons of `module` that Verilator proves
+/// constant, by node, and why. It finds an operand constant by folding
+/// inside the module, which this does as far as the operators below go.
+fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Proved> {
+    let mut proved = HashMap::new();
+    let orders = |node: &Node| {
+        matches!(
+            node.kind,
+            NodeKind::Binary(BinaryOp::LtU | BinaryOp::LeU, ..)
+        )
+    };
+    if !module.nodes.iter().any(orders) {
+        return proved;
+    }
+
+    let count = module.nodes.len();
+    let mut known: Vec<Option<Known>> = vec![None; count];
+    // Whether Verilator folds each node to a constant. It folds an operator
+    // over constants and the operators one operand decides, but it follows
+    // no single bit, so this holds for fewer nodes than have every bit known.
+    let mut folded = vec![false; count];
+    // The node each node always equals: what it prints as, a wire's value,
+    // or the other operand of an operator that leaves it unchanged.
+    let mut same: Vec<NodeId> = printing.canon.clone();
+    for &id in &module.order {
+        let node = module.node(id);
+        let width = node.width;
+        let of = |operand: NodeId| {
+            let found = known[operand.0 as usize].clone();
+            found.unwrap_or_else(|| Known::none(module.node(operand).width))
+        };
+        let equal = |a: NodeId, b: NodeId| same[a.0 as usize] == same[b.0 as usize];
+        let ones = || Bits::zero(width).not();
+        // The low `count` bits as zeros, and no other bit.
+        let low_zeros = |count: u32| match count {
+            0 => Known::none(width),
+            count if count >= width => Known::all(Bits::zero(width)),
+            count => Known::masked(ones().shl(count).not(), &Bits::zero(width)),
+        };
+        // What the node a node always equals is declared with.
+        let kind = |operand: NodeId| module.node(same[operand.0 as usize]).kind;
+        let mut alias = None;
+        let value = match node.kind {
+            NodeKind::Const(constant) => Known::all(module.constant(constant).clone()),
+            NodeKind::Wire { driver } => {
+                alias = Some(driver);
+                of(driver)
+            }
+            NodeKind::Not(operand) => {
+                if let NodeKind::Not(inner) = kind(operand) {
+                    alias = Some(inner);
+                }
+                let operand = of(operand);
+                Known::masked(operand.mask.clone(), &operand.value.not())
+            }
+            NodeKind::Reduce(op, operand) => {
+                let operand = of(operand);
+                let result = match op {
+                    ReduceOp::And if !operand.mask.and(&operand.value.not()).is_zero() => {
+                        Some(false)
+                    }
+                    ReduceOp::Or if !operand.value.is_zero() => Some(true),
+                    _ if !operand.full() => None,
+                    ReduceOp::And => Some(operand.ones()),
+                    ReduceOp::Or => Some(false),
+                    ReduceOp::Xor => Some(operand.value.count_ones() % 2 == 1),
+                };
+                result.map_or_else(|| Known::none(1), Known::bool)
+            }
+            NodeKind::Extend {
+                value: operand,
+                signed,
+            } => {
+                let operand = of(operand);
+                let mut mask = operand.mask.extend(width, signed);
+                if !signed {
+                    mask = mask.or(&Bits::zero(operand.width()).not().extend(width, false).not());
+                }
+                Known {
+                    mask,
+                    value: operand.value.extend(width, signed),
+                }
+            }
+            NodeKind::Slice { value: operand, lo } => {
+                if module.node(operand).width == width {
+                    alias = Some(operand);
+                }
+                let operand = of(operand);
+                Known {
+                    mask: operand.mask.slice(lo, width),
+                    value: operand.value.slice(lo, width),
+                }
+            }
+            NodeKind::Concat { high, low } => {
+                // The two halves of one value, put together again.
+                if let NodeKind::Slice { value: upper, lo } = kind(high)
+                    && let NodeKind::Slice {
+                        value: lower,
+                        lo: 0,
+                    } = kind(low)
+                    && equal(upper, lower)
+                    && lo == module.node(low).width
+                    && module.node(upper).width == width
+                {
+                    alias = Some(upper);
+                }
+                let (high, low) = (of(high), of(low));
+                Known {
+                    mask: Bits::concat(&high.mask, &low.mask),
+                    value: Bits::concat(&high.value, &low.value),
+                }
+            }
+            NodeKind::Repeat(operand) => {
+                let operand = of(operand);
+                let copies = width / operand.width();
+                Known {
+                    mask: operand.mask.repeat(copies),
+                    value: operand.value.repeat(copies),
+                }
+            }
+            NodeKind::Reverse(operand) => {
+                let operand = of(operand);
+                Known {
+                    mask: operand.mask.reverse(),
+                    value: operand.value.reverse(),
+                }
+            }
+            NodeKind::Shift {
+                kind,
+                value: operand,
+                amount,
+            } => {
+                let shifted = operand;
+                let (operand, amount) = (of(operand), of(amount));
+                let arithmetic = kind == ShiftKind::RightArithmetic;
+                let amount = amount.full().then(|| amount.value.to_u32());
+                match amount {
+                    _ if operand.zero() => operand,
+                    None => Known::none(width),
+                    Some(Some(0)) => {
+                        alias = Some(shifted);
+                        operand
+                    }
+                    Some(Some(amount)) if amount < width => match kind {
+                        ShiftKind::Left => Known {
+                            mask: operand.mask.shl(amount).or(&ones().shl(amount).not()),
+                            value: operand.value.shl(amount),
+                        },
+                        ShiftKind::RightLogical => Known {
+                            mask: operand.mask.lshr(amount).or(&ones().lshr(amount).not()),
+                            value: operand.value.lshr(amount),
+                        },
+                        ShiftKind::RightArithmetic => Known {
+                            mask: operand.mask.ashr(amount),
+                            value: operand.value.ashr(amount),
+                        },
+                    },
+                    // Every bit is shifted out.
+                    Some(_) if !arithmetic => Known::all(Bits::zero(width)),
+                    Some(_) if operand.mask.bit(width - 1) => {
+                        Known::all(Bits::from_bool(operand.value.bit(width - 1)).repeat(width))
+                    }
+                    Some(_) => Known::none(width),
+                }
+            }
+            NodeKind::Mux {
+                select,
+                then,
+                otherwise,
+            } => {
+                // An arm that selects on the same value again takes the
+                // same side again.
+                let (mut then, mut otherwise) = (then, otherwise);
+                if let NodeKind::Mux {
+                    select: inner,
+                    then: taken,
+                    ..
+                } = kind(then)
+                    && equal(inner, select)
+                {
+                    then = taken;
+                }
+                if let NodeKind::Mux {
+                    select: inner,
+                    otherwise: taken,
+                    ..
+                } = kind(otherwise)
+                    && equal(inner, select)
+                {
+                    otherwise = taken;
+                }
+                let (then_id, otherwise_id) = (then, otherwise);
+                let (select, then, otherwise) = (of(select), of(then), of(otherwise));
+                match select.full() {
+                    true if select.value.is_zero() => otherwise,
+                    true => then,
+                    false => {
+                        if equal(then_id, otherwise_id) {
+                            alias = Some(then_id);
+                        }
+                        let agree = then.value.xor(&otherwise.value).not();
+                        let mask = then.mask.and(&otherwise.mask).and(&agree);
+                        Known::masked(mask, &then.value)
+                    }
+                }
+            }
+            NodeKind::Binary(op, left, right) => {
+                let (a, b) = (of(left), of(right));
+                let both = a.full() && b.full();
+                let sized = a.width() == width && b.width() == width;
+                let bool = |value: Option<bool>| value.map_or_else(|| Known::none(1), Known::bool);
+                match op {
+                    BinaryOp::And => {
+                        if a.ones() {
+                            alias = Some(right);
+                        } else if b.ones() || equal(left, right) {
+                            alias = Some(left);
+                        }
+                        let zeros = |x: &Known| x.mask.and(&x.value.not());
+                        let mask = a.mask.and(&b.mask).or(&zeros(&a)).or(&zeros(&b));
+                        Known::masked(mask, &a.value.and(&b.value))
+                    }
+                    BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add | BinaryOp::Sub
+                        if a.zero() && op != BinaryOp::Sub =>
+                    {
+                        alias = Some(right);
+                        b
+                    }
+                    BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add | BinaryOp::Sub if b.zero() => {
+                        alias = Some(left);
+                        a
+                    }
+                    BinaryOp::Or => {
+                        if equal(left, right) {
+                            alias = Some(left);
+                        }
+                        let mask = a.mask.and(&b.mask).or(&a.value).or(&b.value);
+                        Known::masked(mask, &a.value.or(&b.value))
+                    }
+                    BinaryOp::Xor | BinaryOp::Sub if equal(left, right) => {
+                        Known::all(Bits::zero(width))
+                    }
+                    BinaryOp::Xor => Known::masked(a.mask.and(&b.mask), &a.value.xor(&b.value)),
+                    BinaryOp::Add if equal(left, right) => low_zeros(1),
+                    BinaryOp::Add | BinaryOp::Sub => {
+                        // No carry reaches the low bits that both have.
+                        let low = prefix(&a).min(prefix(&b));
+                        let result = match op {
+                            BinaryOp::Add => a.value.add(&b.value),
+                            _ => a.value.sub(&b.value),
+                        };
+                        match low {
+                            0 => Known::none(width),
+                            low if low >= width => Known::all(result),
+                            low => Known::masked(ones().shl(low).not(), &result),
+                        }
+                    }
+                    BinaryOp::Mul if both && sized => Known::all(a.value.mul(&b.value)),
+                    // A product ends in the zeros its operands end in.
+                    BinaryOp::Mul => {
+                        let zeros = |x: &Known| x.mask.and(&x.value.not());
+                        let ends = |x: &Known| prefix(&Known::masked(zeros(x), &ones()));
+                        low_zeros(ends(&a).saturating_add(ends(&b)))
+                    }
+                    BinaryOp::DivU | BinaryOp::DivS | BinaryOp::RemU | BinaryOp::RemS
+                        if a.zero() =>
+                    {
+                        a
+                    }
+                    BinaryOp::RemU if b.full() && b.value.to_u32() == Some(1) => {
+                        Known::all(Bits::zero(width))
+                    }
+                    BinaryOp::DivU | BinaryOp::DivS if both && !b.value.is_zero() => {
+                        Known::all(a.value.div(&b.value, op == BinaryOp::DivS))
+                    }
+                    BinaryOp::RemU | BinaryOp::RemS if both && !b.value.is_zero() => {
+                        Known::all(a.value.rem(&b.value, op == BinaryOp::RemS))
+                    }
+                    BinaryOp::Eq | BinaryOp::Ne => {
+                        let differ = !a.mask.and(&b.mask).and(&a.value.xor(&b.value)).is_zero();
+                        let equal = match differ {
+                            true => Some(false),
+                            false => (both || equal(left, right)).then_some(true),
+                        };
+                        bool(equal.map(|equal| equal == (op == BinaryOp::Eq)))
+                    }
+                    BinaryOp::LtU | BinaryOp::LeU => {
+                        // `a < b` is false and `a <= b` is true where an
+                        // operand is at the end of its range.
+                        let strict = op == BinaryOp::LtU;
+                        let (limited, unsigned, other) = match strict {
+                            true => (a.ones(), b.zero(), left),
+                            false => (b.ones(), a.zero(), right),
+                        };
+                        if limited {
+                            proved.insert(id, Proved::Limited);
+                        } else if unsigned && !folded[other.0 as usize] {
+                            proved.insert(id, Proved::Unsigned);
+                        }
+                        bool(if limited || unsigned || equal(left, right) {
+                            Some(!strict)
+                        } else if both {
+                            let less = a.value.lt_unsigned(&b.value);
+                            Some(less || (!strict && a.value == b.value))
+                        } else {
+                            None
+                        })
+                    }
+                    BinaryOp::LtS | BinaryOp::LeS => {
+                        let strict = op == BinaryOp::LtS;
+                        bool(if equal(left, right) {
+                            Some(!strict)
+                        } else if both {
+                            let less = a.value.lt_signed(&b.value);
+                            Some(less || (!strict && a.value == b.value))
+                        } else {
+                            None
+                        })
+                    }
+                    _ => Known::none(width),
+                }
+            }
+            NodeKind::Input(_)
+            | NodeKind::Poison
+            | NodeKind::Reset(_)
+            | NodeKind::Reg { .. }
+            | NodeKind::InstanceOutput { .. }
+            | NodeKind::MemRead { .. } => Known::none(width),
+        };
+        let is = |operand: NodeId| folded[operand.0 as usize];
+        let zero = |operand: NodeId| is(operand) && of(operand).zero();
+        let ones = |operand: NodeId| is(operand) && of(operand).ones();
+        // Whether one operand, or two equal ones, decide the value.
+        let decided = match node.kind {
+            NodeKind::Const(_) => true,
+            NodeKind::Binary(op, left, right) => match op {
+                BinaryOp::And | BinaryOp::Mul => zero(left) || zero(right),
+                BinaryOp::Or => ones(left) || ones(right),
+                BinaryOp::Add => false,
+                BinaryOp::Xor
+                | BinaryOp::Sub
+                | BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::LtS
+                | BinaryOp::LeS => equal(left, right),
+                BinaryOp::DivU | BinaryOp::DivS | BinaryOp::RemS => zero(left),
+                BinaryOp::RemU => zero(left) || (is(right) && of(right).value.to_u32() == Some(1)),
+                BinaryOp::LtU => equal(left, right) || ones(left) || zero(right),
+                BinaryOp::LeU => equal(left, right) || zero(left) || ones(right),
+            },
+            NodeKind::Mux {
+                select,
+                then,
+                otherwise,
+            } => match is(select) {
+                true if of(select).value.is_zero() => is(otherwise),
+                true => is(then),
+                false => is(then) && is(otherwise) && of(then).value == of(otherwise).value,
+            },
+            NodeKind::Shift {
+                kind,
+                value: operand,
+                amount,
+            } => {
+                let out = is(amount)
+                    && of(amount)
+                        .value
+                        .to_u32()
+                        .is_none_or(|amount| amount >= width);
+                zero(operand) || (out && kind != ShiftKind::RightArithmetic)
+            }
+            _ => false,
+        };
+        let mut operands = verilog_operands(module, node.kind).peekable();
+        let constant = operands.peek().is_some() && operands.all(is);
+        let folds = value.full() && (decided || constant);
+
+        if let Some(alias) = alias
+            && same[id.0 as usize] == id
+        {
+            same[id.0 as usize] = same[alias.0 as usize];
+        }
+        known[id.0 as usize] = Some(value);
+        folded[id.0 as usize] = folds;
+    }
+    proved
+}
+
 /// The most columns a line holds while a nested temporary in it can go on a
 /// wire of its own.
 const LINE_LIMIT: usize = 100;
@@ -3613,6 +4251,8 @@ struct Printer<'p> {
     printing: &'p Printing,
     registered: &'p HashMap<NodeId, String>,
     nesting: &'p Nesting,
+    /// The ordering comparisons Verilator proves constant.
+    proved: &'p HashMap<NodeId, Proved>,
     /// The nested temporaries that a line too long put on a wire of their own.
     split: RefCell<HashSet<NodeId>>,
     /// The nested temporaries wider than the line limit, all of them split.
@@ -3671,7 +4311,7 @@ impl<'p> Printer<'p> {
             self.reads_wide.set(false);
             let printed = self.expression(id);
             self.line.borrow_mut().clear();
-            if self.reads_wide.get() || printed.text.len() > LINE_LIMIT {
+            if self.reads_wide.get() || columns(&printed.text) > LINE_LIMIT {
                 self.wide.borrow_mut().insert(id);
                 self.split.borrow_mut().insert(id);
             } else {
@@ -3695,8 +4335,21 @@ impl<'p> Printer<'p> {
         }
         let known = self.printed.borrow().get(&canon).cloned();
         let printed = known.unwrap_or_else(|| self.expression(canon));
-        self.line.borrow_mut().push((canon, printed.text.len()));
+        self.line.borrow_mut().push((canon, columns(&printed.text)));
         printed
+    }
+
+    /// Whether `id` prints without a name: as a literal, or as an operator
+    /// inside its reader over operands that do.
+    fn literal(&self, id: NodeId) -> bool {
+        let canon = self.printing.canon[id.0 as usize];
+        if self.literals[canon.0 as usize].is_some() {
+            return true;
+        }
+        let operands = self.printing.operands(self.module, canon);
+        self.inside(canon)
+            && !operands.is_empty()
+            && operands.into_iter().all(|operand| self.literal(operand))
     }
 
     /// A shift amount. A constant that fits a Verilog integer is a plain
@@ -3844,7 +4497,18 @@ impl<'p> Printer<'p> {
                 Printed::primary(format!("$unsigned($signed({left}) {op} $signed({right}))"))
             }
             NodeKind::Binary(op, left, right) => {
-                infix(Infix::of(op), self.value(left), self.value(right))
+                let mut printed = infix(Infix::of(op), self.value(left), self.value(right));
+                // Verilator folds a comparison of two literals before it reports.
+                let mark = match self.proved.get(&id) {
+                    Some(Proved::Limited) if self.literal(left) && self.literal(right) => None,
+                    Some(Proved::Limited) => Some(LIMITED),
+                    Some(Proved::Unsigned) => Some(UNSIGNED),
+                    None => None,
+                };
+                if let Some(mark) = mark {
+                    printed.text.insert(0, mark);
+                }
+                printed
             }
             NodeKind::Mux {
                 select,
@@ -3874,7 +4538,7 @@ impl<'p> Printer<'p> {
     /// wide ones, goes on a wire of its own when the body prints again.
     fn fit(&self, indent: usize, line: String) -> String {
         let nested = std::mem::take(&mut *self.line.borrow_mut());
-        if indent + line.len() > LINE_LIMIT {
+        if indent + columns(&line) > LINE_LIMIT {
             let mut widest: Option<(NodeId, usize)> = None;
             for (id, length) in nested {
                 if widest.is_none_or(|(_, longest)| length > longest) {
@@ -4095,14 +4759,21 @@ fn merge_waivers(text: &str) -> String {
     merged
 }
 
-/// Writes `declaration`, between UNUSEDSIGNAL waivers if `unread`.
-fn declare(out: &mut String, unread: bool, declaration: &str) {
+/// Writes `declaration`, between SYNCASYNCNET waivers if `flopped` and
+/// between UNUSEDSIGNAL waivers if `unread`.
+fn declare_flopped(out: &mut String, flopped: bool, unread: bool, declaration: &str) {
+    if flopped {
+        writeln!(out, "    /* verilator lint_off SYNCASYNCNET */").unwrap();
+    }
     if unread {
         writeln!(out, "    /* verilator lint_off UNUSEDSIGNAL */").unwrap();
     }
     writeln!(out, "    {declaration}").unwrap();
     if unread {
         writeln!(out, "    /* verilator lint_on UNUSEDSIGNAL */").unwrap();
+    }
+    if flopped {
+        writeln!(out, "    /* verilator lint_on SYNCASYNCNET */").unwrap();
     }
 }
 
@@ -4302,36 +4973,103 @@ mod tests {
     }
 
     #[test]
-    fn a_module_with_an_ordering_waives_constant_comparisons() {
+    fn a_line_with_a_constant_ordering_is_waived() {
         let out = verilog(
-            "module M(a: u<4>, b: u<4>) -> (y: bool, z: u<4>) {
-                y = a < b;
-                z = a ^ b;
+            "module M(a: u<4>, b: u<4>) -> (y: bool, z: bool, w: bool, v: u<4>) {
+                y = a <= 15;
+                z = b < 0;
+                w = a < b;
+                v = a ^ b;
             }",
         );
-        let lines: Vec<&str> = out.lines().map(str::trim).collect();
-        let header = lines.iter().position(|line| *line == ");").unwrap();
-        assert_eq!(
-            lines[header + 1..header + 3],
-            [
-                "/* verilator lint_off CMPCONST */",
-                "/* verilator lint_off UNSIGNED */"
-            ],
+        assert!(
+            out.ends_with(
+                "    /* verilator lint_off CMPCONST */
+    assign y = a <= 4'hf;
+    /* verilator lint_on CMPCONST */
+    /* verilator lint_off UNSIGNED */
+    assign z = b < 4'd0;
+    /* verilator lint_on UNSIGNED */
+    assign w = a < b;
+    assign v = a ^ b;
+endmodule
+"
+            ),
             "{out}"
         );
-        let end = lines.len() - 1;
-        assert_eq!(
-            lines[end - 2..],
-            [
-                "/* verilator lint_on UNSIGNED */",
-                "/* verilator lint_on CMPCONST */",
-                "endmodule"
-            ],
-            "{out}"
-        );
+    }
 
-        let plain = verilog("module M(a: u<4>, b: u<4>) -> (y: bool) { y = a == b; }");
-        assert!(!plain.contains("CMPCONST"), "{plain}");
+    #[test]
+    fn a_constant_ordering_is_found_through_what_verilator_folds() {
+        let waived = |body: &str| {
+            let out = verilog(&format!(
+                "module M(a: u<4>, b: u<4>, s: bool, c: s<4>) -> (y: bool) {{ {body} }}"
+            ));
+            let kinds = ["CMPCONST", "UNSIGNED"];
+            let kinds: Vec<&str> = kinds
+                .into_iter()
+                .filter(|kind| out.contains(&format!("lint_off {kind}")))
+                .collect();
+            kinds.join(" ")
+        };
+        for (body, kinds) in [
+            ("y = a > 15;", "CMPCONST"),
+            ("y = a >= 0;", "UNSIGNED"),
+            ("let k: u<4> = 15; y = a <= k;", "CMPCONST"),
+            ("y = a <= (b | 15);", "CMPCONST"),
+            ("y = (b & 0) <= a;", "UNSIGNED"),
+            ("y = a < b -% b;", "UNSIGNED"),
+            ("y = a < (b ^ b);", "UNSIGNED"),
+            ("y = a <= !(b ^ b);", "CMPCONST"),
+            ("y = a < b *% 0;", "UNSIGNED"),
+            ("y = (b & b) ^ b <= a;", "UNSIGNED"),
+            ("y = a < (b | b) -% b;", "UNSIGNED"),
+            ("y = a < 8 *% (b << 1);", "UNSIGNED"),
+            ("y = a < (if s { b } else { b }) ^ b;", "UNSIGNED"),
+            (
+                "let k: u<4> = 15; y = a > (if s { k } else { if s { b } else { k } }) & k;",
+                "CMPCONST",
+            ),
+            ("y = a < [b[1:0], b[3:2]].bits() ^ b;", "UNSIGNED"),
+            ("y = a <= (if s { 15 } else { 15 });", "CMPCONST"),
+            ("y = a < (if s { b & 0 } else { 0 });", "UNSIGNED"),
+            ("let k: u<4> = 14; y = a <= k +% 1;", "CMPCONST"),
+            ("y = (a as u<5>) <= 31;", "CMPCONST"),
+            ("y = (a <= 15) == (b < 0);", "CMPCONST UNSIGNED"),
+            // Both hold, or both operands are constant.
+            ("y = (a & 0) <= (b | 15);", "CMPCONST"),
+            ("y = (a & 0) < (b & 0);", ""),
+            ("let z: u<4> = 0; let k: u<4> = 3; y = z <= k;", ""),
+            // Not at the end of the range, and signed.
+            ("y = a < 15;", ""),
+            ("y = a <= 0;", ""),
+            ("y = (a as u<8>) < 16;", ""),
+            ("y = c >= -8;", ""),
+            ("y = c < 0;", ""),
+            ("y = match a { 3..=7 => true, _ => false };", ""),
+        ] {
+            assert_eq!(waived(body), kinds, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_constant_ordering_inside_a_block_is_waived_at_its_indent() {
+        let out = verilog(
+            "module M(a: u<4>) -> (y: bool) {
+                reg r: bool = false;
+                r.next = a <= 15;
+                y = r;
+            }",
+        );
+        assert!(
+            out.contains(
+                "            /* verilator lint_off CMPCONST */
+            r <= a <= 4'hf;
+            /* verilator lint_on CMPCONST */
+"
+            ),
+            "{out}"
+        );
     }
 
     #[test]
@@ -5022,6 +5760,52 @@ mod tests {
             "{out}"
         );
         assert_eq!(out.matches("lint_off UNUSEDSIGNAL").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_reserved_port_name_is_waived_in_the_top_module_only() {
+        let out = verilog(
+            "module Sub(a: bool) -> (near: bool) { near = !a; }
+            #[top]
+            module Top(a: bool) -> (near: bool) { near = Sub(a); }",
+        );
+        let top = out.split("module Top").nth(1).expect("the top module");
+        assert!(
+            top.contains(
+                "    /* verilator lint_off SYMRSVDWORD */
+    output wire near
+    /* verilator lint_on SYMRSVDWORD */
+"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("lint_off SYMRSVDWORD").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_signal_with_several_waivers_nests_them() {
+        let out = verilog(
+            "module M(d: u<8>, a: u<4>) -> (y: u<4>, z: bool) {
+                #[reset(d[0])]
+                reg own: u<4> = 5;
+                own.next = a;
+                reg q: bool = false;
+                q.next = d[0];
+                y = own;
+                z = q;
+            }",
+        );
+        assert!(
+            out.contains(
+                "    /* verilator lint_off SYNCASYNCNET */
+    /* verilator lint_off UNUSEDSIGNAL */
+    input wire [7:0] d,
+    /* verilator lint_on UNUSEDSIGNAL */
+    /* verilator lint_on SYNCASYNCNET */
+"
+            ),
+            "{out}"
+        );
     }
 
     #[test]
@@ -5769,7 +6553,7 @@ b
     }
 
     #[test]
-    fn an_async_reset_waives_syncasyncnet_in_every_module() {
+    fn a_register_that_asserts_an_async_reset_is_waived_where_it_is_declared() {
         let out = verilog(
             "module Src() -> (q: bool) { reg r: [bool; 2] = [false, false]; r.next = [!r[1], r[0]]; q = r[1]; }
             #[top]
@@ -5782,18 +6566,17 @@ b
                 y = x;
             }",
         );
-        for module in out.split_inclusive("endmodule\n") {
-            let ports = module.split_once(" (\n").expect("a module line").1;
-            assert!(
-                ports.starts_with("    /* verilator lint_off SYNCASYNCNET */\n"),
-                "{module}"
-            );
-            assert!(
-                ports.ends_with("    /* verilator lint_on SYNCASYNCNET */\nendmodule\n"),
-                "{module}"
-            );
-        }
-        assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 2, "{out}");
+        // The register in `Src` that the reset is a bit of.
+        assert!(
+            out.contains(
+                "    /* verilator lint_off SYNCASYNCNET */
+    reg [1:0] r;
+    /* verilator lint_on SYNCASYNCNET */
+"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 1, "{out}");
     }
 
     #[test]
@@ -6052,7 +6835,34 @@ b
     }
 
     #[test]
-    fn a_reset_read_at_an_edge_in_another_module_waives_every_module() {
+    fn a_computed_reset_inside_a_wider_value_is_waived_where_it_is_alone() {
+        // Verilator looks up no bit of `v`, so it reports the slice.
+        let out = verilog(
+            "module M(p: bool, n: bool, a: u<4>, s: bool) -> (y: u<4>, z: bool) {
+                let v = [s, p || !n];
+                #[reset(v[1])]
+                reg r: u<4> = 0;
+                r.next = a;
+                y = r;
+                reg q: bool = false;
+                q.next = v[1];
+                z = q;
+            }",
+        );
+        assert!(
+            out.contains(
+                "    /* verilator lint_off SYNCASYNCNET */
+    wire r_reset = v[1];
+    /* verilator lint_on SYNCASYNCNET */
+"
+            ),
+            "{out}"
+        );
+        assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn a_reset_read_at_an_edge_in_another_module_is_waived_at_the_top_port() {
         // The reset is a port of `Top`, and a register in `Sub` stores it.
         let out = verilog(
             "module Sub(x: bool) -> (y: bool) { reg q: bool = false; q.next = x; y = q; }
@@ -6065,7 +6875,12 @@ b
                 z = Sub(raw);
             }",
         );
-        assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 2, "{out}");
+        let port = "    /* verilator lint_off SYNCASYNCNET */
+    input wire raw,
+    /* verilator lint_on SYNCASYNCNET */
+";
+        assert!(out.contains(port), "{out}");
+        assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 1, "{out}");
 
         // The reset is in `Sub`, and `Top` stores the port it comes from.
         let below = verilog(
@@ -6083,7 +6898,8 @@ b
                 z = q;
             }",
         );
-        assert_eq!(below.matches("lint_off SYNCASYNCNET").count(), 2, "{below}");
+        assert!(below.contains(port), "{below}");
+        assert_eq!(below.matches("lint_off SYNCASYNCNET").count(), 1, "{below}");
 
         // Two instances that each store only their own data.
         let apart = verilog(
@@ -6104,7 +6920,7 @@ b
     }
 
     #[test]
-    fn a_port_as_own_reset_and_data_is_waived_in_the_port_list() {
+    fn a_port_as_own_reset_and_data_is_waived_where_it_is_declared() {
         let out = verilog(
             "module M(a: u<4>, d: u<8>) -> (y: u<8>, z: u<4>) {
                 #[reset(d[0])]
@@ -6120,20 +6936,17 @@ b
         assert!(
             out.contains(
                 "module M (
-    /* verilator lint_off SYNCASYNCNET */
     input wire clk,
     input wire rst,
     input wire [3:0] a,
-    input wire [7:0] d,"
+    /* verilator lint_off SYNCASYNCNET */
+    input wire [7:0] d,
+    /* verilator lint_on SYNCASYNCNET */"
             ),
             "{out}"
         );
         assert!(out.contains("    wire own_reset = d[0];\n"), "{out}");
         assert!(out.contains("    wire [7:0] next = d + 8'd1;\n"), "{out}");
-        assert!(
-            out.ends_with("    /* verilator lint_on SYNCASYNCNET */\nendmodule\n"),
-            "{out}"
-        );
         assert_eq!(out.matches("lint_off SYNCASYNCNET").count(), 1, "{out}");
     }
 
@@ -7295,9 +8108,8 @@ b
             let lines: Vec<&str> = out.lines().map(str::trim).collect();
             let header = lines.iter().position(|line| *line == ");").unwrap();
             let end = lines.len() - 1;
-            // Inside the pragmas for orderings.
-            let opens = lines[header + 3] == "/* verilator lint_off WIDTHCONCAT */";
-            let closes = lines[end - 3] == "/* verilator lint_on WIDTHCONCAT */";
+            let opens = lines[header + 1] == "/* verilator lint_off WIDTHCONCAT */";
+            let closes = lines[end - 1] == "/* verilator lint_on WIDTHCONCAT */";
             assert_eq!(opens, closes, "{out}");
             assert_eq!(out.matches("WIDTHCONCAT").count(), 2 * opens as usize);
             (opens, out)

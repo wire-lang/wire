@@ -6,8 +6,6 @@ module Step__F_5twice_u8__LIMIT_100 (
     input wire [7:0] x,
     output wire [7:0] y
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [7:0] r;
     initial r = 8'd1;
     always @(posedge clk) begin
@@ -18,6 +16,4 @@ module Step__F_5twice_u8__LIMIT_100 (
         end
     end
     assign y = r;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

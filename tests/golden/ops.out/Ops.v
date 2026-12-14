@@ -18,8 +18,6 @@ module Ops (
     output wire [7:0] y7,
     output wire signed [7:0] y8
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     wire [7:0] c_u = $unsigned(c);
     wire [7:0] d_u = $unsigned(d);
     wire y0_t0 = $signed(c_u) < $signed(d_u);
@@ -49,6 +47,4 @@ module Ops (
     assign y6 = (w + v) ^ w >> n ^ ((v << n) - 70'h2aaaaaaaaaaaaaaaaa);
     assign y7 = (w < v) == a[0] ? w[69:62] + a : ~b + 8'd1;
     assign y8 = $signed($unsigned($signed(c_u) >>> n) + (d_u << n));
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

@@ -9,8 +9,6 @@ module Ring (
     output wire [3:0] behind,
     output wire [3:0] wide
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     /* verilator lint_off UNUSEDSIGNAL */
     wire [9:0] bit_t0 = word >> at;
     /* verilator lint_on UNUSEDSIGNAL */
@@ -20,6 +18,4 @@ module Ring (
     assign ahead = ahead_t0 <= at ? at - ahead_t0 : at + step;
     assign behind = at < step ? behind_t0 + 4'ha : behind_t0;
     assign wide = at;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

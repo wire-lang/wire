@@ -1,13 +1,12 @@
 // Count  (async_assert.wire)
 `timescale 1ns / 1ns
 module Count (
-    /* verilator lint_off SYNCASYNCNET */
     input wire clk_pix,
+    /* verilator lint_off SYNCASYNCNET */
     input wire rst_n,
+    /* verilator lint_on SYNCASYNCNET */
     output wire [3:0] y
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [3:0] c;
     initial c = 4'd0;
     always @(posedge clk_pix or negedge rst_n) begin
@@ -31,7 +30,4 @@ module Count (
     end
 `endif
     assign y = c;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

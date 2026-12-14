@@ -1,15 +1,12 @@
 // Pointer::<4, false, Wr>  (src/root.wire)
 `timescale 1ns / 1ns
 module Pointer__A_4__RESET_STOP_false__D_Wr (
-    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     input wire wrst_n,
     input wire inc,
     input wire [4:0] limit,
     output wire stop,
-    /* verilator lint_off SYMRSVDWORD */
     output wire near,
-    /* verilator lint_on SYMRSVDWORD */
     output wire [3:0] addr,
     output wire [4:0] ptr
 );
@@ -45,5 +42,4 @@ module Pointer__A_4__RESET_STOP_false__D_Wr (
     assign near = before_limit;
     assign addr = count[3:0];
     assign ptr = code;
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

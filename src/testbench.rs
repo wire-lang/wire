@@ -269,6 +269,81 @@ fn verilator(directory: &Path, arguments: &[&str]) -> Result<(), String> {
     }
 }
 
+/// What is wrong with the lint waivers of `files`, the Verilog of a design
+/// whose top module is `top`, linted with `stubs`: a report with the
+/// waivers as they are, or a region that waives nothing. A region waives
+/// something if Verilator reports its kind once its two pragmas are
+/// blanked, with or without `SYNTHESIS`. The report may be in a stub, for a
+/// signal that an extern module declares.
+#[cfg(test)]
+pub fn waiver_failures(
+    top: &str,
+    files: &[(String, String)],
+    stubs: &[(String, String)],
+) -> Vec<String> {
+    let lint = |texts: &[(String, String)], defines: &[&str]| {
+        let directory = scratch_directory();
+        let texts = texts.iter().chain(stubs);
+        for (file, text) in texts.clone() {
+            fs::write(directory.join(file), text).unwrap();
+        }
+        let mut arguments = vec!["--lint-only", "-Wall", "--top-module", top];
+        arguments.extend(defines);
+        arguments.extend(texts.map(|(file, _)| file.as_str()));
+        let report = verilator(&directory, &arguments).err().unwrap_or_default();
+        let _ = fs::remove_dir_all(&directory);
+        report
+    };
+    let defines: [&[&str]; 2] = [&[], &["-DSYNTHESIS"]];
+
+    let mut failures: Vec<String> = defines
+        .iter()
+        .map(|defines| lint(files, defines))
+        .filter(|report| !report.is_empty())
+        .collect();
+    if !failures.is_empty() {
+        return failures;
+    }
+
+    for (index, (file, text)) in files.iter().enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        // The kind and line of each `lint_off` whose `lint_on` is below.
+        let mut open: Vec<(&str, usize)> = Vec::new();
+        for (number, line) in lines.iter().enumerate() {
+            let pragma = line.trim().strip_prefix("/* verilator lint_");
+            let pragma = pragma.and_then(|rest| rest.strip_suffix(" */"));
+            match pragma.and_then(|pragma| pragma.split_once(' ')) {
+                Some(("off", kind)) => open.push((kind, number)),
+                Some(("on", kind)) => {
+                    let at = open.iter().rposition(|(other, _)| *other == kind);
+                    let (_, start) = open.remove(at.expect("a `lint_on` follows its `lint_off`"));
+                    let blanked: String = lines
+                        .iter()
+                        .enumerate()
+                        .map(|(at, line)| match at == start || at == number {
+                            true => "\n".to_string(),
+                            false => format!("{line}\n"),
+                        })
+                        .collect();
+                    let mut texts = files.to_vec();
+                    texts[index].1 = blanked;
+                    let prefix = format!("%Warning-{kind}: ");
+                    let reported = defines.iter().any(|defines| {
+                        let report = lint(&texts, defines);
+                        report.lines().any(|line| line.starts_with(&prefix))
+                    });
+                    if !reported {
+                        let line = start + 1;
+                        failures.push(format!("{file}:{line}: the {kind} waiver waives nothing"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    failures
+}
+
 /// Lints `files` with `-Wall`, builds them with `testbench`, and returns
 /// what the simulation prints. Each file is named after its module.
 pub fn run(
@@ -2899,8 +2974,8 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "needs Verilator 5"]
     fn syncasyncnet_waivers_match_verilator() {
-        // Each design gets the waiver exactly when Verilator reports
-        // `SYNCASYNCNET` without it, with or without `SYNTHESIS`.
+        // Each design lints clean, with or without `SYNTHESIS`, and each
+        // waiver in it is at a declaration Verilator reports without it.
         let sources = [
             // An own reset stored by a register: here, below, and above.
             "#[top]
@@ -3127,6 +3202,80 @@ pub(crate) mod tests {
                 #[reset(raw)] reg r: u<4> = 0; r.next = a; y = r;
                 assert raw || r != 15, \"never 15\";
             }",
+            // A computed value at an instance's port, and a slice of a
+            // signed port.
+            "module Sub(x: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                #[reset(x)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = x; z = q;
+            }
+            #[top]
+            module Top(raw: bool, b: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                let s = Sub(raw | b, a); y = s.y; z = s.z;
+            }",
+            "module Sub(x: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                #[reset(x)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = x; z = q;
+            }
+            #[top]
+            module Top(c: s<2>, a: u<4>) -> (y: u<4>, z: bool) {
+                let s = Sub(c[1], a); y = s.y; z = s.z;
+            }",
+            // A computed reset inside a wider value: an array's element,
+            // here, behind another wire, behind another array, below and
+            // above, and an extension.
+            "#[top]
+            module Top(p: bool, n: bool, a: u<4>, s: bool) -> (y: u<4>, z: bool) {
+                let v = [s, p || !n];
+                #[reset(v[1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = v[1]; z = q;
+            }",
+            "#[top]
+            module Top(p: bool, n: bool, a: u<4>, s: bool) -> (y: u<4>, z: bool) {
+                let c = [s, p || !n];
+                let b = c[1];
+                let w = [s, b];
+                #[reset(w[1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = w[1]; z = q;
+            }",
+            "#[top]
+            module Top(p: bool, n: bool, a: u<4>, s: bool) -> (y: u<4>, z: bool) {
+                let e = [s, p || !n];
+                let g = [s, e[1]];
+                #[reset(g[1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = g[1]; z = q;
+            }",
+            "module Src(p: bool, n: bool, s: bool) -> (v: [bool; 2]) { v = [s, p || !n]; }
+            #[top]
+            module Top(p: bool, n: bool, a: u<4>, s: bool) -> (y: u<4>, z: bool) {
+                let v = Src(p, n, s);
+                #[reset(v[1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = v[1]; z = q;
+            }",
+            "module Sub(x: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                #[reset(x)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = x; z = q;
+            }
+            #[top]
+            module Top(p: bool, n: bool, a: u<4>, s: bool) -> (y: u<4>, z: bool) {
+                let v = [s, p || !n];
+                let sub = Sub(v[1], a); y = sub.y; z = sub.z;
+            }",
+            "#[top]
+            module Top(p: bool, n: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                let e = (p || !n) as u<2>;
+                #[reset(e[0])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = e[0]; z = q;
+            }",
+            // A computed reset that is a module's output.
+            "module Src(p: bool, n: bool) -> (g: bool) { g = p || !n; }
+            module Sub(x: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                #[reset(x)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = x; z = q;
+            }
+            #[top]
+            module Top(p: bool, n: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                let sub = Sub(Src(p, n), a); y = sub.y; z = sub.z;
+            }",
             // A reset synchronizer, whose stages are one register.
             "domain F { clock: fclk, reset: frst async high, period_ps: 5_000 }
             #[top]
@@ -3135,53 +3284,134 @@ pub(crate) mod tests {
                 reg c: u<4> @F = 0; c.next = c +% 1; y = c;
             }",
         ];
+        // Extern modules, which Verilator reads as these stubs.
+        let stubs = "/* verilator lint_off DECLFILENAME */
+            `timescale 1ns / 1ns
+            module Ip(input wire x, output reg go);
+                always @(posedge x) go <= ~go;
+            endmodule
+            module Por(input wire clk, output wire clk_out, output reg rst_out);
+                assign clk_out = clk;
+                always @(posedge clk) rst_out <= ~rst_out;
+            endmodule
+            module Wide(input wire x, output reg signed [1:0] go);
+                always @(posedge x) go <= ~go;
+            endmodule\n";
+        let stubs = [("stubs.v".to_string(), stubs.to_string())];
+        let externs = [
+            // An extern output as an own reset and as data.
+            "extern module Ip(x: bool) -> (go: bool);
+            #[top]
+            module Top(c: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                let ip = Ip(c);
+                #[reset(ip.go)] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = ip.go; z = q;
+            }",
+            // A bit of a signed extern output.
+            "extern module Wide(x: bool) -> (go: s<2>);
+            #[top]
+            module Top(c: bool, a: u<4>) -> (y: u<4>, z: bool) {
+                let ip = Wide(c);
+                #[reset(ip.go[1])] reg r: u<4> = 0; r.next = a; y = r;
+                reg q: bool = false; q.next = ip.go[1]; z = q;
+            }",
+            // A reset an extern module sources, read by an assertion.
+            "domain A { clock: aclk, reset: arst async high, period_ps: 7_000 }
+            extern module Por(clk: clock @Sys) -> (clk_out: clock @A, rst_out: reset @A);
+            #[top]
+            module Top(x: u<8> @A) -> (y: u<8> @A) {
+                let por = Por();
+                reg slow: u<8> @A = 0; slow.next = x; y = slow;
+                assert slow != 9, \"slow\";
+            }",
+        ];
         let mut failures = Vec::new();
-        for source in sources {
+        let sources = sources.iter().map(|source| (source, &[][..]));
+        for (source, stubs) in sources.chain(externs.iter().map(|source| (source, &stubs[..]))) {
             let design = compile(SourceId::new(0), source).expect("source compiles");
             let files: Vec<(String, String)> = emit_verilog(&design)
                 .into_iter()
                 .map(|(name, text)| (format!("{name}.v"), text))
                 .collect();
-            let waived = files
-                .iter()
-                .any(|(_, text)| text.contains("lint_off SYNCASYNCNET"));
-            let stripped: Vec<(String, String)> = files
-                .iter()
-                .map(|(file, text)| {
-                    let kept = text.lines().filter(|line| !line.contains(" SYNCASYNCNET "));
-                    (file.clone(), kept.map(|line| format!("{line}\n")).collect())
-                })
-                .collect();
-            let mut reported = false;
-            for defines in [&[][..], &["-DSYNTHESIS"]] {
-                for (texts, as_emitted) in [(&files, true), (&stripped, false)] {
-                    let directory = scratch_directory();
-                    for (file, text) in texts {
-                        fs::write(directory.join(file), text).unwrap();
-                    }
-                    let mut arguments = vec!["--lint-only", "-Wall", "--top-module", "Top"];
-                    arguments.extend(defines);
-                    arguments.extend(texts.iter().map(|(file, _)| file.as_str()));
-                    match verilator(&directory, &arguments) {
-                        Ok(()) => {}
-                        Err(error)
-                            if !as_emitted
-                                && error
-                                    .lines()
-                                    .filter(|line| line.starts_with("%Warning-"))
-                                    .all(|line| line.starts_with("%Warning-SYNCASYNCNET")) =>
-                        {
-                            reported = true;
-                        }
-                        Err(error) => failures.push(format!("{source}\n{error}")),
-                    }
-                    let _ = fs::remove_dir_all(&directory);
-                }
+            for failure in waiver_failures("Top", &files, stubs) {
+                failures.push(format!("{source}\n{failure}"));
             }
-            if reported != waived {
-                failures.push(format!(
-                    "{source}\nwaived: {waived}, reported without the waiver: {reported}"
-                ));
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn constant_ordering_waivers_match_verilator() {
+        // Each line with a comparison Verilator proves constant has the
+        // waiver of its kind, and no other line has one.
+        let bodies = [
+            "y = a < b;",
+            "y = a <= 15;",
+            "y = a > 15;",
+            "y = a < 0;",
+            "y = a >= 0;",
+            "y = a < 15;",
+            "y = a <= 0;",
+            "let k: u<4> = 15; y = a <= k;",
+            "const K: u<4> = 15; y = a <= K;",
+            "y = a <= (b | 15);",
+            "y = (b & 0) <= a;",
+            "y = a < (b & 0);",
+            "y = a < b -% b;",
+            "y = a < (b ^ b);",
+            "y = a <= !(b ^ b);",
+            "y = a < b *% 0;",
+            "y = a < (b >> 3 >> 1);",
+            "y = (b & b) ^ b <= a;",
+            "let k: u<4> = 15; y = a > (if s { k } else { if s { b } else { k } }) & k;",
+            "y = a < (b | b) -% b;",
+            "y = a < 8 *% (b << 1);",
+            "y = a < (if s { b } else { b }) ^ b;",
+            "y = a < [b[1:0], b[3:2]].bits() ^ b;",
+            "y = a <= !(!b ^ b) | 15;",
+            "let z: u<4> = 0; y = (z & 14) <= (b & 0);",
+            "y = (3 +% (b & 14)) < 8 *% (a << 1);",
+            "y = a <= (if s { 15 } else { 15 });",
+            "let k: u<4> = if s { 15 } else { 15 }; y = a <= k;",
+            "y = (if s { a } else { 15 }) <= 15;",
+            "y = a < (if s { b & 0 } else { 0 });",
+            "let k: u<4> = 14; y = a <= k +% 1;",
+            "let k: u<4> = 1; y = a < k -% 1;",
+            "y = (a as u<5>) <= 31;",
+            "y = (a as u<8>) < 16;",
+            "y = a[1:0] <= 3;",
+            "y = [a[0], s].bits() <= 3;",
+            "y = (a <= 15) == (b < 0);",
+            "y = a <= b && b <= 15;",
+            "y = (a & 0) <= (b | 15);",
+            "y = (a & 0) < (b & 0);",
+            "y = (a | 15) < (b | 15);",
+            "let z: u<4> = 0; let k: u<4> = 3; y = z <= k;",
+            "let z: u<4> = 0; let k: u<4> = 15; y = z <= k;",
+            "let z: u<4> = 0; y = z <= a && b < 3;",
+            "reg r: bool = false; r.next = a <= 15; y = r;",
+            "assert a <= 15, \"limited\"; y = s;",
+            "y = c >= -8;",
+            "y = c <= 7;",
+            "y = c < 0;",
+            "y = match a { 0..=7 => true, 8..=15 => false };",
+            "y = match a { 3..=7 => true, _ => false };",
+            "y = match a { 0..=3 => s, 12..=15 => !s, _ => false };",
+        ];
+        let mut failures = Vec::new();
+        for body in bodies {
+            let source = format!(
+                "#[top]
+                module Top(a: u<4>, b: u<4>, s: bool, c: s<4>) -> (y: bool) {{ {body} }}"
+            );
+            let design = compile(SourceId::new(0), &source).expect("source compiles");
+            let files: Vec<(String, String)> = emit_verilog(&design)
+                .into_iter()
+                .map(|(name, text)| (format!("{name}.v"), text))
+                .collect();
+            for failure in waiver_failures("Top", &files, &[]) {
+                failures.push(format!("{body}\n{failure}"));
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));

@@ -7,8 +7,6 @@ module mul_add (
     input wire signed [3:0] c,
     output wire [17:0] out
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [15:0] p_s1;
     reg [16:0] s_s2;
     reg [3:0] c_s1;
@@ -31,6 +29,4 @@ module mul_add (
         c_s3 <= c_s2;
     end
     assign out = {r, $signed(c_s3) < $signed(4'd0)};
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

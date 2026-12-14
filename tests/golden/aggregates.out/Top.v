@@ -15,8 +15,6 @@ module Top (
     output wire [7:0] cmd,
     output wire [3:0] count
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [11:0] acc;
     initial acc = 12'd0;
     wire [3:0] r = p[11:8];
@@ -37,6 +35,4 @@ module Top (
     assign \tagged = {swapped, valid};
     assign cmd = {{1'b0, cmd_t0} < 5'ha ? cmd_t0 : {4{1'bx}}, code[3:0]};
     assign count = acc[11:8];
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

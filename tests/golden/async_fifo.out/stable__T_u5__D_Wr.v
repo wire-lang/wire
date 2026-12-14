@@ -1,7 +1,6 @@
 // stable::<u<5>, Wr>  (<std>/root.wire)
 `timescale 1ns / 1ns
 module stable__T_u5__D_Wr (
-    /* verilator lint_off SYNCASYNCNET */
     input wire wclk,
     input wire wrst_n,
     input wire [4:0] x,
@@ -18,5 +17,4 @@ module stable__T_u5__D_Wr (
         end
     end
     assign y = ~armed | (x == delay_0_y);
-    /* verilator lint_on SYNCASYNCNET */
 endmodule

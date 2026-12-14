@@ -13,8 +13,6 @@ module Top (
     output wire [1:0] kind,
     output wire [1:0] op
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     localparam [1:0] State_Idle = 2'd0;
     localparam [1:0] State_Run = 2'd1;
     localparam [1:0] State_Done = 2'd2;
@@ -51,6 +49,4 @@ module Top (
     assign result = result_t0 == Op_Add ? a + b : result_t0 == Op_Sub ? a - b : a << 1;
     assign kind = a == 8'd0 ? 2'd0 : kind_t0;
     assign op = result_t0;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

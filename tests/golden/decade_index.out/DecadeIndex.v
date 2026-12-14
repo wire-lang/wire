@@ -7,8 +7,6 @@ module DecadeIndex (
     output wire [3:0] count,
     output wire done
 );
-    /* verilator lint_off CMPCONST */
-    /* verilator lint_off UNSIGNED */
     reg [3:0] c;
     initial c = 4'd0;
     wire [3:0] c_t0 = 4'ha - 4'd1;
@@ -21,6 +19,4 @@ module DecadeIndex (
     end
     assign count = c;
     assign done = c == 4'd9;
-    /* verilator lint_on UNSIGNED */
-    /* verilator lint_on CMPCONST */
 endmodule

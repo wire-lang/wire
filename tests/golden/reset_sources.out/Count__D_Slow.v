@@ -1,7 +1,6 @@
 // Count::<Slow>  (reset_sources.wire)
 `timescale 1ns / 1ns
 module Count__D_Slow (
-    /* verilator lint_off SYNCASYNCNET */
     input wire sclk,
     input wire srst_n,
     output wire [3:0] count,
@@ -18,5 +17,4 @@ module Count__D_Slow (
     end
     assign count = c;
     assign async_reset = 1'b0;
-    /* verilator lint_on SYNCASYNCNET */
 endmodule
