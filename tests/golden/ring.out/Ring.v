@@ -15,7 +15,9 @@ module Ring (
     wire [3:0] ahead_t0 = 4'ha - step;
     wire [3:0] behind_t0 = at - step;
     assign \bit = bit_t0[0];
+    /* verilator lint_off UNSIGNED */ // may be constant
     assign ahead = ahead_t0 <= at ? at - ahead_t0 : at + step;
+    /* verilator lint_on UNSIGNED */ // may be constant
     assign behind = at < step ? behind_t0 + 4'ha : behind_t0;
     assign wide = at;
 endmodule

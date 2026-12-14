@@ -28,7 +28,9 @@ module Updown (
         if (!(rst)) begin
             if (c_t0 && !(1'b1 | c_t1)) $error("never below 0");
             if (!c_t0 && c_t4 && !(1'b0 | c_t1)) $error("never below 0");
+            /* verilator lint_off CMPCONST */ // may be constant
             if (!c_t0 && c_t4 && !(c_t5 < 4'hf)) $error("steps down");
+            /* verilator lint_on CMPCONST */ // may be constant
             if (!(~(up & down))) $error("one direction at a time");
         end
     end

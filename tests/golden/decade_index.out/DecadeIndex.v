@@ -14,7 +14,9 @@ module DecadeIndex (
         if (rst) begin
             c <= 4'd0;
         end else begin
+            /* verilator lint_off UNSIGNED */ // may be constant
             c <= en ? (c_t0 <= c ? c - c_t0 : c + 4'd1) : c;
+            /* verilator lint_on UNSIGNED */ // may be constant
         end
     end
     assign count = c;

@@ -1423,11 +1423,11 @@ fn emit_module(
     // its own, and the body prints again, until every line fits. Each print
     // names the temporaries it declares, which the split ones join.
     let owners = owners(module, &printing, &names, &memory_names, &instance_names);
-    let proved = proved_orderings(module, &printing);
     let mut split = HashSet::new();
     let mut wide = HashSet::new();
     let (body, names, taken) = loop {
         let inside = |id: NodeId| nesting.nested[id.0 as usize] && !split.contains(&id);
+        let proved = proved_orderings(module, &printing, &inside);
         let (names, claimed) = temporary_names(
             module,
             &printing,
@@ -3552,42 +3552,70 @@ const LIMITED: char = '\u{1}';
 /// The same for `UNSIGNED`.
 const UNSIGNED: char = '\u{2}';
 
+/// Marks an ordering comparison that Verilator may report as `CMPCONST`.
+const MAYBE_LIMITED: char = '\u{3}';
+
+/// The same for `UNSIGNED`.
+const MAYBE_UNSIGNED: char = '\u{4}';
+
+/// Every mark.
+const MARKS: [char; 4] = [LIMITED, UNSIGNED, MAYBE_LIMITED, MAYBE_UNSIGNED];
+
+/// What follows each pragma of a waiver for a report Verilator may make.
+const MAYBE: &str = " // may be constant";
+
 /// The columns `text` takes once its marks are gone.
 fn columns(text: &str) -> usize {
-    text.len() - text.matches([LIMITED, UNSIGNED]).count()
+    text.len() - text.matches(MARKS).count()
 }
 
 /// Puts each line that holds a marked comparison between the pragmas of
-/// its kinds, indented as the line is, and removes the marks.
+/// its kinds, indented as the line is, and removes the marks. A kind that
+/// the line only may be reported for has `MAYBE` after its pragmas.
 fn waive_orderings(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
-        if !line.contains([LIMITED, UNSIGNED]) {
+        if !line.contains(MARKS) {
             out.push_str(line);
             out.push('\n');
             continue;
         }
-        let kinds = [(LIMITED, "CMPCONST"), (UNSIGNED, "UNSIGNED")];
-        let kinds = kinds.map(|(mark, kind)| line.contains(mark).then_some(kind));
+        let kinds = [
+            (LIMITED, MAYBE_LIMITED, "CMPCONST"),
+            (UNSIGNED, MAYBE_UNSIGNED, "UNSIGNED"),
+        ];
+        let kinds = kinds.map(|(sure, maybe, kind)| match line.contains(sure) {
+            true => Some((kind, "")),
+            false => line.contains(maybe).then_some((kind, MAYBE)),
+        });
         let indent = &line[..line.len() - line.trim_start().len()];
-        for kind in kinds.iter().flatten() {
-            writeln!(out, "{indent}/* verilator lint_off {kind} */").unwrap();
+        for (kind, note) in kinds.iter().flatten() {
+            writeln!(out, "{indent}/* verilator lint_off {kind} */{note}").unwrap();
         }
-        writeln!(out, "{}", line.replace([LIMITED, UNSIGNED], "")).unwrap();
-        for kind in kinds.iter().rev().flatten() {
-            writeln!(out, "{indent}/* verilator lint_on {kind} */").unwrap();
+        writeln!(out, "{}", line.replace(MARKS, "")).unwrap();
+        for (kind, note) in kinds.iter().rev().flatten() {
+            writeln!(out, "{indent}/* verilator lint_on {kind} */{note}").unwrap();
         }
     }
     out
 }
 
-/// Why Verilator proves an unsigned ordering comparison constant.
+/// How sure a report of Verilator's is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Proved {
+enum Report {
+    /// Verilator makes it.
+    Sure,
+    /// Verilator makes it if it folds an operand that could fold.
+    Maybe,
+}
+
+/// What Verilator reports an unsigned ordering comparison as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Proved {
     /// An operand is all ones: `CMPCONST`.
-    Limited,
+    limited: Option<Report>,
     /// An operand is zero and Verilator does not fold the other one: `UNSIGNED`.
-    Unsigned,
+    unsigned: Option<Report>,
 }
 
 /// The bits of a value that are the same whatever the module's ports,
@@ -3601,6 +3629,19 @@ struct Known {
 }
 
 impl Known {
+    /// What is known of a mux from its select and its arms.
+    fn selected(select: &Known, then: &Known, otherwise: &Known) -> Known {
+        match select.full() {
+            true if select.value.is_zero() => otherwise.clone(),
+            true => then.clone(),
+            false => {
+                let agree = then.value.xor(&otherwise.value).not();
+                let mask = then.mask.and(&otherwise.mask).and(&agree);
+                Known::masked(mask, &then.value)
+            }
+        }
+    }
+
     fn none(width: u32) -> Self {
         Self {
             mask: Bits::zero(width),
@@ -3653,9 +3694,15 @@ fn prefix(known: &Known) -> u32 {
 }
 
 /// The unsigned ordering comparisons of `module` that Verilator proves
-/// constant, by node, and why. It finds an operand constant by folding
-/// inside the module, which this does as far as the operators below go.
-fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Proved> {
+/// constant, by node, and why. It folds inside one expression, which this
+/// does as far as the operators below go, and through a declared value that
+/// folds to a constant. Any other declared value it takes as unknown, so
+/// `inside` says which values print inside their reader.
+fn proved_orderings(
+    module: &Module,
+    printing: &Printing,
+    inside: &dyn Fn(NodeId) -> bool,
+) -> HashMap<NodeId, Proved> {
     let mut proved = HashMap::new();
     let orders = |node: &Node| {
         matches!(
@@ -3676,7 +3723,38 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
     // The node each node always equals: what it prints as, a wire's value,
     // or the other operand of an operator that leaves it unchanged.
     let mut same: Vec<NodeId> = printing.canon.clone();
+    // The complement of a node, by the nodes they always equal.
+    let mut inverse: HashMap<NodeId, NodeId> = HashMap::new();
+    // The declared values that are no constant, which Verilator looks no
+    // further into.
+    let mut unknown = vec![false; count];
+    // Whether Verilator could fold each node to a constant: its expression,
+    // down to the declared values it reads, holds a constant, a declared
+    // value that could fold, or the same declared value twice.
+    let mut could = vec![false; count];
+    let repeats = |root: NodeId| {
+        let mut leaves: Vec<NodeId> = Vec::new();
+        let mut pending: Vec<NodeId> = verilog_operands(module, module.node(root).kind).collect();
+        while let Some(operand) = pending.pop() {
+            let canon = printing.canon[operand.0 as usize];
+            let kind = module.node(canon).kind;
+            if matches!(kind, NodeKind::Const(_)) {
+                continue;
+            }
+            if inside(canon) {
+                pending.extend(verilog_operands(module, kind));
+            } else if leaves.contains(&canon) {
+                return true;
+            } else {
+                leaves.push(canon);
+            }
+        }
+        false
+    };
     for &id in &module.order {
+        // What it prints as may equal another node by now.
+        let shown = same[id.0 as usize];
+        same[id.0 as usize] = same[shown.0 as usize];
         let node = module.node(id);
         let width = node.width;
         let of = |operand: NodeId| {
@@ -3691,9 +3769,46 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
             count if count >= width => Known::all(Bits::zero(width)),
             count => Known::masked(ones().shl(count).not(), &Bits::zero(width)),
         };
-        // What the node a node always equals is declared with.
-        let kind = |operand: NodeId| module.node(same[operand.0 as usize]).kind;
+        // What the node a node always equals is computed with, where
+        // Verilator sees that.
+        let kind = |operand: NodeId| {
+            let shown = same[operand.0 as usize];
+            (!unknown[shown.0 as usize]).then(|| module.node(shown).kind)
+        };
+        // An operator that leaves a mux unchanged has Verilator visit the
+        // mux again. Only then does an arm that selects on the same value
+        // again take the same side again.
+        let again = |operand: NodeId| {
+            let Some(NodeKind::Mux {
+                select,
+                mut then,
+                mut otherwise,
+            }) = kind(operand)
+            else {
+                return of(operand);
+            };
+            if let Some(NodeKind::Mux {
+                select: inner,
+                then: taken,
+                ..
+            }) = kind(then)
+                && equal(inner, select)
+            {
+                then = taken;
+            }
+            if let Some(NodeKind::Mux {
+                select: inner,
+                otherwise: taken,
+                ..
+            }) = kind(otherwise)
+                && equal(inner, select)
+            {
+                otherwise = taken;
+            }
+            Known::selected(&of(select), &of(then), &of(otherwise))
+        };
         let mut alias = None;
+        let mut inverts = None;
         let value = match node.kind {
             NodeKind::Const(constant) => Known::all(module.constant(constant).clone()),
             NodeKind::Wire { driver } => {
@@ -3701,9 +3816,7 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
                 of(driver)
             }
             NodeKind::Not(operand) => {
-                if let NodeKind::Not(inner) = kind(operand) {
-                    alias = Some(inner);
-                }
+                inverts = Some(operand);
                 let operand = of(operand);
                 Known::masked(operand.mask.clone(), &operand.value.not())
             }
@@ -3747,11 +3860,11 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
             }
             NodeKind::Concat { high, low } => {
                 // The two halves of one value, put together again.
-                if let NodeKind::Slice { value: upper, lo } = kind(high)
-                    && let NodeKind::Slice {
+                if let Some(NodeKind::Slice { value: upper, lo }) = kind(high)
+                    && let Some(NodeKind::Slice {
                         value: lower,
                         lo: 0,
-                    } = kind(low)
+                    }) = kind(low)
                     && equal(upper, lower)
                     && lo == module.node(low).width
                     && module.node(upper).width == width
@@ -3822,41 +3935,15 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
                 then,
                 otherwise,
             } => {
-                // An arm that selects on the same value again takes the
-                // same side again.
-                let (mut then, mut otherwise) = (then, otherwise);
-                if let NodeKind::Mux {
-                    select: inner,
-                    then: taken,
-                    ..
-                } = kind(then)
-                    && equal(inner, select)
-                {
-                    then = taken;
+                if of(select).full() {
+                    alias = Some(match of(select).value.is_zero() {
+                        true => otherwise,
+                        false => then,
+                    });
+                } else if equal(then, otherwise) {
+                    alias = Some(then);
                 }
-                if let NodeKind::Mux {
-                    select: inner,
-                    otherwise: taken,
-                    ..
-                } = kind(otherwise)
-                    && equal(inner, select)
-                {
-                    otherwise = taken;
-                }
-                let (then_id, otherwise_id) = (then, otherwise);
-                let (select, then, otherwise) = (of(select), of(then), of(otherwise));
-                match select.full() {
-                    true if select.value.is_zero() => otherwise,
-                    true => then,
-                    false => {
-                        if equal(then_id, otherwise_id) {
-                            alias = Some(then_id);
-                        }
-                        let agree = then.value.xor(&otherwise.value).not();
-                        let mask = then.mask.and(&otherwise.mask).and(&agree);
-                        Known::masked(mask, &then.value)
-                    }
-                }
+                Known::selected(&of(select), &of(then), &of(otherwise))
             }
             NodeKind::Binary(op, left, right) => {
                 let (a, b) = (of(left), of(right));
@@ -3865,11 +3952,22 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
                 let bool = |value: Option<bool>| value.map_or_else(|| Known::none(1), Known::bool);
                 match op {
                     BinaryOp::And => {
-                        if a.ones() {
-                            alias = Some(right);
-                        } else if b.ones() || equal(left, right) {
-                            alias = Some(left);
-                        }
+                        let (a, b) = match (a.ones(), b.ones()) {
+                            (true, _) => {
+                                alias = Some(right);
+                                (a, again(right))
+                            }
+                            (_, true) => {
+                                alias = Some(left);
+                                (again(left), b)
+                            }
+                            _ => {
+                                if equal(left, right) {
+                                    alias = Some(left);
+                                }
+                                (a, b)
+                            }
+                        };
                         let zeros = |x: &Known| x.mask.and(&x.value.not());
                         let mask = a.mask.and(&b.mask).or(&zeros(&a)).or(&zeros(&b));
                         Known::masked(mask, &a.value.and(&b.value))
@@ -3878,11 +3976,11 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
                         if a.zero() && op != BinaryOp::Sub =>
                     {
                         alias = Some(right);
-                        b
+                        again(right)
                     }
                     BinaryOp::Or | BinaryOp::Xor | BinaryOp::Add | BinaryOp::Sub if b.zero() => {
                         alias = Some(left);
-                        a
+                        again(left)
                     }
                     BinaryOp::Or => {
                         if equal(left, right) {
@@ -3894,8 +3992,15 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
                     BinaryOp::Xor | BinaryOp::Sub if equal(left, right) => {
                         Known::all(Bits::zero(width))
                     }
-                    BinaryOp::Xor => Known::masked(a.mask.and(&b.mask), &a.value.xor(&b.value)),
-                    BinaryOp::Add if equal(left, right) => low_zeros(1),
+                    BinaryOp::Xor => {
+                        if a.ones() {
+                            inverts = Some(right);
+                        } else if b.ones() {
+                            inverts = Some(left);
+                        }
+                        Known::masked(a.mask.and(&b.mask), &a.value.xor(&b.value))
+                    }
+                    BinaryOp::Add if equal(left, right) && !both => low_zeros(1),
                     BinaryOp::Add | BinaryOp::Sub => {
                         // No carry reaches the low bits that both have.
                         let low = prefix(&a).min(prefix(&b));
@@ -3911,7 +4016,13 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
                     }
                     BinaryOp::Mul if both && sized => Known::all(a.value.mul(&b.value)),
                     // A product ends in the zeros its operands end in.
+                    // A constant factor has Verilator visit the other again.
                     BinaryOp::Mul => {
+                        let (a, b) = match (a.full(), b.full()) {
+                            (true, _) => (a, again(right)),
+                            (_, true) => (again(left), b),
+                            _ => (a, b),
+                        };
                         let zeros = |x: &Known| x.mask.and(&x.value.not());
                         let ends = |x: &Known| prefix(&Known::masked(zeros(x), &ones()));
                         low_zeros(ends(&a).saturating_add(ends(&b)))
@@ -3946,10 +4057,40 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
                             true => (a.ones(), b.zero(), left),
                             false => (b.ones(), a.zero(), right),
                         };
-                        if limited {
-                            proved.insert(id, Proved::Limited);
-                        } else if unsigned && !folded[other.0 as usize] {
-                            proved.insert(id, Proved::Unsigned);
+                        // The operand that is zero for `UNSIGNED`. The other
+                        // one is all ones for `CMPCONST`.
+                        let low = match strict {
+                            true => right,
+                            false => left,
+                        };
+                        // Whether Verilator may find an operand constant
+                        // where this does not, or the other way around.
+                        let plain = |operand: NodeId| {
+                            let shown = module.node(same[operand.0 as usize]);
+                            matches!(shown.kind, NodeKind::Const(_))
+                        };
+                        let may_fold = |operand: NodeId, ones: bool| {
+                            let found = of(operand);
+                            // A constant it is not, whatever Verilator folds.
+                            let other = found.full() && found.ones() != ones;
+                            let canon = printing.canon[operand.0 as usize];
+                            !plain(operand)
+                                && !other
+                                && (could[operand.0 as usize] || (inside(canon) && repeats(canon)))
+                        };
+                        let report = Proved {
+                            limited: match limited {
+                                true => Some(Report::Sure),
+                                false => may_fold(other, true).then_some(Report::Maybe),
+                            },
+                            unsigned: match unsigned {
+                                true if !limited && !folded[other.0 as usize] => Some(Report::Sure),
+                                true => (!plain(other)).then_some(Report::Maybe),
+                                false => may_fold(low, false).then_some(Report::Maybe),
+                            },
+                        };
+                        if report.limited.is_some() || report.unsigned.is_some() {
+                            proved.insert(id, report);
                         }
                         bool(if limited || unsigned || equal(left, right) {
                             Some(!strict)
@@ -3984,10 +4125,21 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
         let is = |operand: NodeId| folded[operand.0 as usize];
         let zero = |operand: NodeId| is(operand) && of(operand).zero();
         let ones = |operand: NodeId| is(operand) && of(operand).ones();
+        let masks = |mask: NodeId, operand: NodeId| {
+            let shown = same[operand.0 as usize];
+            is(mask)
+                && !unknown[shown.0 as usize]
+                && matches!(
+                    module.node(shown).kind,
+                    NodeKind::Mux { then, otherwise, .. } if is(then) && is(otherwise)
+                )
+        };
         // Whether one operand, or two equal ones, decide the value.
         let decided = match node.kind {
             NodeKind::Const(_) => true,
             NodeKind::Binary(op, left, right) => match op {
+                // Verilator moves a constant mask into a mux of constants.
+                BinaryOp::And if masks(left, right) || masks(right, left) => true,
                 BinaryOp::And | BinaryOp::Mul => zero(left) || zero(right),
                 BinaryOp::Or => ones(left) || ones(right),
                 BinaryOp::Add => false,
@@ -4029,10 +4181,35 @@ fn proved_orderings(module: &Module, printing: &Printing) -> HashMap<NodeId, Pro
         let constant = operands.peek().is_some() && operands.all(is);
         let folds = value.full() && (decided || constant);
 
-        if let Some(alias) = alias
-            && same[id.0 as usize] == id
-        {
-            same[id.0 as usize] = same[alias.0 as usize];
+        // A declared value that is no constant is all Verilator sees of it.
+        let canon = printing.canon[id.0 as usize];
+        let declared = !inside(canon) && !matches!(node.kind, NodeKind::Const(_));
+        could[id.0 as usize] = matches!(node.kind, NodeKind::Const(_))
+            || value.full()
+            || verilog_operands(module, node.kind).any(|operand| could[operand.0 as usize])
+            || (declared && repeats(canon));
+        if declared && !value.full() {
+            same[id.0 as usize] = canon;
+            unknown[id.0 as usize] = true;
+            unknown[canon.0 as usize] = true;
+            known[id.0 as usize] = Some(Known::none(width));
+            continue;
+        }
+
+        if same[id.0 as usize] == id {
+            if let Some(operand) = inverts {
+                let operand = same[operand.0 as usize];
+                match inverse.get(&operand) {
+                    Some(&complement) => alias = Some(complement),
+                    None => {
+                        inverse.insert(operand, id);
+                        inverse.insert(id, operand);
+                    }
+                }
+            }
+            if let Some(alias) = alias {
+                same[id.0 as usize] = same[alias.0 as usize];
+            }
         }
         known[id.0 as usize] = Some(value);
         folded[id.0 as usize] = folds;
@@ -4600,14 +4777,20 @@ impl<'p> Printer<'p> {
             NodeKind::Binary(op, left, right) => {
                 let mut printed = infix(Infix::of(op), self.value(left), self.value(right));
                 // Verilator folds a comparison of two literals before it reports.
-                let mark = match self.proved.get(&id) {
-                    Some(Proved::Limited) if self.literal(left) && self.literal(right) => None,
-                    Some(Proved::Limited) => Some(LIMITED),
-                    Some(Proved::Unsigned) => Some(UNSIGNED),
-                    None => None,
-                };
-                if let Some(mark) = mark {
-                    printed.text.insert(0, mark);
+                if let Some(proved) = self.proved.get(&id)
+                    && !(self.literal(left) && self.literal(right))
+                {
+                    let marks = [
+                        (proved.limited, LIMITED, MAYBE_LIMITED),
+                        (proved.unsigned, UNSIGNED, MAYBE_UNSIGNED),
+                    ];
+                    for (report, sure, maybe) in marks {
+                        match report {
+                            Some(Report::Sure) => printed.text.insert(0, sure),
+                            Some(Report::Maybe) => printed.text.insert(0, maybe),
+                            None => {}
+                        }
+                    }
                 }
                 printed
             }
@@ -5106,10 +5289,19 @@ endmodule
             let out = verilog(&format!(
                 "module M(a: u<4>, b: u<4>, s: bool, c: s<4>) -> (y: bool) {{ {body} }}"
             ));
+            // A `?` follows a kind that the line only may be reported for.
             let kinds = ["CMPCONST", "UNSIGNED"];
-            let kinds: Vec<&str> = kinds
+            let kinds: Vec<String> = kinds
                 .into_iter()
-                .filter(|kind| out.contains(&format!("lint_off {kind}")))
+                .filter_map(|kind| {
+                    let sure = out.contains(&format!("lint_off {kind} */\n"));
+                    let maybe = out.contains(&format!("lint_off {kind} */{MAYBE}\n"));
+                    match (sure, maybe) {
+                        (true, _) => Some(kind.to_string()),
+                        (false, true) => Some(format!("{kind}?")),
+                        (false, false) => None,
+                    }
+                })
                 .collect();
             kinds.join(" ")
         };
@@ -5127,6 +5319,28 @@ endmodule
             ("y = a < (b | b) -% b;", "UNSIGNED"),
             ("y = a < 8 *% (b << 1);", "UNSIGNED"),
             ("y = a < (if s { b } else { b }) ^ b;", "UNSIGNED"),
+            // Two copies of a value that equals another one.
+            ("let z: u<4> = 0; y = a < (z ^ b) -% (z ^ b);", "UNSIGNED"),
+            // A declared value that is no constant is unknown.
+            ("let w = b ^ 0; y = a < (w ^ b);", "UNSIGNED?"),
+            ("let w = b & 0; y = a < w;", "UNSIGNED"),
+            ("let k: u<4> = 15; y = a <= k +% k +% 1;", "CMPCONST"),
+            ("y = b -% !(b ^ 15) <= a;", "UNSIGNED"),
+            // A mux on the same condition again, alone and behind `*`.
+            (
+                "y = a < (if s { if s { 0 } else { b } } else { 0 });",
+                "UNSIGNED?",
+            ),
+            (
+                "y = (if s { if s { 0 } else { b } } else { 0 }) *% 7 <= a;",
+                "UNSIGNED",
+            ),
+            // A constant mask on a mux of constants makes both sides constant.
+            (
+                "let z: u<4> = 0; y = z <= (if s { z } else { 8 }) & 7;",
+                "UNSIGNED?",
+            ),
+            ("y = a < (if s { 0 } else { 8 }) & 7;", "UNSIGNED"),
             (
                 "let k: u<4> = 15; y = a > (if s { k } else { if s { b } else { k } }) & k;",
                 "CMPCONST",
@@ -5138,8 +5352,15 @@ endmodule
             ("y = (a as u<5>) <= 31;", "CMPCONST"),
             ("y = (a <= 15) == (b < 0);", "CMPCONST UNSIGNED"),
             // Both hold, or both operands are constant.
-            ("y = (a & 0) <= (b | 15);", "CMPCONST"),
-            ("y = (a & 0) < (b & 0);", ""),
+            ("y = (a & 0) <= (b | 15);", "CMPCONST UNSIGNED?"),
+            ("y = (a & 0) < (b & 0);", "UNSIGNED?"),
+            // An operand that could fold, and operands that cannot.
+            ("y = a +% 1 < b;", "CMPCONST?"),
+            ("y = a < b -% b;", "UNSIGNED"),
+            ("y = a < (b ^ a) -% b;", "UNSIGNED?"),
+            ("y = a < (b ^ a);", ""),
+            ("y = a < b;", ""),
+            ("y = a < 9;", ""),
             ("let z: u<4> = 0; let k: u<4> = 3; y = z <= k;", ""),
             // Not at the end of the range, and signed.
             ("y = a < 15;", ""),

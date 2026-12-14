@@ -307,7 +307,9 @@ pub fn waiver_failures(
 
     for (index, (file, text)) in files.iter().enumerate() {
         let lines: Vec<&str> = text.lines().collect();
-        // The kind and line of each `lint_off` whose `lint_on` is below.
+        // The kind and line of each `lint_off` whose `lint_on` is below. A
+        // pragma that a comment follows is for a report Verilator may make,
+        // and is no pragma here.
         let mut open: Vec<(&str, usize)> = Vec::new();
         for (number, line) in lines.iter().enumerate() {
             let pragma = line.trim().strip_prefix("/* verilator lint_");
@@ -3399,6 +3401,86 @@ pub(crate) mod tests {
         assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     }
 
+    /// A module of `count` unsigned orderings over random operands built
+    /// from ports, constants, and operators that fold: a mux, a complement,
+    /// and one operand used twice.
+    fn random_orderings(seed: u64, count: usize) -> String {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as usize % below
+        };
+        fn operand(next: &mut dyn FnMut(usize) -> usize, depth: usize) -> String {
+            if depth == 0 || next(4) == 0 {
+                let leaves = ["a", "b", "c", "k0", "k15", "k0", "k15", "k7"];
+                return leaves[next(leaves.len())].to_string();
+            }
+            let twice = ["&", "|", "^", "-%"];
+            match next(9) {
+                0 => {
+                    let select = ["s", "t"][next(2)];
+                    let then = operand(next, depth - 1);
+                    let otherwise = operand(next, depth - 1);
+                    format!("(if {select} {{ {then} }} else {{ {otherwise} }})")
+                }
+                1 => format!("(!{})", operand(next, depth - 1)),
+                2 => {
+                    let both = operand(next, depth - 1);
+                    format!("({both} {} {both})", twice[next(twice.len())])
+                }
+                op => {
+                    let op = ["&", "|", "^", "+%", "-%", "*%"][op - 3];
+                    let left = operand(next, depth - 1);
+                    format!("({left} {op} {})", operand(next, depth - 1))
+                }
+            }
+        }
+
+        let outputs: Vec<String> = (0..count).map(|index| format!("y{index}: bool")).collect();
+        let mut source = format!(
+            "#[top]
+            module Top(a: u<4>, b: u<4>, c: u<4>, s: bool, t: bool) -> ({}) {{
+                let k0: u<4> = 0;
+                let k15: u<4> = 15;
+                let k7: u<4> = 7;\n",
+            outputs.join(", ")
+        );
+        for index in 0..count {
+            let left = operand(&mut next, 3);
+            let op = ["<", "<=", ">", ">="][next(4)];
+            let right = operand(&mut next, 3);
+            source.push_str(&format!("y{index} = {left} {op} {right};\n"));
+        }
+        source.push('}');
+        source
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn random_orderings_lint_clean() {
+        // Whatever Verilator folds, each comparison it reports is waived.
+        let mut failures = Vec::new();
+        for seed in 0..40 {
+            let source = random_orderings(seed, 40);
+            let design = compile(SourceId::new(0), &source).expect("source compiles");
+            let directory = scratch_directory();
+            let files = emit_verilog(&design);
+            let mut arguments = vec!["--lint-only", "-Wall", "--top-module", "Top"];
+            let names: Vec<String> = files.iter().map(|(name, _)| format!("{name}.v")).collect();
+            for (name, (_, text)) in names.iter().zip(&files) {
+                fs::write(directory.join(name), text).unwrap();
+                arguments.push(name);
+            }
+            if let Err(report) = verilator(&directory, &arguments) {
+                failures.push(format!("seed {seed}:\n{report}"));
+            }
+            let _ = fs::remove_dir_all(&directory);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    }
+
     #[test]
     #[ignore = "needs Verilator 5"]
     fn constant_ordering_waivers_match_verilator() {
@@ -3423,6 +3505,15 @@ pub(crate) mod tests {
             "y = a < b *% 0;",
             "y = a < (b >> 3 >> 1);",
             "y = (b & b) ^ b <= a;",
+            "let z: u<4> = 0; y = a < (z ^ b) -% (z ^ b);",
+            "let w = b ^ 0; y = a < (w ^ b);",
+            "let w = b & 0; y = a < w;",
+            "let k: u<4> = 15; y = a <= k +% k +% 1;",
+            "y = b -% !(b ^ 15) <= a;",
+            "y = a < (if s { if s { 0 } else { b } } else { 0 });",
+            "y = (if s { if s { 0 } else { b } } else { 0 }) *% 7 <= a;",
+            "let z: u<4> = 0; y = z <= (if s { z } else { 8 }) & 7;",
+            "y = a < (if s { 0 } else { 8 }) & 7;",
             "let k: u<4> = 15; y = a > (if s { k } else { if s { b } else { k } }) & k;",
             "y = a < (b | b) -% b;",
             "y = a < 8 *% (b << 1);",

@@ -21,7 +21,9 @@ module Fifo (
     wire [7:0] words_rdata = words[words_raddr];
     wire pop = dst_ready & dst_valid;
     wire [1:0] head_t0 = 2'd3 - 2'd1;
+    /* verilator lint_off UNSIGNED */ // may be constant
     wire [1:0] head_t1 = pop ? (head_t0 <= head ? head - head_t0 : head + 2'd1) : head;
+    /* verilator lint_on UNSIGNED */ // may be constant
     wire push = src_valid & src_ready;
     always @(posedge clk) begin
         if (rst) begin
@@ -30,7 +32,9 @@ module Fifo (
             count <= 2'd0;
         end else begin
             head <= head_t1;
+            /* verilator lint_off UNSIGNED */ // may be constant
             tail <= push ? (head_t0 <= tail ? tail - head_t0 : tail + 2'd1) : tail;
+            /* verilator lint_on UNSIGNED */ // may be constant
             count <= push & ~pop ? count + 2'd1 : pop & ~push ? count - 2'd1 : count;
         end
     end

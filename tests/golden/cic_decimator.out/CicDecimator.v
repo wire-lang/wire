@@ -22,7 +22,9 @@ module CicDecimator (
     wire [15:0] input_tdata_u = $unsigned(input_tdata);
     wire [17:0] output_tdata_t0 = diffs[35:18];
     wire take = input_tvalid & input_tready;
+    /* verilator lint_off CMPCONST */ // may be constant
     wire more = (cycle < 2'd1) & ((rate == 2'd0) | ({1'b0, cycle} + {1'b0, 2'd1} < {1'b0, rate}));
+    /* verilator lint_on CMPCONST */ // may be constant
     wire [17:0] sums_t0 = sums[17:0];
     wire [17:0] sums_t1 = sums[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
