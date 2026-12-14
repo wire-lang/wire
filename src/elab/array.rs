@@ -2,7 +2,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, ExprKind};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, Contents, NodeId, NodeKind, ShiftKind};
+use crate::ir::{BinaryOp, Contents, Label, NodeId, NodeKind, ShiftKind};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -218,6 +218,10 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> Value {
         match position {
+            Position::Fixed(index) if value.ty.as_array().is_some() => {
+                let lo = index * element.width();
+                self.part_read(value, lo, element, &index.to_string(), Label::Element, span)
+            }
             Position::Fixed(index) => self.slice(value, index * element.width(), element, span),
             Position::Dynamic(index) => {
                 let amount = self.scale(index, element.width(), span);

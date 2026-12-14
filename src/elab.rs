@@ -1941,6 +1941,7 @@ fn lower<'a>(
             signed: ty.is_signed(),
             domain: input.domain.known(),
             limits: ty.limits(0),
+            layout: ty.layout(),
         });
     }
 
@@ -2064,6 +2065,7 @@ fn lower<'a>(
             domain: slot.domain,
             driver: None,
             reset: false,
+            layout: slot.signal.wire.ty.layout(),
         });
         placeholder.summary.push((0..inputs.len()).collect());
         placeholder.reset_summary.push(Vec::new());
@@ -2211,6 +2213,7 @@ fn lower<'a>(
             domain,
             driver: Some(driver),
             reset,
+            layout: signal.wire.ty.layout(),
         });
     }
 

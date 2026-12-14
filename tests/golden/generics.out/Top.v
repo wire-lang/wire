@@ -5,6 +5,9 @@ module Top (
     input wire [7:0] a,
     input wire [7:0] b,
     input wire en,
+    // s: Pair<u<8>, u<8>>
+    //   [15:8] hi
+    //   [7:0] lo
     output wire [15:0] s,
     output wire [8:0] w,
     output wire [7:0] m,

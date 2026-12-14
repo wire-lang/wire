@@ -2,10 +2,18 @@
 `timescale 1ns / 1ns
 module ColorConvert (
     input wire pix_clk,
+    // pixel: Rgb
+    //   [23:16] r
+    //   [15:8] g
+    //   [7:0] b
     input wire [23:0] pixel,
     input wire valid,
     input wire hsync,
     input wire vsync,
+    // out_pixel: YCbCr
+    //   [23:16] y
+    //   [15:8] cb
+    //   [7:0] cr
     output wire [23:0] out_pixel,
     output wire out_valid,
     output wire out_hsync,

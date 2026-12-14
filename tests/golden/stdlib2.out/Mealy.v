@@ -3,6 +3,9 @@
 module Mealy (
     input wire clk,
     input wire rst,
+    // x: (bool, bool)
+    //   [1] 0
+    //   [0] 1
     input wire [1:0] x,
     output wire y
 );

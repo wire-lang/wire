@@ -50,13 +50,39 @@ pub struct Enum {
     pub variants: Vec<(Symbol, Bits)>,
 }
 
-/// What a node is to an enum. No backend's meaning depends on it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// What a node is to an enum, or which part of a value it selects. No
+/// backend's meaning depends on it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Label {
     /// A `Const` holding the tag of a variant.
     Variant { enumeration: EnumId, variant: u32 },
     /// A `Slice` selecting the tag of a value of the enum.
     Tag(EnumId),
+    /// A `Slice` selecting a field of a struct or an element of a tuple,
+    /// by the path to it from the value the `Slice` reads: names and
+    /// indices joined with `_`, as in `inner_a` or `1_a`.
+    Field(Symbol),
+    /// A `Slice` selecting the element of an array at a constant index, by
+    /// the path to it.
+    Element(Symbol),
+}
+
+/// The fields of a port's struct or tuple type, for the Verilog output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Layout {
+    /// The type as messages name it.
+    pub ty: String,
+    /// Every field that is no struct or tuple itself, from the top bits down.
+    pub fields: Vec<LayoutField>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutField {
+    /// Its name, with the path to it inside nested fields: `in.a`.
+    pub name: String,
+    /// Its lowest bit in the port.
+    pub lo: u32,
+    pub width: u32,
 }
 
 impl Design {
@@ -856,6 +882,8 @@ pub struct Port {
     pub domain: DomainId,
     /// The parts of its type that not every bit pattern is a value of.
     pub limits: Vec<Limit>,
+    /// The fields of its type, if it is a struct or a tuple.
+    pub layout: Option<Layout>,
 }
 
 /// A part of a value whose bits must hold one of the part type's values.
@@ -907,6 +935,8 @@ pub struct Output {
     /// Whether it is a `reset @domain` output, whose driver holds the
     /// level of `domain`'s reset.
     pub reset: bool,
+    /// The fields of its type, if it is a struct or a tuple.
+    pub layout: Option<Layout>,
 }
 
 impl Output {
@@ -976,7 +1006,8 @@ pub struct Node {
     pub domain: Option<DomainId>,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,
-    /// What it is to an enum, which only names things in the Verilog output.
+    /// What it is to an enum or which part it selects, which only names
+    /// things in the Verilog output.
     pub label: Option<Label>,
 }
 

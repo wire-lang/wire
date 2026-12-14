@@ -567,6 +567,7 @@ impl Builder<'_> {
                     domain: self.nodes[node.0 as usize].domain.unwrap_or(domain),
                     driver: Some(node),
                     reset: false,
+                    layout: None,
                 }
             })
             .collect();
@@ -678,6 +679,7 @@ impl Generator {
                 signed: self.rng.chance(20),
                 domain: DomainId(self.rng.below(self.domains.len()) as u32),
                 limits: Vec::new(),
+                layout: None,
             })
             .collect()
     }

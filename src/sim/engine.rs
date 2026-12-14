@@ -2071,6 +2071,7 @@ mod tests {
                         signed: false,
                         domain: DomainId(0),
                         limits: Vec::new(),
+                        layout: None,
                     })
                     .collect(),
                 outputs: Vec::new(),

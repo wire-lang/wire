@@ -245,6 +245,7 @@ pub(super) fn lower_extern<'a>(
             signed: input.ty.is_signed(),
             domain: input.domain.known(),
             limits: input.ty.limits(0),
+            layout: input.ty.layout(),
         })
         .collect();
     let outputs: Vec<Output> = ports
@@ -258,6 +259,7 @@ pub(super) fn lower_extern<'a>(
             domain: output.domain.known(),
             driver: None,
             reset: false,
+            layout: output.ty.layout(),
         })
         .collect();
     let inouts = ports

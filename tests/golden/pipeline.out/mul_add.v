@@ -5,6 +5,9 @@ module mul_add (
     input wire [7:0] a,
     input wire [7:0] b,
     input wire signed [3:0] c,
+    // out: Sample
+    //   [17:1] sum
+    //   [0] neg
     output wire [17:0] out
 );
     reg [15:0] p_s1;

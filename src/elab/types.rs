@@ -5,7 +5,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, GenericArg, TypeKind};
 use crate::bits::Bits;
-use crate::ir::{DomainId, Limit};
+use crate::ir::{DomainId, Layout, LayoutField, Limit};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -393,6 +393,41 @@ impl Ty {
                 }]
             }
             _ => Vec::new(),
+        }
+    }
+
+    /// The fields of a struct or tuple type, for a port of it.
+    pub fn layout(self) -> Option<Layout> {
+        self.parts()?;
+        let mut fields = Vec::new();
+        self.layout_fields("", 0, &mut fields);
+        Some(Layout {
+            ty: self.to_string(),
+            fields,
+        })
+    }
+
+    /// Adds the fields of a value of this type at bit `lo`, each named
+    /// `path` and its own name. Any type but a struct or tuple is one field.
+    fn layout_fields(self, path: &str, lo: u32, fields: &mut Vec<LayoutField>) {
+        let Some(parts) = self.parts() else {
+            fields.push(LayoutField {
+                name: path.to_string(),
+                lo,
+                width: self.width(),
+            });
+            return;
+        };
+        for (index, part) in parts.into_iter().enumerate() {
+            let name = match &part.name {
+                Some(name) => name.to_string(),
+                None => index.to_string(),
+            };
+            let path = match path.is_empty() {
+                true => name,
+                false => format!("{path}.{name}"),
+            };
+            part.ty.layout_fields(&path, lo + part.lo, fields);
         }
     }
 

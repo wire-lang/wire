@@ -8,7 +8,7 @@ use num_bigint::{BigInt, BigUint, Sign};
 use crate::bits::Bits;
 use crate::ir::{
     AssertionKind, BinaryOp, Clocking, Contents, Design, Domain, DomainId, Edge, EnumId, Extern,
-    Init, Label, Memory, Module, ModuleId, Node, NodeId, NodeKind, Param, ReadDuringWrite,
+    Init, Label, Layout, Memory, Module, ModuleId, Node, NodeId, NodeKind, Param, ReadDuringWrite,
     ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind, Signal, loop_suffix,
 };
 use crate::lexer::Symbol;
@@ -803,13 +803,13 @@ fn emit_module(
     let flopped_reset = |clocking: Clocking| {
         clocking.signal == Signal::Reset && waivers.resets.contains(&clocking.domain)
     };
-    let mut ports: Vec<(String, bool, bool, &Symbol)> = Vec::new();
+    let mut ports: Vec<(String, bool, bool, &Symbol, Option<&Layout>)> = Vec::new();
 
     for clocking in module.clock_ports() {
         let name = clocking_name(design, clocking);
         let declaration = format!("input wire {}", ident(name));
         let flopped = waivers.top && flopped_reset(clocking);
-        ports.push((declaration, unread(clocking), flopped, name));
+        ports.push((declaration, unread(clocking), flopped, name, None));
     }
 
     for (index, (port, &unread)) in module.inputs.iter().zip(&unread_inputs).enumerate() {
@@ -824,6 +824,7 @@ fn emit_module(
             unread,
             flopped.inputs.contains(&index),
             &port.name,
+            port.layout.as_ref(),
         ));
     }
 
@@ -839,12 +840,13 @@ fn emit_module(
             false,
             flopped.outputs.contains(&index),
             &output.name,
+            output.layout.as_ref(),
         ));
     }
 
     for inout in &module.inouts {
         let declaration = format!("inout wire {}{}", range(inout.width), ident(&inout.name));
-        ports.push((declaration, false, false, &inout.name));
+        ports.push((declaration, false, false, &inout.name, None));
     }
 
     match module.file.as_str().is_empty() {
@@ -854,7 +856,19 @@ fn emit_module(
     writeln!(out, "{TIMESCALE}").unwrap();
     writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
 
-    for (index, (port, unread, flopped, name)) in ports.iter().enumerate() {
+    for (index, (port, unread, flopped, name, layout)) in ports.iter().enumerate() {
+        // The fields of a struct or tuple port, which the vector hides.
+        if let Some(layout) = layout {
+            writeln!(out, "    // {name}: {}", layout.ty).unwrap();
+            for field in &layout.fields {
+                let bits = match field.width {
+                    1 => format!("[{}]", field.lo),
+                    width => format!("[{}:{}]", field.lo + width - 1, field.lo),
+                };
+                writeln!(out, "    //   {bits} {}", field.name).unwrap();
+            }
+        }
+
         // An escaped name's terminating space is redundant before a line break.
         let line = if index + 1 == ports.len() {
             port.trim_end().to_string()
@@ -960,6 +974,15 @@ fn emit_module(
     let mut nesting = nesting(design, module, &literals, &printing);
     for tag in &enums.tags {
         nesting.nested[tag.0 as usize] = false;
+    }
+
+    // The fields and elements of named values are named after them, and
+    // each such field is a `wire`.
+    let parts = part_names(module, &printing, &names);
+    for (index, part) in parts.iter().enumerate() {
+        if matches!(part, Some((_, true))) {
+            nesting.nested[index] = false;
+        }
     }
 
     // Each instance as it prints, with the conversion wires of its signed
@@ -1435,6 +1458,7 @@ fn emit_module(
             &bases,
             &owners,
             &inside,
+            &parts,
             &names,
             taken.clone(),
         );
@@ -1865,8 +1889,57 @@ fn owners(
     owners
 }
 
+/// The name of each part of a named value, and whether it is a field: a
+/// `Slice` that a field or element label names, whose operand prints as a
+/// name that is no temporary's. A part that a named wire or an output takes
+/// has none. Of the labelled nodes that print as one, the first names it.
+fn part_names(
+    module: &Module,
+    printing: &Printing,
+    names: &[Option<String>],
+) -> Vec<Option<(String, bool)>> {
+    let count = module.nodes.len();
+    let mut labels: Vec<Option<&Label>> = vec![None; count];
+    for (index, node) in module.nodes.iter().enumerate() {
+        let canon = printing.canon[index].0 as usize;
+        if let Some(label @ (Label::Field(_) | Label::Element(_))) = &node.label
+            && labels[canon].is_none()
+            && matches!(module.nodes[canon].kind, NodeKind::Slice { .. })
+        {
+            labels[canon] = Some(label);
+        }
+    }
+
+    let part = |index: usize| {
+        let label = labels[index]?;
+        let NodeKind::Slice { value, .. } = module.nodes[index].kind else {
+            return None;
+        };
+        if names[index].is_some()
+            || printing.taker[index].is_some()
+            || printing.assigned[index].is_some()
+        {
+            return None;
+        }
+
+        // The name the value prints as, without its escape.
+        let shown = printing.shown(value).0 as usize;
+        let base = match printing.assigned[shown] {
+            Some(output) => module.outputs[output].name.as_str(),
+            None => unescaped(names[shown].as_deref()?),
+        };
+        match label {
+            Label::Field(path) => Some((format!("{base}_{path}"), true)),
+            Label::Element(path) => Some((format!("{base}_{path}"), false)),
+            _ => unreachable!("only fields and elements are kept"),
+        }
+    };
+    (0..count).map(part).collect()
+}
+
 /// Every node's name: `names` where it has one, the output's name for a
-/// temporary an output takes, `<owner>_t<k>` for a temporary the body
+/// temporary an output takes, the part's name for a part of a named value
+/// the body declares, `<owner>_t<k>` for any other temporary the body
 /// declares while `inside` says which temporaries print inside their
 /// readers, or `_t<k>` for one without an owner, and nothing for any other
 /// node. `k` counts in node order, per owner. Returns the
@@ -1879,6 +1952,7 @@ fn temporary_names(
     bases: &[bool],
     owners: &Owners,
     inside: &dyn Fn(NodeId) -> bool,
+    parts: &[Option<(String, bool)>],
     names: &[Option<String>],
     mut taken: HashSet<String>,
 ) -> (Vec<String>, HashSet<String>) {
@@ -1911,6 +1985,10 @@ fn temporary_names(
             };
         if !declared {
             all.push(String::new());
+            continue;
+        }
+        if let Some((part, _)) = &parts[index] {
+            all.push(generated(&mut taken, part.clone()));
             continue;
         }
         let base = match owners.of[index] {
@@ -9605,5 +9683,223 @@ b
         }
         assert!(waived(&out, "input wire [3:0] a,"), "bits 3:2: {out}");
         assert!(!waived(&out, "input wire [7:0] d,"), "{out}");
+    }
+
+    const PARTS: &str = "struct In { a: u<4>, b: u<4> }
+        struct S { rd: u<4>, k: bool, inner: In }";
+
+    #[test]
+    fn a_field_of_a_named_value_is_a_wire_named_after_it() {
+        let out = verilog(&format!(
+            "{PARTS}
+            module M(s: S, t: (u<4>, bool)) -> (y: u<4>, z: u<4>) {{
+                reg instr: S = S {{ rd: 0, k: false, inner: In {{ a: 0, b: 0 }} }};
+                instr.next = s;
+                y = if instr.k {{ instr.rd }} else {{ instr.inner.b }};
+                z = if t.1 {{ t.0 }} else {{ 0 }};
+            }}"
+        ));
+        for line in [
+            "wire instr_k = instr[8];",
+            "wire [3:0] instr_rd = instr[12:9];",
+            "wire [3:0] instr_inner_b = instr[3:0];",
+            "wire t_1 = t[0];",
+            "wire [3:0] t_0 = t[4:1];",
+            "assign y = instr_k ? instr_rd : instr_inner_b;",
+            "assign z = t_1 ? t_0 : 4'd0;",
+        ] {
+            assert!(out.contains(line), "{line}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_field_wire_yields_a_written_name() {
+        let out = verilog(&format!(
+            "{PARTS}
+            module M(s: S, a: u<4>) -> (y: u<4>) {{
+                let s_rd = a +% 1;
+                y = s.rd +% s_rd;
+            }}"
+        ));
+        assert!(out.contains("wire [3:0] s_rd = a + 4'd1;"), "{out}");
+        assert!(out.contains("wire [3:0] s_rd_1 = s[12:9];"), "{out}");
+        assert!(out.contains("assign y = s_rd_1 + s_rd;"), "{out}");
+    }
+
+    #[test]
+    fn a_field_and_a_bit_range_over_its_bits_are_one_wire() {
+        let out = verilog(&format!(
+            "{PARTS}
+            module M(s: S) -> (y: u<4>, z: u<4>) {{
+                y = s.bits()[12:9] +% 1;
+                z = s.rd +% 2;
+            }}"
+        ));
+        assert!(out.contains("wire [3:0] s_rd = s[12:9];"), "{out}");
+        assert!(out.contains("assign y = s_rd + 4'd1;"), "{out}");
+        assert!(out.contains("assign z = s_rd + 4'd2;"), "{out}");
+    }
+
+    #[test]
+    fn a_field_that_a_named_wire_or_an_output_takes_has_their_name() {
+        let out = verilog(&format!(
+            "{PARTS}
+            module M(s: S) -> (y: u<4>, z: u<4>, f: In, g: u<4>) {{
+                let named = s.inner;
+                y = named.a;
+                z = s.inner.b +% 1;
+                f = s.inner;
+                g = s.rd;
+            }}"
+        ));
+        assert!(out.contains("wire [7:0] named = s[7:0];"), "{out}");
+        assert!(out.contains("assign y = named[7:4];"), "{out}");
+        assert!(out.contains("wire [3:0] s_inner_b = s[3:0];"), "{out}");
+        assert!(out.contains("assign z = s_inner_b + 4'd1;"), "{out}");
+        assert!(out.contains("assign f = named;"), "{out}");
+        assert!(out.contains("assign g = s[12:9];"), "{out}");
+        assert!(!out.contains("s_inner ="), "{out}");
+    }
+
+    #[test]
+    fn an_element_of_a_named_array_is_named_where_it_is_a_wire() {
+        let out = verilog(
+            "struct In { a: u<4>, b: u<4> }
+            module M(taps: [u<4>; 4], pairs: [In; 2]) -> (y: u<4>, z: u<4>, w: u<4>) {
+                y = taps[1] +% taps[2] +% taps[2];
+                z = taps[3];
+                w = pairs[1].a +% 1;
+            }",
+        );
+        assert!(out.contains("wire [3:0] taps_2 = taps[11:8];"), "{out}");
+        assert!(
+            out.contains("assign y = taps[7:4] + taps_2 + taps_2;"),
+            "{out}"
+        );
+        assert!(out.contains("assign z = taps[15:12];"), "{out}");
+        assert!(!out.contains("pairs_1 ="), "{out}");
+        assert!(
+            out.contains("wire [3:0] pairs_1_a = pairs[15:12];"),
+            "{out}"
+        );
+        assert!(out.contains("assign w = pairs_1_a + 4'd1;"), "{out}");
+    }
+
+    #[test]
+    fn a_field_of_an_unnamed_value_is_a_temporary() {
+        let out = verilog(&format!(
+            "{PARTS}
+            module M(s: S, u: S, sel: bool, pairs: [In; 2], i: u<1>) -> (y: u<4>, z: u<4>) {{
+                let pick = (if sel {{ s }} else {{ u }}).rd;
+                y = pick +% pick;
+                let b = pairs[i].b;
+                z = b +% b;
+            }}"
+        ));
+        assert!(out.contains("wire [12:0] pick_t0 = sel ? s : u;"), "{out}");
+        assert!(out.contains("wire [3:0] pick = pick_t0[12:9];"), "{out}");
+        assert!(!out.contains("_rd"), "{out}");
+        assert!(!out.contains("pairs_"), "{out}");
+    }
+
+    #[test]
+    fn a_field_of_an_instance_output_is_named_after_its_wire() {
+        let out = verilog(&format!(
+            "{PARTS}
+            module Sub(x: u<13>) -> (o: S) {{ o = S::from_bits(x); }}
+            #[top]
+            module Top(x: u<13>) -> (y: u<4>) {{
+                let sub = Sub(x);
+                y = sub.o.rd +% sub.o.rd;
+            }}"
+        ));
+        assert!(out.contains("wire [3:0] sub_o_rd = sub_o[12:9];"), "{out}");
+        assert!(out.contains("assign y = sub_o_rd + sub_o_rd;"), "{out}");
+    }
+
+    #[test]
+    fn a_part_does_not_count_among_its_owners_temporaries() {
+        let out = verilog(&format!(
+            "{PARTS}
+            module M(s: S, a: u<4>) -> (y: u<4>) {{
+                let n = a +% s.rd;
+                y = (n ^ a) +% (n ^ a) +% s.rd;
+            }}"
+        ));
+        assert!(out.contains("wire [3:0] s_rd = s[12:9];"), "{out}");
+        assert!(out.contains("wire [3:0] y_t0 = n ^ a;"), "{out}");
+    }
+
+    #[test]
+    fn a_struct_port_is_preceded_by_its_layout() {
+        let out = verilog(
+            "struct In { a: u<4>, b: bool }
+            struct Out { inner: In, rest: [u<2>; 2] }
+            module M(p: Out, plain: u<8>, t: (u<4>, bool), unread: In) -> (y: In, z: u<8>) {
+                y = p.inner;
+                z = plain ^ (t.0 ++ p.rest.bits()) ^ (t.1 as u<8>);
+            }",
+        );
+        let expected = "module M (
+    // p: Out
+    //   [8:5] inner.a
+    //   [4] inner.b
+    //   [3:0] rest
+    input wire [8:0] p,
+    input wire [7:0] plain,
+    // t: (u<4>, bool)
+    //   [4:1] 0
+    //   [0] 1
+    input wire [4:0] t,
+    // unread: In
+    //   [4:1] a
+    //   [0] b
+    /* verilator lint_off UNUSEDSIGNAL */
+    input wire [4:0] unread,
+    /* verilator lint_on UNUSEDSIGNAL */
+    // y: In
+    //   [4:1] a
+    //   [0] b
+    output wire [4:0] y,
+    output wire [7:0] z
+);
+";
+        assert!(out.contains(expected), "{out}");
+    }
+
+    #[test]
+    fn a_renamed_or_flattened_port_gives_its_layout_under_its_verilog_name() {
+        let out = verilog(
+            "struct In { a: u<4>, b: bool }
+            interface Bus { req: in In, ack: out bool }
+            module M(bus: Bus, #[name(\"renamed\")] p: In) -> (y: bool) {
+                bus.req = p;
+                y = bus.ack;
+            }",
+        );
+        assert!(
+            out.contains("    // renamed: In\n    //   [4:1] a\n    //   [0] b\n    input wire [4:0] renamed,"),
+            "{out}"
+        );
+        assert!(
+            out.contains("    // bus_req: In\n    //   [4:1] a\n    //   [0] b\n    output wire [4:0] bus_req,"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_field_only_assertions_read_is_declared_with_them() {
+        let out = verilog(
+            "struct In { a: u<4>, b: bool }
+            module M(p: In) -> (y: bool) {
+                assert(p.a != 9);
+                y = p.b;
+            }",
+        );
+        assert!(
+            out.contains("`ifndef SYNTHESIS\n    wire [3:0] p_a = p[4:1];\n"),
+            "{out}"
+        );
+        assert!(out.contains("assign y = p[0];"), "{out}");
     }
 }

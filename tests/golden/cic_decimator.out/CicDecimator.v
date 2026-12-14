@@ -20,23 +20,23 @@ module CicDecimator (
     reg [35:0] diffs;
     initial diffs = 36'd0;
     wire [15:0] input_tdata_u = $unsigned(input_tdata);
-    wire [17:0] output_tdata_t0 = diffs[35:18];
+    wire [17:0] diffs_1 = diffs[35:18];
     wire take = input_tvalid & input_tready;
     /* verilator lint_off CMPCONST */ // may be constant
     wire more = (cycle < 2'd1) & ((rate == 2'd0) | ({1'b0, cycle} + {1'b0, 2'd1} < {1'b0, rate}));
     /* verilator lint_on CMPCONST */ // may be constant
-    wire [17:0] sums_t0 = sums[17:0];
-    wire [17:0] sums_t1 = sums[35:18];
+    wire [17:0] sums_0 = sums[17:0];
+    wire [17:0] sums_1 = sums[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [35:0] sums_t2 = {sums_t1, sums_t0 + {{2{input_tdata_u[15]}}, input_tdata_u}};
+    wire [35:0] sums_t0 = {sums_1, sums_0 + {{2{input_tdata_u[15]}}, input_tdata_u}};
     /* verilator lint_on UNUSEDSIGNAL */
     wire give = output_tvalid & output_tready;
-    wire [17:0] lines_t0 = lines[35:18];
+    wire [17:0] lines_1 = lines[35:18];
     /* verilator lint_off UNUSEDSIGNAL */
-    wire [35:0] lines_t1 = {lines_t0, sums_t1};
-    wire [35:0] diffs_t0 = {output_tdata_t0, sums_t1 - lines[17:0]};
+    wire [35:0] lines_t0 = {lines_1, sums_1};
+    wire [35:0] diffs_t0 = {diffs_1, sums_1 - lines[17:0]};
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [17:0] lines_t2 = diffs[17:0];
+    wire [17:0] diffs_0 = diffs[17:0];
     always @(posedge clk) begin
         if (rst) begin
             cycle <= 2'd0;
@@ -45,12 +45,12 @@ module CicDecimator (
             diffs <= 36'd0;
         end else begin
             cycle <= take ? (more ? cycle + 2'd1 : 2'd0) : cycle;
-            sums <= take ? {sums_t1 + sums_t0, sums_t2[17:0]} : sums;
-            lines <= give ? {lines_t2, lines_t1[17:0]} : lines;
-            diffs <= give ? {lines_t2 - lines_t0, diffs_t0[17:0]} : diffs;
+            sums <= take ? {sums_1 + sums_0, sums_t0[17:0]} : sums;
+            lines <= give ? {diffs_0, lines_t0[17:0]} : lines;
+            diffs <= give ? {diffs_0 - lines_1, diffs_t0[17:0]} : diffs;
         end
     end
     assign input_tready = output_tready | (cycle != 2'd0);
     assign output_tvalid = input_tvalid & (cycle == 2'd0);
-    assign output_tdata = $signed(output_tdata_t0);
+    assign output_tdata = $signed(diffs_1);
 endmodule

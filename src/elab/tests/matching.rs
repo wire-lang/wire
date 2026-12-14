@@ -734,7 +734,7 @@ fn variant_tests_and_values_are_labelled() {
     let labels: Vec<(Label, &NodeKind)> = module
         .nodes
         .iter()
-        .filter_map(|node| node.label.map(|label| (label, &node.kind)))
+        .filter_map(|node| node.label.clone().map(|label| (label, &node.kind)))
         .collect();
     let id = EnumId(0);
     assert!(labels.iter().any(|(label, kind)| {
@@ -753,6 +753,7 @@ fn variant_tests_and_values_are_labelled() {
     assert!(labels.iter().all(|(label, kind)| match label {
         Label::Tag(_) => matches!(kind, NodeKind::Slice { .. }),
         Label::Variant { .. } => matches!(kind, NodeKind::Const(_)),
+        Label::Field(_) | Label::Element(_) => matches!(kind, NodeKind::Slice { .. }),
     }));
 }
 

@@ -2,7 +2,7 @@ use num_bigint::{BigInt, Sign};
 
 use crate::ast::{self, BinaryOperator, ExprKind, GenericArg, UnaryOperator};
 use crate::bits::Bits;
-use crate::ir::{BinaryOp, DomainId, NodeId, NodeKind, ReduceOp, ResetPolarity, ShiftKind};
+use crate::ir::{BinaryOp, DomainId, Label, NodeId, NodeKind, ReduceOp, ResetPolarity, ShiftKind};
 use crate::lexer::Symbol;
 use crate::source::{Span, Spanned};
 
@@ -1234,6 +1234,40 @@ impl<'a> Lowerer<'a, '_> {
         )
     }
 
+    /// The part of `value` at bit `lo`, of type `ty`, labelled with `step`.
+    /// A part of a labelled part is read from the value that part is read
+    /// from, under both steps.
+    pub(super) fn part_read(
+        &mut self,
+        value: Value,
+        lo: u32,
+        ty: Ty,
+        step: &str,
+        label: fn(Symbol) -> Label,
+        span: Span,
+    ) -> Value {
+        if lo == 0 && ty.width() == value.ty.width() {
+            let node = value.node;
+            return Value { node, ty };
+        }
+
+        let outer = &self.nodes[value.node.0 as usize];
+        let (from, lo, path) = match (&outer.label, outer.kind) {
+            (
+                Some(Label::Field(path) | Label::Element(path)),
+                NodeKind::Slice {
+                    value: from,
+                    lo: base,
+                },
+            ) => (from, base + lo, format!("{path}_{step}")),
+            _ => (value.node, lo, step.to_string()),
+        };
+
+        let read = self.push_value(NodeKind::Slice { value: from, lo }, ty, span);
+        self.nodes[read.node.0 as usize].label = Some(label(Symbol::from(path.as_str())));
+        read
+    }
+
     /// Bits `lo .. lo + width(ty)` of `value` retyped.
     pub(super) fn slice(&mut self, value: Value, lo: u32, ty: Ty, span: Span) -> Value {
         if lo == 0 && ty.width() == value.ty.width() {
@@ -1471,7 +1505,11 @@ impl<'a> Lowerer<'a, '_> {
         }
         let value = self.lower_expr(base, None)?;
         let part = self.part(value.ty, field)?;
-        Ok(self.slice(value, part.lo, part.ty, span))
+        let step = match &field.value {
+            ast::FieldName::Named(name) => name.to_string(),
+            ast::FieldName::Index(index) => index.to_string(),
+        };
+        Ok(self.part_read(value, part.lo, part.ty, &step, Label::Field, span))
     }
 
     /// `D.in_reset`: whether `domain`'s reset is asserted. A domain without

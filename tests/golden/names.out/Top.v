@@ -3,7 +3,13 @@
 module Top (
     input wire [7:0] a,
     input wire [7:0] b,
+    // p: Pair<u<8>>
+    //   [15:8] hi
+    //   [7:0] lo
     output wire [15:0] p,
+    // q: Pair_u8
+    //   [15:8] hi
+    //   [7:0] lo
     output wire [15:0] q
 );
     wire [15:0] Hold_0_t0 = {a, b};

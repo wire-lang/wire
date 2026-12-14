@@ -2,7 +2,15 @@
 `timescale 1ns / 1ns
 module rgb_to_ycbcr (
     input wire pix_clk,
+    // p: Rgb
+    //   [23:16] r
+    //   [15:8] g
+    //   [7:0] b
     input wire [23:0] p,
+    // out: YCbCr
+    //   [23:16] y
+    //   [15:8] cb
+    //   [7:0] cr
     output wire [23:0] out
 );
     reg [15:0] yr_s1;
@@ -19,18 +27,18 @@ module rgb_to_ycbcr (
     reg [16:0] cb_s2;
     reg [16:0] cr_s2;
     /* verilator lint_on UNUSEDSIGNAL */
-    wire [7:0] yr_t0 = p[23:16];
-    wire [15:0] yr = 8'h42 * yr_t0;
-    wire [7:0] yg_t0 = p[15:8];
-    wire [15:0] yg = 8'h81 * yg_t0;
-    wire [7:0] yb_t0 = p[7:0];
-    wire [15:0] yb = 8'h19 * yb_t0;
-    wire [15:0] ur = 8'h26 * yr_t0;
-    wire [15:0] ug = 8'h4a * yg_t0;
-    wire [15:0] ub = 8'h70 * yb_t0;
-    wire [15:0] vr = 8'h70 * yr_t0;
-    wire [15:0] vg = 8'h5e * yg_t0;
-    wire [15:0] vb = 8'h12 * yb_t0;
+    wire [7:0] p_r = p[23:16];
+    wire [15:0] yr = 8'h42 * p_r;
+    wire [7:0] p_g = p[15:8];
+    wire [15:0] yg = 8'h81 * p_g;
+    wire [7:0] p_b = p[7:0];
+    wire [15:0] yb = 8'h19 * p_b;
+    wire [15:0] ur = 8'h26 * p_r;
+    wire [15:0] ug = 8'h4a * p_g;
+    wire [15:0] ub = 8'h70 * p_b;
+    wire [15:0] vr = 8'h70 * p_r;
+    wire [15:0] vg = 8'h5e * p_g;
+    wire [15:0] vb = 8'h12 * p_b;
     wire [16:0] y = {1'b0, yr_s1} + {1'b0, yg_s1} + {1'b0, yb_s1} + 17'h1080;
     wire [16:0] cb = {1'b0, ub_s1} + 17'h8080 - {1'b0, ur_s1} - {1'b0, ug_s1};
     wire [16:0] cr = {1'b0, vr_s1} + 17'h8080 - {1'b0, vg_s1} - {1'b0, vb_s1};

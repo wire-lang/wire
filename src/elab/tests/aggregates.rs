@@ -370,3 +370,122 @@ fn aggregate_reset_values() {
         scalar
     );
 }
+
+#[test]
+fn field_and_element_reads_are_labelled() {
+    use crate::ir::{Label, NodeKind};
+
+    let design = lower_source(
+        "struct P { x: u<4>, y: u<4> }
+        struct One { only: u<4> }
+        module M(p: P, t: (u<4>, bool), a: [u<4>; 2], one: One, i: u<1>) -> (
+            o0: u<4>, o1: bool, o2: u<4>, o3: u<4>, o4: u<4>, o5: u<4>,
+        ) {
+            o0 = p.x;
+            o1 = t.1;
+            o2 = a[1];
+            o3 = one.only;
+            o4 = a[i];
+            let P { x, y } = p;
+            o5 = x +% y;
+        }",
+    )
+    .unwrap();
+    let labels: Vec<(Label, u32)> = design
+        .top()
+        .nodes
+        .iter()
+        .filter_map(|node| match (&node.label, node.kind) {
+            (Some(label), NodeKind::Slice { lo, .. }) => Some((label.clone(), lo)),
+            (None, _) => None,
+            (Some(label), kind) => panic!("{label:?} on {kind:?}"),
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            (Label::Field("x".into()), 4),
+            (Label::Field("1".into()), 0),
+            (Label::Element("1".into()), 4),
+        ]
+    );
+}
+
+#[test]
+fn a_part_of_a_part_is_one_slice_of_the_value() {
+    use crate::ir::{Label, NodeKind};
+
+    let design = lower_source(
+        "struct In { a: u<4>, b: u<4> }
+        struct Out { k: bool, inner: In, pair: (u<2>, [u<3>; 2]) }
+        module M(o: Out, r: [In; 2]) -> (y0: u<4>, y1: u<4>, y2: u<3>) {
+            y0 = o.inner.a;
+            y1 = r[1].b;
+            y2 = o.pair.1[0];
+        }",
+    )
+    .unwrap();
+    let top = design.top();
+    let driver = |output: usize| {
+        let node = top.node(top.outputs[output].node());
+        let NodeKind::Wire { driver } = node.kind else {
+            return node;
+        };
+        top.node(driver)
+    };
+    let part = |output: usize| {
+        let node = driver(output);
+        let NodeKind::Slice { value, lo } = node.kind else {
+            panic!("{:?}", node.kind);
+        };
+        let input = matches!(top.node(value).kind, NodeKind::Input(_));
+        (node.label.clone().unwrap(), lo, input)
+    };
+    assert_eq!(part(0), (Label::Field("inner_a".into()), 12, true));
+    assert_eq!(part(1), (Label::Field("1_b".into()), 8, true));
+    assert_eq!(part(2), (Label::Element("pair_1_0".into()), 0, true));
+}
+
+#[test]
+fn struct_and_tuple_ports_have_layouts() {
+    let design = lower_source(
+        "struct In { a: u<4>, b: bool }
+        struct Out<T> { inner: In, rest: [T; 2], last: (bool, T) }
+        module M(p: Out<u<2>>, t: (u<4>, bool), plain: u<8>, a: [In; 2]) -> (y: In, z: u<5>) {
+            y = p.inner;
+            z = t.0 ++ t.1;
+        }",
+    )
+    .unwrap();
+    let top = design.top();
+    let fields = |layout: &crate::ir::Layout| -> Vec<(String, u32, u32)> {
+        let fields = layout.fields.iter();
+        fields
+            .map(|field| (field.name.clone(), field.lo, field.width))
+            .collect()
+    };
+
+    let p = top.inputs[0].layout.as_ref().unwrap();
+    assert_eq!(p.ty, "Out<u<2>>");
+    assert_eq!(
+        fields(p),
+        [
+            ("inner.a".to_string(), 8, 4),
+            ("inner.b".to_string(), 7, 1),
+            ("rest".to_string(), 3, 4),
+            ("last.0".to_string(), 2, 1),
+            ("last.1".to_string(), 0, 2),
+        ]
+    );
+    let t = top.inputs[1].layout.as_ref().unwrap();
+    assert_eq!(t.ty, "(u<4>, bool)");
+    assert_eq!(
+        fields(t),
+        [("0".to_string(), 1, 4), ("1".to_string(), 0, 1)]
+    );
+    assert_eq!(top.inputs[2].layout, None);
+    assert_eq!(top.inputs[3].layout, None);
+    let y = top.outputs[0].layout.as_ref().unwrap();
+    assert_eq!(y.ty, "In");
+    assert_eq!(top.outputs[1].layout, None);
+}

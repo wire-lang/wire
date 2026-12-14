@@ -1006,6 +1006,38 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn fields_by_name_match_verilator() {
+        differential(
+            "struct In { a: u<4>, b: u<4> }
+            struct S { rd: u<4>, k: bool, inner: In }
+            module Sub(x: u<13>) -> (o: S) { o = S::from_bits(x); }
+            #[top]
+            module Fields(s: S, t: (u<4>, bool), taps: [u<4>; 4], pairs: [In; 2],
+                i: u<1>, sel: bool, x: u<13>) -> (
+                y0: u<4>, y1: u<4>, y2: u<4>, y3: u<4>, y4: u<4>, y5: u<4>,
+                y6: u<4>, f: In, g: (bool, In),
+            ) {
+                let s_rd = taps[0] +% 1;
+                reg instr: S = S { rd: 0, k: false, inner: In { a: 0, b: 0 } };
+                instr.next = s;
+                y0 = if instr.k { instr.rd } else { instr.inner.b };
+                y1 = s.rd +% s_rd +% s.bits()[12:9];
+                y2 = if t.1 { t.0 } else { taps[2] +% taps[2] };
+                y3 = pairs[1].a +% pairs[i].b +% pairs[1].a;
+                y4 = (if sel { s } else { instr }).rd;
+                let sub = Sub(x);
+                y5 = sub.o.rd +% sub.o.inner.a +% sub.o.rd;
+                let named = s.inner;
+                y6 = named.a ^ named.b ^ s.inner.b;
+                f = instr.inner;
+                g = (instr.k, pairs[0]);
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn enum_variants_by_name_match_verilator() {
         differential(
             "enum State { Idle, Data(Index<8>), Stop }
