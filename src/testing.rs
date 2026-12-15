@@ -3,6 +3,8 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
+use std::path::Path;
 
 use crate::bits::Bits;
 use crate::diagnostics::Diagnostic;
@@ -21,16 +23,50 @@ pub enum Failure {
     Verilator(String),
 }
 
+/// What a test's run found.
+pub struct Tested {
+    /// Every failure, none if the test passed.
+    pub failures: Vec<Failure>,
+    /// Whether the simulator ran the test and wrote its trace.
+    pub traced: bool,
+}
+
 /// Runs the test `design` with `settings` in the simulator, then, if
-/// `verilator`, in Verilator. Returns every failure, none if it passed.
-pub fn run_test(design: &Design, settings: TestSettings, verilator: bool) -> Vec<Failure> {
+/// `verilator`, in Verilator. With `trace`, writes the simulator's trace
+/// there: up to the first edge not simulated, or to the edge the run
+/// stopped at. Fails only if the trace cannot be written.
+pub fn run_test(
+    design: &Design,
+    settings: TestSettings,
+    verilator: bool,
+    trace: Option<&Path>,
+) -> io::Result<Tested> {
     let design = match design.simulation() {
         Ok(design) => design,
-        Err(missing) => return vec![Failure::Diagnostic(missing_model(&missing))],
+        Err(missing) => {
+            return Ok(Tested {
+                failures: vec![Failure::Diagnostic(missing_model(&missing))],
+                traced: false,
+            });
+        }
     };
     let design = &design;
     let mut simulator = Simulator::new(design);
+    if let Some(path) = trace {
+        simulator.vcd(design, path)?;
+    }
     let (events, error) = simulate(design, settings, &mut simulator);
+    if trace.is_some() {
+        if error.is_none()
+            && let Some((time, _)) = simulator.next_edge()
+        {
+            // No edge comes before `time`, so this commits nothing.
+            simulator
+                .run_for(time - simulator.time())
+                .expect("no edge to check");
+        }
+        simulator.close_vcd()?;
+    }
 
     let mut failures = Vec::new();
     if let Some(error) = error {
@@ -54,7 +90,10 @@ pub fn run_test(design: &Design, settings: TestSettings, verilator: bool) -> Vec
     if verilator && let Err(failure) = run_verilator(design, &events, covers.len()) {
         failures.push(Failure::Verilator(failure));
     }
-    failures
+    Ok(Tested {
+        failures,
+        traced: trace.is_some(),
+    })
 }
 
 /// The resets a run asserts at its start, each with the edges of its
@@ -289,7 +328,9 @@ mod tests {
     /// The codes of the failures of `source`'s only test, in the simulator alone.
     fn failures(source: &str) -> Vec<&'static str> {
         let (design, settings) = test(source);
-        run_test(&design, settings, false)
+        run_test(&design, settings, false, None)
+            .unwrap()
+            .failures
             .into_iter()
             .map(|failure| match failure {
                 Failure::Diagnostic(diagnostic) => diagnostic.code,
@@ -404,7 +445,9 @@ mod tests {
             }";
         assert_eq!(failures(source), ["CoverNotHit"]);
         let (design, settings) = test(source);
-        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+        let Failure::Diagnostic(diagnostic) =
+            &run_test(&design, settings, false, None).unwrap().failures[0]
+        else {
             panic!("the simulator reports it");
         };
         assert_eq!(
@@ -427,7 +470,9 @@ mod tests {
                 cover Count(en: true) == 2;
             }";
         let (design, settings) = test(source);
-        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+        let Failure::Diagnostic(diagnostic) =
+            &run_test(&design, settings, false, None).unwrap().failures[0]
+        else {
             panic!("the simulator reports it");
         };
         assert_eq!(
@@ -460,7 +505,9 @@ mod tests {
             }";
         assert_eq!(failures(source), ["PoisonObserved"]);
         let (design, settings) = test(source);
-        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+        let Failure::Diagnostic(diagnostic) =
+            &run_test(&design, settings, false, None).unwrap().failures[0]
+        else {
             panic!("the simulator reports it");
         };
         assert_eq!(
@@ -548,7 +595,9 @@ mod tests {
             }";
         assert_eq!(failures(source), ["AssertionNotChecked"]);
         let (design, settings) = test(source);
-        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+        let Failure::Diagnostic(diagnostic) =
+            &run_test(&design, settings, false, None).unwrap().failures[0]
+        else {
             panic!("the simulator reports it");
         };
         assert_eq!(
@@ -612,7 +661,9 @@ mod tests {
             }";
         assert_eq!(failures(held), ["ResetNotReleased"]);
         let (design, settings) = test(held);
-        let Failure::Diagnostic(diagnostic) = &run_test(&design, settings, false)[0] else {
+        let Failure::Diagnostic(diagnostic) =
+            &run_test(&design, settings, false, None).unwrap().failures[0]
+        else {
             panic!("the simulator reports it");
         };
         assert_eq!(
@@ -650,6 +701,61 @@ mod tests {
         assert_eq!(names, ["alpha", "alphabet"]);
     }
 
+    /// The trace of `source`'s only test, and whether `run_test` wrote it.
+    fn trace(source: &str, name: &str) -> (String, bool) {
+        let directory =
+            std::env::temp_dir().join(format!("wire-testing-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("t.vcd");
+        let (design, settings) = test(source);
+        let tested = run_test(&design, settings, false, Some(&path)).unwrap();
+        let text = fs::read_to_string(&path).unwrap_or_default();
+        let _ = fs::remove_dir_all(&directory);
+        (text, tested.traced)
+    }
+
+    #[test]
+    fn a_failing_test_traces_up_to_the_edge_it_stops_at() {
+        let source = "#[test(cycles = 10)]
+            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n < 5; }";
+        assert_eq!(failures(source), ["AssertionFailed"]);
+        let (text, traced) = trace(source, "failing");
+        assert!(traced);
+        // The edge at 60000 ps checks `n == 5`, which the trace shows last.
+        assert!(text.ends_with("#55000\n0!\n#60000\n"), "{text}");
+        let last = text.rfind("#50000").unwrap();
+        assert!(text[last..].contains("b0101 "), "{text}");
+    }
+
+    #[test]
+    fn a_passing_test_traces_up_to_the_first_edge_it_does_not_simulate() {
+        let source = "#[test(cycles = 3)]
+            module t() { reg n: u<4> = 0; n.next = n +% 1; assert n < 5; }";
+        let (text, traced) = trace(source, "passing");
+        assert!(traced);
+        assert!(text.ends_with("#35000\n0!\n#40000\n"), "{text}");
+
+        let unclocked = "#[test(cycles = 3)] module t() { let a: u<4> = 3; let b = a +% 1; }";
+        let (text, traced) = trace(unclocked, "unclocked");
+        assert!(traced);
+        assert!(
+            text.ends_with("#0\n$dumpvars\nb0011 !\nb0100 \"\n$end\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_test_without_a_simulation_model_has_no_trace() {
+        let source = "extern module Pad(a: bool) -> (y: bool);
+            #[test(cycles = 3)]
+            module t() { let pad = Pad(a: true); assert pad.y; }";
+        assert_eq!(failures(source), ["MissingSimModel"]);
+        let (text, traced) = trace(source, "model");
+        assert!(!traced);
+        assert!(text.is_empty());
+    }
+
     #[test]
     #[ignore = "needs Verilator 5"]
     fn verilator_agrees_on_passing_and_failing_tests() {
@@ -675,7 +781,7 @@ mod tests {
                 cover slow.n == 2;
             }";
         let (design, settings) = test(passing);
-        let failures = run_test(&design, settings, true);
+        let failures = run_test(&design, settings, true, None).unwrap().failures;
         let text: Vec<String> = failures
             .iter()
             .map(|failure| match failure {
@@ -688,7 +794,7 @@ mod tests {
         let failing = "#[test(cycles = 9)]
             module t() { reg n: u<4> = 0; n.next = n +% 1; assert n < 6, \"stays small\"; }";
         let (design, settings) = test(failing);
-        let failures = run_test(&design, settings, true);
+        let failures = run_test(&design, settings, true, None).unwrap().failures;
         assert_eq!(failures.len(), 2);
         let Failure::Verilator(output) = &failures[1] else {
             panic!("Verilator fails too");
@@ -698,7 +804,7 @@ mod tests {
         let uncovered = "#[test(cycles = 3)]
             module t() { reg n: u<4> = 0; n.next = n +% 1; cover n == 7; }";
         let (design, settings) = test(uncovered);
-        let failures = run_test(&design, settings, true);
+        let failures = run_test(&design, settings, true, None).unwrap().failures;
         let Failure::Verilator(output) = &failures[1] else {
             panic!("Verilator misses the cover too");
         };

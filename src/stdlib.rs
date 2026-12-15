@@ -120,7 +120,10 @@ mod tests {
 
         let runs = parallel_map(tests, |test| {
             let failures = match test.result {
-                Ok((design, settings)) => run_test(&design, settings, verilator),
+                Ok((design, settings)) => {
+                    let tested = run_test(&design, settings, verilator, None);
+                    tested.expect("no trace to write").failures
+                }
                 Err(errors) => errors
                     .into_iter()
                     .map(|error| Failure::Diagnostic(Diagnostic::from(error)))
@@ -161,7 +164,9 @@ mod tests {
         let id = sources.add("t.wire", source.to_owned());
         let mut tests = compile_tests(id, source, Path::new(""), "").unwrap();
         let (design, settings) = tests.remove(0).result.unwrap();
-        run_test(&design, settings, false)
+        run_test(&design, settings, false, None)
+            .unwrap()
+            .failures
             .into_iter()
             .map(|failure| match failure {
                 Failure::Diagnostic(diagnostic) => (
@@ -227,7 +232,7 @@ mod tests {
         let id = sources.add("t.wire", source.to_owned());
         let mut tests = compile_tests(id, source, Path::new(""), "").unwrap();
         let (design, settings) = tests.remove(0).result.unwrap();
-        let failures = run_test(&design, settings, false);
+        let failures = run_test(&design, settings, false, None).unwrap().failures;
         let [Failure::Diagnostic(diagnostic)] = failures.as_slice() else {
             panic!("one diagnostic");
         };

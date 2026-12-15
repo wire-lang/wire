@@ -266,6 +266,11 @@ enum Command {
         #[bpaf(long)]
         verilator: bool,
 
+        /// Write each test's VCD trace to build/test.traces, or next to the
+        /// file given with --file
+        #[bpaf(long)]
+        vcd: bool,
+
         #[bpaf(external(sources))]
         sources: Sources,
 
@@ -524,10 +529,18 @@ fn run(command: Command) -> Result<ExitCode, Box<dyn Error>> {
         }
         Command::Test {
             verilator,
+            vcd,
             sources,
             filter,
             ..
-        } => test(&sources, filter.as_deref().unwrap_or(""), verilator),
+        } => {
+            let settings = TestRun {
+                filter: filter.as_deref().unwrap_or(""),
+                verilator,
+                vcd,
+            };
+            test(&sources, settings, &mut |text| out!("{text}"))
+        }
         Command::Completions { shell } => completions(shell),
     }
 }
@@ -1011,50 +1024,149 @@ fn check_diagnostics(
         .collect())
 }
 
-/// Runs the test modules `from` names whose paths contain `filter`, and
-/// prints each one's result and a summary. Fails if a test fails.
-fn test(from: &Sources, filter: &str, verilator: bool) -> Result<ExitCode, Box<dyn Error>> {
+/// What `wire test` runs: the tests whose names contain `filter`, also in
+/// Verilator if `verilator`, writing their traces if `vcd`.
+#[derive(Clone, Copy)]
+struct TestRun<'a> {
+    filter: &'a str,
+    verilator: bool,
+    vcd: bool,
+}
+
+/// `wire test`: runs the tests `run` selects and prints each result and the
+/// summary with `print`. Warnings go to standard error. Fails if a test fails.
+fn test(
+    from: &Sources,
+    run: TestRun,
+    print: &mut dyn FnMut(String),
+) -> Result<ExitCode, Box<dyn Error>> {
     let (spool, sources) = read(from)?;
-    let tests = source_tests(&spool_sources(&spool, &sources), filter)
+    let tests = source_tests(&spool_sources(&spool, &sources), run.filter)
         .map_err(|errors| rendered(errors, &sources))?;
     print_warnings(tests.warnings.into_iter().map(Diagnostic::from), &sources);
 
+    let traces = match run.vcd {
+        true => Some(Traces::prepare(&spool, from)?),
+        false => None,
+    };
+
     let mut passed = 0;
     let mut failed = 0;
+    let mut written = 0;
     for test in tests.tests {
-        let failures = match test.result {
-            Ok((design, settings)) => run_test(&design, settings, verilator),
+        let trace = traces
+            .as_ref()
+            .map(|traces| traces.path(test.name.as_str()));
+        let (failures, traced) = match test.result {
+            Ok((design, settings)) => {
+                let tested = run_test(&design, settings, run.verilator, trace.as_deref()).map_err(
+                    |error| {
+                        let path = trace.as_deref().unwrap_or(Path::new(""));
+                        format!("cannot write `{}`: {error}", path.display())
+                    },
+                )?;
+                (tested.failures, tested.traced)
+            }
             Err(errors) => {
                 let diagnostics = sorted(errors, &sources).into_iter();
-                diagnostics.map(TestFailure::Diagnostic).collect()
+                (diagnostics.map(TestFailure::Diagnostic).collect(), false)
             }
         };
+        if traced {
+            written += 1;
+        }
+
         let palette = color::stdout();
         if failures.is_empty() {
-            outln!("test {} ... {}", test.name, palette.paint(color::OK, "ok"));
+            print(format!(
+                "test {} ... {}\n",
+                test.name,
+                palette.paint(color::OK, "ok")
+            ));
             passed += 1;
             continue;
         }
         let failed_word = palette.paint(color::FAILED, "FAILED");
-        outln!("test {} ... {failed_word}", test.name);
+        print(format!("test {} ... {failed_word}\n", test.name));
         for failure in failures {
             match failure {
-                TestFailure::Diagnostic(diagnostic) => {
-                    out!("{}", diagnostic.render(&sources, palette))
-                }
-                TestFailure::Verilator(output) => outln!("{}", output.trim_end()),
+                TestFailure::Diagnostic(diagnostic) => print(diagnostic.render(&sources, palette)),
+                TestFailure::Verilator(output) => print(format!("{}\n", output.trim_end())),
             }
+        }
+        if let Some(trace) = trace.filter(|_| traced) {
+            print(format!("trace: {}\n", trace.display()));
         }
         failed += 1;
     }
 
+    if let Some(traces) = &traces {
+        let noun = match written {
+            1 => "trace",
+            _ => "traces",
+        };
+        print(format!("Wrote {written} {noun} to {}\n", traces.shown()));
+    }
     let palette = color::stdout();
     let (result, code) = match failed {
         0 => (palette.paint(color::OK, "ok"), ExitCode::SUCCESS),
         _ => (palette.paint(color::FAILED, "FAILED"), ExitCode::FAILURE),
     };
-    outln!("test result: {result}. {passed} passed; {failed} failed");
+    print(format!(
+        "test result: {result}. {passed} passed; {failed} failed\n"
+    ));
     Ok(code)
+}
+
+/// Where `wire test --vcd` writes its traces.
+struct Traces {
+    /// The directory that holds them.
+    directory: PathBuf,
+    /// The `--file` source the traces are named after, or `None` for a spool.
+    file: Option<PathBuf>,
+}
+
+impl Traces {
+    /// The traces of the spool `spool`, in its `build/test.traces`, which
+    /// this creates and empties of `.vcd` files. With `--file`, those next
+    /// to the file, where nothing is deleted.
+    fn prepare(spool: &Spool, from: &Sources) -> Result<Self, Box<dyn Error>> {
+        let Some(root) = &spool.directory else {
+            let file = from.file.clone().unwrap_or_default();
+            let directory = file.parent().unwrap_or(Path::new("")).to_path_buf();
+            return Ok(Self {
+                directory,
+                file: Some(file),
+            });
+        };
+        let directory = root.join("build").join("test.traces");
+        fs::create_dir_all(&directory)
+            .map_err(|error| format!("cannot create `{}`: {error}", directory.display()))?;
+        remove_files(&directory, &["vcd"], &HashSet::new())?;
+        Ok(Self {
+            directory,
+            file: None,
+        })
+    }
+
+    /// The trace of the test `name`: the name with each `::` replaced by
+    /// `.`, with the extension `.vcd`, or `.test.<name>.vcd` after the
+    /// `--file` source's name.
+    fn path(&self, name: &str) -> PathBuf {
+        let name = name.replace("::", ".");
+        match &self.file {
+            Some(file) => file.with_extension(format!("test.{name}.vcd")),
+            None => self.directory.join(format!("{name}.vcd")),
+        }
+    }
+
+    /// The directory as `wire test` prints it: `.` for the current one.
+    fn shown(&self) -> String {
+        match self.directory.as_os_str().is_empty() {
+            true => ".".to_string(),
+            false => self.directory.display().to_string(),
+        }
+    }
 }
 
 /// Writes each module to `out/Name.v` and each memory file beside it, or
@@ -1085,7 +1197,7 @@ fn emit(design: &Design, out: Option<&Path>, build: Option<&Path>) -> Result<(),
         written.insert(path);
     }
     if out.is_none() {
-        remove_output(directory, &written)?;
+        remove_files(directory, &["v", "mem"], &written)?;
     }
 
     let modules = files
@@ -1100,14 +1212,19 @@ fn emit(design: &Design, out: Option<&Path>, build: Option<&Path>) -> Result<(),
     Ok(())
 }
 
-/// Deletes the `.v` and `.mem` files in `directory` other than those in `kept`.
-fn remove_output(directory: &Path, kept: &HashSet<PathBuf>) -> Result<(), Box<dyn Error>> {
+/// Deletes the files in `directory` with one of `extensions` other than
+/// those in `kept`.
+fn remove_files(
+    directory: &Path,
+    extensions: &[&str],
+    kept: &HashSet<PathBuf>,
+) -> Result<(), Box<dyn Error>> {
     let cannot = |error: std::io::Error| format!("cannot clean `{}`: {error}", directory.display());
     for entry in fs::read_dir(directory).map_err(cannot)? {
         let path = entry.map_err(cannot)?.path();
         let output = path
             .extension()
-            .is_some_and(|extension| extension == "v" || extension == "mem");
+            .is_some_and(|extension| extensions.iter().any(|wanted| extension == *wanted));
         if output && path.is_file() && !kept.contains(&path) {
             fs::remove_file(&path)
                 .map_err(|error| format!("cannot delete `{}`: {error}", path.display()))?;
@@ -1537,6 +1654,191 @@ module Top(x: bool) -> (y: bool) { y = x; }
             root.join("src/root.vcd")
         );
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// What `wire test` prints to standard output for `from` and `run`.
+    /// Checks that it exits with status 0 exactly when its result is ok.
+    fn test_output(from: &Sources, run: TestRun) -> String {
+        let mut text = String::new();
+        let code = test(from, run, &mut |line| text.push_str(&line)).unwrap();
+        let passed = text.contains("test result: ok.");
+        assert_eq!(code == ExitCode::SUCCESS, passed, "{text}");
+        text
+    }
+
+    /// The names of the files in `directory`, sorted.
+    fn file_names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_traces_replace_those_of_the_last_run() {
+        let root = scratch("test_traces");
+        fs::create_dir_all(root.join("src/a")).unwrap();
+        fs::write(root.join(spool::MANIFEST), "[spool]\nname = \"chip\"\n").unwrap();
+        let tests = "#[test(cycles = 2)]
+module passes() { reg n: u<4> = 0; n.next = n +% 1; assert n < 9; }
+#[test(cycles = 1)]
+module broken() { let x: u<4> = true; }
+";
+        fs::write(root.join("src/root.wire"), tests).unwrap();
+        let failing = "#[test(cycles = 9)]
+module fails() { reg n: u<4> = 0; n.next = n +% 1; assert n < 3; }
+";
+        fs::write(root.join("src/a/b.wire"), failing).unwrap();
+        let traces = root.join("build/test.traces");
+        fs::create_dir_all(&traces).unwrap();
+        fs::write(traces.join("old.vcd"), "").unwrap();
+        fs::write(traces.join("notes.txt"), "").unwrap();
+
+        let spool = Sources {
+            spool: Some(root.clone()),
+            file: None,
+        };
+        let run = TestRun {
+            filter: "",
+            verilator: false,
+            vcd: true,
+        };
+        let text = test_output(&spool, run);
+        assert_eq!(
+            file_names(&traces),
+            ["a.b.fails.vcd", "notes.txt", "passes.vcd"]
+        );
+        let fails = traces.join("a.b.fails.vcd");
+        assert_eq!(text.matches("trace: ").count(), 1, "{text}");
+        assert!(
+            text.contains(&format!("^\ntrace: {}\n", fails.display())),
+            "{text}"
+        );
+        let end = format!(
+            "Wrote 2 traces to {}\ntest result: FAILED. 1 passed; 2 failed\n",
+            traces.display()
+        );
+        assert!(text.ends_with(&end), "{text}");
+        assert!(fs::read_to_string(&fails).unwrap().ends_with("#40000\n"));
+
+        let one = test_output(
+            &spool,
+            TestRun {
+                filter: "passes",
+                ..run
+            },
+        );
+        assert_eq!(file_names(&traces), ["notes.txt", "passes.vcd"]);
+        let end = format!(
+            "Wrote 1 trace to {}\ntest result: ok. 1 passed; 0 failed\n",
+            traces.display()
+        );
+        assert!(one.ends_with(&end), "{one}");
+
+        let none = test_output(
+            &spool,
+            TestRun {
+                filter: "nothing",
+                ..run
+            },
+        );
+        assert_eq!(file_names(&traces), ["notes.txt"]);
+        assert!(none.starts_with(&format!("Wrote 0 traces to {}\n", traces.display())));
+
+        let untraced = test_output(&spool, TestRun { vcd: false, ..run });
+        assert!(!untraced.contains("trace: "), "{untraced}");
+        assert!(!untraced.contains("Wrote"), "{untraced}");
+        assert_eq!(file_names(&traces), ["notes.txt"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_trace_that_cannot_be_written_stops_the_run() {
+        let root = scratch("unwritable_traces");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(spool::MANIFEST), "[spool]\nname = \"chip\"\n").unwrap();
+        let source = "#[test(cycles = 2)]
+module passes() { reg n: u<4> = 0; n.next = n +% 1; assert n < 9; }
+";
+        fs::write(root.join("src/root.wire"), source).unwrap();
+        let spool = Sources {
+            spool: Some(root.clone()),
+            file: None,
+        };
+        let run = TestRun {
+            filter: "",
+            verilator: false,
+            vcd: true,
+        };
+        let traces = root.join("build/test.traces");
+        let error = |run| test(&spool, run, &mut |_| {}).unwrap_err().to_string();
+
+        fs::create_dir_all(root.join("build")).unwrap();
+        fs::write(&traces, "").unwrap();
+        let message = error(run);
+        let expected = format!("cannot create `{}`: ", traces.display());
+        assert!(message.starts_with(&expected), "{message}");
+
+        fs::remove_file(&traces).unwrap();
+        let blocked = traces.join("passes.vcd");
+        fs::create_dir_all(&blocked).unwrap();
+        let message = error(run);
+        let expected = format!("cannot write `{}`: ", blocked.display());
+        assert!(message.starts_with(&expected), "{message}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_traces_of_a_file_go_next_to_it() {
+        let root = scratch("file_test_traces");
+        let file = root.join("counter.wire");
+        let source = "#[test(cycles = 2)]
+module counts() { reg n: u<4> = 0; n.next = n +% 1; assert n < 9; }
+";
+        fs::write(&file, source).unwrap();
+        fs::write(root.join("counter.test.gone.vcd"), "").unwrap();
+        let single = Sources {
+            spool: None,
+            file: Some(file),
+        };
+        let run = TestRun {
+            filter: "",
+            verilator: false,
+            vcd: true,
+        };
+        let text = test_output(&single, run);
+        assert_eq!(
+            file_names(&root),
+            [
+                "counter.test.counts.vcd",
+                "counter.test.gone.vcd",
+                "counter.wire"
+            ]
+        );
+        assert!(text.contains(&format!("Wrote 1 trace to {}\n", root.display())));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_traces_are_named_after_the_test() {
+        let spool = Traces {
+            directory: PathBuf::from("build/test.traces"),
+            file: None,
+        };
+        assert_eq!(
+            spool.path("a::b::counts"),
+            Path::new("build/test.traces/a.b.counts.vcd")
+        );
+        assert_eq!(spool.shown(), "build/test.traces");
+
+        let file = Traces {
+            directory: PathBuf::new(),
+            file: Some(PathBuf::from("counter.wire")),
+        };
+        assert_eq!(file.path("counts"), Path::new("counter.test.counts.vcd"));
+        assert_eq!(file.shown(), ".");
     }
 
     #[test]
