@@ -603,9 +603,13 @@ impl<'m> Builder<'m> {
                 let condition = s.any(select_value);
                 let value = s.ite(condition, yes, no);
                 let chosen = s.ite(condition, yes_mask, no_mask);
+                // With a poisoned select, a bit is poison unless both operands
+                // have the same defined bit.
                 let unknown = s.any(select_mask);
-                let ones = s.ones(width);
-                (value, s.ite(unknown, ones, chosen))
+                let differ = s.binary(Binary::Xor, yes, no);
+                let either = s.or(yes_mask, no_mask);
+                let merged = s.or(either, differ);
+                (value, s.ite(unknown, merged, chosen))
             }
             NodeKind::Reg {
                 init: Some(init),

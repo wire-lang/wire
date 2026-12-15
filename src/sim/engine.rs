@@ -207,7 +207,6 @@ enum Instr {
         select: u32,
         then: u32,
         otherwise: u32,
-        width: u32,
     },
     /// `racing` is the domain of a read in another domain than its memory.
     MemRead {
@@ -1093,7 +1092,6 @@ fn instruction(
             select: slot(select),
             then: slot(then),
             otherwise: slot(otherwise),
-            width,
         },
         NodeKind::Mux {
             select,
@@ -1395,11 +1393,13 @@ fn execute(s: &mut [u64], memories: &[Contents], instruction: &Instr) {
             select,
             then,
             otherwise,
-            width,
         } => {
             let (choice, poisoned) = get(s, select);
             if poisoned != 0 {
-                put(s, dst, 0, mask(width));
+                // The bits on which both inputs agree don't depend on the select.
+                let ((x, px), (y, py)) = (get(s, then), get(s, otherwise));
+                let poison = px | py | (x ^ y);
+                put(s, dst, x & !poison, poison);
             } else {
                 let (x, p) = get(s, if choice != 0 { then } else { otherwise });
                 put(s, dst, x, p);
@@ -1566,7 +1566,12 @@ fn execute_wide(s: &mut [u64], memories: &[Contents], wide: &Wide) {
         WideOp::Mux => {
             let (choice, poisoned_select) = rest.value(a, 1);
             if poisoned_select[0] != 0 {
-                return poisoned(bits, poison, width);
+                let ((x, px), (y, py)) = (rest.value(b, width), rest.value(c, width));
+                for (index, (bit, poison)) in bits.iter_mut().zip(poison.iter_mut()).enumerate() {
+                    *poison = px[index] | py[index] | (x[index] ^ y[index]);
+                    *bit = x[index] & !*poison;
+                }
+                return;
             }
             let (x, p) = rest.value(if choice[0] != 0 { b } else { c }, width);
             bits.copy_from_slice(x);
@@ -1882,7 +1887,9 @@ mod tests {
                 } => {
                     let select = get(select);
                     if !select.is_defined() {
-                        Value::poison(width)
+                        let (then, otherwise) = (get(then), get(otherwise));
+                        let differ = then.bits.xor(&otherwise.bits);
+                        masked(then.bits, then.poison.or(&otherwise.poison).or(&differ))
                     } else if select.bits.bit(0) {
                         get(then)
                     } else {

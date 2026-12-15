@@ -1736,7 +1736,7 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn poisoned_if_and_match_expressions_match_verilator() {
         // `word` and `loose` are poison until the first edge. The
-        // expressions that decide on them make their values poison.
+        // expressions that decide on them are poison where their arms differ.
         differential(
             "domain Free { clock: clk }
             module Decode(go: bool, d: u<4>) -> (kind: u<8>, picked: u<8>) @Free {
@@ -1787,7 +1787,7 @@ pub(crate) mod tests {
     #[ignore = "needs Verilator 5"]
     fn poisoned_statement_conditions_match_verilator() {
         // `loose` is poison until the first `go`. Until then the statements
-        // that decide on it make what they assign poison.
+        // that decide on it poison the bits their branches differ in.
         differential(
             "domain Free { clock: clk }
             module Decode(go: u<3>, d: u<4>) -> (kind: u<8>, picked: u<8>) @Free {
@@ -1809,6 +1809,47 @@ pub(crate) mod tests {
             }",
             200,
         );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn arms_that_agree_under_a_poisoned_select_match_verilator() {
+        // `sel` and `op` are poison until the first load. The outputs are
+        // compared in the bits that don't depend on them, and no write
+        // happens before it.
+        let source = "domain Free { clock: clk }
+            module Agree(go: u<3>, d: u<2>, a: u<70>, we: bool) -> (
+                same: u<4>, part: u<4>, wide: u<70>, chain: u<4>, word: u<8>
+            ) @Free {
+                let load = go == 0;
+                reg sel: bool;
+                sel.next = if load { d[0] } else { sel };
+                reg op: u<2>;
+                op.next = if load { d } else { op };
+                reg loaded: bool = false;
+                loaded.next = loaded || load;
+                same = if sel { d ++ d } else { d ++ d };
+                part = if sel { 0b1010 } else { 0b1000 };
+                wide = if sel { a } else { a ^ 1 };
+                chain = match op { 0 => 0b1010, 1 => 0b1000, 2 => 0b1011, _ => 0b1001 };
+                #[read(async)]
+                mem m: [u<8>; 4] = [1, 2, 3, 4];
+                comb {
+                    if if sel { false } else { we && loaded } {
+                        m.write(d, 9);
+                    }
+                }
+                word = m.read(d);
+            }";
+        let design = compile(SourceId::new(0), source).expect("source compiles");
+        let simulation = design.simulation().unwrap();
+        let mut simulator = Simulator::new(&simulation);
+        let mut poison = |port: &str| simulator.peek(port).unwrap().poison;
+        assert_eq!(poison("same"), Bits::from_u64(0, 4));
+        assert_eq!(poison("part"), Bits::from_u64(0b0010, 4));
+        assert_eq!(poison("wide"), Bits::from_u64(1, 70));
+        assert_eq!(poison("chain"), Bits::from_u64(0b0011, 4));
+        differential_design(design, 200);
     }
 
     #[test]

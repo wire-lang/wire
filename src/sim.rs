@@ -1109,6 +1109,7 @@ pub(crate) mod tests {
                 sum: u<5>,
                 chosen: u<4>,
                 blind: u<4>,
+                agreed: u<4>,
                 masked: u<4>,
                 filled: u<4>,
                 flipped: u<4>,
@@ -1130,7 +1131,8 @@ pub(crate) mod tests {
                 inverted = !r;
                 sum = r + d;
                 chosen = if s { d } else { r };
-                blind = if r[0] { d } else { d };
+                blind = if r[0] { d } else { !d };
+                agreed = if r[0] { partial } else { 0b1100 };
             }",
         )
         .unwrap();
@@ -1170,7 +1172,12 @@ pub(crate) mod tests {
         assert_eq!(
             peek("blind"),
             Value::poison(4),
-            "a poisoned select poisons everything, even when both arms agree"
+            "a poisoned select poisons every bit in which the arms differ"
+        );
+        assert_eq!(
+            peek("agreed"),
+            value(0b1000, 0b0111, 4),
+            "a poisoned select keeps the defined bits on which both arms agree"
         );
 
         simulator.set("s", Bits::from_bool(false)).unwrap();

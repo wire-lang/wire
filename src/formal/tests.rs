@@ -683,6 +683,33 @@ fn the_model_computes_what_the_simulator_does_with_reset_sources() {
 }
 
 #[test]
+fn the_model_computes_what_the_simulator_does_with_poisoned_selects() {
+    // `p` and `s` are poison until `go`. The arms they select between agree in
+    // some bits, in all of them, or are partly poison.
+    let design = design(
+        "module T(go: bool, d: u<4>, e: u<70>) -> (
+            some: u<4>, all: u<4>, partly: u<4>, wide: u<70>, chain: u<4>,
+        ) {
+            reg p: bool;
+            p.next = if go { d[0] } else { p };
+            reg s: u<2>;
+            s.next = if go { d[1:0] } else { s };
+            let t: u<2> = dontcare;
+            some = if p { d } else { 0b1010 };
+            all = if p { d } else { d };
+            partly = if p { d[1:0] ++ t } else { 0b0110 };
+            wide = if p { e } else { e ^ 5 };
+            chain = match s { 0 => 8, 1 => d, 2 => 9, _ => 12 };
+        }",
+    );
+    let (module, _) = design.flatten();
+    let (domain, _) = used_domains(&module)[0];
+    for seed in 0..8 {
+        compare(&design, &module, domain, seed);
+    }
+}
+
+#[test]
 fn the_model_computes_what_the_simulator_does_with_masked_writes() {
     // Two masked writes that may share elements of a word, a write of whole
     // words, and reads of each kind. Words without contents start as poison.
