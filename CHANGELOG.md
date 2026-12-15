@@ -6,6 +6,41 @@ since the one before.
 
 <!-- changelog -->
 
+## [v0.9.0](https://github.com/wire-lang/wire/compare/v0.8.0...v0.9.0) (2026-12-15)
+
+### Breaking Changes
+
+* elab: take a port's direction from its list
+
+### Features
+
+* cli: take integer literals and bools in --set
+* elab: cast u<1> to bool
+* elab: bind a type parameter to bool from a comptime bool
+* elab: give an undetermined domain the instantiating module's default
+* elab: give an instance the fields of its single interface output
+* elab: pass verilog attributes through with #[verilog]
+* std: mark synchronizer registers with ASYNC_REG
+
+### Bug Fixes
+
+* cli: end the run quietly when its output is closed
+* cli: add no ./ to paths when the spool is the current directory
+* elab: check the types that nothing uses
+* verilog: waive the comparisons Verilator folds through wires and equal operands
+* lsp: offer the fields of a variant in its literal
+
+### Performance Improvements
+
+* verilog: read large memory contents from a file
+
+### Improvements
+
+* elab: say what a misplaced attribute is defined on
+* elab: label the register and the reset of an async-reset loop
+* verilog: waive only the lines Verilator reports
+* verilog: name struct fields and array elements, and list a struct port's fields
+
 ## [v0.8.0](https://github.com/wire-lang/wire/compare/v0.7.0...v0.8.0) (2026-12-12)
 
 ### Breaking Changes
