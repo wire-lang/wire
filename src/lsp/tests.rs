@@ -2366,6 +2366,28 @@ fn names_not_offered(model: &Model, source: SourceId, text: &str) -> Vec<String>
 }
 
 #[test]
+fn literals_of_variants_offer_the_unwritten_fields() {
+    let text = "\
+enum Instr { Alu { rd: u<5>, rs: u<5> }, Imm(u<5>), Nop }
+
+#[top]
+module Top(a: u<5>) -> (instr: Instr) {
+    instr = Instr::Alu { rd: a, rs: a };
+}
+";
+    let fixture = Fixture::new(text);
+    assert_eq!(fixture.complete(text, "Alu { r", 1), ["rd:"]);
+
+    let typing = text.replace("rd: a, rs: a", "");
+    let offered = fixture.complete(&typing, "Alu { ", 1);
+    assert_eq!(offered, ["rd:", "rs:"]);
+
+    // A variant without named fields has none to offer.
+    let typing = text.replace("Alu { rd: a, rs: a }", "Nop { r }");
+    assert!(fixture.complete(&typing, "Nop { r", 0).is_empty());
+}
+
+#[test]
 fn every_name_of_the_corpus_is_offered_where_it_is_written() {
     let crate_root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files: Vec<PathBuf> = fs::read_dir(crate_root.join("tests/golden"))

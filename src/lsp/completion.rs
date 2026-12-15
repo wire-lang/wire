@@ -700,6 +700,7 @@ impl Place<'_> {
                 Expected::LiteralField { path, open } => {
                     let written = written(self.text, self.from + *open as usize, ':', self.cursor);
                     found.extend(self.unwritten(path, &written, Kind::Struct, Kind::Field));
+                    found.extend(self.unwritten(path, &written, Kind::Variant, Kind::Field));
                 }
                 Expected::Argument { callee, open } => {
                     let written = written(self.text, self.from + *open as usize, ':', self.cursor);
@@ -771,7 +772,7 @@ impl Place<'_> {
         target_span(self.model, target)
     }
 
-    /// The declaration `path` names here.
+    /// The declaration `path` names here: an item, a package or a variant.
     fn resolve(&self, path: &[String]) -> Option<Span> {
         if let [name] = path {
             return self.lookup(name);
@@ -784,9 +785,16 @@ impl Place<'_> {
                 span: Span::new(self.source, self.offset, self.offset),
             })
             .collect();
-        match self.model.resolver.resolve(file, &segments) {
-            Ok(Some(resolved)) if resolved.rest.is_empty() => {
-                target_span(self.model, resolved.target)
+        let resolved = self.model.resolver.resolve(file, &segments).ok()??;
+        let target = target_span(self.model, resolved.target)?;
+        match resolved.rest {
+            [] => Some(target),
+            [variant] => {
+                let item = self.model.index.declarations.get(&target)?;
+                let mut members = item.members.iter();
+                (item.kind == Kind::Enum)
+                    .then(|| members.find(|(name, _)| *name == variant.value))?
+                    .map(|(_, declaration)| *declaration)
             }
             _ => None,
         }
