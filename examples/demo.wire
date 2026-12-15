@@ -1,16 +1,15 @@
 use std::cdc::*;
 use std::math::clog2 as log2;
-use std::stream::{Stream, Valid};
+use std::stream::{Skid, Stream as Words};
 
-pub domain Sys {
-    clock: clk,
-    reset: rst sync high,
+pub domain Ref {
+    clock: ref_clk,
 }
 
 domain Pix {
     clock: pclk,
     reset: prst async low,
-    period: 40,
+    period_ps: 40_000,
 }
 
 const WIDTH: uint = 32;
@@ -25,7 +24,7 @@ struct Pixel {
 }
 
 struct Pair<T> {
-    #[packed] first: T,
+    first: T,
     second: T,
 }
 
@@ -33,7 +32,7 @@ enum Op: u<2> {
     Add,
     Sub,
     And = 3,
-    Or,
+    Or = 2,
 }
 
 enum Instr {
@@ -48,8 +47,8 @@ interface Stream<T> {
     data: out T,
 }
 
-#[verilog("PLLE2_BASE")]
-extern module Pll(clk_in: clock) -> (clk_out: clock, locked: bool);
+#[name("PLLE2_BASE")]
+extern module Pll(clk_in: clock @Ref) -> (clk_out: clock @Pix, locked: bool);
 
 module Alu<const W: uint = 8>(a: u<W>, b: u<W>, op: Op) -> (y: u<W>) {
     y = match op {
@@ -77,26 +76,27 @@ module Decoder(raw: u<32>) -> (instr: Instr) {
             rs1: raw[19:15],
             rs2: raw[24:20],
         },
-        0b0010?11 if raw[14:12] == 0 => Instr::Imm(raw[11:7], raw[31:20] as s<12>),
+        0b0010?11 if raw[14:12] == 0 => Instr::Imm(raw[11:7], raw[31:20].reinterpret()),
         _ => Instr::Nop,
     };
 }
 
-module Fifo<T, const DEPTH: uint, domain D>(input: flip Stream<T> @D) -> (output: Stream<T> @D) @D {
+module Fifo<T, const DEPTH: uint, domain D>(input: Stream<T> @D) -> (output: Stream<T> @D) @D {
+    // A sync read of the next read position, so block RAM can hold the words.
     #[read(sync)]
-    #[rdw(old)]
+    #[read_during_write(new)]
     mem ram: [T; DEPTH];
     reg head: u<log2(DEPTH)> = 0;
     reg tail: u<log2(DEPTH)> = 0;
     let full = (head +% 1) == tail;
     input.ready = !full;
     output.valid = head != tail;
-    output.data = ram.read(tail);
-    if input.valid && !full {
-        ram.write(head, input.data);
-        head.next = head +% 1;
-    }
+    output.data = ram.read(tail.next);
     comb {
+        if input.valid && !full {
+            ram.write(head, input.data);
+            head.next = head +% 1;
+        }
         let next: u<log2(DEPTH)>;
         match (output.valid, output.ready) {
             (true, true) => {
@@ -110,17 +110,45 @@ module Fifo<T, const DEPTH: uint, domain D>(input: flip Stream<T> @D) -> (output
     }
 }
 
-module Top(btn: bool @Sys, rgb: Pixel) -> (leds: u<8>) @Sys {
-    let ctr = Counter::<8, Sys>(en: btn);
-    let lanes = [0; 4];
-    let wide = ctr.count ++ 0b0000 ++ 0x0;
-    let (lo, hi) = (wide[3:0], wide[11:4]);
+#[top]
+module Top(btn: bool @Pix, rgb: Pixel, raw: u<32>, pixels: Stream<Pixel>) -> (
+    leds: u<8>,
+    sum: u<33>,
+    rd: u<5>,
+    sign: u<2>,
+    wrapped: bool,
+    shifted: Shifted,
+    words: Words<Word>,
+    out: Stream<Pixel>,
+) {
+    let pll = Pll();
+    let pressed = Sync2(btn).y;
+    let ctr = Counter::<8, Sys>(en: pressed && pll.locked);
+    wrapped = ctr.wrap;
+
+    let lanes: [bool; 4];
     for i in 0..4 {
         lanes[i] = ctr.count[i];
     }
-    let fifo = Fifo::<Pixel, 16, Sys>();
-    fifo.input <> rgb_stream;
-    leds = ctr.count.trunc::<8>() | dontcare;
+    let wide = ctr.count ++ 0b0000;
+    let (lo, hi) = (wide[3:0], wide[11:4]);
+    let alu = Alu(a: hi, b: rgb.g, op: Op::Sub).y;
+    leds = alu ^ (lo ++ lanes.bits());
+
+    let instr = Decoder(raw).instr;
+    rd = pick(instr);
+    sign = classify(rgb.b.reinterpret::<s<8>>());
+    sum = mul_add(rgb.r ++ rgb.g, raw[15:0], raw);
+    shifted = raw ++ raw;
+
+    let fifo = Fifo::<Pixel, 16, Sys>(pixels);
+    out <> fifo.output;
+
+    let both = Pair { first: raw, second: raw };
+    let offered: Words<Word>;
+    offered.valid = pressed;
+    offered.data = both.first;
+    words <> Skid(offered).dst;
 }
 
 pipeline mul_add(a: u<16>, b: u<16>, c: u<32>) -> u<33> latency 2 @Sys {
@@ -150,6 +178,6 @@ fn classify(v: s<8>) -> u<2> {
     match v {
         -128..=-1 => 0,
         0 => 1,
-        1..=127 | 0x7f => 2,
+        1..=126 | 0x7f => 2,
     }
 }
