@@ -873,11 +873,7 @@ impl<'i, 'p> Walker<'i, 'p> {
                 ast::GenericParamKind::Domain { .. } => {}
             }
         }
-        for attribute in &item.attributes {
-            for argument in attribute.arguments.iter().flatten() {
-                self.walk_expr(&argument.value, Order::Ordered);
-            }
-        }
+        self.walk_attributes(&item.attributes);
 
         match &item.kind {
             ItemKind::Use(tree) => self.walk_use(tree, &[]),
@@ -984,13 +980,26 @@ impl<'i, 'p> Walker<'i, 'p> {
         }
     }
 
+    /// Walks the arguments of `attributes`. A bare name in `#[verilog]`
+    /// names a Verilog attribute, not a declaration.
+    fn walk_attributes(&mut self, attributes: &[ast::Attribute]) {
+        for attribute in attributes {
+            let verilog = attribute
+                .path
+                .as_single()
+                .is_some_and(|name| name.value.as_str() == "verilog");
+            for argument in attribute.arguments.iter().flatten() {
+                if verilog && argument.name.is_none() {
+                    continue;
+                }
+                self.walk_expr(&argument.value, Order::Ordered);
+            }
+        }
+    }
+
     fn walk_ports(&mut self, ports: &[ast::Port], visible: bool) {
         for port in ports {
-            for attribute in &port.attributes {
-                for argument in attribute.arguments.iter().flatten() {
-                    self.walk_expr(&argument.value, Order::Ordered);
-                }
-            }
+            self.walk_attributes(&port.attributes);
             self.walk_type(&port.ty);
             self.set_item(port.name.span, &port.ty);
             if visible {
@@ -1245,11 +1254,7 @@ impl<'i, 'p> Walker<'i, 'p> {
     }
 
     fn walk_statement(&mut self, statement: &Stmt, order: Order) {
-        for attribute in &statement.attributes {
-            for argument in attribute.arguments.iter().flatten() {
-                self.walk_expr(&argument.value, Order::Ordered);
-            }
-        }
+        self.walk_attributes(&statement.attributes);
         match &statement.kind {
             StmtKind::Empty | StmtKind::Stage => {}
             StmtKind::Let { pattern, ty, value } => {

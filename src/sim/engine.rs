@@ -2017,6 +2017,7 @@ mod tests {
 
     fn node(kind: NodeKind, width: u32) -> Node {
         Node {
+            attributes: Vec::new(),
             kind,
             width,
             span: Span::new(SourceId::new(0), 0, 0),
@@ -2058,6 +2059,7 @@ mod tests {
                 })
                 .unwrap_or_default();
             let module = Module {
+                attributes: Vec::new(),
                 name: Symbol::from("M"),
                 declared: Symbol::from("M"),
                 written: Symbol::from("M"),
@@ -2066,6 +2068,7 @@ mod tests {
                 inputs: widths
                     .iter()
                     .map(|&width| Port {
+                        attributes: Vec::new(),
                         name: Symbol::from("x"),
                         width,
                         signed: false,
@@ -2257,6 +2260,7 @@ mod tests {
 
             // Five words, two of them without contents, behind a 3-bit address.
             let memory = Memory {
+                attributes: Vec::new(),
                 name: Symbol::from("m"),
                 domain: DomainId(0),
                 width,

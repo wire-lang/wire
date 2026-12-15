@@ -3,14 +3,15 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ast;
-use crate::ir::{Clocking, Instance, Module, Signal, loop_suffix};
+use crate::ir::{Attribute, Clocking, Instance, Module, Signal, loop_suffix};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
 use super::comptime::ScopeId;
 use super::domain::Domains;
-use super::error::{ElabErrorKind, ElabResult, error};
+use super::error::{ElabErrorKind, ElabResult, Unemitted, error};
 use super::extern_module::{NAME_ARGUMENTS, find};
+use super::verilog_attribute;
 use super::{Lowerer, duplicate, invalid_attribute_arguments};
 
 /// A name `#[name]` pins.
@@ -31,6 +32,9 @@ pub(super) struct Pins {
     requested: HashMap<(ScopeId, Symbol), Pinned>,
     /// Pins given to a node or memory, or to the instance at the index.
     given: Vec<(Pinned, Option<usize>)>,
+    /// Verilog attributes read from statements and not yet given to what
+    /// they declare, by scope and declared name.
+    attributes: HashMap<(ScopeId, Symbol), Vec<Attribute>>,
 }
 
 impl Lowerer<'_, '_> {
@@ -53,6 +57,40 @@ impl Lowerer<'_, '_> {
         let key = (self.current, declared.value.clone());
         self.pins.requested.insert(key, pinned);
         Ok(())
+    }
+
+    /// Reads the `#[verilog]` among `attributes` of a statement that
+    /// declares each of `declared` in the current scope, which binds them
+    /// with `pattern`.
+    pub(super) fn request_attributes(
+        &mut self,
+        attributes: &[ast::Attribute],
+        declared: &[&ast::Ident],
+        pattern: Span,
+    ) -> ElabResult<()> {
+        let read = verilog_attribute::read(attributes, self.names())?;
+        if read.is_empty() {
+            return Ok(());
+        }
+        if declared.is_empty() {
+            let at = find(attributes, "verilog")
+                .expect("attributes were read")
+                .span;
+            let kind = ElabErrorKind::UnemittedAttribute(Unemitted::Let);
+            return Err(error(kind, at).with_label(pattern, "this pattern binds no name"));
+        }
+        for name in declared {
+            let key = (self.current, name.value.clone());
+            self.pins.attributes.insert(key, read.clone());
+        }
+        Ok(())
+    }
+
+    /// The Verilog attributes requested for `declared` in the current
+    /// scope, which are given to what it declares.
+    pub(super) fn take_attributes(&mut self, declared: &Symbol) -> Vec<Attribute> {
+        let key = (self.current, declared.clone());
+        self.pins.attributes.remove(&key).unwrap_or_default()
     }
 
     /// `InvalidAttributeArguments` for `#[name]` on a destructuring `let`.

@@ -208,9 +208,9 @@ fn statement_keywords(block: BlockKind) -> &'static [&'static str] {
 fn attributes(place: AttributePlace) -> &'static [&'static str] {
     match place {
         AttributePlace::Item => &[
-            "top", "test", "formal", "crossing", "encoding", "name", "params", "sim",
+            "top", "test", "formal", "crossing", "encoding", "name", "params", "sim", "verilog",
         ],
-        AttributePlace::Port => &["name", "allow"],
+        AttributePlace::Port => &["name", "allow", "verilog"],
         AttributePlace::Statement => &[
             "name",
             "reset",
@@ -219,6 +219,7 @@ fn attributes(place: AttributePlace) -> &'static [&'static str] {
             "trace",
             "init_file",
             "allow",
+            "verilog",
         ],
         AttributePlace::InterfacePort | AttributePlace::Field | AttributePlace::Variant => &[],
     }

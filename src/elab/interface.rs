@@ -387,6 +387,7 @@ impl Flattened<'_> {
             ty,
             domain,
             reset: false,
+            attributes: Vec::new(),
         });
         Shape::Leaf {
             input: !output,

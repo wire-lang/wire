@@ -158,6 +158,29 @@ fn definitions_follow_the_scopes() {
 }
 
 #[test]
+fn verilog_attribute_names_are_no_references() {
+    let source = "const DEPTH: uint = 4;
+#[top]
+module Top(keep: u<4>) -> (y: u<4>) {
+    #[verilog(keep, depth = DEPTH)]
+    reg r: u<4> = 0;
+    r.next = keep;
+    y = r;
+}
+";
+    let fixture = Fixture::new(source);
+    assert!(fixture.analysis.diagnostics.is_empty());
+    let uses = |needle| {
+        let at = fixture.find(needle, 0);
+        features::references(fixture.model(), fixture.source, at, true).len()
+    };
+    // The port and `r.next = keep`.
+    assert_eq!(uses("keep: "), 2);
+    // The constant and the attribute's value.
+    assert_eq!(uses("DEPTH: "), 2);
+}
+
+#[test]
 fn field_reads_go_to_the_port_of_the_instance() {
     let fixture = Fixture::new(COUNTERS);
     let read = |needle| {
@@ -1114,7 +1137,7 @@ fn attributes_offer_what_their_place_defines() {
     assert_eq!(
         at(&fixture, "#[top]", "#[|"),
         [
-            "crossing", "encoding", "formal", "name", "params", "sim", "test", "top"
+            "crossing", "encoding", "formal", "name", "params", "sim", "test", "top", "verilog"
         ]
     );
     assert_eq!(
@@ -1126,12 +1149,13 @@ fn attributes_offer_what_their_place_defines() {
             "read",
             "read_during_write",
             "reset",
-            "trace"
+            "trace",
+            "verilog"
         ]
     );
     assert_eq!(
         at(&fixture, "(go: bool)", "(#[|] go: bool)"),
-        ["allow", "name"]
+        ["allow", "name", "verilog"]
     );
     assert!(at(&fixture, "    a: u<8>,", "    #[|] a: u<8>,").is_empty());
 

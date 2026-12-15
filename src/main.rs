@@ -1439,6 +1439,7 @@ mod tests {
 
     fn port(width: u32, signed: bool) -> Port {
         Port {
+            attributes: Vec::new(),
             name: "a".into(),
             width,
             signed,

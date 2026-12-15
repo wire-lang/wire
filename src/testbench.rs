@@ -4172,6 +4172,43 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn verilog_attributes_match_verilator() {
+        differential(
+            r#"module Inner(x: u<4>) -> (y: u<4>) {
+                #[verilog(keep)]
+                reg acc: u<4> = 0;
+                acc.next = acc +% x;
+                y = acc;
+            }
+
+            #[top]
+            #[verilog(keep_hierarchy = "yes")]
+            module Top(#[verilog(mark_debug = "true")] a: u<4>, sel: u<2>, we: bool) -> (
+                #[verilog(keep)] b: u<4>,
+                c: u<4>,
+            ) {
+                #[verilog(dont_touch = "true")] let i = Inner(a);
+                #[verilog(ASYNC_REG = "TRUE", note = "a*)b")] reg first: u<4> = 0;
+                #[verilog(ASYNC_REG = "TRUE")] reg second: u<4> = 0;
+                #[verilog(ram_style = "distributed")] mem m: [u<4>; 4];
+                #[verilog(keep)] let s = i +% second;
+                #[verilog(keep)] let unread = a ^ s;
+                #[verilog(keep)] reg checked: u<4> = 0;
+                #[verilog(keep)] let pick = match sel { 0 => a, 1 => s, 2 => first, _ => 0 };
+                checked.next = a;
+                assert checked != 15 || true;
+                comb { if we { m.write(sel, a); } }
+                first.next = a;
+                second.next = first;
+                b = m.read(sel) +% pick;
+                c = s;
+            }"#,
+            200,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn constant_orderings_pass_lint() {
         differential(
             "const TOP: u<4> = 15;

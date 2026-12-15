@@ -178,6 +178,7 @@ impl Design {
                             domain: Some(output.domain),
                             iteration: instance.iteration.clone(),
                             label: None,
+                            attributes: Vec::new(),
                         });
                     }
                 }
@@ -252,6 +253,7 @@ impl Design {
             written: top.written.clone(),
             file: top.file.clone(),
             kind: ModuleKind::Normal,
+            attributes: top.attributes.clone(),
             inputs: top.inputs.clone(),
             outputs: Vec::new(),
             inouts: top.inouts.clone(),
@@ -491,6 +493,7 @@ pub struct Instance {
     pub span: Span,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,
+    pub attributes: Vec<Attribute>,
 }
 
 #[derive(Debug, Clone)]
@@ -503,6 +506,7 @@ pub struct Module {
     /// The file that declares it, as the Verilog output names it.
     pub file: Symbol,
     pub kind: ModuleKind,
+    pub attributes: Vec<Attribute>,
     pub inputs: Vec<Port>,
     pub outputs: Vec<Output>,
     /// Only the top module and extern modules have them.
@@ -549,6 +553,14 @@ pub struct Extern {
     /// Its `clock` and `reset` ports, in declaration order.
     pub clocks: Vec<ClockPort>,
     pub model: Option<Model>,
+}
+
+/// A Verilog attribute `#[verilog]` gives, `(* name = value *)`, which
+/// only the Verilog output reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: Symbol,
+    pub value: Option<Param>,
 }
 
 /// A Verilog parameter value.
@@ -612,6 +624,7 @@ pub struct Source {
 pub struct Inout {
     pub name: Symbol,
     pub width: u32,
+    pub attributes: Vec<Attribute>,
 }
 
 impl Module {
@@ -684,6 +697,7 @@ pub struct Memory {
     pub pinned: bool,
     /// Whether traces hold its words.
     pub traced: bool,
+    pub attributes: Vec<Attribute>,
     pub span: Span,
     /// The values of the enclosing `for` loops, outermost first.
     pub iteration: Vec<BigInt>,
@@ -884,6 +898,7 @@ pub struct Port {
     pub limits: Vec<Limit>,
     /// The fields of its type, if it is a struct or a tuple.
     pub layout: Option<Layout>,
+    pub attributes: Vec<Attribute>,
 }
 
 /// A part of a value whose bits must hold one of the part type's values.
@@ -937,6 +952,7 @@ pub struct Output {
     pub reset: bool,
     /// The fields of its type, if it is a struct or a tuple.
     pub layout: Option<Layout>,
+    pub attributes: Vec<Attribute>,
 }
 
 impl Output {
@@ -1009,6 +1025,7 @@ pub struct Node {
     /// What it is to an enum or which part it selects, which only names
     /// things in the Verilog output.
     pub label: Option<Label>,
+    pub attributes: Vec<Attribute>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

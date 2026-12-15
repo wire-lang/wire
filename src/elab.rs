@@ -22,6 +22,7 @@ mod reset;
 mod types;
 mod unused;
 mod value;
+mod verilog_attribute;
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -190,6 +191,8 @@ struct SignaturePort {
     domain: Term,
     /// Whether it is a `reset @D` output, a `bool` that drives `D`'s reset.
     reset: bool,
+    /// The Verilog attributes of the port it belongs to.
+    attributes: Vec<ir::Attribute>,
 }
 
 /// A `clock` or `reset` port of an extern module.
@@ -209,6 +212,7 @@ struct SignatureClock {
 struct SignatureInout {
     name: Symbol,
     ty: Ty,
+    attributes: Vec<ir::Attribute>,
 }
 
 /// The ports of a module instance, with their types and domains.
@@ -289,6 +293,8 @@ struct InstanceSlot {
     name: Option<Symbol>,
     /// The name `#[name]` pins for it, which replaces `name` in the netlist.
     pinned: Option<Symbol>,
+    /// The Verilog attributes of the `let` that declares it.
+    attributes: Vec<ir::Attribute>,
     span: Span,
     /// The values of the enclosing `for` loops, outermost first.
     iteration: Vec<BigInt>,
@@ -312,6 +318,7 @@ impl InstanceSlot {
             name: self.pinned.or(self.name),
             span: self.span,
             iteration: self.iteration,
+            attributes: self.attributes,
         }
     }
 }
@@ -342,6 +349,8 @@ struct Elaborator<'a> {
     crossing: HashSet<Symbol>,
     /// The extern modules, whose entries in `items` have empty bodies.
     externs: HashMap<Symbol, &'a ast::Item>,
+    /// The attributes of each module and pipeline item.
+    item_attributes: HashMap<Symbol, &'a [ast::Attribute]>,
     domains: Domains,
     constants: Constants<'a>,
     types: TypeItems<'a>,
@@ -722,6 +731,7 @@ fn elaborate(
     let mut crossing = HashSet::new();
     let mut tests = HashSet::new();
     let mut externs = HashMap::new();
+    let mut item_attributes: HashMap<Symbol, &[ast::Attribute]> = HashMap::new();
 
     for declared in &declared {
         let item = declared.item;
@@ -734,7 +744,7 @@ fn elaborate(
             let Some(name) = note(&mut errors, attribute_name(attribute)) else {
                 continue;
             };
-            if !matches!(name.value.as_str(), "test" | "formal") {
+            if !matches!(name.value.as_str(), "test" | "formal" | "verilog") {
                 let attribute = std::slice::from_ref(attribute);
                 note(
                     &mut errors,
@@ -743,10 +753,11 @@ fn elaborate(
             }
         }
         note(&mut errors, check_unique(&item.attributes));
+        item_attributes.insert(declared.key.clone(), &item.attributes);
         for (port, _) in declared_ports(&module.signature) {
             note(
                 &mut errors,
-                extern_module::check_names(&port.attributes, &["name", "allow"]),
+                extern_module::check_names(&port.attributes, &["name", "allow", "verilog"]),
             );
             note(&mut errors, allows_unused(&port.attributes));
         }
@@ -764,8 +775,9 @@ fn elaborate(
     for ((declared, pipeline), module) in pipelines.iter().zip(&pipeline_modules) {
         note(
             &mut errors,
-            check_attributes(&declared.item.attributes, &[], &[]),
+            check_names(&declared.item.attributes, &["verilog"]),
         );
+        item_attributes.insert(declared.key.clone(), &declared.item.attributes);
         note(&mut errors, check_reserved(&pipeline.name));
         items.insert(declared.key.clone(), module);
         pipeline_items.insert(declared.key.clone(), *pipeline);
@@ -1037,6 +1049,7 @@ fn elaborate(
         tests,
         crossing,
         externs,
+        item_attributes,
         domains,
         constants,
         types,
@@ -1386,7 +1399,7 @@ fn check_attributes(
 }
 
 /// Each attribute, and what it is defined on.
-const ATTRIBUTES: [(&str, &str); 14] = [
+const ATTRIBUTES: [(&str, &str); 15] = [
     ("top", "a module"),
     ("test", "a module without ports"),
     ("formal", "a module"),
@@ -1412,6 +1425,11 @@ const ATTRIBUTES: [(&str, &str); 14] = [
     ("read_during_write", "a `mem` statement with sync reads"),
     ("trace", "a `mem` statement"),
     ("init_file", "a `mem` statement"),
+    (
+        "verilog",
+        "a module, a pipeline, a port of a module, and a `let`, `reg` or `mem` statement of a \
+         module body",
+    ),
 ];
 
 /// `UnknownName` at `span` for the attribute `name`, which is not defined
@@ -1889,6 +1907,8 @@ fn lower<'a>(
         lowerer.record(failure);
     }
     let ports = ports?;
+    let attributes = lowerer.elaborator.item_attributes.get(key).copied();
+    let attributes = verilog_attribute::read(attributes.unwrap_or_default(), lowerer.names())?;
 
     // Only the top module has `inout` ports.
     if lowerer.elaborator.active.len() > 1
@@ -1942,6 +1962,7 @@ fn lower<'a>(
             domain: input.domain.known(),
             limits: ty.limits(0),
             layout: ty.layout(),
+            attributes: input.attributes.clone(),
         });
     }
 
@@ -2034,6 +2055,7 @@ fn lower<'a>(
         .map(|inout| ir::Inout {
             name: inout.name.clone(),
             width: inout.ty.width(),
+            attributes: inout.attributes.clone(),
         })
         .collect();
     let mut placeholder = Module {
@@ -2042,6 +2064,7 @@ fn lower<'a>(
         written: lowerer.written.clone(),
         file: file.clone(),
         kind: ModuleKind::Normal,
+        attributes: attributes.clone(),
         inputs: inputs.clone(),
         outputs: Vec::new(),
         inouts: inouts.clone(),
@@ -2057,7 +2080,7 @@ fn lower<'a>(
         driven: Vec::new(),
         reset_summary: Vec::new(),
     };
-    for slot in &lowerer.outputs {
+    for (slot, flattened) in lowerer.outputs.iter().zip(&ports.outputs) {
         placeholder.outputs.push(Output {
             name: slot.port.clone(),
             width: slot.signal.wire.ty.width(),
@@ -2066,6 +2089,7 @@ fn lower<'a>(
             driver: None,
             reset: false,
             layout: slot.signal.wire.ty.layout(),
+            attributes: flattened.attributes.clone(),
         });
         placeholder.summary.push((0..inputs.len()).collect());
         placeholder.reset_summary.push(Vec::new());
@@ -2167,11 +2191,15 @@ fn lower<'a>(
     let mut output_names = Vec::new();
     // The values that assert the async resets the outputs drive, with the outputs.
     let mut reset_values = Vec::new();
-    for OutputSlot {
-        signal,
-        port,
-        domain,
-    } in std::mem::take(&mut lowerer.outputs)
+    let slots = std::mem::take(&mut lowerer.outputs);
+    for (
+        OutputSlot {
+            signal,
+            port,
+            domain,
+        },
+        flattened,
+    ) in slots.into_iter().zip(&ports.outputs)
     {
         output_names.push(signal.name.clone());
         let ty = signal.wire.ty;
@@ -2214,6 +2242,7 @@ fn lower<'a>(
             driver: Some(driver),
             reset,
             layout: signal.wire.ty.layout(),
+            attributes: flattened.attributes.clone(),
         });
     }
 
@@ -2230,6 +2259,9 @@ fn lower<'a>(
         }
     }
     lowerer.let_slots = let_slots;
+    for failure in lowerer.unemitted_attributes() {
+        lowerer.record(failure);
+    }
 
     if lowerer.failed || lowerer.has_broken_instance() {
         if facts::recording() {
@@ -2336,6 +2368,7 @@ fn lower<'a>(
         written: lowerer.written.clone(),
         file,
         kind: ModuleKind::Normal,
+        attributes,
         inputs,
         outputs,
         inouts,
@@ -2651,7 +2684,12 @@ fn module_ports(
                     if !matches!(ty, Ty::Bool | Ty::U(_)) {
                         return Err(inout_type(port, Symbol::from(ty.to_string().as_str())));
                     }
-                    inouts.push(SignatureInout { name: own, ty });
+                    let attributes = verilog_attribute::read(&port.attributes, names)?;
+                    inouts.push(SignatureInout {
+                        name: own,
+                        ty,
+                        attributes,
+                    });
                     Shape::Inout {
                         index: inouts.len() - 1,
                     }
@@ -2687,6 +2725,7 @@ fn module_ports(
             let shape = flattened.leaf(true, name.as_str(), written, Ty::Bool, port_domain);
             let reset = outputs.last_mut().expect("the output just added");
             reset.reset = true;
+            reset.attributes = verilog_attribute::read(&port.attributes, names)?;
             if let Some(first) = seen.insert(reset.name.clone(), at) {
                 return Err(duplicate(&reset.name, first, at));
             }
@@ -2729,6 +2768,15 @@ fn module_ports(
         for flattened in added {
             if let Some(first) = seen.insert(flattened.name.clone(), at) {
                 return Err(duplicate(&flattened.name, first, at));
+            }
+        }
+        let attributes = verilog_attribute::read(&port.attributes, names)?;
+        if !attributes.is_empty() {
+            let added = inputs[first_input..]
+                .iter_mut()
+                .chain(&mut outputs[first_output..]);
+            for flattened in added {
+                flattened.attributes = attributes.clone();
             }
         }
         ports.push(DeclaredPort {
@@ -2806,6 +2854,7 @@ impl<'a> Lowerer<'a, '_> {
             domain: None,
             iteration: Vec::new(),
             label: None,
+            attributes: Vec::new(),
         });
         self.record_stage(id, stage);
         id
@@ -3251,7 +3300,9 @@ impl<'a> Lowerer<'a, '_> {
     fn name_node(&mut self, node: NodeId, name: &Symbol) {
         let iteration = self.module.iteration(self.current);
         let pinned = self.take_pin(name, None);
+        let attributes = self.take_attributes(name);
         let node = &mut self.nodes[node.0 as usize];
+        node.attributes = attributes;
         node.pinned = pinned.is_some();
         node.name = Some(pinned.unwrap_or_else(|| name.clone()));
         node.iteration = iteration;
@@ -3299,10 +3350,10 @@ impl<'a> Lowerer<'a, '_> {
         let attributes = &statement.attributes;
         match &statement.kind {
             StmtKind::Reg { init: Some(_), .. } => {
-                check_names(attributes, &["name", "reset", "allow"])?
+                check_names(attributes, &["name", "reset", "allow", "verilog"])?
             }
             StmtKind::Reg { .. } | StmtKind::Let { .. } => {
-                check_names(attributes, &["name", "allow"])?
+                check_names(attributes, &["name", "allow", "verilog"])?
             }
             _ => check_attributes(attributes, &[], &[])?,
         }
@@ -3310,6 +3361,7 @@ impl<'a> Lowerer<'a, '_> {
         match &statement.kind {
             StmtKind::Reg { name, ty, init } => {
                 self.request_pin(attributes, name)?;
+                self.request_attributes(attributes, &[name], name.span)?;
                 self.declare_register(statement, name, ty, init)?;
                 let Some(Binding::Value(register)) = self.binding(&name.value) else {
                     unreachable!("a register is bound to its node");
@@ -3325,11 +3377,15 @@ impl<'a> Lowerer<'a, '_> {
                     }
                     _ => {
                         Lowerer::reject_destructured_pin(attributes, pattern)?;
+                        let mut bound = Vec::new();
+                        pattern_names(pattern, &mut bound);
+                        self.request_attributes(attributes, &bound, pattern.span)?;
                         let value = value.as_ref().expect("the parser requires a value");
                         return self.declare_destructured(pattern, ty.as_ref(), value, allowed);
                     }
                 };
                 self.request_pin(attributes, name)?;
+                self.request_attributes(attributes, &[name], name.span)?;
 
                 let Some(value) = value else {
                     return self.declare_valueless(name, ty.as_ref(), allowed);
@@ -3427,6 +3483,10 @@ impl<'a> Lowerer<'a, '_> {
         };
         let fields = self.let_slots.len();
         if self.declare_bundle(name, ty)? {
+            let attributes = self.take_attributes(&name.value);
+            for slot in &self.let_slots[fields..] {
+                self.nodes[slot.wire.node.0 as usize].attributes = attributes.clone();
+            }
             let nodes = self.let_slots[fields..].iter().map(|slot| slot.wire.node);
             let reads = Reads::Nodes(nodes.collect());
             self.check_unused(SignalKind::Signal, name, allowed, reads);
@@ -4072,6 +4132,7 @@ mod tests {
     mod type_parameters;
     mod unreachable;
     mod unused;
+    mod verilog_attributes;
     mod wide;
 
     use super::*;

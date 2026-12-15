@@ -14,12 +14,13 @@ use super::array::{Position, length_value};
 use super::comptime::{Comptime, Eval, boolean, evaluate, require};
 use super::error::{
     ElabError, ElabErrorKind, ElabResult, GenericProblem, InitFileProblem, Limit, MemorySize,
-    Valueless, error,
+    Unemitted, Valueless, error,
 };
 use super::literal::memory_words;
 use super::types::{Ty, lower_type};
 use super::unused::{Reads, SignalKind, allows_unused};
 use super::value::{describe, mismatch};
+use super::verilog_attribute;
 use super::{
     Binding, Lowerer, Value, attribute_argument, attribute_name, attribute_word, check_attributes,
     duplicate,
@@ -35,6 +36,8 @@ pub(super) struct MemorySlot {
     pub(super) ty_span: Span,
     pub(super) element: Ty,
     pub(super) kind: ReadKind,
+    /// Where `#[verilog]` is, if the memory has attributes, and its name.
+    pub(super) verilog: Option<(Span, Span)>,
 }
 
 /// The most words a memory holds.
@@ -64,6 +67,8 @@ struct Settings<'s> {
     name: Option<Span>,
     /// Where `#[allow(unused)]` is.
     allow: Option<Span>,
+    /// Where `#[verilog]` is.
+    verilog: Option<Span>,
 }
 
 impl<'a> Lowerer<'a, '_> {
@@ -108,6 +113,11 @@ impl<'a> Lowerer<'a, '_> {
         self.check_unused(SignalKind::Memory, name, settings.allow.is_some(), reads);
         self.request_pin(&statement.attributes, name)?;
         let pinned = self.take_pin(&name.value, None);
+        let attributes = verilog_attribute::read(&statement.attributes, self.names())?;
+        let verilog = settings
+            .verilog
+            .filter(|_| !attributes.is_empty())
+            .map(|at| (at, name.span));
         self.memories.push(MemorySlot {
             memory: ir::Memory {
                 pinned: pinned.is_some(),
@@ -120,6 +130,7 @@ impl<'a> Lowerer<'a, '_> {
                 depth,
                 init: words,
                 writes: Vec::new(),
+                attributes,
                 span: statement.span,
                 iteration: self.module.iteration(self.current),
             },
@@ -128,8 +139,24 @@ impl<'a> Lowerer<'a, '_> {
             ty_span: ty.span,
             element,
             kind,
+            verilog,
         });
         Ok(())
+    }
+
+    /// `UnemittedAttribute` for each memory with Verilog attributes and
+    /// neither write ports nor contents, which the Verilog output does not
+    /// declare.
+    pub(super) fn unemitted_attributes(&self) -> Vec<ElabError> {
+        self.memories
+            .iter()
+            .filter(|slot| slot.memory.writes.is_empty() && slot.memory.init.is_empty())
+            .filter_map(|slot| {
+                let (at, name) = slot.verilog?;
+                let kind = ElabErrorKind::UnemittedAttribute(Unemitted::Memory(slot.name.clone()));
+                Some(error(kind, at).with_label(name, "this memory is never written"))
+            })
+            .collect()
     }
 
     /// The array type of memory `name`. Written `[T; N]`, it is bound by
@@ -190,6 +217,13 @@ impl<'a> Lowerer<'a, '_> {
                 }
                 allows_unused(std::slice::from_ref(attribute))?;
                 settings.allow = Some(attribute.span);
+                continue;
+            }
+            if name.value.as_str() == "verilog" {
+                if let Some(first) = settings.verilog {
+                    return Err(duplicate(&name.value, first, attribute.span));
+                }
+                settings.verilog = Some(attribute.span);
                 continue;
             }
             if !MEMORY_ATTRIBUTES.contains(&name.value.as_str()) {

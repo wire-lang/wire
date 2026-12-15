@@ -7,9 +7,10 @@ use num_bigint::{BigInt, BigUint, Sign};
 
 use crate::bits::Bits;
 use crate::ir::{
-    AssertionKind, BinaryOp, Clocking, Contents, Design, Domain, DomainId, Edge, EnumId, Extern,
-    Init, Label, Layout, Memory, Module, ModuleId, Node, NodeId, NodeKind, Param, ReadDuringWrite,
-    ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind, Signal, loop_suffix,
+    AssertionKind, Attribute, BinaryOp, Clocking, Contents, Design, Domain, DomainId, Edge, EnumId,
+    Extern, Init, Label, Layout, Memory, Module, ModuleId, Node, NodeId, NodeKind, Param,
+    ReadDuringWrite, ReadKind, ReduceOp, Reset, ResetKind, ResetPolarity, ShiftKind, Signal,
+    loop_suffix,
 };
 use crate::lexer::Symbol;
 
@@ -814,7 +815,8 @@ fn emit_module(
 
     for (index, (port, &unread)) in module.inputs.iter().zip(&unread_inputs).enumerate() {
         let declaration = format!(
-            "input wire {}{}{}",
+            "{}input wire {}{}{}",
+            attribute_prefix(&port.attributes),
             signedness(port.signed),
             range(port.width),
             ident(&port.name)
@@ -830,7 +832,8 @@ fn emit_module(
 
     for (index, output) in module.outputs.iter().enumerate() {
         let declaration = format!(
-            "output wire {}{}{}",
+            "{}output wire {}{}{}",
+            attribute_prefix(&output.attributes),
             signedness(output.signed),
             range(output.width),
             ident(&output.name)
@@ -845,7 +848,12 @@ fn emit_module(
     }
 
     for inout in &module.inouts {
-        let declaration = format!("inout wire {}{}", range(inout.width), ident(&inout.name));
+        let declaration = format!(
+            "{}inout wire {}{}",
+            attribute_prefix(&inout.attributes),
+            range(inout.width),
+            ident(&inout.name)
+        );
         ports.push((declaration, false, false, &inout.name, None));
     }
 
@@ -854,7 +862,13 @@ fn emit_module(
         false => writeln!(out, "// {}  ({})", module.written, module.file).unwrap(),
     }
     writeln!(out, "{TIMESCALE}").unwrap();
-    writeln!(out, "module {} (", ident(&module.name).trim_end()).unwrap();
+    writeln!(
+        out,
+        "{}module {} (",
+        attribute_prefix(&module.attributes),
+        ident(&module.name).trim_end()
+    )
+    .unwrap();
 
     for (index, (port, unread, flopped, name, layout)) in ports.iter().enumerate() {
         // The fields of a struct or tuple port, which the vector hides.
@@ -932,13 +946,20 @@ fn emit_module(
             false => &mut out,
         };
         let memory_name = memory_names[index].as_str();
-        writeln!(
-            out,
-            "    reg {}{memory_name} [0:{}];",
+        let declaration = format!(
+            "{}reg {}{memory_name} [0:{}];",
+            attribute_prefix(&memory.attributes),
             range(memory.width),
             memory.depth - 1
-        )
-        .unwrap();
+        );
+        // Only a memory with attributes is emitted without a read. Outside
+        // the region, only reads outside it count.
+        let read = module.nodes.iter().enumerate().any(|(node, read)| {
+            matches!(read.kind, NodeKind::MemRead { memory, .. } if memory.0 as usize == index)
+                && printing.emitted(NodeId(node as u32))
+                && (region.memories[index] || !region.nodes[node])
+        });
+        declare_flopped(out, false, !read, &declaration);
         if form == Form::Names || memory.init.is_empty() {
             continue;
         }
@@ -1082,6 +1103,9 @@ fn emit_module(
                     connections.join(",\n        ")
                 );
             }
+            // The attributes go after the indent and count toward no limit.
+            let attributes = attribute_prefix(&module.instances[index].attributes);
+            line.insert_str(4, &attributes);
             let mut text = String::new();
             if unconnected {
                 writeln!(text, "    /* verilator lint_off PINCONNECTEMPTY */").unwrap();
@@ -1134,7 +1158,11 @@ fn emit_module(
             if let Some(case) = printing.cases.get(&id) {
                 let declared = printing.shown(id);
                 let target = printer.name(declared);
-                let declaration = format!("reg {}{target};", range(node.width));
+                let declaration = format!(
+                    "{}reg {}{target};",
+                    attribute_prefix(&module.node(declared).attributes),
+                    range(node.width)
+                );
                 let unread = waived(declared, in_region);
                 declare_flopped(out, flopped.nodes.contains(&declared), unread, &declaration);
                 print_case(out, printer, case, target.trim_end());
@@ -1188,6 +1216,8 @@ fn emit_module(
                 printer.name(declared).trim_end()
             );
             let declaration = printer.fit(4, declaration);
+            let attributes = attribute_prefix(&module.node(declared).attributes);
+            let declaration = format!("{attributes}{declaration}");
             // A value a long line put on this wire is declared here. A
             // signed port or instance output is declared above its conversion.
             let converted = matches!(
@@ -1549,7 +1579,11 @@ fn emit_module(
                 out,
                 flopped.nodes.contains(&id),
                 waived(id, in_region),
-                &format!("reg {}{reg};", range(node.width)),
+                &format!(
+                    "{}reg {}{reg};",
+                    attribute_prefix(&node.attributes),
+                    range(node.width)
+                ),
             );
             // A register always in reset starts in it.
             let held = own_reset(module, reset) == OwnReset::Constant(true);
@@ -2227,6 +2261,26 @@ fn loop_variables(
 /// only poison, so its reads are `x`.
 fn declared(memory: &Memory) -> bool {
     !memory.writes.is_empty() || !memory.init.is_empty()
+}
+
+/// The Verilog attribute instance that prints `attributes` before a
+/// declaration, with a space after it, or nothing without attributes.
+fn attribute_prefix(attributes: &[Attribute]) -> String {
+    if attributes.is_empty() {
+        return String::new();
+    }
+    let printed: Vec<String> = attributes
+        .iter()
+        .map(|attribute| match &attribute.value {
+            // Verilator ends an attribute at `*)`, even inside a string.
+            Some(value) => {
+                let value = param_literal(value).replace("*)", "*\\051");
+                format!("{} = {value}", attribute.name)
+            }
+            None => attribute.name.to_string(),
+        })
+        .collect();
+    format!("(* {} *) ", printed.join(", "))
 }
 
 /// `1'b0` or `1'b1` for one bit, `W'dV` in decimal for a value below 10,
@@ -3201,8 +3255,16 @@ fn live(
         .into_iter()
         .chain(outputs)
         .chain(inputs.copied())
+        .chain(attributed(module))
         .map(|operand| canon[operand.0 as usize])
         .collect();
+    // A memory with attributes is emitted whatever reads it.
+    for (index, memory) in module.memories.iter().enumerate() {
+        if !memory.attributes.is_empty() && declared(memory) {
+            memories[index] = true;
+            stack.extend(write_operands(memory).map(|operand| canon[operand.0 as usize]));
+        }
+    }
     while let Some(id) = stack.pop() {
         if std::mem::replace(&mut live[id.0 as usize], true) {
             continue;
@@ -3220,6 +3282,15 @@ fn live(
         }
     }
     (live, memories)
+}
+
+/// The nodes with Verilog attributes, which are emitted outside the
+/// region whatever reads them.
+fn attributed(module: &Module) -> impl Iterator<Item = NodeId> + '_ {
+    let nodes = module.nodes.iter().enumerate();
+    nodes
+        .filter(|(_, node)| !node.attributes.is_empty())
+        .map(|(index, _)| NodeId(index as u32))
 }
 
 /// What the Verilog declares inside `` `ifndef SYNTHESIS ``, besides the
@@ -3242,7 +3313,9 @@ fn region(design: &Design, module: &Module, printing: &Printing, externs: &[bool
         .iter()
         .map(|instance| {
             let submodule = design.module(instance.module);
-            externs[instance.module.0 as usize] || submodule.outputs.iter().any(|port| port.reset)
+            externs[instance.module.0 as usize]
+                || submodule.outputs.iter().any(|port| port.reset)
+                || !instance.attributes.is_empty()
         })
         .collect();
     let mut outside = vec![false; module.nodes.len()];
@@ -3260,8 +3333,15 @@ fn region(design: &Design, module: &Module, printing: &Printing, externs: &[bool
                 .filter(|(_, outside)| **outside)
                 .flat_map(|(instance, _)| instance.inputs.iter().copied()),
         )
+        .chain(attributed(module))
         .map(canon)
         .collect();
+    for (index, memory) in module.memories.iter().enumerate() {
+        if printing.memories[index] && !memory.attributes.is_empty() {
+            memories[index] = true;
+            stack.extend(write_operands(memory).map(canon));
+        }
+    }
     while let Some(id) = stack.pop() {
         if std::mem::replace(&mut outside[id.0 as usize], true) {
             continue;
@@ -9901,5 +9981,146 @@ b
             "{out}"
         );
         assert!(out.contains("assign y = p[0];"), "{out}");
+    }
+
+    #[test]
+    fn attributes_print_where_their_signals_are_declared() {
+        let out = verilog(
+            r#"interface Pair { a: out bool, b: out bool }
+            module Inc(x: u<8>) -> (y: u<8>) { y = x +% 1; }
+            #[top]
+            #[verilog(keep_hierarchy = "yes")]
+            module Top(#[verilog(mark_debug = "true")] a: u<8>, w: bool) -> (
+                #[verilog(keep)] y: u<8>,
+                #[verilog(keep = 1)] p: Pair,
+            ) {
+                #[verilog(ASYNC_REG = "TRUE")]
+                reg r: u<8> = 0;
+                r.next = a;
+                #[verilog(ram_style = "block")]
+                mem m: [u<8>; 4];
+                comb { if w { m.write(a.trunc::<2>(), a); } }
+                #[verilog(keep)]
+                let s = a +% r;
+                #[verilog(dont_touch = "true")]
+                let i = Inc(s);
+                y = i ^ m.read(a.trunc::<2>());
+                p.a = w;
+                p.b = !w;
+            }"#,
+        );
+        for line in [
+            "(* keep_hierarchy = \"yes\" *) module Top (\n",
+            "    (* mark_debug = \"true\" *) input wire [7:0] a,\n",
+            "    (* keep *) output wire [7:0] y,\n",
+            "    (* keep = 1 *) output wire p_a,\n",
+            "    (* keep = 1 *) output wire p_b\n",
+            "    (* ASYNC_REG = \"TRUE\" *) reg [7:0] r;\n",
+            "    (* ram_style = \"block\" *) reg [7:0] m [0:3];\n",
+            "    (* keep *) wire [7:0] s = a + r;\n",
+            "    (* dont_touch = \"true\" *) Inc i (.x(s), .y(i_y));\n",
+            "    reg [7:0] m_rdata;\n",
+        ] {
+            assert!(out.contains(line), "{line}\n{out}");
+        }
+        assert!(
+            out.contains("// Inc\n`timescale 1ns / 1ns\nmodule Inc ("),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn a_chain_that_a_let_takes_carries_its_attributes() {
+        let out = verilog(
+            r#"module M(op: u<2>, a: u<8>, b: u<8>) -> (y: u<8>) {
+                #[verilog(keep)]
+                let r = match op { 0 => a, 1 => b, 2 => a & b, _ => 0 };
+                y = r;
+            }"#,
+        );
+        assert!(
+            out.contains("    (* keep *) reg [7:0] r;\n    always @* begin\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn attribute_values_print_as_parameter_values() {
+        let out = verilog(
+            r#"const S: s<8> = -3;
+            module M(a: u<8>) -> (y: u<8>) {
+                #[verilog(i = 16, big = 5000000000, n = -2, t = true, c = S, x = "a\"b*)c")]
+                reg r: u<8> = 0;
+                r.next = a;
+                y = r;
+            }"#,
+        );
+        let line = r#"    (* i = 16, big = 33'd5000000000, n = -2, t = 1'b1, c = -8'sd3, x = "a\"b*\051c" *) reg [7:0] r;"#;
+        assert!(out.contains(line), "{out}");
+    }
+
+    #[test]
+    fn signals_with_attributes_are_emitted_unread_and_outside_the_region() {
+        let out = verilog(
+            r#"module Check(x: u<8>) -> (ok: bool) { ok = x != 3; }
+            #[top]
+            module M(a: u<8>, w: bool) -> (y: u<8>) {
+                #[verilog(keep)]
+                reg seen: u<8> = 0;
+                seen.next = a;
+                #[verilog(mark_debug = "true")]
+                let probe = a ^ 8;
+                #[verilog(keep)]
+                reg watched: u<8> = 0;
+                watched.next = a;
+                assert watched != 200;
+                #[verilog(keep_hierarchy = "yes")]
+                let checked = Check(a);
+                assert checked;
+                #[verilog(ram_style = "block")]
+                mem m: [u<8>; 4];
+                comb { if w { m.write(a.trunc::<2>(), a); } }
+                y = a;
+            }"#,
+        );
+        let (outside, region) = out.split_once("`ifndef SYNTHESIS").unwrap();
+        for declaration in [
+            "(* keep *) reg [7:0] seen;",
+            "(* mark_debug = \"true\" *) wire [7:0] probe = a ^ 8'd8;",
+            "(* ram_style = \"block\" *) reg [7:0] m [0:3];",
+            // Only assertions read it, so outside the region nothing does.
+            "(* keep *) reg [7:0] watched;",
+        ] {
+            assert!(outside.contains(declaration), "{declaration}\n{out}");
+            assert!(waived(&out, declaration), "{declaration}\n{out}");
+        }
+        let instance = "(* keep_hierarchy = \"yes\" *) Check checked (.x(a), .ok(checked_ok));";
+        assert!(outside.contains(instance), "{out}");
+        assert!(!region.contains("watched;"), "{out}");
+        assert!(!region.contains("Check checked"), "{out}");
+    }
+
+    #[test]
+    fn attributes_count_toward_no_line_limit() {
+        let source = |attribute: &str| {
+            format!(
+                "module Leaf(a_long_input_name: u<8>, another_long_input: u<8>) -> (y: u<8>) {{
+                    y = a_long_input_name ^ another_long_input;
+                }}
+                #[top]
+                module Top(a_long_input_name: u<8>, another_long_input: u<8>) -> (y: u<8>) {{
+                    {attribute}
+                    let instance_with_a_long_name = Leaf(a_long_input_name, another_long_input);
+                    y = instance_with_a_long_name;
+                }}"
+            )
+        };
+        let attribute =
+            r#"#[verilog(keep_hierarchy = "yes", dont_touch = "true", max_fanout = 1000)]"#;
+        let plain = verilog(&source(""));
+        let marked = verilog(&source(attribute));
+        let prefix = r#"(* keep_hierarchy = "yes", dont_touch = "true", max_fanout = 1000 *) "#;
+        assert_eq!(marked.replace(prefix, ""), plain, "{marked}");
+        assert!(marked.contains(prefix), "{marked}");
     }
 }

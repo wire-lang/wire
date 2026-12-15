@@ -132,6 +132,7 @@ impl Builder<'_> {
             false => (None, Vec::new()),
         };
         self.nodes.push(Node {
+            attributes: Vec::new(),
             kind,
             width,
             span: Span::command_line(),
@@ -415,6 +416,7 @@ impl Builder<'_> {
             false => (None, Vec::new()),
         };
         self.instances.push(Instance {
+            attributes: Vec::new(),
             module: ModuleId(index as u32),
             inputs,
             outputs,
@@ -485,6 +487,7 @@ impl Builder<'_> {
             let init = Contents::from_words(width, &words);
             let (name, iteration) = self.name();
             self.memories.push(Memory {
+                attributes: Vec::new(),
                 name: name.unwrap(),
                 domain,
                 width,
@@ -561,6 +564,7 @@ impl Builder<'_> {
                 let domain = self.domain();
                 let node = self.operand(domain);
                 Output {
+                    attributes: Vec::new(),
                     name: Symbol::from(format!("y{index}").as_str()),
                     width: self.width(node),
                     signed: self.rng().chance(20),
@@ -606,6 +610,7 @@ impl Builder<'_> {
         let (summary, reset_summary) = schedule::summarize(&self.nodes, &graph, &outputs);
 
         Module {
+            attributes: Vec::new(),
             name: Symbol::from(name),
             declared: Symbol::from(name),
             written: Symbol::from(name),
@@ -674,6 +679,7 @@ impl Generator {
     fn inputs(&mut self) -> Vec<Port> {
         (0..1 + self.rng.below(4))
             .map(|index| Port {
+                attributes: Vec::new(),
                 name: Symbol::from(format!("a{index}").as_str()),
                 width: self.rng.width(),
                 signed: self.rng.chance(20),

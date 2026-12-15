@@ -300,6 +300,7 @@ impl<'a> Lowerer<'a, '_> {
 
         let inouts = vec![None; signature.inouts.len()];
         let pinned = name.and_then(|name| self.take_pin(&name.value, Some(index)));
+        let attributes = name.map_or_else(Vec::new, |name| self.take_attributes(&name.value));
         self.instances.push(InstanceSlot {
             module,
             module_name,
@@ -310,6 +311,7 @@ impl<'a> Lowerer<'a, '_> {
             interfaces,
             name: name.map(|name| name.value.clone()),
             pinned,
+            attributes,
             span,
             iteration: self.iteration(),
         });

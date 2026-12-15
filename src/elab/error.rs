@@ -55,6 +55,11 @@ pub enum ElabErrorKind {
     MisplacedAttribute { name: Symbol, place: &'static str },
     #[error("`#[{0}]` takes no arguments")]
     UnexpectedArguments(Symbol),
+    /// A name `#[verilog]` does not take. It is reported as
+    /// `InvalidAttributeArguments`.
+    #[strum(to_string = "InvalidAttributeArguments")]
+    #[error("{0}")]
+    RejectedVerilogAttribute(VerilogAttributeProblem),
     /// The attribute, and the arguments it takes.
     #[error("`#[{name}]` takes {expected}")]
     InvalidAttributeArguments {
@@ -254,6 +259,38 @@ pub enum ElabErrorKind {
     MultipleClockSources(ClockClash),
     #[error("{0}")]
     IncompatibleSimModel(Box<ModelProblem>),
+    #[error("{0}")]
+    UnemittedAttribute(Unemitted),
+}
+
+/// What has Verilog attributes that nothing in the Verilog output carries.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum Unemitted {
+    /// The memory, which the Verilog output does not declare.
+    #[error(
+        "memory `{0}` has no write port and no contents, so the Verilog output does not \
+         declare it and nothing carries its attributes"
+    )]
+    Memory(Symbol),
+    #[error("this `let` declares no signal, so nothing carries its attributes")]
+    Let,
+}
+
+/// Why `#[verilog]` does not take an attribute's name.
+#[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
+pub enum VerilogAttributeProblem {
+    #[error("`{0}` is a Verilog keyword, which no attribute is named")]
+    Keyword(Symbol),
+    #[error(
+        "`#[verilog]` does not take `{0}`, which makes a synthesis tool build other hardware \
+         than the design describes"
+    )]
+    Rejected(Symbol),
+    #[error(
+        "`#[verilog]` takes no value that contains `no_rw_check`, which makes a synthesis tool \
+         build other hardware than the design describes"
+    )]
+    RejectedValue,
 }
 
 fn shift_out_of_range(amount: &BigInt, ty: Option<Ty>) -> String {

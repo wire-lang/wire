@@ -11,7 +11,7 @@ use crate::ir::{
 use crate::lexer::Symbol;
 use crate::source::Span;
 
-use super::comptime::{Budget, ModuleNames, typed_argument};
+use super::comptime::{Budget, ModuleNames, Names, typed_argument};
 use super::domain::Domains;
 use super::error::{
     ClockClash, ElabError, ElabErrorKind, ElabResult, GenericProblem, ModelProblem, TestProblem,
@@ -94,6 +94,37 @@ pub(super) fn find<'s>(attributes: &'s [ast::Attribute], name: &str) -> Option<&
             .as_single()
             .is_some_and(|path| path.value.as_str() == name)
     })
+}
+
+/// The parameter value `expr` gives, or `None` if it is not an integer,
+/// a `bool`, a string or a constant of a `u`, `s` or `bool` type.
+pub(super) fn param_value(expr: &ast::Expr, names: Names) -> Option<ElabResult<Param>> {
+    let (value, ty) = match typed_argument(expr, names) {
+        Ok(typed) => typed,
+        Err(failure) => return Some(Err(failure)),
+    };
+    let param = match (value, ty) {
+        (Comptime::Int(value), Some(ty @ (Ty::U(_) | Ty::S(_)))) => {
+            let bits = to_bits(&Comptime::Int(value), ty, expr.span);
+            return Some(bits.map(|bits| Param::Constant {
+                bits,
+                signed: ty.is_signed(),
+            }));
+        }
+        (Comptime::Int(value), None) => Param::Int(value),
+        (Comptime::Bool(value), None | Some(Ty::Bool)) => Param::Bool(value),
+        (Comptime::Str(value), None) => Param::Str(value.to_string()),
+        (Comptime::Constant { ty, bits }, _) => match ty {
+            Ty::U(_) | Ty::S(_) => Param::Constant {
+                signed: ty.is_signed(),
+                bits,
+            },
+            Ty::Bool => Param::Bool(bits.bit(0)),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(Ok(param))
 }
 
 /// Where `item`'s `#[name("...")]` gives its external name, if it does.
@@ -246,6 +277,7 @@ pub(super) fn lower_extern<'a>(
             domain: input.domain.known(),
             limits: input.ty.limits(0),
             layout: input.ty.layout(),
+            attributes: Vec::new(),
         })
         .collect();
     let outputs: Vec<Output> = ports
@@ -260,6 +292,7 @@ pub(super) fn lower_extern<'a>(
             driver: None,
             reset: false,
             layout: output.ty.layout(),
+            attributes: Vec::new(),
         })
         .collect();
     let inouts = ports
@@ -269,6 +302,7 @@ pub(super) fn lower_extern<'a>(
         .map(|(inout, name)| Inout {
             name,
             width: inout.ty.width(),
+            attributes: Vec::new(),
         })
         .collect();
 
@@ -319,6 +353,7 @@ pub(super) fn lower_extern<'a>(
         written,
         file,
         kind: ModuleKind::Extern(Box::new(definition)),
+        attributes: Vec::new(),
         inputs,
         outputs,
         inouts,
@@ -389,41 +424,10 @@ impl<'a> Lowerer<'a, '_> {
             if let Some(first) = seen.insert(&param.value, param.span) {
                 return Err(duplicate(&param.value, first, param.span));
             }
-            let value = self.param_value(expr).ok_or_else(invalid)?;
+            let value = param_value(expr, self.names()).ok_or_else(invalid)?;
             list.push((param.value.clone(), value?));
         }
         Ok(list)
-    }
-
-    /// The parameter value `expr` gives, or `None` if it is not an integer,
-    /// a `bool`, a string or a constant of a `u`, `s` or `bool` type.
-    fn param_value(&self, expr: &ast::Expr) -> Option<ElabResult<Param>> {
-        let (value, ty) = match typed_argument(expr, self.names()) {
-            Ok(typed) => typed,
-            Err(failure) => return Some(Err(failure)),
-        };
-        let param = match (value, ty) {
-            (Comptime::Int(value), Some(ty @ (Ty::U(_) | Ty::S(_)))) => {
-                let bits = to_bits(&Comptime::Int(value), ty, expr.span);
-                return Some(bits.map(|bits| Param::Constant {
-                    bits,
-                    signed: ty.is_signed(),
-                }));
-            }
-            (Comptime::Int(value), None) => Param::Int(value),
-            (Comptime::Bool(value), None | Some(Ty::Bool)) => Param::Bool(value),
-            (Comptime::Str(value), None) => Param::Str(value.to_string()),
-            (Comptime::Constant { ty, bits }, _) => match ty {
-                Ty::U(_) | Ty::S(_) => Param::Constant {
-                    signed: ty.is_signed(),
-                    bits,
-                },
-                Ty::Bool => Param::Bool(bits.bit(0)),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        Some(Ok(param))
     }
 
     /// The model `#[sim(M)]` names, elaborated, checked against the extern
