@@ -4,7 +4,9 @@ use std::stream::Stream;
 /// of `D` earlier.
 #[crossing]
 pub module Sync2<domain S, domain D>(x: bool @S) -> (y: bool) @D {
+    #[verilog(ASYNC_REG = "TRUE")]
     reg first: bool = false;
+    #[verilog(ASYNC_REG = "TRUE")]
     reg second: bool = false;
     first.next = x;
     second.next = first;
@@ -20,7 +22,9 @@ pub module SyncBits<const W: uint, domain S, domain D>(x: u<W> @S) -> (y: u<W>) 
     let changed = x ^ past(x);
     assert stable(x) || (changed & (changed -% 1)) == 0, "more than one bit changes between edges";
     reg sent: u<W> @S = 0;
+    #[verilog(ASYNC_REG = "TRUE")]
     reg first: u<W> = 0;
+    #[verilog(ASYNC_REG = "TRUE")]
     reg second: u<W> = 0;
     sent.next = x;
     first.next = sent;
@@ -50,7 +54,9 @@ pub module GrayCount<const W: uint, domain S, domain D>(x: u<W> @S) -> (y: u<W>)
     assert stable(x) || x == before +% 1 || x == before -% 1,
         "the count changes by more than one between edges";
     reg code: u<W> @S = 0;
+    #[verilog(ASYNC_REG = "TRUE")]
     reg first: u<W> = 0;
+    #[verilog(ASYNC_REG = "TRUE")]
     reg second: u<W> = 0;
     code.next = gray(x);
     first.next = code;

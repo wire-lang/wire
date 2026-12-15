@@ -6,7 +6,7 @@ module Synchronizer (
     output wire rst
 );
     /* verilator lint_off SYNCASYNCNET */
-    reg [1:0] stages;
+    (* ASYNC_REG = "TRUE" *) reg [1:0] stages;
     /* verilator lint_on SYNCASYNCNET */
     initial stages = 2'd3;
     /* verilator lint_off UNUSEDSIGNAL */

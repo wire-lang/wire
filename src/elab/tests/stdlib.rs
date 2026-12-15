@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{DomainId, ReadDuringWrite, ReadKind};
+use crate::ir::{DomainId, Param, ReadDuringWrite, ReadKind};
 
 /// The text `source` holds under the span of `source`'s error.
 fn error_text(source: &str) -> String {
@@ -658,4 +658,42 @@ fn an_async_fifo_reads_its_words_at_the_edge_of_the_read_domain() {
         })
         .collect();
     assert_eq!(reads, [(ReadKind::Sync(ReadDuringWrite::Old), "F")]);
+}
+
+#[test]
+fn the_synchronizers_of_std_mark_their_registers_in_the_destination() {
+    let source = "domain Fast { clock: fclk, reset: frst sync high }
+        #[top]
+        module Top(a: bool, b: u<4>) -> (y: bool @Fast, z: u<4> @Fast, c: u<4> @Fast) {
+            y = std::cdc::Sync2(a);
+            z = std::cdc::SyncBits(b);
+            c = std::cdc::GrayCount(b);
+        }";
+    let design = lower_source(source).unwrap();
+    let synchronizers: Vec<&Module> = design
+        .modules
+        .iter()
+        .filter(|module| ["Sync2", "SyncBits", "GrayCount"].contains(&module.declared.as_str()))
+        .collect();
+    assert_eq!(synchronizers.len(), 3);
+    for module in synchronizers {
+        let marked: Vec<String> = module
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.kind, NodeKind::Reg { .. }))
+            .filter(|node| !node.attributes.is_empty())
+            .map(|node| node.name.as_ref().unwrap().to_string())
+            .collect();
+        assert_eq!(marked, ["first", "second"], "{}", module.written);
+        for node in module
+            .nodes
+            .iter()
+            .filter(|node| !node.attributes.is_empty())
+        {
+            let attribute = &node.attributes[..];
+            assert_eq!(attribute.len(), 1);
+            assert_eq!(attribute[0].name.as_str(), "ASYNC_REG");
+            assert_eq!(attribute[0].value, Some(Param::Str("TRUE".into())));
+        }
+    }
 }

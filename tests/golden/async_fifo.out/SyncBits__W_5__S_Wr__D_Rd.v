@@ -9,8 +9,8 @@ module SyncBits__W_5__S_Wr__D_Rd (
     output wire [4:0] y
 );
     reg [4:0] sent;
-    reg [4:0] first;
-    reg [4:0] second;
+    (* ASYNC_REG = "TRUE" *) reg [4:0] first;
+    (* ASYNC_REG = "TRUE" *) reg [4:0] second;
     always @(posedge wclk or negedge wrst_n) begin
         if (!wrst_n) begin
             sent <= 5'd0;

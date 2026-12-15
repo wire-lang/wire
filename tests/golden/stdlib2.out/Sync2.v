@@ -6,9 +6,9 @@ module Sync2 (
     input wire x,
     output wire y
 );
-    reg first;
+    (* ASYNC_REG = "TRUE" *) reg first;
     initial first = 1'b0;
-    reg second;
+    (* ASYNC_REG = "TRUE" *) reg second;
     initial second = 1'b0;
     always @(posedge pclk) begin
         if (prst) begin

@@ -10,9 +10,9 @@ module GrayCount__W_3__S_Pix__D_Sys (
 );
     reg [2:0] code;
     initial code = 3'd0;
-    reg [2:0] first;
+    (* ASYNC_REG = "TRUE" *) reg [2:0] first;
     initial first = 3'd0;
-    reg [2:0] second;
+    (* ASYNC_REG = "TRUE" *) reg [2:0] second;
     initial second = 3'd0;
     /* verilator lint_off UNUSEDSIGNAL */
     wire [2:0] y_t0 = {second[2:1], ^(second >> 0)};

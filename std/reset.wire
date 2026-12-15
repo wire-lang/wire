@@ -11,6 +11,7 @@ pub module Synchronizer<domain D, domain S, const STAGES: uint = 2>(raw: bool @S
     if DEEP {
         if D.async_reset {
             #[reset(raw)]
+            #[verilog(ASYNC_REG = "TRUE")]
             reg stages: [bool; STAGES] @D = [true; STAGES];
             comb {
                 stages.next[0] = false;
@@ -22,8 +23,10 @@ pub module Synchronizer<domain D, domain S, const STAGES: uint = 2>(raw: bool @S
         } else {
             // Never reset, since they make the reset.
             #[reset(false)]
+            #[verilog(ASYNC_REG = "TRUE")]
             reg first: bool @D = true;
             #[reset(false)]
+            #[verilog(ASYNC_REG = "TRUE")]
             reg rest: [bool; STAGES - 1] @D = [true; STAGES - 1];
             first.next = raw;
             comb {
