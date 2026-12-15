@@ -1089,8 +1089,8 @@ fn members_paths_fields_and_inputs() {
     assert_eq!(
         at(&fixture, assigned, "let q = std::|"),
         [
-            "Sys", "cdc", "delay", "elapsed", "fell", "fsm", "math", "past", "prelude", "reduce",
-            "reset", "rose", "stable", "stream", "test"
+            "Sys", "bits", "cdc", "delay", "elapsed", "fell", "fsm", "math", "past", "prelude",
+            "reduce", "reset", "rose", "stable", "stream", "test"
         ]
     );
 
@@ -1204,8 +1204,8 @@ fn use_paths_and_lists_offer_package_members() {
     scope.sort_unstable();
     assert_eq!(at(&fixture, first, &format!("use |\n{first}")), scope);
     let library = [
-        "Sys", "cdc", "delay", "elapsed", "fell", "fsm", "math", "past", "prelude", "reduce",
-        "reset", "rose", "stable", "stream", "test",
+        "Sys", "bits", "cdc", "delay", "elapsed", "fell", "fsm", "math", "past", "prelude",
+        "reduce", "reset", "rose", "stable", "stream", "test",
     ];
     assert_eq!(
         at(&fixture, first, &format!("use std::|\n{first}")),

@@ -1,0 +1,37 @@
+use std::bits::popcount;
+use std::test::{expect, stimuli};
+
+#[test(cycles = 4)]
+module popcount_counts_set_bits() {
+    let x: u<8> @Sys = stimuli([0, 0b1011_0010, 0xff, 1]);
+    let count: u<4> = popcount(x);
+    expect(count, [0, 4, 8, 1]);
+}
+
+#[test(cycles = 2)]
+module popcount_of_one_bit() {
+    let x: u<1> @Sys = stimuli([0, 1]);
+    let count: u<1> = popcount(x);
+    expect(count, [0, 1]);
+}
+
+#[test(cycles = 3)]
+module popcount_of_odd_widths() {
+    let x: u<5> @Sys = stimuli([0b10110, 0b11111, 0b00001]);
+    let count: u<3> = popcount(x);
+    expect(count, [3, 5, 1]);
+}
+
+#[test(cycles = 4)]
+module popcount_of_wide_values() {
+    let x: u<100> @Sys = stimuli([0, pow2(100) - 1, pow2(99) | pow2(64) | 1, pow2(64) - 1]);
+    let count: u<7> = popcount(x);
+    expect(count, [0, 100, 3, 64]);
+}
+
+#[test(cycles = 2)]
+module popcount_of_a_signed_value() {
+    let x: s<8> @Sys = stimuli([-1, -128]);
+    let count: u<4> = popcount(x.bits());
+    expect(count, [8, 1]);
+}

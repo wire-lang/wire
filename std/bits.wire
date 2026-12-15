@@ -1,0 +1,10 @@
+/// The number of bits of `x` that are 1, summed as a balanced tree of adders.
+pub fn popcount<const N: uint>(x: u<N>) -> u<clog2(N + 1)> {
+    if N == 1 {
+        return x;
+    } else {
+        const H = (N + 1) / 2;
+        const W = clog2(N + 1);
+        return (popcount(x[H - 1:0]) as u<W>) +% (popcount(x[N - 1:H]) as u<W>);
+    }
+}

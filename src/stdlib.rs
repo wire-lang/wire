@@ -16,7 +16,7 @@ struct StdFile {
     text: &'static str,
 }
 
-const FILES: [StdFile; 9] = [
+const FILES: [StdFile; 10] = [
     StdFile {
         package: &[],
         name: "root.wire",
@@ -36,6 +36,11 @@ const FILES: [StdFile; 9] = [
         package: &["reduce"],
         name: "reduce.wire",
         text: include_str!("../std/reduce.wire"),
+    },
+    StdFile {
+        package: &["bits"],
+        name: "bits.wire",
+        text: include_str!("../std/bits.wire"),
     },
     StdFile {
         package: &["fsm"],

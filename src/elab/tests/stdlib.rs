@@ -146,6 +146,48 @@ fn reductions_group_as_documented() {
 }
 
 #[test]
+fn popcount_counts_the_set_bits_of_every_width() {
+    let source = "use std::bits::popcount;
+        module T(a: u<9>) -> (
+            c1: u<1>, c2: u<2>, c3: u<2>, c4: u<3>, c5: u<3>, c6: u<3>, c7: u<3>, c8: u<4>, c9: u<4>
+        ) {
+            c1 = popcount(a[0:0]);
+            c2 = popcount(a[1:0]);
+            c3 = popcount(a[2:0]);
+            c4 = popcount(a[3:0]);
+            c5 = popcount(a[4:0]);
+            c6 = popcount(a[5:0]);
+            c7 = popcount(a[6:0]);
+            c8 = popcount(a[7:0]);
+            c9 = popcount(a);
+        }";
+    let module = lower_source(source).unwrap();
+    let mut simulator = crate::sim::Simulator::new(&module);
+    for a in 0..512u64 {
+        let expected: Vec<u64> = (1..=9)
+            .map(|width| u64::from((a & mask(width)).count_ones()))
+            .collect();
+        assert_eq!(step_u64(&mut simulator, &[a]), expected, "a = {a}");
+    }
+}
+
+#[test]
+fn popcount_takes_only_u() {
+    for source in [
+        "module T(a: s<8>) -> (y: u<4>) { y = std::bits::popcount(a); }",
+        "module T(a: bool) -> (y: u<1>) { y = std::bits::popcount(a); }",
+    ] {
+        assert_eq!(
+            lower_error(source),
+            ElabErrorKind::InvalidGenericArgument(GenericProblem::Uninferred("N".into()))
+        );
+        assert_eq!(error_text(source), "std::bits::popcount");
+    }
+    let bits = "module T(a: s<8>) -> (y: u<4>) { y = std::bits::popcount(a.bits()); }";
+    assert_eq!(simulate(bits, &[0x81]), [2]);
+}
+
+#[test]
 fn names_std_lacks_are_unknown() {
     let unknown = "module T(a: bool) -> (y: bool) { y = std::other::X(a); }";
     assert_eq!(
