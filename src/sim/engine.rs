@@ -2096,6 +2096,7 @@ mod tests {
                 needs: Vec::new(),
                 sources: Vec::new(),
                 driven: Vec::new(),
+                inherited: Vec::new(),
                 reset_summary: Vec::new(),
             };
             Self {

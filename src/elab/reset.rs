@@ -3,13 +3,20 @@
 
 use std::collections::{HashMap, HashSet};
 
+use num_bigint::BigInt;
+
 use crate::ast;
-use crate::ir::{Domain, DomainId, Instance, Module, ModuleId, Node, NodeId, NodeKind, ResetKind};
+use crate::ir::{
+    Clocking, Domain, DomainId, Instance, InstanceId, Module, ModuleId, Node, NodeId, NodeKind,
+    Output, ResetKind, Signal,
+};
+use crate::schedule;
 use crate::source::Span;
 
 use super::domain::Domains;
-use super::error::{ElabError, ElabErrorKind, ElabResult, error};
-use super::extern_module::find;
+use super::error::{ElabError, ElabErrorKind, ElabResult, error, unsupported};
+use super::extern_module::{self, find};
+use super::naming::clocking_name;
 use super::types::Ty;
 use super::{Binding, Elaborator, Lowerer, attribute_argument};
 
@@ -165,6 +172,38 @@ pub(super) fn missing_reset(domains: &Domains, domain: DomainId, span: Span) -> 
 }
 
 impl<'a> Lowerer<'a, '_> {
+    /// Takes each reset in `inherited` that a `reset` output drives inside
+    /// its instance out of the instance through an output that passes it
+    /// up, which then drives it here. Returns the clocks and resets left,
+    /// which extern modules source, ascending.
+    pub(super) fn pass_resets(
+        &mut self,
+        instances: &mut [Instance],
+        inherited: Vec<(Clocking, InstanceId)>,
+    ) -> ElabResult<Vec<Clocking>> {
+        let mut left = Vec::new();
+        for (clocking, id) in inherited {
+            let instance = &mut instances[id.0 as usize];
+            let (module, span) = (instance.module, instance.span);
+            self.elaborator.check_carried(module, clocking, span)?;
+            if clocking.signal == Signal::Reset {
+                let passed = self.elaborator.pass_reset(module, clocking.domain, span)?;
+                if let Some(port) = passed {
+                    let kind = NodeKind::InstanceOutput { instance: id, port };
+                    let node = self.push(kind, 1, span);
+                    let pushed = &mut self.nodes[node.0 as usize];
+                    pushed.domain = Some(clocking.domain);
+                    pushed.iteration = instance.iteration.clone();
+                    instance.outputs.push(node);
+                    continue;
+                }
+            }
+            left.push(clocking);
+        }
+        left.sort_unstable();
+        Ok(left)
+    }
+
     /// The resets the `reset` outputs of `instances` drive, each with its
     /// `InstanceOutput` node.
     pub(super) fn reset_drivers(&self, instances: &[Instance]) -> Vec<(DomainId, NodeId)> {
@@ -362,4 +401,213 @@ fn trace(
     reached.sort_unstable_by_key(|&(input, bit, need)| (input, bit, need == Need::Term));
     reached.dedup();
     Ok(reached)
+}
+
+impl Elaborator<'_> {
+    /// Gives module `id` an output that passes `domain`'s reset, which an
+    /// instance inside it drives, up to the test whose instance at `at`
+    /// reads it, and gives the modules on the way to that instance one
+    /// too. Returns the output, or `None` if an extern module sources the
+    /// reset, which simulation then drives as a top-level one.
+    pub(super) fn pass_reset(
+        &mut self,
+        id: ModuleId,
+        domain: DomainId,
+        at: Span,
+    ) -> ElabResult<Option<usize>> {
+        let reset = Clocking::new(domain, Signal::Reset);
+        let name = clocking_name(&self.domains, reset).clone();
+        let module = &self.modules[id.0 as usize];
+        debug_assert!(
+            !module
+                .outputs
+                .iter()
+                .any(|output| output.passed && output.domain == domain),
+            "a module that sources a reset has one instance, which passes it once"
+        );
+        let driver = match module.driver(domain) {
+            Some(driver) => driver,
+            None => {
+                if let Some(source) = module
+                    .sources
+                    .iter()
+                    .find(|source| source.clocking == reset)
+                {
+                    let instance = &module.instances[source.instance.0 as usize];
+                    let definition = self.modules[instance.module.0 as usize].as_extern();
+                    let model = definition.and_then(|definition| definition.model.as_ref());
+                    let modeled = model.is_some_and(|model| {
+                        let outputs = &self.modules[model.module.0 as usize].outputs;
+                        outputs
+                            .iter()
+                            .any(|output| output.reset && output.domain == domain)
+                    });
+                    return match modeled {
+                        true => Err(unsupported(
+                            "a reset that a simulation model drives inside an instance of a test",
+                            at,
+                        )),
+                        false => Ok(None),
+                    };
+                }
+                let (index, instance) = (module.instances.iter().enumerate())
+                    .find(|(_, instance)| self.sourced[instance.module.0 as usize].contains(&reset))
+                    .expect("an instance sources the reset");
+                let (inner, span) = (instance.module, instance.span);
+                let iteration = instance.iteration.clone();
+                let Some(port) = self.pass_reset(inner, domain, at)? else {
+                    return Ok(None);
+                };
+                let module = &mut self.modules[id.0 as usize];
+                let node = NodeId(module.nodes.len() as u32);
+                module.nodes.push(passed_node(
+                    NodeKind::InstanceOutput {
+                        instance: InstanceId(index as u32),
+                        port,
+                    },
+                    domain,
+                    span,
+                    iteration,
+                ));
+                module.instances[index].outputs.push(node);
+                module.order.push(node);
+                module.driven.push((domain, node));
+                node
+            }
+        };
+
+        let module = &mut self.modules[id.0 as usize];
+        let span = module.node(driver).span;
+        let node = NodeId(module.nodes.len() as u32);
+        module.nodes.push(passed_node(
+            NodeKind::Reset(domain),
+            domain,
+            span,
+            Vec::new(),
+        ));
+        module.order.push(node);
+        if let Err(place) = module.needs.binary_search(&reset) {
+            module.needs.insert(place, reset);
+        }
+        let output = Output {
+            name,
+            width: 1,
+            signed: false,
+            domain,
+            driver: Some(node),
+            reset: true,
+            passed: true,
+            layout: None,
+            attributes: Vec::new(),
+        };
+
+        let module = &self.modules[id.0 as usize];
+        let wiring = schedule::Wiring {
+            instances: &module.instances,
+            sources: &module.sources,
+            driven: &module.driven,
+        };
+        let graph =
+            schedule::dependencies(&module.nodes, &wiring, &self.modules, &self.domains.list);
+        let (summary, resets) =
+            schedule::summarize(&module.nodes, &graph, std::slice::from_ref(&output));
+
+        let module = &mut self.modules[id.0 as usize];
+        module.summary.extend(summary);
+        module.reset_summary.extend(resets);
+        module.outputs.push(output);
+        Ok(Some(module.outputs.len() - 1))
+    }
+
+    /// Checks that each module from module `id` down to the source of
+    /// `clocking`, which the test whose instance at `at` inherits, can carry
+    /// it under its name: that no data port or pinned name of the module has
+    /// that name, and no clock or reset of another domain.
+    pub(super) fn check_carried(
+        &self,
+        id: ModuleId,
+        clocking: Clocking,
+        at: Span,
+    ) -> ElabResult<()> {
+        let name = clocking_name(&self.domains, clocking);
+        let what = extern_module::clocking_name(&self.domains, clocking);
+        let mut id = id;
+        loop {
+            let module = &self.modules[id.0 as usize];
+            let carried = || {
+                format!(
+                    "the test uses {what} from inside this instance, which reaches it through `{}` as `{name}`",
+                    module.written
+                )
+            };
+            let ports = self.port_names[id.0 as usize].iter();
+            let nodes = (module.nodes.iter())
+                .filter(|node| node.pinned)
+                .filter_map(|node| Some((node.name.as_ref()?, node.span)));
+            let memories = (module.memories.iter())
+                .filter(|memory| memory.pinned)
+                .map(|memory| (&memory.name, memory.span));
+            let instances = (module.instances.iter())
+                .filter(|instance| instance.pinned)
+                .filter_map(|instance| Some((instance.name.as_ref()?, instance.span)));
+            let mut declared = ports
+                .map(|(port, span)| (port, *span))
+                .chain(nodes)
+                .chain(memories)
+                .chain(instances);
+            if let Some((_, span)) = declared.find(|(declared, _)| *declared == name) {
+                return Err(error(ElabErrorKind::DuplicateName(name.clone()), span)
+                    .with_label(at, carried()));
+            }
+
+            let sourced = module.sources.iter().map(|source| source.clocking);
+            let driven =
+                (module.driven.iter()).map(|&(domain, _)| Clocking::new(domain, Signal::Reset));
+            let mut others = module.needs.iter().copied().chain(sourced).chain(driven);
+            if let Some(other) = others.find(|&other| {
+                other.domain != clocking.domain && clocking_name(&self.domains, other) == name
+            }) {
+                let other = extern_module::clocking_name(&self.domains, other);
+                return Err(error(ElabErrorKind::DuplicateName(name.clone()), at).with_label(
+                    self.spans[id.0 as usize],
+                    format!(
+                        "`{}` also uses {other}, which is named `{name}`, and carries {what} to the test",
+                        module.written
+                    ),
+                ));
+            }
+
+            // The module that has the source ends the way down.
+            let here = module
+                .sources
+                .iter()
+                .any(|source| source.clocking == clocking)
+                || (clocking.signal == Signal::Reset && module.driver(clocking.domain).is_some());
+            if here {
+                return Ok(());
+            }
+            let inner = module
+                .instances
+                .iter()
+                .find(|instance| self.sourced[instance.module.0 as usize].contains(&clocking))
+                .expect("an instance sources it");
+            id = inner.module;
+        }
+    }
+}
+
+/// A node that passes a reset up to a test: one bit in `domain`.
+fn passed_node(kind: NodeKind, domain: DomainId, span: Span, iteration: Vec<BigInt>) -> Node {
+    Node {
+        kind,
+        width: 1,
+        span,
+        name: None,
+        generated: true,
+        pinned: false,
+        domain: Some(domain),
+        iteration,
+        label: None,
+        attributes: Vec::new(),
+    }
 }

@@ -198,7 +198,7 @@ impl Lowerer<'_, '_> {
 }
 
 /// The name of a domain's clock or reset.
-fn clocking_name(domains: &Domains, clocking: Clocking) -> &Symbol {
+pub(super) fn clocking_name(domains: &Domains, clocking: Clocking) -> &Symbol {
     let domain = domains.get(clocking.domain);
     match clocking.signal {
         Signal::Clock => &domain.clock,

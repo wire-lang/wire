@@ -291,6 +291,7 @@ pub(super) fn lower_extern<'a>(
             domain: output.domain.known(),
             driver: None,
             reset: false,
+            passed: false,
             layout: output.ty.layout(),
             attributes: Vec::new(),
         })
@@ -367,6 +368,7 @@ pub(super) fn lower_extern<'a>(
         needs,
         sources: Vec::new(),
         driven: Vec::new(),
+        inherited: Vec::new(),
         reset_summary,
     };
     Ok((module, ports))

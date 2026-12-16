@@ -187,6 +187,14 @@ fn extern_names(module: &Module, definition: &Extern) -> HashSet<String> {
         .collect()
 }
 
+/// Whether one of `module`'s outputs passes `domain`'s reset up to a test.
+fn passes(module: &Module, domain: DomainId) -> bool {
+    module
+        .outputs
+        .iter()
+        .any(|output| output.passed && output.domain == domain)
+}
+
 /// The name of a domain's clock or reset.
 fn clocking_name(design: &Design, clocking: Clocking) -> &Symbol {
     let domain = design.domain(clocking.domain);
@@ -915,14 +923,18 @@ fn emit_module(
         writeln!(out, "    {localparam}").unwrap();
     }
 
-    // The clocks and resets the module sources or drives and needs.
+    // The clocks and resets the module sources, drives or inherits, and
+    // needs. A reset an output passes up is that output.
     for &clocking in &module.needs {
         let driven = clocking.signal == Signal::Reset && module.driver(clocking.domain).is_some();
-        if driven
-            || module
-                .sources
-                .iter()
-                .any(|source| source.clocking == clocking)
+        let passed = clocking.signal == Signal::Reset && passes(module, clocking.domain);
+        if !passed
+            && (driven
+                || module.inherited.contains(&clocking)
+                || module
+                    .sources
+                    .iter()
+                    .any(|source| source.clocking == clocking))
         {
             let declaration = format!("wire {};", ident(clocking_name(design, clocking)));
             let flopped = flopped_reset(clocking);
@@ -1452,6 +1464,9 @@ fn emit_module(
 
         let out = &mut tail;
         for (index, output) in module.outputs.iter().enumerate() {
+            if output.passed {
+                continue;
+            }
             let driver = output.node();
             let canon = printing.canon[driver.0 as usize];
             let value = if printing.assigned[canon.0 as usize] == Some(index) {

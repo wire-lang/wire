@@ -690,6 +690,68 @@ mod tests {
         assert_eq!(failures(released), ["AssertionFailed"]);
     }
 
+    /// A board whose PLL locks `LOCK` edges of `Osc` after power-on and
+    /// sources `Sys`, which a synchronizer releases from reset after that.
+    /// Its LEDs count the edges of `Sys` at which the button is held.
+    fn board(lock: u32) -> String {
+        format!(
+            "domain Osc {{ clock: clk_100, reset: none, period_ps: 7_000 }}
+            module PllModel() -> (lock: bool) @Osc {{
+                reg n: u<4> = 0;
+                n.next = if n == {lock} {{ n }} else {{ n +% 1 }};
+                lock = n == {lock};
+            }}
+            #[sim(PllModel)]
+            extern module Pll(ref_clk: clock @Osc) -> (out: clock @Sys, lock: bool) @Osc;
+            module Board(rst_n: bool @Osc, button: bool) -> (leds: u<8>) {{
+                let pll = Pll();
+                let sync = std::reset::Synchronizer::<Sys>(!rst_n || !pll.lock);
+                reg c: u<8> = 0;
+                c.next = if button {{ c +% 1 }} else {{ c }};
+                leds = c;
+            }}"
+        )
+    }
+
+    /// A test of `board(lock)` that holds the button and expects the LEDs
+    /// to count from `first` at the first edge after reset.
+    fn board_test(lock: u32, cycles: u32, first: u32) -> String {
+        format!(
+            "{}
+            #[test(cycles = {cycles})]
+            module t() {{
+                let button: bool = std::test::stimuli([true]);
+                let rst_n: bool @Osc = std::test::stimuli([true]);
+                let board = Board(rst_n, button);
+                reg seen: u<8> = {first};
+                seen.next = seen +% 1;
+                assert board.leds == seen, \"the LEDs count\";
+            }}",
+            board(lock)
+        )
+    }
+
+    #[test]
+    fn a_test_waits_for_the_reset_its_instance_drives() {
+        assert!(failures(&board_test(9, 40, 0)).is_empty());
+        assert_eq!(failures(&board_test(9, 40, 1)), ["AssertionFailed"]);
+
+        // The run ends before the PLL locks, so nothing in `Sys` is checked.
+        let short = board_test(9, 5, 1);
+        let (design, settings) = test(&short);
+        let failures = run_test(&design, settings, false, None).unwrap().failures;
+        assert_eq!(failures.len(), 1);
+        let Failure::Diagnostic(diagnostic) = &failures[0] else {
+            panic!("the simulator reports it");
+        };
+        assert_eq!(diagnostic.code, "ResetNotReleased");
+        let span = diagnostic.span;
+        assert_eq!(
+            &short[span.start as usize..span.end as usize],
+            "std::reset::Synchronizer::<Sys>(!rst_n || !pll.lock)"
+        );
+    }
+
     #[test]
     fn the_filter_picks_tests_by_name() {
         let source = "#[test(cycles = 1)] module alpha() {}
@@ -809,5 +871,62 @@ mod tests {
             panic!("Verilator misses the cover too");
         };
         assert!(output.contains("0 of 1 covers"), "{output}");
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
+    fn verilator_agrees_on_a_test_of_a_board() {
+        let messages = |failures: &[Failure]| -> Vec<String> {
+            failures
+                .iter()
+                .map(|failure| match failure {
+                    Failure::Diagnostic(diagnostic) => diagnostic.message.clone(),
+                    Failure::Verilator(output) => output.clone(),
+                })
+                .collect()
+        };
+        let (design, settings) = test(&board_test(9, 40, 0));
+        let failures = run_test(&design, settings, true, None).unwrap().failures;
+        assert!(failures.is_empty(), "{:#?}", messages(&failures));
+
+        let (design, settings) = test(&board_test(9, 40, 1));
+        let failures = run_test(&design, settings, true, None).unwrap().failures;
+        assert_eq!(failures.len(), 2, "{:#?}", messages(&failures));
+        let Failure::Verilator(output) = &failures[1] else {
+            panic!("Verilator fails too");
+        };
+        assert!(output.contains("the LEDs count"), "{output}");
+
+        // The reset passes up through `Shell` too, async and active low.
+        let nested = "domain Osc { clock: clk_100, reset: none, period_ps: 7_000 }
+            domain Core { clock: cclk, reset: crst_n async low, period_ps: 10_000 }
+            module PllModel() -> (lock: bool) @Osc {
+                reg n: u<3> = 0;
+                n.next = if n == 7 { n } else { n +% 1 };
+                lock = n == 7;
+            }
+            #[sim(PllModel)]
+            extern module Pll(ref_clk: clock @Osc) -> (out: clock @Core, lock: bool) @Osc;
+            module Board(lock: bool @Osc) -> (leds: u<4>) @Core {
+                let sync = std::reset::Synchronizer::<Core>(!lock);
+                reg c: u<4> = 0;
+                c.next = c +% 1;
+                leds = c;
+            }
+            module Shell() -> (leds: u<4>) @Core {
+                let pll = Pll();
+                leds = Board(pll.lock).leds;
+            }
+            #[test(cycles = 30)]
+            module t() {
+                let shell = Shell();
+                reg seen: u<4> @Core = 0;
+                seen.next = seen +% 1;
+                assert shell.leds == seen;
+                cover seen == 9;
+            }";
+        let (design, settings) = test(nested);
+        let failures = run_test(&design, settings, true, None).unwrap().failures;
+        assert!(failures.is_empty(), "{:#?}", messages(&failures));
     }
 }

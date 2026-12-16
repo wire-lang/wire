@@ -47,7 +47,7 @@ use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
 pub use assertion::TestSettings;
 use comb::{Comb, Local, Target};
 use comptime::{BODY, Budget, Constants, Mode, ModuleNames, Names, ScopeId};
-use domain::{Domains, SYS, Term, Var, Variable};
+use domain::{Clockings, Domains, SYS, Term, Var, Variable};
 pub use error::ElabError;
 use error::{
     DirectionProblem, ElabResult, GenericProblem, Limit, TestProblem, loop_error, reported,
@@ -364,6 +364,8 @@ struct Elaborator<'a> {
     spans: Vec<Span>,
     /// The clocks and resets each module in `modules` sources, itself or inside its instances.
     sourced: Vec<Vec<Clocking>>,
+    /// The data ports of each module in `modules`, flattened, with their spans.
+    port_names: Vec<Vec<(Symbol, Span)>>,
     /// What each module's inputs must be where they assert async resets.
     glitches: reset::Glitches,
     ids: HashMap<(Symbol, Params), ModuleId>,
@@ -397,6 +399,8 @@ struct Lowerer<'a, 'd> {
     domain: DomainId,
     /// Whether the module is marked `#[crossing]`.
     crossing: bool,
+    /// Whether the module is a test module.
+    test: bool,
     params: Params,
     /// The instance as messages name it: `Delay::<8>`.
     written: Symbol,
@@ -502,11 +506,13 @@ impl<'a, 'd> Lowerer<'a, 'd> {
     ) -> Self {
         let file = elaborator.file_of(key);
         let crossing = elaborator.crossing.contains(key);
+        let test = elaborator.tests.contains(key);
         Self {
             elaborator,
             file,
             domain,
             crossing,
+            test,
             params,
             written,
             module,
@@ -1059,6 +1065,7 @@ fn elaborate(
         written: Vec::new(),
         spans: Vec::new(),
         sourced: Vec::new(),
+        port_names: Vec::new(),
         glitches: reset::Glitches::default(),
         ids: HashMap::new(),
         naming: Vec::new(),
@@ -1651,6 +1658,7 @@ impl<'a> Elaborator<'a> {
                             module,
                             signature,
                             sourced: Vec::new(),
+                            ports: Vec::new(),
                             broken,
                         }
                     })
@@ -1676,6 +1684,7 @@ impl<'a> Elaborator<'a> {
             module,
             signature,
             sourced,
+            ports,
             broken,
         } = match lowered {
             Ok(lowered) => lowered,
@@ -1698,6 +1707,7 @@ impl<'a> Elaborator<'a> {
         self.spans.push(item.signature.name.span);
         self.naming.push(naming);
         self.sourced.push(sourced);
+        self.port_names.push(ports);
         self.broken.push(broken);
         self.ids.insert(key, id);
         Ok(id)
@@ -2078,6 +2088,7 @@ fn lower<'a>(
         needs: Vec::new(),
         sources: Vec::new(),
         driven: Vec::new(),
+        inherited: Vec::new(),
         reset_summary: Vec::new(),
     };
     for (slot, flattened) in lowerer.outputs.iter().zip(&ports.outputs) {
@@ -2088,6 +2099,7 @@ fn lower<'a>(
             domain: slot.domain,
             driver: None,
             reset: false,
+            passed: false,
             layout: slot.signal.wire.ty.layout(),
             attributes: flattened.attributes.clone(),
         });
@@ -2107,6 +2119,7 @@ fn lower<'a>(
                 module: placeholder,
                 signature: ports,
                 sourced: Vec::new(),
+                ports: Vec::new(),
                 broken: true,
             });
         }};
@@ -2241,6 +2254,7 @@ fn lower<'a>(
             domain,
             driver: Some(driver),
             reset,
+            passed: false,
             layout: signal.wire.ty.layout(),
             attributes: flattened.attributes.clone(),
         });
@@ -2272,6 +2286,7 @@ fn lower<'a>(
             module: placeholder,
             signature: ports,
             sourced: Vec::new(),
+            ports: Vec::new(),
             broken: true,
         });
     }
@@ -2306,7 +2321,15 @@ fn lower<'a>(
         .collect();
 
     let clockings = lowerer.clockings(&instances, &flattened_names);
-    let (needs, sources, sourced) = checked!(lowerer, clockings);
+    let Clockings {
+        needs,
+        sources,
+        sourced,
+        inherited,
+    } = checked!(lowerer, clockings);
+    let mut instances = instances;
+    let passed = lowerer.pass_resets(&mut instances, inherited);
+    let inherited = checked!(lowerer, passed);
     let driven = lowerer.reset_drivers(&instances);
     let direct = sources.iter().map(|source| source.clocking);
     let resets = driven
@@ -2386,6 +2409,7 @@ fn lower<'a>(
         needs,
         sources,
         driven,
+        inherited,
         reset_summary,
     };
     let checked = lowerer
@@ -2407,6 +2431,7 @@ fn lower<'a>(
             module: placeholder,
             signature: ports,
             sourced: Vec::new(),
+            ports: Vec::new(),
             broken: true,
         });
     }
@@ -2414,6 +2439,7 @@ fn lower<'a>(
         module,
         signature: ports,
         sourced,
+        ports: flattened_names,
         broken: false,
     })
 }
@@ -2436,6 +2462,8 @@ struct Lowered {
     signature: Signature,
     /// The clocks and resets it sources, itself or inside its instances.
     sourced: Vec<Clocking>,
+    /// Its data ports, flattened, with their spans.
+    ports: Vec<(Symbol, Span)>,
     /// Whether it has an error, or an instance that has one. Its module
     /// then has no body.
     broken: bool,
@@ -4129,6 +4157,7 @@ mod tests {
     mod signed;
     mod statements;
     mod stdlib;
+    mod test_clocks;
     mod type_parameters;
     mod unreachable;
     mod unused;

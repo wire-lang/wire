@@ -395,6 +395,19 @@ impl Pin {
     }
 }
 
+/// What `Lowerer::clockings` finds.
+pub(super) struct Clockings {
+    /// The clocks and resets the module needs, ascending.
+    pub needs: Vec<Clocking>,
+    /// Those its extern instances source.
+    pub sources: Vec<Source>,
+    /// Those sourced here or inside its instances, ascending.
+    pub sourced: Vec<Clocking>,
+    /// Those it needs that an instance sources inside it, each with that
+    /// instance. Only a test module has them.
+    pub inherited: Vec<(Clocking, InstanceId)>,
+}
+
 impl Lowerer<'_, '_> {
     /// The type of a `let`, and the domain `@ D` pins it to.
     pub(super) fn let_type(&self, ty: &ast::Type) -> ElabResult<(Ty, Option<DomainId>)> {
@@ -482,20 +495,19 @@ impl Lowerer<'_, '_> {
         uses
     }
 
-    /// Returns three lists: the clocks and resets this module needs,
-    /// ascending, those its extern `instances` source, and those sourced
-    /// here or inside its instances, ascending. An instance sources here
-    /// what its extern module's `clock` and `reset` outputs drive, and the
-    /// resets its module's `reset` outputs drive. Each clock and reset has
-    /// one source: a second one, or a port for one that an instance sources
-    /// inside it, is `MultipleClockSources`. The names of those it needs and
-    /// sources here must not clash with a data port in `ports` or with each
-    /// other.
+    /// The clocks and resets this module needs, sources and inherits. An
+    /// instance sources here what its extern module's `clock` and `reset`
+    /// outputs drive, and the resets its module's `reset` outputs drive.
+    /// Each clock and reset has one source: a second one is
+    /// `MultipleClockSources`. So is a port for one that an instance
+    /// sources inside it, except in a test module, which inherits it. The
+    /// names of those it needs and sources here must not clash with a data
+    /// port in `ports` or with each other.
     pub(super) fn clockings(
         &self,
         instances: &[Instance],
         ports: &[(Symbol, Span)],
-    ) -> ElabResult<(Vec<Clocking>, Vec<Source>, Vec<Clocking>)> {
+    ) -> ElabResult<Clockings> {
         let modules = &self.elaborator.modules;
         let domains = &self.elaborator.domains;
 
@@ -523,7 +535,7 @@ impl Lowerer<'_, '_> {
         // Each clock and reset sourced here or inside an instance, with the
         // instance, and whether it is sourced here.
         let mut sources = Vec::new();
-        let mut sourced: Vec<(Clocking, Span, bool)> = Vec::new();
+        let mut sourced: Vec<(Clocking, Span, bool, usize)> = Vec::new();
         for (index, instance) in instances.iter().enumerate() {
             let module = &modules[instance.module.0 as usize];
             let here: Vec<(Clocking, bool)> = match module.as_extern() {
@@ -552,7 +564,7 @@ impl Lowerer<'_, '_> {
                 }
             };
             for (clocking, direct) in here {
-                if let Some(&(_, first, _)) = sourced.iter().find(|(other, ..)| *other == clocking)
+                if let Some(&(_, first, ..)) = sourced.iter().find(|(other, ..)| *other == clocking)
                 {
                     let what = clocking_name(domains, clocking);
                     return Err(error(
@@ -561,16 +573,22 @@ impl Lowerer<'_, '_> {
                     )
                     .with_label(first, "first sourced here"));
                 }
-                sourced.push((clocking, instance.span, direct));
+                sourced.push((clocking, instance.span, direct, index));
             }
         }
 
-        // What an instance sources inside it is not available here.
+        // What an instance sources inside it is available here only in a
+        // test, each with the instance that sources it.
+        let mut inherited = Vec::new();
         for &(clocking, span) in &needs {
-            if let Some(&(_, at, _)) = sourced
+            if let Some(&(_, at, _, index)) = sourced
                 .iter()
-                .find(|&&(other, _, direct)| other == clocking && !direct)
+                .find(|&&(other, _, direct, _)| other == clocking && !direct)
             {
+                if self.test {
+                    inherited.push((clocking, InstanceId(index as u32)));
+                    continue;
+                }
                 let what = clocking_name(domains, clocking);
                 return Err(error(
                     ElabErrorKind::MultipleClockSources(ClockClash::Port(what)),
@@ -582,8 +600,8 @@ impl Lowerer<'_, '_> {
 
         let direct = sourced
             .iter()
-            .filter(|&&(_, _, direct)| direct)
-            .map(|&(clocking, span, _)| (clocking, span));
+            .filter(|&&(_, _, direct, _)| direct)
+            .map(|&(clocking, span, ..)| (clocking, span));
         let mut claimed: HashMap<&Symbol, (Clocking, Span)> = HashMap::new();
         for (clocking, span) in needs.iter().copied().chain(direct) {
             let domain = domains.get(clocking.domain);
@@ -610,7 +628,12 @@ impl Lowerer<'_, '_> {
         let mut sourced: Vec<Clocking> =
             sourced.into_iter().map(|(clocking, ..)| clocking).collect();
         sourced.sort_unstable();
-        Ok((needs, sources, sourced))
+        Ok(Clockings {
+            needs,
+            sources,
+            sourced,
+            inherited,
+        })
     }
 
     /// Unifies the domain of every node, in node order. Ports, registers

@@ -571,6 +571,7 @@ impl Builder<'_> {
                     domain: self.nodes[node.0 as usize].domain.unwrap_or(domain),
                     driver: Some(node),
                     reset: false,
+                    passed: false,
                     layout: None,
                 }
             })
@@ -629,6 +630,7 @@ impl Builder<'_> {
             needs,
             sources: Vec::new(),
             driven: Vec::new(),
+            inherited: Vec::new(),
             reset_summary,
         }
     }

@@ -217,6 +217,7 @@ impl Design {
             module.instances = instances;
             module.needs = needs;
             module.sources.clear();
+            module.inherited.clear();
             module.driven = driven;
         }
 
@@ -267,6 +268,7 @@ impl Design {
             needs: top.needs.clone(),
             sources: Vec::new(),
             driven: Vec::new(),
+            inherited: Vec::new(),
             reset_summary: top.reset_summary.clone(),
         };
         let mut placements = Vec::new();
@@ -427,12 +429,12 @@ impl Design {
                 flat.nodes[base as usize + index].kind = NodeKind::Wire { driver };
             }
         }
-        flat.driven.extend(
-            module
-                .driven
-                .iter()
-                .map(|&(domain, node)| (domain, at(node))),
-        );
+        // A reset passed up to a test keeps the driver found first, inside.
+        for &(domain, node) in &module.driven {
+            if driver(&flat.driven, domain).is_none() {
+                flat.driven.push((domain, at(node)));
+            }
+        }
 
         base
     }
@@ -530,6 +532,10 @@ pub struct Module {
     /// `InstanceOutput` node that holds its level. In a flattened design,
     /// the node that drives it.
     pub driven: Vec<(DomainId, NodeId)>,
+    /// The clocks, and the resets no `reset` output drives, that its
+    /// instances source inside them and that it needs. Only a test module
+    /// has them, and only before its extern instances are replaced.
+    pub inherited: Vec<Clocking>,
     /// For each output, the domains whose async reset port reaches it
     /// combinationally, ascending.
     pub reset_summary: Vec<Vec<DomainId>>,
@@ -637,7 +643,7 @@ impl Module {
     }
 
     /// The clocks and resets the module has ports for: those it needs and
-    /// neither sources nor drives.
+    /// neither sources, drives nor inherits.
     pub fn clock_ports(&self) -> impl Iterator<Item = Clocking> + '_ {
         self.needs.iter().copied().filter(|&clocking| {
             !self
@@ -645,6 +651,7 @@ impl Module {
                 .iter()
                 .any(|source| source.clocking == clocking)
                 && !(clocking.signal == Signal::Reset && self.driver(clocking.domain).is_some())
+                && !self.inherited.contains(&clocking)
         })
     }
 
@@ -950,6 +957,9 @@ pub struct Output {
     /// Whether it is a `reset @domain` output, whose driver holds the
     /// level of `domain`'s reset.
     pub reset: bool,
+    /// Whether it is a `reset` output that passes a reset driven inside
+    /// the module up to a test. Its driver is a `Reset` node.
+    pub passed: bool,
     /// The fields of its type, if it is a struct or a tuple.
     pub layout: Option<Layout>,
     pub attributes: Vec<Attribute>,
