@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::ast::{self, Ident, ItemKind, UseTree, UseTreeKind, Visibility};
-use crate::elab::{ElabError, ElabErrorKind, ImportProblem, check_built_in, duplicate, error};
+use crate::elab::{
+    ElabError, ElabErrorKind, ImportProblem, Warning, WarningKind, check_built_in, duplicate, error,
+};
 use crate::lexer::Symbol;
 use crate::source::Span;
 
@@ -27,6 +29,10 @@ pub struct ProgramFile {
     /// directory, `<std>/p.wire`, or its name alone without a spool. Empty
     /// for a source that is no file.
     pub file: Symbol,
+    /// The names a `use` of the file may be used by: each identifier
+    /// outside its `use` items that follows no `.` or `::` and comes before
+    /// no single `:`. Empty for a file of the standard library.
+    pub words: HashSet<Symbol>,
 }
 
 /// An index into `Program::files`.
@@ -88,6 +94,8 @@ struct Import {
     path: Vec<Ident>,
     /// The name it binds, as written.
     name: Ident,
+    /// Its entry in its `use`.
+    span: Span,
     public: bool,
     /// What it names, once resolved.
     target: Option<Target>,
@@ -379,6 +387,74 @@ impl Resolver {
         self.packages[package.0 as usize].items.get(name).copied()
     }
 
+    /// A warning for each import of the program's own files that none of
+    /// its words uses: the words of its file and the first identifier of
+    /// each other `use` item. A `pub use` is never unused.
+    pub fn unused_imports(&self, program: &Program) -> Vec<Warning> {
+        let mut warnings = Vec::new();
+        for (index, file) in program.files.iter().enumerate() {
+            if file.ast.span.source.std_index().is_some() {
+                continue;
+            }
+            let uses: Vec<(Span, &Symbol)> = file
+                .ast
+                .items
+                .iter()
+                .filter_map(|item| match &item.kind {
+                    ItemKind::Use(tree) => Some((item.span, &use_start(tree)?.value)),
+                    _ => None,
+                })
+                .collect();
+            // The words of the import whose entry is at `entry`.
+            let words = |entry: Span| {
+                let others = uses
+                    .iter()
+                    .filter(move |(item, _)| !(item.start <= entry.start && entry.end <= item.end))
+                    .map(|(_, first)| *first);
+                file.words.iter().chain(others)
+            };
+            let package = self.files[index];
+            let scope = &self.packages[package.0 as usize];
+            let first = warnings.len();
+            for import in scope.imports.values().filter(|import| !import.public) {
+                if !words(import.span).any(|word| *word == import.name.value) {
+                    warnings.push(Warning {
+                        kind: WarningKind::UnusedImport,
+                        message: format!("import `{}` is never used", import.name.value),
+                        span: import.span,
+                        labels: Vec::new(),
+                    });
+                }
+            }
+            for glob in scope.globs.iter().filter(|glob| !glob.public) {
+                let Some(from) = glob.package else {
+                    continue;
+                };
+                let used = words(glob.span).any(|word| {
+                    !scope.items.contains_key(word)
+                        && !scope.imports.contains_key(word)
+                        && matches!(
+                            self.member(from, word, package, &mut HashSet::new()),
+                            Lookup::Found(_)
+                        )
+                });
+                if !used {
+                    warnings.push(Warning {
+                        kind: WarningKind::UnusedImport,
+                        message: format!(
+                            "glob import `{}::*` is never used",
+                            path_text(&glob.prefix)
+                        ),
+                        span: glob.span,
+                        labels: Vec::new(),
+                    });
+                }
+            }
+            warnings[first..].sort_by_key(|warning| warning.span.start);
+        }
+        warnings
+    }
+
     fn add_package(&mut self, path: Vec<Symbol>) -> PackageId {
         let id = PackageId(self.packages.len() as u32);
         self.packages.push(Package {
@@ -553,6 +629,7 @@ impl Resolver {
                 let import = Import {
                     path: full,
                     name: name.clone(),
+                    span: tree.span,
                     public,
                     target: None,
                 };
@@ -1035,6 +1112,15 @@ pub fn bare(key: &Symbol) -> &str {
 }
 
 /// The segments of `path`, joined with `::`.
+/// The first identifier of the `use` item whose tree is `tree`.
+fn use_start(tree: &UseTree) -> Option<&Ident> {
+    match &tree.kind {
+        UseTreeKind::Path { path, .. }
+        | UseTreeKind::Glob { prefix: path }
+        | UseTreeKind::List { prefix: path, .. } => path.segments.first(),
+    }
+}
+
 pub fn path_text(path: &[Ident]) -> Symbol {
     let text: Vec<&str> = path.iter().map(|segment| segment.value.as_str()).collect();
     Symbol::from(text.join("::").as_str())

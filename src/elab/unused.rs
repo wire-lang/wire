@@ -23,6 +23,7 @@ pub enum WarningKind {
     UnusedSignal,
     UnusedAssignment,
     UnreachableArm,
+    UnusedImport,
 }
 
 /// What an unused declaration is, as its warning names it.

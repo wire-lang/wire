@@ -66,7 +66,7 @@ use memory::MemorySlot;
 use pipeline::{Pipeline, pipeline_module};
 use types::{Ty, Types, lower_type};
 use unused::{Reads, SignalKind, allows_unused, checked_name, unused_signal};
-pub use unused::{Usage, Warning};
+pub use unused::{Usage, Warning, WarningKind};
 
 /// An output or a value-less `let`: its wire, and where it is driven.
 struct Signal {
@@ -4135,6 +4135,7 @@ mod tests {
     mod functions;
     mod generate;
     mod generics;
+    mod imports;
     mod index;
     mod inference;
     mod instance;

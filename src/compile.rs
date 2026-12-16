@@ -1,16 +1,16 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-use crate::ast::SourceFile;
+use crate::ast::{ItemKind, SourceFile};
 use crate::elab::{
     ElabError, TestSettings, Usage, Warning, check_unreached, has_module, lower_design, lower_test,
     test_modules,
 };
 use crate::ir::Design;
-use crate::lexer::{LexError, Symbol, lex};
+use crate::lexer::{LexError, Symbol, Token, lex};
 use crate::parser::{ParseError, parse_source_file};
 use crate::resolve::{Program, ProgramFile, Resolver, reserved_declarations};
-use crate::source::{SourceId, SourceMap, Span};
+use crate::source::{SourceId, SourceMap, Span, Spanned};
 use crate::spool::{Spool, SpoolError, TopName, TopRequest};
 
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -219,10 +219,9 @@ pub fn check_program(
     let unreached = check_unreached(program, resolver, &reached, &mut usage);
     errors.extend(unreached.into_iter().map(CompileError::Elab));
     let errors = add_reserved(program, errors);
-    Checked {
-        errors,
-        warnings: usage.warnings(),
-    }
+    let mut warnings = usage.warnings();
+    warnings.extend(resolver.unused_imports(program));
+    Checked { errors, warnings }
 }
 
 /// The resolved names of `program`.
@@ -373,17 +372,62 @@ fn parse(sources: &[Source]) -> Result<Program, Vec<CompileError>> {
 /// Lexes and parses `source`.
 pub fn parse_file(source: &Source) -> Result<ProgramFile, CompileError> {
     let tokens = lex(source.id, source.text)?;
+    let words = match source.id.std_index() {
+        Some(_) => Vec::new(),
+        None => words(&tokens),
+    };
     let ast = parse_source_file(source.id, tokens)?;
     #[cfg(test)]
     if source.id.std_index().is_none() {
         crate::grammar::record(source.text);
     }
+    let uses: Vec<Span> = ast
+        .items
+        .iter()
+        .filter(|item| matches!(item.kind, ItemKind::Use(_)))
+        .map(|item| item.span)
+        .collect();
+    let words = words
+        .into_iter()
+        .filter(|word| !in_any(&uses, word.span))
+        .map(|word| word.value)
+        .collect();
     Ok(ProgramFile {
         package: source.package.clone(),
         ast,
         directory: source.directory.clone(),
         file: source.file.clone(),
+        words,
     })
+}
+
+/// The identifiers of `tokens` that follow no `.` or `::` and come before
+/// no single `:`.
+fn words(tokens: &[Spanned<Token>]) -> Vec<Spanned<Symbol>> {
+    let mut found = Vec::new();
+    for (at, token) in tokens.iter().enumerate() {
+        let Token::Ident(name) = &token.value else {
+            continue;
+        };
+        let before = at.checked_sub(1).map(|before| &tokens[before].value);
+        let after = tokens.get(at + 1).map(|after| &after.value);
+        if matches!(before, Some(Token::Dot | Token::DoubleColon))
+            || matches!(after, Some(Token::Colon))
+        {
+            continue;
+        }
+        found.push(Spanned {
+            value: name.clone(),
+            span: token.span,
+        });
+    }
+    found
+}
+
+/// Whether `span` is inside one of `spans`, which are in order and apart.
+fn in_any(spans: &[Span], span: Span) -> bool {
+    let after = spans.partition_point(|other| other.start <= span.start);
+    after > 0 && span.end <= spans[after - 1].end
 }
 
 /// The program of `files`: an empty file for the root package if `files`
@@ -399,6 +443,7 @@ pub fn program(files: Vec<ProgramFile>) -> Program {
             },
             directory: PathBuf::new(),
             file: Symbol::from(""),
+            words: HashSet::new(),
         }),
     };
     let std = crate::stdlib::sources()
