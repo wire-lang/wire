@@ -618,6 +618,17 @@ impl<'a> Lowerer<'a, '_> {
         span: Span,
     ) -> ElabResult<(Value, Vec<Checked<'e>>)> {
         let value = self.lower_expr(scrutinee, None)?;
+        if super::facts::recording() {
+            let resolver = self.elaborator.resolver;
+            let item = value
+                .ty
+                .origin()
+                .and_then(|(key, _)| resolver.by_key(&key))
+                .map(|item| resolver.item(item).at.2);
+            if let Some(item) = item {
+                super::facts::record_scrutinee(scrutinee.span, item);
+            }
+        }
         let checked = arms
             .iter()
             .map(|arm| self.check_pattern(&arm.pattern, value.ty, Site::Arm))

@@ -10,6 +10,8 @@ use super::features;
 use super::text::{Edit, Encoding, difference};
 use super::{Completing, Server};
 
+mod actions;
+
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use lsp_types::{NumberOrString, Position, PublishDiagnosticsParams, Url};
 
@@ -786,8 +788,28 @@ const SCOPE: [&str; 21] = [
     "max", "min", "past", "pow", "pow2", "root", "rose", "stable", "std", "twice",
 ];
 
-/// A whole completion list: `locals`, then the names of `SCOPE`, then
-/// `keywords`, each sorted.
+/// The items of `std` that a file of `PLACES` could import and that fit
+/// where an expression starts.
+const IMPORTABLE: [&str; 15] = [
+    "AsyncFifo",
+    "Fifo",
+    "GrayCount",
+    "Mealy",
+    "Moore",
+    "PulseSync",
+    "Skid",
+    "Sync2",
+    "SyncBits",
+    "Synchronizer",
+    "chain",
+    "expect",
+    "popcount",
+    "stimuli",
+    "tree",
+];
+
+/// A whole completion list: `locals`, then the names of `SCOPE`, then the
+/// items of `IMPORTABLE`, then `keywords`, each sorted.
 fn list(locals: &[&str], keywords: &[&str]) -> Vec<String> {
     list_with(locals, &[], keywords)
 }
@@ -800,7 +822,7 @@ fn list_with(locals: &[&str], more: &[&str], keywords: &[&str]) -> Vec<String> {
     keywords.sort_unstable();
     let mut scope = [SCOPE.as_slice(), more].concat();
     scope.sort_unstable();
-    [locals, scope, keywords]
+    [locals, scope, IMPORTABLE.to_vec(), keywords]
         .concat()
         .into_iter()
         .map(str::to_owned)
@@ -925,12 +947,13 @@ fn expressions_types_and_domains_take_their_own_names() {
     let builtin = [
         "Index", "bool", "clock", "int", "reset", "s", "str", "u", "uint",
     ];
-    assert_eq!(
-        at(&fixture, "reg c: u<8> = 0;", "let d = Alu::<|"),
-        list_with(&TOP_LOCALS, &builtin, &EXPRESSION)
-    );
+    // A generic argument also takes the interface `std::stream::Stream`.
+    let mut generic = list_with(&TOP_LOCALS, &builtin, &EXPRESSION);
+    let at_skid = generic.iter().position(|name| name == "Skid").unwrap();
+    generic.insert(at_skid + 1, "Stream".to_owned());
+    assert_eq!(at(&fixture, "reg c: u<8> = 0;", "let d = Alu::<|"), generic);
     let mut types = TYPES.map(str::to_owned).to_vec();
-    types.push("flip".to_owned());
+    types.extend(["Stream", "flip"].map(str::to_owned));
     assert_eq!(at(&fixture, "reg c: u<8> = 0;", "reg c: |"), types);
     let mut input = types.clone();
     input.push("inout".to_owned());
@@ -1848,7 +1871,7 @@ fn the_server_sends_templates_edits_and_documentation() {
     assert_eq!(reg["kind"], 14);
     assert_eq!(reg["insertTextFormat"], 2);
     assert_eq!(reg["insertTextMode"], 2);
-    assert_eq!(reg["sortText"], "3reg");
+    assert_eq!(reg["sortText"], "4reg");
     assert_eq!(reg["textEdit"]["insert"], range(4, 6));
     assert_eq!(reg["textEdit"]["replace"], range(4, 6));
     assert!(
@@ -2417,4 +2440,30 @@ fn every_name_of_the_corpus_is_offered_where_it_is_written() {
         missed.extend(names_not_offered(fixture.model(), source, text));
     }
     assert!(missed.is_empty(), "{missed:#?}");
+}
+
+#[test]
+fn hover_on_a_match_scrutinee_shows_its_declaration() {
+    let fixture = Fixture::new(
+        "enum Op { Add, Sub }
+
+#[top]
+module Top(op: Op) -> (y: bool) {
+    y = match op {
+        Op::Add => true,
+        Op::Sub => false,
+    };
+}
+",
+    );
+    assert_eq!(fixture.hover("op {", 0), fixture.hover("op: Op", 0));
+    let scrutinee = fixture.find("op {", 0);
+    assert!(
+        fixture
+            .model()
+            .facts
+            .values
+            .keys()
+            .all(|span| span.start != scrutinee)
+    );
 }

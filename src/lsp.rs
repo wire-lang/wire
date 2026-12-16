@@ -1,9 +1,11 @@
 //! `wire lsp`: the language server.
 
+mod actions;
 mod analysis;
 mod builtin;
 mod completion;
 mod features;
+mod imports;
 mod index;
 #[cfg(test)]
 mod tests;
@@ -23,17 +25,20 @@ use lsp_types::notification::{
     PublishDiagnostics,
 };
 use lsp_types::request::{
-    Completion, Formatting, GotoDefinition, HoverRequest, References, Request as _,
+    CodeActionRequest, Completion, Formatting, GotoDefinition, HoverRequest, References,
+    Request as _,
 };
 use lsp_types::{
-    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
-    CompletionTextEdit, Diagnostic as LspDiagnostic, DiagnosticRelatedInformation,
-    DiagnosticSeverity, DocumentFormattingParams, Documentation, GotoDefinitionParams,
-    GotoDefinitionResponse, Hover, HoverContents, HoverParams, HoverProviderCapability,
-    InitializeParams, InsertReplaceEdit, InsertTextFormat, InsertTextMode, Location, MarkupContent,
-    MarkupKind, NumberOrString, OneOf, Position, PositionEncodingKind, PublishDiagnosticsParams,
-    Range, ReferenceParams, ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextEdit, Url,
+    CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
+    CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
+    CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit,
+    Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
+    DocumentFormattingParams, Documentation, GotoDefinitionParams, GotoDefinitionResponse, Hover,
+    HoverContents, HoverParams, HoverProviderCapability, InitializeParams, InsertReplaceEdit,
+    InsertTextFormat, InsertTextMode, Location, MarkupContent, MarkupKind, NumberOrString, OneOf,
+    Position, PositionEncodingKind, PublishDiagnosticsParams, Range, ReferenceParams,
+    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
+    WorkspaceEdit,
 };
 
 use crate::diagnostics::Diagnostic;
@@ -81,6 +86,10 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
         document_formatting_provider: Some(OneOf::Left(true)),
+        code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
+            code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
+            ..CodeActionOptions::default()
+        })),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![".".to_owned(), ":".to_owned(), "(".to_owned()]),
             ..CompletionOptions::default()
@@ -398,6 +407,9 @@ impl<'c> Server<'c> {
             References::METHOD => self.reply::<References>(request, Self::references),
             Completion::METHOD => self.reply::<Completion>(request, Self::complete),
             Formatting::METHOD => self.reply::<Formatting>(request, Self::format),
+            CodeActionRequest::METHOD => {
+                self.reply::<CodeActionRequest>(request, Self::code_actions)
+            }
             method => Response::new_err(
                 id,
                 lsp_server::ErrorCode::MethodNotFound as i32,
@@ -439,6 +451,58 @@ impl<'c> Server<'c> {
             lines.position(old_end as u32, self.encoding),
         );
         Some(vec![TextEdit::new(range, new[start..new_end].to_owned())])
+    }
+
+    /// The quick fixes for the request's range, while the document's text
+    /// is the one its program's last analysis read and that analysis parsed
+    /// and resolved.
+    fn code_actions(&self, params: CodeActionParams) -> Option<CodeActionResponse> {
+        let uri = params.text_document.uri;
+        let path = file_path(&uri)?;
+        if self.in_library(&path).is_some() {
+            return None;
+        }
+        let analysis = &self.programs.get(&Root::of(&path))?.latest;
+        let model = analysis.model.as_ref()?;
+        let source = *analysis.ids.get(&path)?;
+        let text = &analysis.sources.file(source).text;
+        if self
+            .documents
+            .get(&path)
+            .is_some_and(|current| current != text)
+        {
+            return None;
+        }
+        let lines = Lines::new(text);
+        let start = lines.offset(params.range.start, self.encoding);
+        let end = lines.offset(params.range.end, self.encoding);
+        let found = actions::actions(model, &analysis.diagnostics, source, text, start, end);
+        let at = |offset: usize| lines.position(offset as u32, self.encoding);
+        let response = found
+            .into_iter()
+            .map(|action| {
+                let edits = action
+                    .edits
+                    .into_iter()
+                    .map(|(start, end, text)| TextEdit::new(Range::new(at(start), at(end)), text))
+                    .collect();
+                let diagnostics = action
+                    .fixes
+                    .and_then(|number| self.diagnostic(analysis, &analysis.diagnostics[number]))
+                    .map(|(_, diagnostic)| vec![diagnostic]);
+                CodeActionOrCommand::CodeAction(CodeAction {
+                    title: action.title,
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics,
+                    edit: Some(WorkspaceEdit {
+                        changes: Some(HashMap::from([(uri.clone(), edits)])),
+                        ..WorkspaceEdit::default()
+                    }),
+                    ..CodeAction::default()
+                })
+            })
+            .collect();
+        Some(response)
     }
 
     fn hover(&self, params: HoverParams) -> Option<Hover> {
@@ -519,6 +583,10 @@ impl<'c> Server<'c> {
                     }
                 };
                 let template = completion.template;
+                let additional_text_edits = completion.import.as_ref().map(|import| {
+                    let at = at(import.at);
+                    vec![TextEdit::new(Range::new(at, at), import.text.clone())]
+                });
                 CompletionItem {
                     kind: Some(completion_kind(completion.kind)),
                     detail: completion.detail,
@@ -533,6 +601,7 @@ impl<'c> Server<'c> {
                     insert_text_format: template.then_some(InsertTextFormat::SNIPPET),
                     insert_text_mode: template.then_some(InsertTextMode::ADJUST_INDENTATION),
                     label: completion.label,
+                    additional_text_edits,
                     ..CompletionItem::default()
                 }
             })

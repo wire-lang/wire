@@ -1,8 +1,8 @@
 //! What elaboration learns for the language server: the type, width and
 //! domain of each name a module declares, of each field it reads and of
-//! each built-in method call, the built-in types it lowers and the
-//! encoding of each enum variant, in each instance. Recording is off
-//! unless `collect` turns it on.
+//! each built-in method call, the built-in types it lowers, the encoding
+//! of each enum variant and the type of each hardware `match`'s scrutinee,
+//! in each instance. Recording is off unless `collect` turns it on.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -66,6 +66,9 @@ pub struct Facts {
     pub types: HashMap<Span, Vec<TypeFact>>,
     /// By the span of a variant's name in its declaration.
     pub variants: HashMap<Span, Vec<VariantFact>>,
+    /// Where the struct, enum or interface of a hardware `match`'s
+    /// scrutinee is named, by the scrutinee's span.
+    pub scrutinees: HashMap<Span, Vec<Span>>,
 }
 
 thread_local! {
@@ -117,6 +120,10 @@ pub(super) fn record_type(span: Span, fact: TypeFact) {
 
 pub(super) fn record_variant(span: Span, fact: VariantFact) {
     add(|facts| &mut facts.variants, span, fact);
+}
+
+pub(super) fn record_scrutinee(span: Span, item: Span) {
+    add(|facts| &mut facts.scrutinees, span, item);
 }
 
 fn add<T: PartialEq>(

@@ -1,6 +1,7 @@
 //! Completion: what the cursor's position accepts, as the parser finds it,
 //! and the names, keywords and templates that fit there.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use crate::ast::Ident;
@@ -11,6 +12,7 @@ use crate::resolve::Target;
 use crate::source::{SourceId, Span, Spanned};
 
 use super::analysis::Model;
+use super::imports;
 use super::index::{BUILTIN_TYPES, Kind};
 use super::text::Edit;
 
@@ -41,6 +43,17 @@ pub struct Completion {
     pub template: bool,
     /// Lower ranks sort first.
     pub rank: u8,
+    /// The `use` that picking it adds.
+    pub import: Option<Import>,
+}
+
+/// A `use` added to the document: its path, and where and what it inserts
+/// in the document's current text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Import {
+    pub path: String,
+    pub at: usize,
+    pub text: String,
 }
 
 impl Completion {
@@ -53,6 +66,7 @@ impl Completion {
             insert: None,
             template: false,
             rank,
+            import: None,
         }
     }
 }
@@ -483,8 +497,10 @@ pub fn complete(
         source,
         offset,
         text,
+        analyzed,
         cursor: start,
         from,
+        importable: OnceCell::new(),
     };
     let use_member = expected.iter().find_map(|expected| match expected {
         Expected::UseMember(path) => Some(path),
@@ -501,7 +517,10 @@ pub fn complete(
         (None, Context::Other) => Vec::new(),
     };
     let mut seen = HashSet::new();
-    found.retain(|completion| seen.insert((completion.label.clone(), completion.insert.clone())));
+    found.retain(|completion| {
+        let import = completion.import.as_ref().map(|import| import.path.clone());
+        seen.insert((completion.label.clone(), completion.insert.clone(), import))
+    });
     found.sort_by(|a, b| (a.rank, &a.label).cmp(&(b.rank, &b.label)));
     completions.found = found;
     completions
@@ -561,7 +580,7 @@ fn once(text: &str, needle: &str) -> Option<usize> {
 
 /// A keyword, inserting its template if `template` is one.
 fn keyword(word: &'static str, template: Option<&Template>) -> Completion {
-    let mut completion = Completion::new(word, Completed::Keyword, 3);
+    let mut completion = Completion::new(word, Completed::Keyword, 4);
     match template {
         Some(template) => {
             completion.detail = Some(template.detail.to_owned());
@@ -591,11 +610,15 @@ struct Place<'a> {
     offset: u32,
     /// The document's current text.
     text: &'a str,
+    /// The text the model was analyzed from.
+    analyzed: &'a str,
     /// The word's start in `text`.
     cursor: usize,
     /// Where the parsed text starts in `text`, which the offsets the
     /// parser gives count from.
     from: usize,
+    /// The items to import here, each with its kind, once found.
+    importable: OnceCell<Vec<(Kind, Completion)>>,
 }
 
 impl Place<'_> {
@@ -645,7 +668,7 @@ impl Place<'_> {
                     if snippets && !public {
                         found.extend(SNIPPETS.iter().map(|snippet| {
                             let mut completion =
-                                Completion::new(snippet.name, Completed::Snippet, 3);
+                                Completion::new(snippet.name, Completed::Snippet, 4);
                             completion.detail = Some(snippet.detail.to_owned());
                             completion.insert = Some(snippet.body.to_owned());
                             completion.template = true;
@@ -655,6 +678,7 @@ impl Place<'_> {
                 }
                 Expected::Statement { block, valued } => {
                     found.extend(self.names(Fits::Expression));
+                    found.extend(self.importable(Fits::Expression));
                     found.extend(
                         statement_keywords(*block)
                             .iter()
@@ -667,6 +691,7 @@ impl Place<'_> {
                 Expected::Expression { value } => {
                     found.extend(self.variants(value.as_deref()));
                     found.extend(self.names(Fits::Expression));
+                    found.extend(self.importable(Fits::Expression));
                     for word in EXPRESSION_KEYWORDS {
                         let template = match word {
                             "if" => Some(&IF_ELSE),
@@ -677,19 +702,28 @@ impl Place<'_> {
                 }
                 Expected::Type => {
                     found.extend(self.names(Fits::Type));
+                    found.extend(self.importable(Fits::Type));
                     found.extend(builtin_types());
                     found.push(keyword("flip", None));
                 }
                 Expected::GenericArgument => {
                     found.extend(self.names(Fits::Any));
+                    found.extend(self.importable(Fits::Any));
                     found.extend(builtin_types());
                 }
-                Expected::Domain => found.extend(self.names(Fits::Domain)),
+                Expected::Domain => {
+                    found.extend(self.names(Fits::Domain));
+                    found.extend(self.importable(Fits::Domain));
+                }
                 Expected::Pattern { value } => {
                     found.extend(self.variants(value.as_deref()));
                     found.extend(self.names(Fits::Pattern));
+                    found.extend(self.importable(Fits::Pattern));
                 }
-                Expected::LetPattern => found.extend(self.names(Fits::Destructure)),
+                Expected::LetPattern => {
+                    found.extend(self.names(Fits::Destructure));
+                    found.extend(self.importable(Fits::Destructure));
+                }
                 Expected::UsePath => found.extend(self.names(Fits::Any)),
                 Expected::UseMember(_) | Expected::AttributeArgument { .. } => {}
                 Expected::Attribute(place) => found.extend(
@@ -754,6 +788,61 @@ impl Place<'_> {
             Completed::Declared(kind) => fits.takes(kind),
             _ => true,
         });
+        found
+    }
+
+    /// The items of other packages that fit and whose names nothing here
+    /// binds, each adding the `use` that imports it.
+    fn importable(&self, fits: Fits) -> Vec<Completion> {
+        self.importable
+            .get_or_init(|| self.find_importable())
+            .iter()
+            .filter(|(kind, _)| fits.takes(*kind))
+            .map(|(_, completion)| completion.clone())
+            .collect()
+    }
+
+    fn find_importable(&self) -> Vec<(Kind, Completion)> {
+        let model = self.model;
+        let Some(&file) = model.index.files.get(&self.source) else {
+            return Vec::new();
+        };
+        let Some(ast) = model
+            .program
+            .files
+            .get(file.0 as usize)
+            .map(|program_file| &program_file.ast)
+        else {
+            return Vec::new();
+        };
+        if self.source.std_index().is_some() {
+            return Vec::new();
+        }
+        let index = &model.index;
+        let bound: HashSet<Symbol> = index
+            .visible(index.scope_at(self.source, self.offset), self.offset)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let edit = Edit::new(self.analyzed, self.text);
+        let mut found = Vec::new();
+        for item in imports::importable(model, file, &bound) {
+            let Some((at, text)) =
+                imports::insertion(ast, self.analyzed, self.text, &edit, &item.path)
+            else {
+                continue;
+            };
+            let Some(mut completion) = self.declared(&item.name, item.declaration, 3) else {
+                continue;
+            };
+            completion.detail = Some(item.path.clone());
+            completion.import = Some(Import {
+                path: item.path,
+                at,
+                text,
+            });
+            found.push((item.kind, completion));
+        }
         found
     }
 
