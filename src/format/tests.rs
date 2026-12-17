@@ -312,6 +312,25 @@ fn only_block_and_comb_arms_have_no_comma() {
 }
 
 #[test]
+fn inline_comments_stay_before_the_comma() {
+    formats(
+        "fn f() { let t = g(a /* a */ /* b */ , b /* c */ ,); }",
+        "fn f() {\n    let t = g(a /* a */ /* b */, b /* c */);\n}\n",
+    );
+    formats(
+        "fn f() { match x { A => 1 /* a */ , B => { y } /* b */ , C => 2 } }",
+        "fn f() {
+    match x {
+        A => 1 /* a */,
+        B => { y } /* b */
+        C => 2,
+    }
+}
+",
+    );
+}
+
+#[test]
 fn blocks_that_hold_a_value_stay_on_one_line() {
     kept("fn max(a: u<8>, b: u<8>) -> u<8> {\n    if a > b { a } else { b }\n}\n");
     kept("module Top(en: bool) -> (y: u<8>) {\n    y = if en { 1 } else { 0 };\n}\n");

@@ -274,6 +274,25 @@ impl Formatter<'_> {
         concat(docs)
     }
 
+    /// The comments not printed yet with code after them on their line that
+    /// start between the list entry ending at `end` and the `,` after it.
+    fn comments_before_comma(&mut self, end: u32) -> Doc {
+        let comma = match self.tokens.get(self.token_at(end)) {
+            Some(token) if token.kind == TokenKind::Comma => token.start,
+            _ => return Doc::Nil,
+        };
+        let mut docs = Vec::new();
+        while let Some(comment) = self.pending()
+            && comment.place == Place::Inline
+            && comment.start < comma
+        {
+            docs.push(text(" "));
+            docs.push(Doc::Comment(comment.text.clone()));
+            self.next += 1;
+        }
+        concat(docs)
+    }
+
     /// The comments at the end of the current line that start before
     /// `limit`. Returns them and where the last one ends.
     fn trailing(&mut self, limit: u32) -> (Doc, Option<u32>) {
@@ -349,6 +368,7 @@ impl Formatter<'_> {
 
             let leading = self.comments_before(at);
             let entry = print(self, item);
+            let before_comma = self.comments_before_comma(end(item));
             let inside = self.comments_closing(end(item));
             let last = index + 1 == items.len();
             let comma = match (style.comma, last && !rest) {
@@ -361,7 +381,14 @@ impl Formatter<'_> {
                 None => close_at.unwrap_or(0),
             };
             let (trailing, trailing_end) = self.trailing(limit);
-            body.push(concat(vec![leading, entry, comma, inside, trailing]));
+            body.push(concat(vec![
+                leading,
+                entry,
+                before_comma,
+                comma,
+                inside,
+                trailing,
+            ]));
             previous = Some(trailing_end.unwrap_or(end(item)).max(previous.unwrap_or(0)));
         }
 
@@ -1679,11 +1706,19 @@ impl Formatter<'_> {
             None => Doc::Nil,
         };
         let body = self.expr(&arm.body);
+        let before_comma = self.comments_before_comma(arm.span.end);
         let comma = match arm.body.is_block() {
             true => Doc::Nil,
             false => text(","),
         };
-        concat(vec![pattern, guard, text(" => "), body, comma])
+        concat(vec![
+            pattern,
+            guard,
+            text(" => "),
+            body,
+            before_comma,
+            comma,
+        ])
     }
 
     fn pattern(&mut self, pattern: &Pattern) -> Doc {
