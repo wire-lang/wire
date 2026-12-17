@@ -481,6 +481,30 @@ module Top(op: Op, x: bool) -> (y: bool, v: bool) {
 }
 
 #[test]
+fn added_arms_follow_a_comma_after_an_if_arm() {
+    let root = "\
+use alu::Op;
+
+#[top]
+module Top(op: Op, x: bool) -> (y: bool) {
+    y = match op {
+        Op::Add => if x { true } else { false }
+    };
+}
+";
+    let (analysis, path) = spool("action-arms-if", root, &[]);
+    let found = fixes(&analysis, &path, "match op", 0);
+    let action = found
+        .iter()
+        .find(|action| action.title == "Add missing arms")
+        .unwrap_or_else(|| panic!("{found:?}"));
+    assert!(applied(&analysis, &path, action).contains(
+        "        Op::Add => if x { true } else { false },
+        Op::Sub => dontcare,"
+    ));
+}
+
+#[test]
 fn inputs_are_connected_from_inside_a_call_in_the_arguments() {
     let root = "\
 use alu::Inv;

@@ -10,9 +10,9 @@ enum Light {
 /// Moves to the next light on `go`, and reports leaving yellow.
 fn light_step(light: Light, go: bool) -> (Light, bool) {
     match light {
-        Light::Red => if go { (Light::Green, false) } else { (Light::Red, false) }
-        Light::Green => if go { (Light::Yellow, false) } else { (Light::Green, false) }
-        Light::Yellow => if go { (Light::Red, true) } else { (Light::Yellow, false) }
+        Light::Red => if go { (Light::Green, false) } else { (Light::Red, false) },
+        Light::Green => if go { (Light::Yellow, false) } else { (Light::Green, false) },
+        Light::Yellow => if go { (Light::Red, true) } else { (Light::Yellow, false) },
     }
 }
 

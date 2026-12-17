@@ -618,7 +618,7 @@ impl Fixer<'_> {
                 let after = rest.len() - rest.trim_start().len();
                 let (ended, comma) = match rest.trim_start().starts_with(',') {
                     true => (end + after + 1, false),
-                    false => (end, !last.body.is_block_like()),
+                    false => (end, !last.body.is_block()),
                 };
                 // After a comment that ends the arm's line, else right after it.
                 let line_end = self.text[ended..]

@@ -1679,7 +1679,7 @@ impl Formatter<'_> {
             None => Doc::Nil,
         };
         let body = self.expr(&arm.body);
-        let comma = match arm.body.is_block_like() {
+        let comma = match arm.body.is_block() {
             true => Doc::Nil,
             false => text(","),
         };

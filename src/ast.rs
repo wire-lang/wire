@@ -417,6 +417,11 @@ impl Expr {
             ExprKind::Block(_) | ExprKind::Comb(_) | ExprKind::If { .. } | ExprKind::Match { .. }
         )
     }
+
+    /// A block or a `comb` block: the bodies a formatted match arm has no comma after.
+    pub fn is_block(&self) -> bool {
+        matches!(self.kind, ExprKind::Block(_) | ExprKind::Comb(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

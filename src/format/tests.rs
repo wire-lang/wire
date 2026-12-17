@@ -293,6 +293,25 @@ fn trailing_commas_follow_the_layout() {
 }
 
 #[test]
+fn only_block_and_comb_arms_have_no_comma() {
+    formats(
+        "fn f() { match x { A => if c { a } else { b } B => match y { _ => 1 } C => comb { z = 1; } } }",
+        "fn f() {
+    match x {
+        A => if c { a } else { b },
+        B => match y {
+            _ => 1,
+        },
+        C => comb {
+            z = 1;
+        }
+    }
+}
+",
+    );
+}
+
+#[test]
 fn blocks_that_hold_a_value_stay_on_one_line() {
     kept("fn max(a: u<8>, b: u<8>) -> u<8> {\n    if a > b { a } else { b }\n}\n");
     kept("module Top(en: bool) -> (y: u<8>) {\n    y = if en { 1 } else { 0 };\n}\n");
