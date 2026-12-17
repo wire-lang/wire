@@ -25,6 +25,9 @@ pub struct Fact {
     /// Where the struct, enum, interface or module whose fields or ports
     /// the value has is named.
     pub item: Option<Span>,
+    /// For an array, where the struct, enum or interface of its innermost
+    /// element is named.
+    pub element: Option<Span>,
     /// The built-in methods the value takes, `next` and memory ports included.
     pub methods: &'static [&'static str],
     /// A constant's value, as messages write it.

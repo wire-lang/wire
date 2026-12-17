@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use crate::ast::{
     Block, Expr, ExprKind, Item, ItemKind, MatchArm, ModuleSignature, Pattern, PatternKind, Stmt,
-    StmtKind, TypeKind, UseTree, UseTreeKind, VariantFields,
+    StmtKind, UseTree, UseTreeKind, VariantFields,
 };
 use crate::diagnostics::Diagnostic;
 use crate::lexer::Symbol;
@@ -14,7 +14,7 @@ use crate::source::{SourceId, Span};
 
 use super::analysis::Model;
 use super::imports;
-use super::index::Kind;
+use super::index::{Kind, clock_or_reset};
 use super::text::Edit;
 
 /// A quick fix.
@@ -753,20 +753,6 @@ impl Fixer<'_> {
             .map_or(0, |at| at + 1);
         let line = &self.text[start..];
         &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
-    }
-}
-
-/// Whether a port's type is `clock` or `reset`, with or without a domain.
-fn clock_or_reset(ty: &TypeKind) -> bool {
-    let ty = match ty {
-        TypeKind::Domain { ty, .. } => &ty.kind,
-        ty => ty,
-    };
-    match ty {
-        TypeKind::Path { path, .. } => path
-            .as_single()
-            .is_some_and(|name| matches!(name.value.as_str(), "clock" | "reset")),
-        _ => false,
     }
 }
 

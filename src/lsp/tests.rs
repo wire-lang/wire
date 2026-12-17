@@ -11,6 +11,7 @@ use super::text::{Edit, Encoding, difference};
 use super::{Completing, Server};
 
 mod actions;
+mod navigation;
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use lsp_types::{NumberOrString, Position, PublishDiagnosticsParams, Url};
@@ -446,13 +447,16 @@ module Top(a: u<3>, each: [Flags; 2]) -> (y: bool, z: bool) {
     );
     assert!(fixture.analysis.diagnostics.is_empty());
 
-    for nth in 0..2 {
-        let offset = fixture.find("signed;", nth);
-        assert_eq!(
-            features::hover(fixture.model(), fixture.source, offset),
-            None
-        );
-    }
+    let offset = fixture.find("signed;", 0);
+    assert_eq!(
+        features::hover(fixture.model(), fixture.source, offset),
+        None
+    );
+
+    // An element's field is the struct's field.
+    let offset = fixture.find("signed;", 1);
+    let (_, text) = features::hover(fixture.model(), fixture.source, offset).unwrap();
+    assert_eq!(text, "```wire\nfield signed: bool @Sys\n```\n1 bit\n");
 }
 
 #[test]
@@ -1797,6 +1801,29 @@ fn request(
     }
 }
 
+/// Sends a request the server fails, and returns its error's message.
+fn request_error(
+    client: &Connection,
+    id: i32,
+    method: &str,
+    params: serde_json::Value,
+) -> (String, Vec<PublishDiagnosticsParams>) {
+    let request = Request::new(RequestId::from(id), method.to_owned(), params);
+    client.sender.send(request.into()).unwrap();
+    let mut published = Vec::new();
+    loop {
+        match client.receiver.recv().unwrap() {
+            Message::Response(response) if response.id == RequestId::from(id) => {
+                return (response.error.expect("an error").message, published);
+            }
+            Message::Notification(notification) => {
+                published.push(serde_json::from_value(notification.params).unwrap());
+            }
+            _ => {}
+        }
+    }
+}
+
 fn notify(client: &Connection, method: &str, params: serde_json::Value) {
     let notification = Notification::new(method.to_owned(), params);
     client.sender.send(notification.into()).unwrap();
@@ -2375,6 +2402,14 @@ fn names_not_offered(model: &Model, source: SourceId, text: &str) -> Vec<String>
         match features::definition(model, source, token.span.start) {
             Some(declaration) if declaration != token.span => {}
             _ => continue,
+        }
+        if model
+            .index
+            .aliases
+            .iter()
+            .any(|&(alias, _)| alias == token.span)
+        {
+            continue;
         }
         let found = completion::complete(model, source, text, text, token.span.end as usize, true);
         let offered = found.found.iter().any(|completion| {

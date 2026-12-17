@@ -3,15 +3,16 @@
 //! cover code that no instance elaborates. Items, imports and paths are
 //! resolved through the `Resolver`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{
     self, Block, Expr, ExprKind, GenericArg, Item, ItemKind, Pattern, PatternKind, Stmt, StmtKind,
     Type, TypeKind, UseTree, UseTreeKind,
 };
 use crate::lexer::Symbol;
-use crate::resolve::{FileId, Program, Resolver, Target};
+use crate::resolve::{FileId, ItemId, Program, Resolver, Target};
 use crate::source::{SourceId, SourceMap, Span};
+use crate::spool::TopRequest;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -115,6 +116,18 @@ pub struct Declaration {
     /// For a name whose written type names a struct, enum or interface, or
     /// that a module instance is bound to: where that item is named.
     pub item: Option<Span>,
+    /// For a name whose written type is an array: where the struct, enum or
+    /// interface of its innermost element is named.
+    pub element: Option<Span>,
+}
+
+/// What an instantiation or a call shows of its callee: its header on one
+/// line, and the parameters that take an argument, each by its
+/// declaration and its byte range in `label`.
+#[derive(Debug, Clone)]
+pub struct Signature {
+    pub label: String,
+    pub parameters: Vec<(Span, usize, usize)>,
 }
 
 /// A field read: `base.name`.
@@ -125,12 +138,14 @@ pub struct Access {
     pub base: Base,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Base {
     /// A name, by its declaration.
     Declaration(Span),
     /// Another field read, by its field's span.
     Field(Span),
+    /// An element of an array value, read through any number of indices.
+    Element(Box<Base>),
     Other,
 }
 
@@ -203,11 +218,27 @@ pub struct Index {
     pub scopes: Vec<Scope>,
     /// The program file of each source.
     pub files: HashMap<SourceId, FileId>,
+    /// The field each field written alone in a struct pattern, as `a` in
+    /// `S { a }`, uses, by the span of the binding it declares.
+    pub shorthands: HashMap<Span, Span>,
+    /// The names at the root of an assignment's target.
+    pub writes: HashSet<Span>,
+    /// The name after `as` of each `use` with an alias, and the
+    /// declaration of what it imports.
+    pub aliases: Vec<(Span, Span)>,
+    /// The signature of each module, extern module, function and pipeline,
+    /// by its name's span.
+    pub signatures: HashMap<Span, Signature>,
 }
 
 impl Index {
     /// The program's declarations and references.
-    pub fn new(program: &Program, resolver: &Resolver, sources: &SourceMap) -> Self {
+    pub fn new(
+        program: &Program,
+        resolver: &Resolver,
+        sources: &SourceMap,
+        tops: &[&TopRequest],
+    ) -> Self {
         let mut index = Index::default();
         for (number, file) in program.files.iter().enumerate() {
             index
@@ -224,6 +255,12 @@ impl Index {
             let mut walker = Walker::new(&mut index, program, resolver, sources, number);
             for item in &file.ast.items {
                 walker.walk_item(item);
+            }
+        }
+        if !program.files.is_empty() {
+            let mut walker = Walker::new(&mut index, program, resolver, sources, 0);
+            for top in tops {
+                walker.walk_top(top);
             }
         }
         index.sort();
@@ -282,6 +319,11 @@ impl Index {
         (offset <= at.end).then_some((at, declaration))
     }
 
+    /// Each name and the declaration it refers to, in no order.
+    pub fn occurrences(&self) -> impl Iterator<Item = (Span, Span)> + '_ {
+        self.occurrences.values().flatten().copied()
+    }
+
     /// Every name that refers to `declaration`, in source order.
     pub fn references(&self, declaration: Span) -> Vec<Span> {
         let mut found: Vec<Span> = self
@@ -290,8 +332,15 @@ impl Index {
             .flatten()
             .filter(|(_, to)| *to == declaration)
             .map(|(at, _)| *at)
+            .chain(
+                self.shorthands
+                    .iter()
+                    .filter(|(_, field)| **field == declaration)
+                    .map(|(at, _)| *at),
+            )
             .collect();
-        found.sort_by_key(|at| (at.source.std_index(), at.start));
+        found.sort_by_key(|at| (at.source.std_index(), at.source, at.start));
+        found.dedup();
         found
     }
 
@@ -434,6 +483,7 @@ impl<'i, 'p> Walker<'i, 'p> {
             ty: None,
             members: Vec::new(),
             item: None,
+            element: None,
         }
     }
 
@@ -522,6 +572,7 @@ impl<'i, 'p> Walker<'i, 'p> {
             }
             ItemKind::Module(module) => {
                 let signature = &module.signature;
+                self.sign_module("module", signature, false);
                 self.declare_generics(&signature.generics);
                 let mut members = self.declare_ports(&signature.inputs, Kind::Input);
                 members.extend(self.declare_ports(&signature.outputs, Kind::Output));
@@ -529,6 +580,7 @@ impl<'i, 'p> Walker<'i, 'p> {
                 (&signature.name, Kind::Module, detail, members)
             }
             ItemKind::ExternModule(signature) => {
+                self.sign_module("extern module", signature, true);
                 self.declare_generics(&signature.generics);
                 let mut members = self.declare_ports(&signature.inputs, Kind::Input);
                 members.extend(self.declare_ports(&signature.outputs, Kind::Output));
@@ -541,12 +593,29 @@ impl<'i, 'p> Walker<'i, 'p> {
                 )
             }
             ItemKind::Pipeline(pipeline) => {
+                let mut signature = self.sign("pipeline", &pipeline.name, &pipeline.generics);
+                self.sign_params(&mut signature, &pipeline.parameters);
+                signature.push(" -> ");
+                signature.push(&collapse(self.text(pipeline.return_type.span)));
+                signature.push(" latency ");
+                signature.push(&collapse(self.text(pipeline.latency.span)));
+                if let Some(domain) = &pipeline.domain {
+                    signature.push(&format!(" @{}", domain.value));
+                }
+                self.index.signatures.insert(pipeline.name.span, signature);
                 self.declare_generics(&pipeline.generics);
                 let members = self.declare_params(&pipeline.parameters);
                 let detail = header(self, "pipeline", &pipeline.name, pipeline.body.span.start);
                 (&pipeline.name, Kind::Pipeline, detail, members)
             }
             ItemKind::Function(function) => {
+                let mut signature = self.sign("fn", &function.name, &function.generics);
+                self.sign_params(&mut signature, &function.parameters);
+                if let Some(ty) = &function.return_type {
+                    signature.push(" -> ");
+                    signature.push(&collapse(self.text(ty.span)));
+                }
+                self.index.signatures.insert(function.name.span, signature);
                 self.declare_generics(&function.generics);
                 let members = self.declare_params(&function.parameters);
                 let detail = header(self, "fn", &function.name, function.body.span.start);
@@ -560,6 +629,65 @@ impl<'i, 'p> Walker<'i, 'p> {
             declaration.ty = constant.ty.as_ref().map(|ty| self.text(ty.span).to_owned());
         }
         self.declare(declaration);
+    }
+
+    /// A signature's label up to its parameters: `module Name<const W: uint>`.
+    fn sign(&self, keyword: &str, name: &ast::Ident, generics: &[ast::GenericParam]) -> Signature {
+        let mut signature = Signature {
+            label: format!("{keyword} {}", name.value),
+            parameters: Vec::new(),
+        };
+        if !generics.is_empty() {
+            let generics: Vec<String> = generics
+                .iter()
+                .map(|generic| collapse(self.text(generic.span)))
+                .collect();
+            signature.push(&format!("<{}>", generics.join(", ")));
+        }
+        signature
+    }
+
+    /// The parameters of a function or pipeline, in parentheses.
+    fn sign_params(&self, signature: &mut Signature, params: &[ast::Param]) {
+        signature.push("(");
+        for (number, param) in params.iter().enumerate() {
+            if number > 0 {
+                signature.push(", ");
+            }
+            signature.parameter(param.name.span, &collapse(self.text(param.span)));
+        }
+        signature.push(")");
+    }
+
+    /// The signature of a module or an extern module, whose `clock` and
+    /// `reset` inputs take no argument.
+    fn sign_module(&mut self, keyword: &str, module: &ast::ModuleSignature, external: bool) {
+        let mut signature = self.sign(keyword, &module.name, &module.generics);
+        let port_text = |port: &ast::Port| {
+            collapse(self.text(Span::new(
+                port.span.source,
+                port.name.span.start,
+                port.span.end,
+            )))
+        };
+        signature.push("(");
+        for (number, port) in module.inputs.iter().enumerate() {
+            if number > 0 {
+                signature.push(", ");
+            }
+            match external && clock_or_reset(&port.ty.kind) {
+                true => signature.push(&port_text(port)),
+                false => signature.parameter(port.name.span, &port_text(port)),
+            }
+        }
+        signature.push(") -> (");
+        let outputs: Vec<String> = module.outputs.iter().map(port_text).collect();
+        signature.push(&outputs.join(", "));
+        signature.push(")");
+        if let Some(domain) = &module.domain {
+            signature.push(&format!(" @{}", domain.value));
+        }
+        self.index.signatures.insert(module.name.span, signature);
     }
 
     fn declare_fields(&mut self, fields: &[ast::FieldDecl]) -> Vec<(Symbol, Span)> {
@@ -754,6 +882,7 @@ impl<'i, 'p> Walker<'i, 'p> {
                             ty: None,
                             members: Vec::new(),
                             item: None,
+                            element: None,
                         },
                     );
                 }
@@ -966,9 +1095,27 @@ impl<'i, 'p> Walker<'i, 'p> {
 
     fn set_item(&mut self, declaration: Span, ty: &Type) {
         let item = self.type_item(ty);
+        let element = self.element_item(ty);
         if let Some(declaration) = self.index.declarations.get_mut(&declaration) {
             declaration.item = item;
+            declaration.element = element;
         }
+    }
+
+    /// The struct, enum or interface of the innermost element of a written
+    /// array type.
+    fn element_item(&mut self, ty: &Type) -> Option<Span> {
+        let mut ty = match &ty.kind {
+            TypeKind::Domain { ty, .. } => ty,
+            _ => ty,
+        };
+        if !matches!(ty.kind, TypeKind::Array { .. }) {
+            return None;
+        }
+        while let TypeKind::Array { element, .. } = &ty.kind {
+            ty = element;
+        }
+        self.type_item(ty)
     }
 
     /// The ports of a module, which its body sees.
@@ -1017,7 +1164,20 @@ impl<'i, 'p> Walker<'i, 'p> {
 
     fn walk_use(&mut self, tree: &UseTree, prefix: &[ast::Ident]) {
         match &tree.kind {
-            UseTreeKind::Path { path, .. } | UseTreeKind::Glob { prefix: path } => {
+            UseTreeKind::Path { path, alias } => {
+                let segments: Vec<ast::Ident> =
+                    prefix.iter().chain(&path.segments).cloned().collect();
+                self.resolve_use(&segments, prefix.len());
+                if let (Some(alias), Some(last)) = (alias, segments.last())
+                    && let Ok(Some(resolved)) = self.resolver.resolve(self.file, &segments)
+                    && resolved.rest.is_empty()
+                    && let Some(declaration) = self.target_span(resolved.target, last)
+                {
+                    self.index.refer(alias.span, declaration);
+                    self.index.aliases.push((alias.span, declaration));
+                }
+            }
+            UseTreeKind::Glob { prefix: path } => {
                 let segments: Vec<ast::Ident> =
                     prefix.iter().chain(&path.segments).cloned().collect();
                 self.resolve_use(&segments, prefix.len());
@@ -1048,6 +1208,74 @@ impl<'i, 'p> Walker<'i, 'p> {
             if let Some(declaration) = self.target_span(resolved.target, &segments[at]) {
                 self.index.refer(segments[at].span, declaration);
             }
+        }
+    }
+
+    /// Records what the names of a target's `top` refer to, as elaboration
+    /// finds them: packages from the root and the item the last of them
+    /// declares, whether `pub` or not, or for a lone name not declared in
+    /// the root package, the one module of the spool with that name. A
+    /// string with an escape sequence gives every part its span, so it
+    /// records nothing.
+    fn walk_top(&mut self, top: &TopRequest) {
+        if top.spans.contains(&top.span) {
+            return;
+        }
+        let Some((name, packages)) = top.path.split_last() else {
+            return;
+        };
+        let mut package = self.resolver.package(&[]);
+        for (number, segment) in packages.iter().enumerate() {
+            let Some(child) = self.resolver.package(&packages[..=number]) else {
+                return;
+            };
+            let ident = ast::Ident {
+                value: segment.clone(),
+                span: top.spans[number],
+            };
+            if let Some(declaration) = self.target_span(Target::Package(child), &ident) {
+                self.index.refer(ident.span, declaration);
+            }
+            package = Some(child);
+        }
+        let item = match package.and_then(|package| self.resolver.declared(package, name)) {
+            Some(item) => Some(item),
+            None if packages.is_empty() => self.only_module(name),
+            None => None,
+        };
+        if let (Some(item), Some(&at)) = (item, top.spans.last()) {
+            self.index.refer(at, self.resolver.item(item).at.2);
+        }
+        self.walk_generic_arguments(&top.arguments);
+    }
+
+    /// The module of the spool named `name`, if one is: one that is no
+    /// test, else a test module.
+    fn only_module(&self, name: &Symbol) -> Option<ItemId> {
+        let item = |id: ItemId| {
+            let (file, index) = self.resolver.item(id).declared();
+            &self.program.files[file.0 as usize].ast.items[index]
+        };
+        let named: Vec<ItemId> = self
+            .resolver
+            .spool_items()
+            .filter(|(id, info)| {
+                info.name == *name && matches!(item(*id).kind, ItemKind::Module(_))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        let test = |id: &ItemId| {
+            item(*id).attributes.iter().any(|attribute| {
+                attribute
+                    .path
+                    .as_single()
+                    .is_some_and(|path| path.value.as_str() == "test")
+            })
+        };
+        let eligible: Vec<ItemId> = named.iter().copied().filter(|id| !test(id)).collect();
+        match (eligible.as_slice(), named.as_slice()) {
+            ([id], _) | ([], [id]) => Some(*id),
+            _ => None,
         }
     }
 
@@ -1172,6 +1400,7 @@ impl<'i, 'p> Walker<'i, 'p> {
                             (None, Some(ty)) => self.type_item(ty),
                             (None, None) => None,
                         };
+                        declaration.element = ty.as_ref().and_then(|ty| self.element_item(ty));
                     }
                     self.bind(&name.value, name.span, from);
                     self.declare(declaration);
@@ -1209,6 +1438,7 @@ impl<'i, 'p> Walker<'i, 'p> {
         if let Some(ty) = written {
             declaration.ty = Some(self.text(ty.span).to_owned());
             declaration.item = self.type_item(ty);
+            declaration.element = self.element_item(ty);
         }
         self.bind(&name.value, name.span, from);
         self.declare(declaration);
@@ -1281,6 +1511,9 @@ impl<'i, 'p> Walker<'i, 'p> {
             StmtKind::Assign { target, value } => {
                 self.walk_expr(target, Order::Ordered);
                 self.walk_expr(value, Order::Ordered);
+                if let Some(name) = assigned(target) {
+                    self.index.writes.insert(name.span);
+                }
             }
             StmtKind::Connect { left, right } => {
                 self.walk_expr(left, Order::Ordered);
@@ -1443,6 +1676,10 @@ impl<'i, 'p> Walker<'i, 'p> {
                 None => Base::Other,
             },
             ExprKind::Field { field, .. } => Base::Field(field.span),
+            ExprKind::Index { value, .. } => match self.base(value) {
+                Base::Other => Base::Other,
+                inner => Base::Element(Box::new(inner)),
+            },
             ExprKind::Parenthesized(inner) => self.base(inner),
             _ => Base::Other,
         }
@@ -1504,14 +1741,19 @@ impl<'i, 'p> Walker<'i, 'p> {
                             }
                             self.walk_pattern(inner, binds);
                         }
-                        None if binds == Binds::Never => {
-                            if let Some(member) =
-                                item.and_then(|item| self.index.member(item, &field.name.value))
-                            {
-                                self.index.refer(field.name.span, member);
+                        None => {
+                            let member =
+                                item.and_then(|item| self.index.member(item, &field.name.value));
+                            match (member, binds) {
+                                (Some(member), Binds::Never) => {
+                                    self.index.refer(field.name.span, member)
+                                }
+                                (Some(member), _) => {
+                                    self.index.shorthands.insert(field.name.span, member);
+                                }
+                                (None, _) => {}
                             }
                         }
-                        None => {}
                     }
                 }
             }
@@ -1573,5 +1815,48 @@ fn bindings(pattern: &Pattern, binds: Binds, found: &mut dyn FnMut(&ast::Ident))
         | PatternKind::Bool(_)
         | PatternKind::String(_)
         | PatternKind::Range { .. } => {}
+    }
+}
+
+impl Signature {
+    fn push(&mut self, text: &str) {
+        self.label.push_str(text);
+    }
+
+    fn parameter(&mut self, declaration: Span, text: &str) {
+        let start = self.label.len();
+        self.label.push_str(text);
+        self.parameters.push((declaration, start, self.label.len()));
+    }
+}
+
+/// `text` with every run of whitespace a single space.
+fn collapse(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Whether a port's type is `clock` or `reset`, with or without a domain.
+pub fn clock_or_reset(ty: &TypeKind) -> bool {
+    let ty = match ty {
+        TypeKind::Domain { ty, .. } => &ty.kind,
+        ty => ty,
+    };
+    match ty {
+        TypeKind::Path { path, .. } => path
+            .as_single()
+            .is_some_and(|name| matches!(name.value.as_str(), "clock" | "reset")),
+        _ => false,
+    }
+}
+
+/// The name at the root of an assignment's target: `x` in `x.f[i] = ...`.
+pub fn assigned(target: &Expr) -> Option<&ast::Ident> {
+    match &target.kind {
+        ExprKind::Path(path) => path.as_single(),
+        ExprKind::Field { value, .. }
+        | ExprKind::Index { value, .. }
+        | ExprKind::Slice { value, .. } => assigned(value),
+        ExprKind::Parenthesized(inner) => assigned(inner),
+        _ => None,
     }
 }

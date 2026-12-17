@@ -5,12 +5,17 @@ mod analysis;
 mod builtin;
 mod completion;
 mod features;
+mod hints;
 mod imports;
 mod index;
+mod rename;
+mod signature;
+mod symbols;
 #[cfg(test)]
 mod tests;
 mod text;
 
+use std::cell::OnceCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -25,20 +30,26 @@ use lsp_types::notification::{
     PublishDiagnostics,
 };
 use lsp_types::request::{
-    CodeActionRequest, Completion, Formatting, GotoDefinition, HoverRequest, References,
-    Request as _,
+    CodeActionRequest, Completion, DocumentHighlightRequest, DocumentSymbolRequest, Formatting,
+    GotoDefinition, HoverRequest, InlayHintRequest, PrepareRenameRequest, References, Rename,
+    Request as _, SignatureHelpRequest, WorkspaceSymbolRequest,
 };
 use lsp_types::{
     CodeAction, CodeActionKind, CodeActionOptions, CodeActionOrCommand, CodeActionParams,
     CodeActionProviderCapability, CodeActionResponse, CompletionItem, CompletionItemKind,
     CompletionOptions, CompletionParams, CompletionResponse, CompletionTextEdit,
     Diagnostic as LspDiagnostic, DiagnosticRelatedInformation, DiagnosticSeverity,
-    DocumentFormattingParams, Documentation, GotoDefinitionParams, GotoDefinitionResponse, Hover,
-    HoverContents, HoverParams, HoverProviderCapability, InitializeParams, InsertReplaceEdit,
-    InsertTextFormat, InsertTextMode, Location, MarkupContent, MarkupKind, NumberOrString, OneOf,
-    Position, PositionEncodingKind, PublishDiagnosticsParams, Range, ReferenceParams,
-    ServerCapabilities, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
-    WorkspaceEdit,
+    DocumentFormattingParams, DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams,
+    DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, Documentation,
+    GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
+    HoverProviderCapability, InitializeParams, InlayHint, InlayHintKind, InlayHintLabel,
+    InlayHintParams, InsertReplaceEdit, InsertTextFormat, InsertTextMode, Location, MarkupContent,
+    MarkupKind, NumberOrString, OneOf, ParameterInformation, ParameterLabel, Position,
+    PositionEncodingKind, PrepareRenameResponse, PublishDiagnosticsParams, Range, ReferenceParams,
+    RenameOptions, RenameParams, ServerCapabilities, SignatureHelp, SignatureHelpOptions,
+    SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
+    WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 
 use crate::diagnostics::Diagnostic;
@@ -56,6 +67,10 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let (connection, threads) = Connection::stdio();
     let (id, params) = connection.initialize_start()?;
+    let no_active_parameter = params
+        .pointer("/capabilities/textDocument/signatureHelp/signatureInformation/noActiveParameterSupport")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let params: InitializeParams = serde_json::from_value(params)?;
     let utf8 = params
         .capabilities
@@ -76,6 +91,21 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         snippets: item.snippet_support.unwrap_or(false),
         insert_replace: item.insert_replace_support.unwrap_or(false),
     };
+    #[allow(deprecated)]
+    let folders: Vec<PathBuf> = match &params.workspace_folders {
+        Some(folders) => folders
+            .iter()
+            .filter_map(|folder| file_path(&folder.uri))
+            .collect(),
+        None => params.root_uri.iter().filter_map(file_path).collect(),
+    };
+    let refresh_hints = params
+        .capabilities
+        .workspace
+        .as_ref()
+        .and_then(|workspace| workspace.inlay_hint.as_ref())
+        .and_then(|hints| hints.refresh_support)
+        .unwrap_or(false);
     let capabilities = ServerCapabilities {
         position_encoding: Some(match encoding {
             Encoding::Utf8 => PositionEncodingKind::UTF8,
@@ -85,6 +115,18 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         definition_provider: Some(OneOf::Left(true)),
         references_provider: Some(OneOf::Left(true)),
+        document_highlight_provider: Some(OneOf::Left(true)),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        inlay_hint_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
+        rename_provider: Some(OneOf::Right(RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        signature_help_provider: Some(SignatureHelpOptions {
+            trigger_characters: Some(vec!["(".to_owned(), ",".to_owned()]),
+            ..SignatureHelpOptions::default()
+        }),
         document_formatting_provider: Some(OneOf::Left(true)),
         code_action_provider: Some(CodeActionProviderCapability::Options(CodeActionOptions {
             code_action_kinds: Some(vec![CodeActionKind::QUICKFIX]),
@@ -104,7 +146,13 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         }),
     )?;
 
-    crate::compile::on_compiler_thread(|| Server::new(&connection, encoding, completion).serve())?;
+    crate::compile::on_compiler_thread(|| {
+        let mut server = Server::new(&connection, encoding, completion);
+        server.folders = folders;
+        server.refresh_hints = refresh_hints;
+        server.no_active_parameter = no_active_parameter;
+        server.serve()
+    })?;
     drop(connection);
     threads.join()?;
     Ok(())
@@ -152,6 +200,16 @@ struct Server<'c> {
     published: HashMap<Root, HashSet<PathBuf>>,
     /// Where the copy of each standard library file is.
     library: Vec<PathBuf>,
+    /// The workspace folders the client named when it started the server.
+    folders: Vec<PathBuf>,
+    /// Whether the client takes requests to refresh its inlay hints.
+    refresh_hints: bool,
+    /// Whether the client takes `null` as a signature's active parameter.
+    no_active_parameter: bool,
+    /// The requests sent to the client so far.
+    sent: u32,
+    /// The standard library's files, parsed when workspace symbols first need them.
+    std_files: OnceCell<Vec<crate::resolve::ProgramFile>>,
 }
 
 impl<'c> Server<'c> {
@@ -167,6 +225,11 @@ impl<'c> Server<'c> {
             dirty: HashSet::new(),
             published: HashMap::new(),
             library: write_library(),
+            folders: Vec::new(),
+            refresh_hints: false,
+            no_active_parameter: false,
+            sent: 0,
+            std_files: OnceCell::new(),
         }
     }
 
@@ -317,7 +380,9 @@ impl<'c> Server<'c> {
     /// the program does not parse or resolve, the diagnostics of its last
     /// analysis that did are published too, where their text is unchanged.
     fn analyze(&mut self) -> Result<(), Box<dyn Error + Send + Sync>> {
-        for root in std::mem::take(&mut self.dirty) {
+        let dirty = std::mem::take(&mut self.dirty);
+        let analyzed = !dirty.is_empty();
+        for root in dirty {
             let latest = Analysis::new(root.clone(), &self.documents);
             let previous = self.programs.remove(&root);
             let usable = match latest.model {
@@ -339,6 +404,15 @@ impl<'c> Server<'c> {
             }
             self.publish(&root, by_file.into_iter().collect());
             self.programs.insert(root, State { latest, usable });
+        }
+        if analyzed && self.refresh_hints {
+            self.sent += 1;
+            let request = Request::new(
+                RequestId::from(format!("refresh-{}", self.sent)),
+                "workspace/inlayHint/refresh".to_owned(),
+                serde_json::Value::Null,
+            );
+            self.connection.sender.send(request.into())?;
         }
         Ok(())
     }
@@ -405,6 +479,30 @@ impl<'c> Server<'c> {
             HoverRequest::METHOD => self.reply::<HoverRequest>(request, Self::hover),
             GotoDefinition::METHOD => self.reply::<GotoDefinition>(request, Self::definition),
             References::METHOD => self.reply::<References>(request, Self::references),
+            DocumentHighlightRequest::METHOD => {
+                self.reply::<DocumentHighlightRequest>(request, Self::highlights)
+            }
+            PrepareRenameRequest::METHOD => {
+                self.fallible::<PrepareRenameRequest>(request, Self::prepare_rename)
+            }
+            Rename::METHOD => self.fallible::<Rename>(request, Self::rename),
+            DocumentSymbolRequest::METHOD => {
+                self.reply::<DocumentSymbolRequest>(request, Self::document_symbols)
+            }
+            WorkspaceSymbolRequest::METHOD => {
+                self.reply::<WorkspaceSymbolRequest>(request, Self::workspace_symbols)
+            }
+            InlayHintRequest::METHOD => self.reply::<InlayHintRequest>(request, Self::inlay_hints),
+            SignatureHelpRequest::METHOD => {
+                let mut response =
+                    self.reply::<SignatureHelpRequest>(request, Self::signature_help);
+                if self.no_active_parameter
+                    && let Some(result) = &mut response.result
+                {
+                    no_active_parameter(result);
+                }
+                response
+            }
             Completion::METHOD => self.reply::<Completion>(request, Self::complete),
             Formatting::METHOD => self.reply::<Formatting>(request, Self::format),
             CodeActionRequest::METHOD => {
@@ -432,6 +530,93 @@ impl<'c> Server<'c> {
                 error.to_string(),
             ),
         }
+    }
+
+    /// Like `reply`, for a handler that can fail with a message for the user.
+    fn fallible<R: lsp_types::request::Request>(
+        &self,
+        request: Request,
+        handle: fn(&Self, R::Params) -> Result<R::Result, String>,
+    ) -> Response {
+        let id: RequestId = request.id;
+        match serde_json::from_value::<R::Params>(request.params) {
+            Ok(params) => match handle(self, params) {
+                Ok(result) => Response::new_ok(id, result),
+                Err(message) => {
+                    Response::new_err(id, lsp_server::ErrorCode::RequestFailed as i32, message)
+                }
+            },
+            Err(error) => Response::new_err(
+                id,
+                lsp_server::ErrorCode::InvalidParams as i32,
+                error.to_string(),
+            ),
+        }
+    }
+
+    /// The analysis rename works from, the document's source in it and the
+    /// offset of `position`: the latest, which must have parsed and resolved.
+    fn renaming(
+        &self,
+        uri: &Url,
+        position: Position,
+    ) -> Result<(&Analysis, SourceId, u32), String> {
+        let path = file_path(uri).ok_or_else(|| "the document is not a file".to_owned())?;
+        if self.in_library(&path).is_some() {
+            return Err("the standard library is read-only".to_owned());
+        }
+        let analysis = self
+            .programs
+            .get(&Root::of(&path))
+            .map(|state| &state.latest)
+            .filter(|analysis| analysis.model.is_some())
+            .ok_or_else(|| {
+                "the program does not parse and resolve, so nothing can be renamed".to_owned()
+            })?;
+        let source = *analysis
+            .ids
+            .get(&path)
+            .ok_or_else(|| "the document is not part of its program".to_owned())?;
+        let text = &analysis.sources.file(source).text;
+        Ok((
+            analysis,
+            source,
+            Lines::new(text).offset(position, self.encoding),
+        ))
+    }
+
+    fn prepare_rename(
+        &self,
+        params: TextDocumentPositionParams,
+    ) -> Result<Option<PrepareRenameResponse>, String> {
+        let (analysis, source, offset) =
+            self.renaming(&params.text_document.uri, params.position)?;
+        let name = rename::prepare(analysis, source, offset)?;
+        Ok(self
+            .location(analysis, name)
+            .map(|location| PrepareRenameResponse::Range(location.range)))
+    }
+
+    fn rename(&self, params: RenameParams) -> Result<Option<WorkspaceEdit>, String> {
+        let position = params.text_document_position;
+        let (analysis, source, offset) =
+            self.renaming(&position.text_document.uri, position.position)?;
+        let edits = rename::edits(analysis, source, offset, &params.new_name)?;
+        rename::check(analysis, &analysis.root, &self.documents, &edits)?;
+        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        for (span, text) in edits {
+            let location = self
+                .location(analysis, span)
+                .ok_or_else(|| "a file of the program cannot be edited".to_owned())?;
+            changes
+                .entry(location.uri)
+                .or_default()
+                .push(TextEdit::new(location.range, text));
+        }
+        Ok(Some(WorkspaceEdit {
+            changes: Some(changes),
+            ..WorkspaceEdit::default()
+        }))
     }
 
     /// The edit that gives the document the canonical layout: one
@@ -544,6 +729,221 @@ impl<'c> Server<'c> {
                 .filter_map(|span| self.location(view.analysis, span))
                 .collect(),
         )
+    }
+
+    fn highlights(&self, params: DocumentHighlightParams) -> Option<Vec<DocumentHighlight>> {
+        let position = params.text_document_position_params;
+        let view = self.view(&position.text_document.uri, position.position)?;
+        let found = features::highlights(view.model, view.source, view.offset);
+        Some(
+            found
+                .into_iter()
+                .filter_map(|(span, write)| {
+                    Some(DocumentHighlight {
+                        range: self.location(view.analysis, span)?.range,
+                        kind: Some(match write {
+                            true => DocumentHighlightKind::WRITE,
+                            false => DocumentHighlightKind::READ,
+                        }),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn document_symbols(&self, params: DocumentSymbolParams) -> Option<DocumentSymbolResponse> {
+        let view = self.view(&params.text_document.uri, Position::default())?;
+        let file = view
+            .model
+            .program
+            .files
+            .iter()
+            .find(|file| file.ast.span.source == view.source)?;
+        let outline = symbols::document(&file.ast, &view.model.index);
+        Some(DocumentSymbolResponse::Nested(
+            self.document_symbol_list(view.analysis, outline),
+        ))
+    }
+
+    fn document_symbol_list(
+        &self,
+        analysis: &Analysis,
+        outline: Vec<symbols::Outline>,
+    ) -> Vec<DocumentSymbol> {
+        outline
+            .into_iter()
+            .filter_map(|symbol| {
+                let selection_range = self.location(analysis, symbol.name_span)?.range;
+                let range = self
+                    .location(analysis, symbol.span)
+                    .map_or(selection_range, |location| location.range);
+                let children = self.document_symbol_list(analysis, symbol.children);
+                #[allow(deprecated)]
+                Some(DocumentSymbol {
+                    name: symbol.name,
+                    detail: symbol.detail,
+                    kind: symbol_kind(symbol.kind),
+                    tags: None,
+                    deprecated: None,
+                    range,
+                    selection_range,
+                    children: (!children.is_empty()).then_some(children),
+                })
+            })
+            .collect()
+    }
+
+    /// The items whose names match the query: those of each program with an
+    /// open document, of the spool at the root of each workspace folder,
+    /// then the `pub` items of `std`. A spool read from disk is one of a
+    /// folder no document is open in, or one with no usable analysis.
+    fn workspace_symbols(&self, params: WorkspaceSymbolParams) -> Option<WorkspaceSymbolResponse> {
+        let query = params.query.as_str();
+        let mut found = Vec::new();
+        let mut roots: Vec<&Root> = self.programs.keys().collect();
+        roots.sort_by_key(|root| match root {
+            Root::Spool(path) | Root::File(path) => path.clone(),
+        });
+        // Spools whose items are read from their files.
+        let mut unanalyzed: Vec<&Path> = Vec::new();
+        for root in &roots {
+            let model = self.programs[root]
+                .usable()
+                .and_then(|analysis| Some((analysis, analysis.model.as_ref()?)));
+            let Some((analysis, model)) = model else {
+                if let Root::Spool(directory) = root {
+                    unanalyzed.push(directory);
+                }
+                continue;
+            };
+            for file in &model.program.files {
+                if file.ast.span.source.std_index().is_some() {
+                    continue;
+                }
+                for (name, kind, span) in program_items(file, query, false) {
+                    if let Some(location) = self.location(analysis, span) {
+                        found.push(information(name, kind, location, container(&file.package)));
+                    }
+                }
+            }
+        }
+        for folder in &self.folders {
+            let root = Root::Spool(folder.clone());
+            if !self.programs.contains_key(&root) && folder.join("wire.toml").is_file() {
+                unanalyzed.push(folder);
+            }
+        }
+        for directory in unanalyzed {
+            for parsed in analysis::parse_spool(directory, &self.documents) {
+                for (name, kind, span) in program_items(&parsed.file, query, false) {
+                    if let Some(location) =
+                        self.located(&parsed.path, &parsed.text, span.start, span.end)
+                    {
+                        found.push(information(
+                            name,
+                            kind,
+                            location,
+                            container(&parsed.file.package),
+                        ));
+                    }
+                }
+            }
+        }
+        let library = self.std_files.get_or_init(|| {
+            crate::stdlib::sources()
+                .iter()
+                .filter_map(|source| crate::compile::parse_file(source).ok())
+                .collect()
+        });
+        for file in library {
+            let Some(index) = file.ast.span.source.std_index() else {
+                continue;
+            };
+            let text = &crate::stdlib::file(index).text;
+            for (name, kind, span) in program_items(file, query, true) {
+                if let Some(path) = self.library.get(index)
+                    && let Some(location) = self.located(path, text, span.start, span.end)
+                {
+                    found.push(information(name, kind, location, container(&file.package)));
+                }
+            }
+        }
+        Some(WorkspaceSymbolResponse::Flat(found))
+    }
+
+    /// The hints in the request's range, of the last analysis that parsed,
+    /// but those whose name has been edited since.
+    fn inlay_hints(&self, params: InlayHintParams) -> Option<Vec<InlayHint>> {
+        let view = self.view(&params.text_document.uri, Position::default())?;
+        let file = view
+            .model
+            .program
+            .files
+            .iter()
+            .find(|file| file.ast.span.source == view.source)?;
+        let found = hints::hints(&file.ast, &view.model.facts)
+            .into_iter()
+            .filter_map(|hint| {
+                let position = self.kept_location(view.analysis, hint.after)?.range.end;
+                let range = params.range;
+                (range.start <= position && position <= range.end).then(|| InlayHint {
+                    position,
+                    padding_left: Some(hint.label.starts_with('@')),
+                    label: InlayHintLabel::String(hint.label),
+                    kind: Some(InlayHintKind::TYPE),
+                    text_edits: None,
+                    tooltip: None,
+                    padding_right: None,
+                    data: None,
+                })
+            })
+            .collect();
+        Some(found)
+    }
+
+    fn signature_help(&self, params: SignatureHelpParams) -> Option<SignatureHelp> {
+        let position = params.text_document_position_params;
+        let view = self.view(&position.text_document.uri, position.position)?;
+        let help = signature::help(
+            view.model,
+            view.source,
+            view.analyzed,
+            &view.text,
+            view.cursor as usize,
+        )?;
+        let units = |text: &str| match self.encoding {
+            Encoding::Utf8 => text.len() as u32,
+            Encoding::Utf16 => text.encode_utf16().count() as u32,
+        };
+        let markdown = |value: String| {
+            Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value,
+            })
+        };
+        // No parameter is active: the index after the last one.
+        let active = help.active.unwrap_or(help.parameters.len()) as u32;
+        let parameters = help
+            .parameters
+            .into_iter()
+            .map(|(start, end, docs)| ParameterInformation {
+                label: ParameterLabel::LabelOffsets([
+                    units(&help.label[..start]),
+                    units(&help.label[..end]),
+                ]),
+                documentation: docs.map(markdown),
+            })
+            .collect();
+        Some(SignatureHelp {
+            signatures: vec![SignatureInformation {
+                label: help.label,
+                documentation: help.documentation.map(markdown),
+                parameters: Some(parameters),
+                active_parameter: Some(active),
+            }],
+            active_signature: Some(0),
+            active_parameter: Some(active),
+        })
     }
 
     fn complete(&self, params: CompletionParams) -> Option<CompletionResponse> {
@@ -771,6 +1171,92 @@ fn file_path(uri: &Url) -> Option<PathBuf> {
     (uri.scheme() == "file")
         .then(|| uri.to_file_path().ok())
         .flatten()
+}
+
+/// Writes `null` for an active parameter past the last parameter of the
+/// signature help `result`.
+fn no_active_parameter(result: &mut serde_json::Value) {
+    let Some(signature) = result.pointer_mut("/signatures/0") else {
+        return;
+    };
+    let count = signature
+        .get("parameters")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len) as u64;
+    let past = |value: &serde_json::Value| value.as_u64().is_some_and(|active| active >= count);
+    if signature.get("activeParameter").is_some_and(past) {
+        signature["activeParameter"] = serde_json::Value::Null;
+    }
+    if result.get("activeParameter").is_some_and(past) {
+        result["activeParameter"] = serde_json::Value::Null;
+    }
+}
+
+/// The items of `file` whose names match `query`, `pub` ones only if
+/// `public`: each name, kind and name's span.
+fn program_items(
+    file: &crate::resolve::ProgramFile,
+    query: &str,
+    public: bool,
+) -> Vec<(String, Kind, Span)> {
+    file.ast
+        .items
+        .iter()
+        .filter(|item| !public || matches!(item.visibility, crate::ast::Visibility::Public(_)))
+        .filter_map(symbols::item_name)
+        .filter(|(name, _)| symbols::matches(query, name.value.as_str()))
+        .map(|(name, kind)| (name.value.to_string(), kind, name.span))
+        .collect()
+}
+
+/// A package's path as a symbol's container: `root`, `a::b`, `std::fifo`.
+fn container(package: &[crate::lexer::Symbol]) -> String {
+    match package {
+        [] => "root".to_owned(),
+        package => package
+            .iter()
+            .map(crate::lexer::Symbol::as_str)
+            .collect::<Vec<_>>()
+            .join("::"),
+    }
+}
+
+fn information(
+    name: String,
+    kind: Kind,
+    location: Location,
+    container: String,
+) -> SymbolInformation {
+    #[allow(deprecated)]
+    SymbolInformation {
+        name,
+        kind: symbol_kind(kind),
+        tags: None,
+        deprecated: None,
+        location,
+        container_name: Some(container),
+    }
+}
+
+fn symbol_kind(kind: Kind) -> SymbolKind {
+    match kind {
+        Kind::Module | Kind::ExternModule => SymbolKind::MODULE,
+        Kind::Function | Kind::Pipeline => SymbolKind::FUNCTION,
+        Kind::Struct => SymbolKind::STRUCT,
+        Kind::Enum => SymbolKind::ENUM,
+        Kind::Variant => SymbolKind::ENUM_MEMBER,
+        Kind::Interface => SymbolKind::INTERFACE,
+        Kind::Domain => SymbolKind::EVENT,
+        Kind::Const | Kind::ConstParam => SymbolKind::CONSTANT,
+        Kind::TypeAlias | Kind::TypeParam | Kind::DomainParam => SymbolKind::TYPE_PARAMETER,
+        Kind::Field | Kind::InterfacePort => SymbolKind::FIELD,
+        Kind::Input | Kind::Output | Kind::Inout => SymbolKind::PROPERTY,
+        Kind::Instance => SymbolKind::OBJECT,
+        Kind::Package => SymbolKind::PACKAGE,
+        Kind::Reg | Kind::Mem | Kind::Let | Kind::Param | Kind::LoopVariable | Kind::Binding => {
+            SymbolKind::VARIABLE
+        }
+    }
 }
 
 fn completion_kind(completed: Completed) -> CompletionItemKind {

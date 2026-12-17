@@ -116,6 +116,8 @@ impl Manifest {
 #[derive(Debug, Clone)]
 pub struct TopRequest {
     pub path: Vec<Symbol>,
+    /// Where each segment of `path` is written.
+    pub spans: Vec<Span>,
     pub arguments: Vec<GenericArg>,
     pub span: Span,
 }
@@ -152,6 +154,7 @@ impl TopRequest {
         }
         let (path, arguments) =
             parse_top_path(span.source, tokens).map_err(|error| invalid(error.to_string()))?;
+        let spans = path.segments.iter().map(|segment| segment.span).collect();
         let path: Vec<Symbol> = path
             .segments
             .into_iter()
@@ -162,6 +165,7 @@ impl TopRequest {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             path,
+            spans,
             arguments,
             span,
         })

@@ -3814,16 +3814,22 @@ impl<'a> Lowerer<'a, '_> {
         methods: &'static [&'static str],
     ) -> facts::Fact {
         let resolver = self.elaborator.resolver;
-        let item = ty
-            .origin()
-            .and_then(|(key, _)| resolver.by_key(&key))
-            .map(|item| resolver.item(item).at.2);
+        let named = |ty: Ty| {
+            ty.origin()
+                .and_then(|(key, _)| resolver.by_key(&key))
+                .map(|item| resolver.item(item).at.2)
+        };
+        let mut element = ty;
+        while let Some(array) = element.as_array() {
+            element = array.element;
+        }
         facts::Fact {
             instance: self.written.clone(),
             ty: ty.to_string(),
             width,
             domain: domain.map(|domain| self.elaborator.domains.get(domain).name.clone()),
-            item,
+            item: named(ty),
+            element: (element != ty).then(|| named(element)).flatten(),
             methods,
             value: None,
         }
@@ -3839,6 +3845,7 @@ impl<'a> Lowerer<'a, '_> {
             item: slot
                 .module
                 .map(|module| self.elaborator.spans[module.0 as usize]),
+            element: None,
             methods: &[],
             value: None,
         }

@@ -10,11 +10,11 @@ use crate::compile::{
 use crate::diagnostics::Diagnostic;
 use crate::elab::facts::{self, Facts};
 use crate::lexer::Symbol;
-use crate::resolve::{Program, Resolver};
+use crate::resolve::{Program, ProgramFile, Resolver};
 use crate::source::{SourceId, SourceMap, Span};
 use crate::spool::{self, Spool, SpoolError, SpoolFile};
 
-use super::index::Index;
+use super::index::{Base, Index};
 
 const MANIFEST: &str = "wire.toml";
 
@@ -123,7 +123,13 @@ impl Analysis {
         let (checked, facts) = facts::collect(|| elaborate_all(&spool, &program, &resolver));
         analysis.report(checked.errors);
         analysis.report(checked.warnings);
-        let index = Index::new(&program, &resolver, &analysis.sources);
+        let tops: Vec<_> = spool
+            .manifest
+            .iter()
+            .flat_map(|manifest| &manifest.targets)
+            .map(|target| &target.top)
+            .collect();
+        let index = Index::new(&program, &resolver, &analysis.sources, &tops);
         analysis.model = Some(Model {
             program,
             resolver,
@@ -178,18 +184,7 @@ impl Analysis {
         let mut members: HashMap<Span, Span> = HashMap::new();
         let mut references = Vec::new();
         for access in &model.index.accesses {
-            let item = match access.base {
-                super::index::Base::Declaration(declaration) => {
-                    item_of(&model.facts, &model.index, declaration, None)
-                }
-                super::index::Base::Field(field) => item_of(
-                    &model.facts,
-                    &model.index,
-                    field,
-                    members.get(&field).copied(),
-                ),
-                super::index::Base::Other => None,
-            };
+            let item = base_item(&model.facts, &model.index, &members, &access.base, false);
             if let Some(member) = item.and_then(|item| model.index.member(item, &access.name)) {
                 members.insert(access.field, member);
                 references.push((access.field, member));
@@ -199,17 +194,45 @@ impl Analysis {
     }
 }
 
-/// The struct, enum, interface or module whose members the value at `at`
-/// has: from elaboration, else from the type written at its declaration.
-fn item_of(facts: &Facts, index: &Index, at: Span, member: Option<Span>) -> Option<Span> {
-    facts_item(facts, at).or_else(|| {
-        let declaration = member.unwrap_or(at);
-        index.declarations.get(&declaration)?.item
-    })
+/// The struct, enum, interface or module whose members the value `base`
+/// has, or with `element` the one of its innermost element. `members` holds
+/// the member each field read resolved so far refers to.
+fn base_item(
+    facts: &Facts,
+    index: &Index,
+    members: &HashMap<Span, Span>,
+    base: &Base,
+    element: bool,
+) -> Option<Span> {
+    match base {
+        Base::Declaration(declaration) => value_item(facts, index, *declaration, None, element),
+        Base::Field(field) => {
+            value_item(facts, index, *field, members.get(field).copied(), element)
+        }
+        Base::Element(inner) => base_item(facts, index, members, inner, true),
+        Base::Other => None,
+    }
 }
 
-fn facts_item(facts: &Facts, at: Span) -> Option<Span> {
-    facts.values.get(&at)?.iter().find_map(|fact| fact.item)
+/// The item of the value at `at`, or of its innermost element: from
+/// elaboration, else from the type written at its declaration, which is
+/// `member` for a field read.
+fn value_item(
+    facts: &Facts,
+    index: &Index,
+    at: Span,
+    member: Option<Span>,
+    element: bool,
+) -> Option<Span> {
+    let pick = |item: Option<Span>, inner: Option<Span>| if element { inner } else { item };
+    let found = facts
+        .values
+        .get(&at)
+        .and_then(|facts| facts.iter().find_map(|fact| pick(fact.item, fact.element)));
+    found.or_else(|| {
+        let declaration = index.declarations.get(&member.unwrap_or(at))?;
+        pick(declaration.item, declaration.element)
+    })
 }
 
 /// Elaborates each target's top module, or the top module of a spool
@@ -228,6 +251,42 @@ fn elaborate_all(spool: &Spool, program: &Program, resolver: &Resolver) -> Check
             .collect(),
     };
     check_program(program, resolver, &tops)
+}
+
+/// A file of a spool read for its items: its path, its text, and its
+/// syntax tree with its package.
+pub struct Parsed {
+    pub path: PathBuf,
+    pub text: String,
+    pub file: ProgramFile,
+}
+
+/// The files of the spool in `directory` that parse, with the texts in
+/// `open` in place of the files at their paths.
+pub fn parse_spool(directory: &Path, open: &HashMap<PathBuf, String>) -> Vec<Parsed> {
+    let mut sources = SourceMap::default();
+    let Ok(spool) = spool::load_with(directory, &mut sources, open) else {
+        return Vec::new();
+    };
+    spool
+        .files
+        .iter()
+        .filter_map(|file| {
+            let text = &sources.file(file.source).text;
+            let source = Source {
+                package: file.package.clone(),
+                id: file.source,
+                text,
+                directory: file.directory.clone(),
+                file: Symbol::from(""),
+            };
+            Some(Parsed {
+                path: PathBuf::from(&sources.file(file.source).name),
+                text: text.clone(),
+                file: parse_file(&source).ok()?,
+            })
+        })
+        .collect()
 }
 
 /// The program of the single file `path`, compiled as `--file` compiles it.

@@ -531,7 +531,7 @@ pub fn complete(
 /// model has there, else the end of the item before, else the start of
 /// the file. An item is where the edits since map it, or where its text
 /// appears once in `text`.
-fn item_start(
+pub(super) fn item_start(
     model: &Model,
     source: SourceId,
     analyzed: &str,
@@ -569,6 +569,29 @@ fn item_start(
         }
     }
     from
+}
+
+/// The declaration `path` names at `offset` of the analyzed text of
+/// `source`: an item, a package or a variant. `text` is the document's
+/// current text.
+pub(super) fn resolve_at(
+    model: &Model,
+    source: SourceId,
+    offset: u32,
+    text: &str,
+    path: &[String],
+) -> Option<Span> {
+    let place = Place {
+        model,
+        source,
+        offset,
+        text,
+        analyzed: text,
+        cursor: 0,
+        from: 0,
+        importable: OnceCell::new(),
+    };
+    place.resolve(path)
 }
 
 /// Where `needle` is in `text`, if it is there once.

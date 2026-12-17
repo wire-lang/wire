@@ -264,6 +264,7 @@ fn constant_fact(constant: &Constant, names: Names) -> super::facts::Fact {
         width: constant.ty.map(Ty::width),
         domain: None,
         item: None,
+        element: None,
         methods: &[],
         value: Some(super::value::written(&constant.value, names.domains)),
     }

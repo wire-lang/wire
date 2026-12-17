@@ -36,6 +36,25 @@ pub fn references(
         .collect()
 }
 
+/// The uses in `source` of the declaration of the name at `offset`, the
+/// declaration included, each with whether it writes: the declaration and
+/// the names at the root of an assignment's target do.
+pub fn highlights(model: &Model, source: SourceId, offset: u32) -> Vec<(Span, bool)> {
+    let Some((_, declaration)) = at(model, source, offset) else {
+        return Vec::new();
+    };
+    model
+        .index
+        .references(declaration)
+        .into_iter()
+        .filter(|span| span.source == source)
+        .map(|span| {
+            let write = span == declaration || model.index.writes.contains(&span);
+            (span, write)
+        })
+        .collect()
+}
+
 /// The hover text of the name at `offset`, in Markdown, and the name's span.
 pub fn hover(model: &Model, source: SourceId, offset: u32) -> Option<(Span, String)> {
     let Some((name, declaration)) = at(model, source, offset) else {
