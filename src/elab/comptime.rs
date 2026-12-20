@@ -1240,9 +1240,9 @@ pub(super) fn callee(
     }
 }
 
-/// A call: `x.len()`, a struct-like enum value in compile-time code, or a
-/// call to a compile-time function, which has a value. A call to any other
-/// function is `Runtime`.
+/// A call: `x.len()`, a built-in method or a struct-like enum value in
+/// compile-time code, or a call to a compile-time function, which has a
+/// value. A call to any other function is `Runtime`.
 fn call<'e>(
     expr: &'e ast::Expr,
     callee_expr: &'e ast::Expr,
@@ -1269,6 +1269,11 @@ fn call<'e>(
                 value.span,
             )),
         };
+    }
+    if mode == Mode::CompileTime
+        && let Some((ty, bits)) = super::method::evaluate(expr, names, None)?
+    {
+        return Ok(Eval::Value(value::from_bits(ty, bits)));
     }
     let callee = callee(target, names)?;
     if let ExprKind::Path(path) = &target.kind
@@ -1596,7 +1601,8 @@ impl Runner<'_> {
                 if constant.ty.is_some() && self.mode == Mode::Hardware {
                     return Ok(Some(Ran::Runtime(None)));
                 }
-                bound.push((item.name.value.clone(), Local::Variable(constant.value)));
+                let value = value::held(constant.value, constant.ty);
+                bound.push((item.name.value.clone(), Local::Variable(value)));
             }
         }
         self.locals.extend(bound);
@@ -1776,7 +1782,8 @@ impl Runner<'_> {
                     _ => None,
                 };
                 let held = held.unwrap_or_else(|| Symbol::from("_"));
-                typed_value(&held, ty, value, self.names())?.value
+                let constant = typed_value(&held, ty, value, self.names())?;
+                value::held(constant.value, constant.ty)
             }
         };
 

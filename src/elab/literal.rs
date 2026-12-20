@@ -12,14 +12,18 @@ use super::aggregate::{
 use super::array::{array_constant, array_words};
 use super::comptime::{Comptime, Names, require};
 use super::error::{ElabErrorKind, ElabResult, error};
+use super::method;
 use super::types::{Part, Ty, integer};
-use super::value::{natural_type, to_bits};
+use super::value::{from_bits, natural_type, to_bits};
 use super::{Lowerer, Value};
 
 /// The bits of compile-time `expr` converted to `ty`, as a reset value or
 /// a typed constant. A literal of an array, tuple, struct or enum takes its
-/// parts' types from `ty`.
+/// parts' types from `ty`, and a built-in method its generic argument.
 pub(super) fn constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Bits> {
+    if let Some((actual, bits)) = method::evaluate(expr, names, Some(ty))? {
+        return to_bits(&from_bits(actual, bits), ty, expr.span);
+    }
     if let Some(bits) = variant_constant(expr, ty, names)? {
         return Ok(bits);
     }
@@ -42,10 +46,15 @@ pub(super) fn constant(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Bit
     }
 }
 
-/// The words of `expr`, the contents of a memory of type `ty`.
+/// The words of `expr`, the contents of a memory of type `ty`. A built-in
+/// method takes its generic argument from `ty`.
 pub(super) fn memory_words(expr: &ast::Expr, ty: Ty, names: Names) -> ElabResult<Contents> {
     let array = ty.as_array().expect("a memory's type is an array");
     let width = array.element.width();
+    if let Some((actual, bits)) = method::evaluate(expr, names, Some(ty))? {
+        let bits = to_bits(&from_bits(actual, bits), ty, expr.span)?;
+        return Ok(Contents::from_bits(width, bits));
+    }
     if let Some(bits) = variant_constant(expr, ty, names)? {
         return Ok(Contents::from_bits(width, bits));
     }

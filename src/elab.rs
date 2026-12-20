@@ -16,6 +16,7 @@ mod interface;
 mod literal;
 mod matching;
 mod memory;
+mod method;
 mod naming;
 mod pipeline;
 mod reset;
@@ -4135,6 +4136,7 @@ mod tests {
     mod bundles;
     mod comb;
     mod comptime;
+    mod comptime_methods;
     mod comptime_values;
     mod diagnostics;
     mod domain;

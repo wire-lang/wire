@@ -500,6 +500,79 @@ pub(super) fn from_bits(ty: Ty, bits: Bits) -> Comptime {
     }
 }
 
+/// `value`, a constant of type `ty` as it is read, in the form that keeps
+/// its type: an integer of a hardware type becomes a `Constant`.
+pub(super) fn held(value: Comptime, ty: Option<Ty>) -> Comptime {
+    match (value, ty) {
+        (Comptime::Int(value), Some(ty)) => Comptime::Constant {
+            ty,
+            bits: Bits::from_bigint(&value, ty.width()),
+        },
+        (value, _) => value,
+    }
+}
+
+/// The part of a value that holds no value of its type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Invalid {
+    /// An enum whose tag is no variant's.
+    Tag(Ty),
+    /// An `Index<N>` that holds N or more.
+    Index { bound: u32, value: BigInt },
+}
+
+/// `bits` as a value of `ty`, with enum padding cleared, or the part that
+/// holds no value of its type.
+pub(super) fn valid_bits(ty: Ty, bits: &Bits) -> Result<Bits, Invalid> {
+    let mut valid = bits.clone();
+    match ty {
+        Ty::Index(bound) => {
+            let value = bits.to_bigint(false);
+            if value >= BigInt::from(bound) {
+                return Err(Invalid::Index { bound, value });
+            }
+        }
+        Ty::Enum { .. } => {
+            let definition = ty.as_enum().expect("an enum type");
+            let tag = bits.slice(ty.width() - definition.tag_width, definition.tag_width);
+            let Some(index) = definition
+                .variants
+                .iter()
+                .position(|variant| variant.tag == tag)
+            else {
+                return Err(Invalid::Tag(ty));
+            };
+            let parts = definition.parts(index);
+            for part in &parts {
+                let piece = bits.slice(part.lo, part.ty.width());
+                valid.set_slice(part.lo, &valid_bits(part.ty, &piece)?);
+            }
+            let padding = parts
+                .last()
+                .map_or(definition.payload_width(), |part| part.lo);
+            if padding > 0 {
+                valid.set_slice(0, &Bits::zero(padding));
+            }
+        }
+        Ty::Array { .. } => {
+            let array = ty.as_array().expect("an array type");
+            let width = array.element.width();
+            for index in 0..array.length {
+                let piece = bits.slice(index * width, width);
+                valid.set_slice(index * width, &valid_bits(array.element, &piece)?);
+            }
+        }
+        Ty::Tuple { .. } | Ty::Struct { .. } => {
+            for part in ty.parts().expect("a tuple or struct has parts") {
+                let piece = bits.slice(part.lo, part.ty.width());
+                valid.set_slice(part.lo, &valid_bits(part.ty, &piece)?);
+            }
+        }
+        _ => {}
+    }
+    Ok(valid)
+}
+
 /// `value` as it is read: a `Constant` of an integer type or `bool` is its value.
 pub(super) fn normalized(value: Comptime) -> Comptime {
     match value {
