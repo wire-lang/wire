@@ -779,11 +779,7 @@ impl<'a> Lowerer<'a, '_> {
             }
         }
 
-        if let ExprKind::Path(path) = &target.kind
-            && let [ty @ .., function] = path.segments.as_slice()
-            && !ty.is_empty()
-            && function.value.as_str() == "from_bits"
-        {
+        if let Some(ty) = from_bits_path(target, self.names())? {
             return self.lower_from_bits(ty, generic_arguments, arguments, span);
         }
 
@@ -812,112 +808,47 @@ impl<'a> Lowerer<'a, '_> {
             return Err(not_callable(None, target.span));
         };
 
-        let count = match method.as_str() {
-            "trunc" | "sign_extend" | "bits" | "signed" | "reinterpret" | "to_index" | "any"
-            | "all" | "parity" | "reverse" => 0,
-            "sat_add" | "sat_sub" | "sat_mul" => 1,
-            "read" | "write" => {
-                return self.lower_memory_method(
-                    receiver,
-                    (method, field.span),
-                    generic_arguments,
-                    arguments,
-                    span,
-                );
-            }
-            _ => {
-                return Err(error(
-                    ElabErrorKind::UnknownName(method.clone()),
-                    field.span,
-                ));
-            }
-        };
-        // Built-in methods have no named parameters.
-        if let Some(name) = arguments.iter().find_map(|argument| argument.name.as_ref()) {
-            return Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                name.span,
-            ));
-        }
-        if arguments.len() != count {
-            return Err(error(
-                ElabErrorKind::ArgumentCount {
-                    callee: method.clone(),
-                    expected: count,
-                    found: arguments.len(),
-                },
+        if let "read" | "write" = method.as_str() {
+            return self.lower_memory_method(
+                receiver,
+                (method, field.span),
+                generic_arguments,
+                arguments,
                 span,
+            );
+        }
+        if value_method_arity(method.as_str()).is_none() {
+            return Err(error(
+                ElabErrorKind::UnknownName(method.clone()),
+                field.span,
             ));
         }
+        check_method_arguments(method, arguments, span)?;
 
+        let names = self.names();
         match method.as_str() {
             "trunc" => {
-                let width = expected.and_then(|ty| match ty {
-                    Ty::U(width) | Ty::S(width) => Some(width),
-                    _ => None,
-                });
-                let width = self.method_argument("trunc", "M", generic_arguments, width, span)?;
+                let width = method_width(method, generic_arguments, expected, names, span)?;
                 self.lower_trunc(span, receiver, width)
             }
             "sign_extend" => {
-                let width = expected.and_then(|ty| match ty {
-                    Ty::U(width) | Ty::S(width) => Some(width),
-                    _ => None,
-                });
-                let width =
-                    self.method_argument("sign_extend", "M", generic_arguments, width, span)?;
+                let width = method_width(method, generic_arguments, expected, names, span)?;
                 self.lower_sign_extend(span, receiver, width)
             }
             "reinterpret" => {
-                let ty = self.reinterpret_type(generic_arguments, expected, span)?;
+                let ty = reinterpret_type(generic_arguments, expected, names, span)?;
                 self.lower_reinterpret(ty, receiver, span)
             }
             "to_index" => {
-                let bound = expected.and_then(|ty| match ty {
-                    Ty::Index(bound) => Some(bound),
-                    _ => None,
-                });
-                let bound =
-                    self.method_argument("to_index", "N", generic_arguments, bound, span)?;
+                let bound = method_width(method, generic_arguments, expected, names, span)?;
                 self.lower_to_index(span, receiver, bound)
             }
-            _ if !generic_arguments.is_empty() => Err(error(
-                ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
-                    module: method.clone(),
-                    count: 0,
-                }),
-                span,
-            )),
+            _ if !generic_arguments.is_empty() => Err(no_generic_arguments(method, span)),
             "bits" => self.lower_bits(receiver),
             "signed" => self.lower_signed(receiver, span),
             "any" | "all" | "parity" => self.lower_reduction(method.as_str(), receiver, span),
             "reverse" => self.lower_reverse(receiver, span),
             _ => self.lower_saturating(method.as_str(), receiver, &arguments[0].value, span),
-        }
-    }
-
-    /// The one generic argument of built-in method `method`, whose
-    /// parameter is `parameter`: written, else `inferred` from the expected type.
-    fn method_argument(
-        &self,
-        method: &str,
-        parameter: &str,
-        generic_arguments: &[GenericArg],
-        inferred: Option<u32>,
-        span: Span,
-    ) -> ElabResult<u32> {
-        match (generic_arguments, inferred) {
-            ([argument], _) => width_argument(argument, self.names(), method),
-            ([], Some(inferred)) => Ok(inferred),
-            ([], None) => Err(uninferred(&Symbol::from(parameter), span)),
-            ([_, extra, ..], _) => {
-                let problem = GenericProblem::TooMany {
-                    module: Symbol::from(method),
-                    count: 1,
-                };
-                let kind = ElabErrorKind::InvalidGenericArgument(problem);
-                Err(error(kind, argument_span(extra)))
-            }
         }
     }
 
@@ -980,29 +911,6 @@ impl<'a> Lowerer<'a, '_> {
             node: receiver.node,
             ty: Ty::S(width),
         })
-    }
-
-    /// The type `x.reinterpret::<T>()` gives: written, else the expected type.
-    fn reinterpret_type(
-        &self,
-        generic_arguments: &[GenericArg],
-        expected: Option<Ty>,
-        span: Span,
-    ) -> ElabResult<Ty> {
-        let parameter = Symbol::from("T");
-        match (generic_arguments, expected) {
-            ([argument], _) => type_argument(&parameter, argument, self.names(), false),
-            ([], Some(expected)) => Ok(expected),
-            ([], None) => Err(uninferred(&parameter, span)),
-            ([_, extra, ..], _) => {
-                let problem = GenericProblem::TooMany {
-                    module: Symbol::from("reinterpret"),
-                    count: 1,
-                };
-                let kind = ElabErrorKind::InvalidGenericArgument(problem);
-                Err(error(kind, argument_span(extra)))
-            }
-        }
     }
 
     fn lower_bits(&mut self, receiver: &ast::Expr) -> ElabResult<Value> {
@@ -1536,60 +1444,9 @@ impl<'a> Lowerer<'a, '_> {
         arguments: &[ast::Argument],
         span: Span,
     ) -> ElabResult<Value> {
-        let names = self.names();
-        let unknown =
-            |name: &ast::Ident| error(ElabErrorKind::UnknownName(name.value.clone()), name.span);
-        let ty = match path {
-            [name] => {
-                if names.params.ty(&name.value).is_none()
-                    && let Some(key) = names.item(name)?
-                {
-                    self.elaborator.types.not_interface(&key, name)?;
-                }
-                named_type(name, &[], name.span, names)?.ok_or_else(|| unknown(name))?
-            }
-            _ => match names.segments_item(path)? {
-                Some(item) if item.rest.is_empty() => {
-                    let name = item.name;
-                    self.elaborator.types.not_interface(&item.key, name)?;
-                    let resolved = names
-                        .types
-                        .resolve(&item.key, name, &[], name.span, names)?;
-                    resolved.ok_or_else(|| unknown(name))?
-                }
-                Some(item) => return Err(unknown(&item.rest[0])),
-                None => return Err(unknown(&path[0])),
-            },
-        };
-
-        let callee = Symbol::from("from_bits");
-        if !generic_arguments.is_empty() {
-            return Err(error(
-                ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
-                    module: callee,
-                    count: 0,
-                }),
-                span,
-            ));
-        }
-        if let Some(name) = arguments.iter().find_map(|argument| argument.name.as_ref()) {
-            return Err(error(
-                ElabErrorKind::UnknownName(name.value.clone()),
-                name.span,
-            ));
-        }
-        let [argument] = arguments else {
-            return Err(error(
-                ElabErrorKind::ArgumentCount {
-                    callee,
-                    expected: 1,
-                    found: arguments.len(),
-                },
-                span,
-            ));
-        };
-
-        self.lower_reinterpret(ty, &argument.value, span)
+        let ty = from_bits_type(path, self.names())?;
+        let argument = from_bits_argument(generic_arguments, arguments, span)?;
+        self.lower_reinterpret(ty, argument, span)
     }
 
     /// `bits` as a `ty`, with each out-of-range `Index` part and invalid enum tag poison.
@@ -1716,6 +1573,195 @@ impl<'a> Lowerer<'a, '_> {
             Ty::U(high.ty.width() + low.ty.width()),
             span,
         )
+    }
+}
+
+/// The number of arguments of built-in method `method` on a value, or
+/// `None` if there is no such method. `read` and `write` are memory methods.
+pub(super) fn value_method_arity(method: &str) -> Option<usize> {
+    match method {
+        "trunc" | "sign_extend" | "bits" | "signed" | "reinterpret" | "to_index" | "any"
+        | "all" | "parity" | "reverse" => Some(0),
+        "sat_add" | "sat_sub" | "sat_mul" => Some(1),
+        _ => None,
+    }
+}
+
+/// Checks the arguments of a call at `span` to built-in method `method`,
+/// which has no named parameters.
+pub(super) fn check_method_arguments(
+    method: &Symbol,
+    arguments: &[ast::Argument],
+    span: Span,
+) -> ElabResult<()> {
+    let count = value_method_arity(method.as_str()).expect("a built-in method");
+    if let Some(name) = arguments.iter().find_map(|argument| argument.name.as_ref()) {
+        return Err(error(
+            ElabErrorKind::UnknownName(name.value.clone()),
+            name.span,
+        ));
+    }
+    if arguments.len() != count {
+        return Err(error(
+            ElabErrorKind::ArgumentCount {
+                callee: method.clone(),
+                expected: count,
+                found: arguments.len(),
+            },
+            span,
+        ));
+    }
+    Ok(())
+}
+
+/// `InvalidGenericArgument` for generic arguments given to `method`, which takes none.
+pub(super) fn no_generic_arguments(method: &Symbol, span: Span) -> ElabError {
+    error(
+        ElabErrorKind::InvalidGenericArgument(GenericProblem::TooMany {
+            module: method.clone(),
+            count: 0,
+        }),
+        span,
+    )
+}
+
+/// The one generic argument of `trunc`, `sign_extend` or `to_index`, a
+/// width or a bound: written, else inferred from `expected`.
+pub(super) fn method_width(
+    method: &Symbol,
+    generic_arguments: &[GenericArg],
+    expected: Option<Ty>,
+    names: Names,
+    span: Span,
+) -> ElabResult<u32> {
+    let (parameter, inferred) = match method.as_str() {
+        "to_index" => (
+            "N",
+            expected.and_then(|ty| match ty {
+                Ty::Index(bound) => Some(bound),
+                _ => None,
+            }),
+        ),
+        _ => (
+            "M",
+            expected.and_then(|ty| match ty {
+                Ty::U(width) | Ty::S(width) => Some(width),
+                _ => None,
+            }),
+        ),
+    };
+    match (generic_arguments, inferred) {
+        ([argument], _) => width_argument(argument, names, method.as_str()),
+        ([], Some(inferred)) => Ok(inferred),
+        ([], None) => Err(uninferred(&Symbol::from(parameter), span)),
+        ([_, extra, ..], _) => Err(one_generic_argument(method.as_str(), extra)),
+    }
+}
+
+/// The type `x.reinterpret::<T>()` gives: written, else the expected type.
+pub(super) fn reinterpret_type(
+    generic_arguments: &[GenericArg],
+    expected: Option<Ty>,
+    names: Names,
+    span: Span,
+) -> ElabResult<Ty> {
+    let parameter = Symbol::from("T");
+    match (generic_arguments, expected) {
+        ([argument], _) => type_argument(&parameter, argument, names, false),
+        ([], Some(expected)) => Ok(expected),
+        ([], None) => Err(uninferred(&parameter, span)),
+        ([_, extra, ..], _) => Err(one_generic_argument("reinterpret", extra)),
+    }
+}
+
+/// `InvalidGenericArgument` at `extra`, an argument past the one `method` takes.
+fn one_generic_argument(method: &str, extra: &GenericArg) -> ElabError {
+    let problem = GenericProblem::TooMany {
+        module: Symbol::from(method),
+        count: 1,
+    };
+    error(
+        ElabErrorKind::InvalidGenericArgument(problem),
+        argument_span(extra),
+    )
+}
+
+/// The segments that name `T` if `target` is `T::from_bits`, the built-in.
+/// A function named `from_bits` hides it, and so does a variant, which
+/// the caller looks for first.
+pub(super) fn from_bits_path<'e>(
+    target: &'e ast::Expr,
+    names: Names,
+) -> ElabResult<Option<&'e [ast::Ident]>> {
+    let ExprKind::Path(path) = &target.kind else {
+        return Ok(None);
+    };
+    let [ty @ .., function] = path.segments.as_slice() else {
+        return Ok(None);
+    };
+    if ty.is_empty() || function.value.as_str() != "from_bits" {
+        return Ok(None);
+    }
+    if super::comptime::callee(target, names)?.is_some() {
+        return Ok(None);
+    }
+    Ok(Some(ty))
+}
+
+/// The type `T` that `T::from_bits` names with `path`, the segments before `from_bits`.
+pub(super) fn from_bits_type(path: &[ast::Ident], names: Names) -> ElabResult<Ty> {
+    let unknown =
+        |name: &ast::Ident| error(ElabErrorKind::UnknownName(name.value.clone()), name.span);
+    Ok(match path {
+        [name] => {
+            if names.params.ty(&name.value).is_none()
+                && let Some(key) = names.item(name)?
+            {
+                names.types.not_interface(&key, name)?;
+            }
+            named_type(name, &[], name.span, names)?.ok_or_else(|| unknown(name))?
+        }
+        _ => match names.segments_item(path)? {
+            Some(item) if item.rest.is_empty() => {
+                let name = item.name;
+                names.types.not_interface(&item.key, name)?;
+                let resolved = names
+                    .types
+                    .resolve(&item.key, name, &[], name.span, names)?;
+                resolved.ok_or_else(|| unknown(name))?
+            }
+            Some(item) => return Err(unknown(&item.rest[0])),
+            None => return Err(unknown(&path[0])),
+        },
+    })
+}
+
+/// The one argument of a call at `span` to `T::from_bits`, which takes no generic arguments.
+pub(super) fn from_bits_argument<'e>(
+    generic_arguments: &[GenericArg],
+    arguments: &'e [ast::Argument],
+    span: Span,
+) -> ElabResult<&'e ast::Expr> {
+    let callee = Symbol::from("from_bits");
+    if !generic_arguments.is_empty() {
+        return Err(no_generic_arguments(&callee, span));
+    }
+    if let Some(name) = arguments.iter().find_map(|argument| argument.name.as_ref()) {
+        return Err(error(
+            ElabErrorKind::UnknownName(name.value.clone()),
+            name.span,
+        ));
+    }
+    match arguments {
+        [argument] => Ok(&argument.value),
+        _ => Err(error(
+            ElabErrorKind::ArgumentCount {
+                callee,
+                expected: 1,
+                found: arguments.len(),
+            },
+            span,
+        )),
     }
 }
 

@@ -1300,3 +1300,19 @@ fn a_duplicate_top_name_from_the_command_line_says_so() {
         ]
     );
 }
+
+#[test]
+fn a_function_named_from_bits_is_called_through_its_package() {
+    let conv = "pub fn from_bits(x: u<4>) -> u<4> { x.reverse() }
+        pub fn shifted(const x: uint) -> uint { x + 1 }";
+    let root = "const A: uint = conv::shifted(4);
+        module Top() -> (y: u<4>, z: u<4>) { y = conv::from_bits(0b0001); z = A; }";
+    let design = lower_program(&[("", root), ("conv", conv)]);
+    assert_eq!(outputs(&design, &[]), [8, 5]);
+
+    let comptime = "pub fn from_bits(const x: uint) -> uint { x + 1 }";
+    let root = "const A: uint = conv::from_bits(4);
+        module Top() -> (y: u<4>) { y = A; }";
+    let design = lower_program(&[("", root), ("conv", comptime)]);
+    assert_eq!(outputs(&design, &[]), [5]);
+}
