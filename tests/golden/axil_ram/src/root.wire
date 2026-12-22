@@ -40,11 +40,6 @@ pub interface AxiLite<const DATA_WIDTH: uint, const ADDR_WIDTH: uint, const STRB
 /// A word of the RAM: one lane of `WIDTH` bits per write strobe.
 type Lanes<const WIDTH: uint, const COUNT: uint> = [u<WIDTH>; COUNT];
 
-/// `bits` as a value of `T`, which is `N` bits wide.
-fn cast<T, const N: uint>(bits: u<N>) -> T {
-    T::from_bits(bits)
-}
-
 /// A RAM of `2^ADDR_WIDTH` address units behind an AXI4-Lite slave port. It
 /// starts as all zeros, and reset leaves its contents alone.
 ///
@@ -109,8 +104,8 @@ pub module AxilRam<
         if write {
             ram.write(
                 s_axil.awaddr[ADDR_WIDTH - 1 : LANE_ADDR_WIDTH],
-                cast::<Lanes<LANE_WIDTH, STRB_WIDTH>>(s_axil.wdata),
-                cast::<[bool; STRB_WIDTH]>(s_axil.wstrb),
+                s_axil.wdata.reinterpret(),
+                s_axil.wstrb.reinterpret(),
             );
         }
         if read {

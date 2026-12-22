@@ -132,29 +132,18 @@ fn size_of(funct3: u<3>) -> Size {
     }
 }
 
-/// The bits of `x` as a value of type `T`.
-fn reinterpret<T, const W: uint>(x: u<W>) -> T {
-    T::from_bits(x)
-}
-
-/// `x` sign-extended to 32 bits.
-fn sext<const W: uint>(x: u<W>) -> u<32> {
-    let v: s<W> = reinterpret(x);
-    (v as s<32>).bits()
-}
-
 // The five immediate formats.
 
 fn imm_i(i: Instr) -> u<32> {
-    sext(i.funct7 ++ i.rs2)
+    (i.funct7 ++ i.rs2).sign_extend()
 }
 
 fn imm_s(i: Instr) -> u<32> {
-    sext(i.funct7 ++ i.rd)
+    (i.funct7 ++ i.rd).sign_extend()
 }
 
 fn imm_b(i: Instr) -> u<32> {
-    sext(i.funct7[6] ++ i.rd[0] ++ i.funct7[5:0] ++ i.rd[4:1] ++ 0b0)
+    (i.funct7[6] ++ i.rd[0] ++ i.funct7[5:0] ++ i.rd[4:1] ++ 0b0).sign_extend()
 }
 
 fn imm_u(i: Instr) -> u<32> {
@@ -162,7 +151,7 @@ fn imm_u(i: Instr) -> u<32> {
 }
 
 fn imm_j(i: Instr) -> u<32> {
-    sext(i.funct7[6] ++ i.rs1 ++ i.funct3 ++ i.rs2[0] ++ i.funct7[5:0] ++ i.rs2[4:1] ++ 0b0)
+    (i.funct7[6] ++ i.rs1 ++ i.funct3 ++ i.rs2[0] ++ i.funct7[5:0] ++ i.rs2[4:1] ++ 0b0).sign_extend()
 }
 
 fn compare(a: u<32>, b: u<32>) -> Compare {
@@ -202,8 +191,8 @@ fn load_data(rdata: u<32>, size: Size, unsigned: bool, lane: u<2>) -> u<32> {
     let half = if lane[1] { rdata[31:16] } else { rdata[15:0] };
     let byte = if lane[0] { half[15:8] } else { half[7:0] };
     match size {
-        Size::Byte => if unsigned { byte as u<32> } else { sext(byte) },
-        Size::Half => if unsigned { half as u<32> } else { sext(half) },
+        Size::Byte => if unsigned { byte as u<32> } else { byte.sign_extend() },
+        Size::Half => if unsigned { half as u<32> } else { half.sign_extend() },
         Size::Word => rdata,
     }
 }
