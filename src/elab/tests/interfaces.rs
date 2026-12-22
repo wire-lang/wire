@@ -410,7 +410,7 @@ fn interface_domains() {
         lower_error(&source),
         ElabErrorKind::DomainMismatch(_)
     ));
-    assert_eq!(error_text(&source), "s: src");
+    assert_eq!(error_text(&source), "y");
 
     let source = "interface Cross<domain A, domain B> { req: out bool @A, ack: in bool @B }
         #[top]

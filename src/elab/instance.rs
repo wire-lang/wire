@@ -14,7 +14,7 @@ use super::error::{
     DirectionProblem, ElabError, ElabErrorKind, ElabResult, TestProblem, Valueless, error, reported,
 };
 use super::extern_module::clock_type;
-use super::generics::{NO_PARAMS, Partial, Unbound, uninferred};
+use super::generics::{NO_PARAMS, Open, Partial, Unbound, uninferred};
 use super::interface::{DeclaredPort, InterfaceValue, Member, Shape, not_a_value};
 use super::types::Ty;
 use super::{
@@ -172,7 +172,7 @@ impl<'a> Lowerer<'a, '_> {
 
         // The instance's budget covers its generic defaults, its ports and its body.
         let budget = Budget::default();
-        let params = {
+        let mut params = {
             let base = self
                 .elaborator
                 .signature_names(callee.key, &NO_PARAMS, &budget, module);
@@ -180,13 +180,16 @@ impl<'a> Lowerer<'a, '_> {
                 signature_label(failure, module, callee.span)
             })?
         };
+        if item.signature.domain.is_none() {
+            params.infer_default();
+        }
         let index = self.instances.len();
 
-        let mut variables: Vec<(Symbol, Var)> = Vec::new();
-        for param in params.inferred() {
-            variables.push((param.clone(), Var(self.variables.len() as u32)));
+        let mut variables: Vec<(Open, Var)> = Vec::new();
+        for open in params.inferred() {
+            variables.push((open.clone(), Var(self.variables.len() as u32)));
             self.variables.push(Variable {
-                param: param.clone(),
+                open,
                 module: callee.name.value.clone(),
                 site: callee.span,
             });
@@ -318,22 +321,69 @@ impl<'a> Lowerer<'a, '_> {
         Ok(index)
     }
 
+    /// Probes each pending instance that leaves only its default domain to
+    /// inference, in this module's default domain. This module has an
+    /// error or is itself probed, so its domains are not inferred, and the
+    /// instances' errors that depend on no domain are still reported.
+    pub(super) fn elaborate_unplaced(&mut self) {
+        for pending in std::mem::take(&mut self.pending) {
+            let [(Open::Default, _)] = pending.variables[..] else {
+                continue;
+            };
+            let mut params = pending.params;
+            params.infer(&Open::Default, self.domain);
+            let probed = self.elaborator.probe_instance(
+                pending.key,
+                pending.item,
+                params,
+                pending.budget,
+                pending.site,
+            );
+            match probed {
+                Ok(id) => self.instances[pending.index].module = id,
+                Err(failure) => self.record(failure),
+            }
+        }
+    }
+
     /// Elaborates each pending instance with the domains `inferred` for
-    /// its variables.
-    pub(super) fn elaborate_pending(&mut self, inferred: &[DomainId]) -> ElabResult<()> {
+    /// its variables. `defaulted` is whether nothing but this module's
+    /// default domain determined each variable. This module takes its
+    /// default domain where it determined the default domain of an
+    /// instance that takes its own.
+    pub(super) fn elaborate_pending(
+        &mut self,
+        inferred: &[DomainId],
+        defaulted: &[bool],
+    ) -> ElabResult<()> {
+        // An instance with an error does not stop the others.
+        let mut failed = None;
         for pending in std::mem::take(&mut self.pending) {
             let mut params = pending.params;
-            for (param, var) in &pending.variables {
-                params.infer(param, inferred[var.0 as usize]);
+            let mut follows = false;
+            for (open, var) in &pending.variables {
+                params.infer(open, inferred[var.0 as usize]);
+                follows |= *open == Open::Default && defaulted[var.0 as usize];
             }
 
-            let id = self.elaborator.elaborate_instance(
+            let elaborated = self.elaborator.elaborate_instance(
                 pending.key,
                 pending.item,
                 params,
                 pending.budget,
                 Some(pending.site),
-            )?;
+            );
+            let id = match elaborated {
+                Ok(id) => id,
+                Err(failure) => {
+                    self.record(failure);
+                    failed.get_or_insert(pending.site);
+                    continue;
+                }
+            };
+            if follows && self.elaborator.takes_default[id.0 as usize] {
+                self.takes_default.set(true);
+            }
             let slot = &mut self.instances[pending.index];
             debug_assert_eq!(
                 self.elaborator.signatures[id.0 as usize],
@@ -342,7 +392,7 @@ impl<'a> Lowerer<'a, '_> {
             );
             slot.module = Some(id);
         }
-        Ok(())
+        failed.map_or(Ok(()), |site| Err(reported(site)))
     }
 
     /// Drives an instance's inputs from call arguments: positional ones in

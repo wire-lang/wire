@@ -15,6 +15,7 @@ use super::error::{
     ClockClash, DomainClash, ElabError, ElabErrorKind, ElabResult, error, unsupported,
 };
 use super::extern_module::clocking_name;
+use super::generics::Open;
 use super::types::{Ty, lower_type};
 use super::value::Comptime;
 use super::{Lowerer, Value, check_reserved_word};
@@ -49,10 +50,10 @@ impl Term {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Var(pub(super) u32);
 
-/// The domain parameter an inference variable stands for.
+/// The domain of an instance that an inference variable stands for.
 #[derive(Debug, Clone)]
 pub(super) struct Variable {
-    pub(super) param: Symbol,
+    pub(super) open: Open,
     /// The module's source name.
     pub(super) module: Symbol,
     /// The instance's callee.
@@ -408,6 +409,16 @@ pub(super) struct Clockings {
     pub inherited: Vec<(Clocking, InstanceId)>,
 }
 
+/// What unifying a module's domains finds.
+pub(super) struct Unified {
+    /// Each inference variable's domain.
+    pub(super) variables: Vec<DomainId>,
+    /// Whether nothing but the module's default domain determined each variable.
+    pub(super) defaulted: Vec<bool>,
+    /// Each node's domain.
+    pub(super) nodes: Vec<Option<DomainId>>,
+}
+
 impl Lowerer<'_, '_> {
     /// The type of a `let`, and the domain `@ D` pins it to.
     pub(super) fn let_type(&self, ty: &ast::Type) -> ElabResult<(Ty, Option<DomainId>)> {
@@ -456,7 +467,7 @@ impl Lowerer<'_, '_> {
                 }
                 .domain(domain)?,
             )),
-            _ => Ok((lower(ty)?, self.domain)),
+            _ => Ok((lower(ty)?, self.default_domain())),
         }
     }
 
@@ -644,8 +655,7 @@ impl Lowerer<'_, '_> {
     /// register's `.next` may come from any domain. `output_names[i]` is
     /// how messages name output `i`, `assignments[i]` where it is assigned,
     /// and `elements[i]` its element wires with their assignments if it is
-    /// driven element by element. Returns
-    /// each variable's domain and each node's.
+    /// driven element by element.
     pub(super) fn unify_domains(
         &self,
         inputs: &[Port],
@@ -653,7 +663,7 @@ impl Lowerer<'_, '_> {
         output_names: &[Symbol],
         assignments: &[Span],
         elements: &[Vec<(NodeId, Span)>],
-    ) -> ElabResult<(Vec<DomainId>, Vec<Option<DomainId>>)> {
+    ) -> ElabResult<Unified> {
         // In a `#[crossing]` module each read has a variable of its own,
         // which meets its address's domain once every node is visited. A
         // read's address can depend on the read.
@@ -841,17 +851,25 @@ impl Lowerer<'_, '_> {
         }
 
         // A domain parameter that nothing determines is the module's default domain.
+        // A domain parameter takes it here. A default domain takes it if its
+        // instance does, which is known once the instance is elaborated.
         let own = Term::Domain(self.domain);
+        let mut defaulted = Vec::with_capacity(self.variables.len());
         let variables = self
             .variables
             .iter()
             .enumerate()
             .map(|(index, variable)| {
                 let var = Term::Var(Var(index as u32));
-                if unifier.resolve(var).is_none() {
+                let open = unifier.resolve(var).is_none();
+                if open {
                     let bound = unifier.unify(var, own, variable.site);
                     bound.expect("an unbound variable takes any domain");
+                    if matches!(variable.open, Open::Param(_)) {
+                        self.takes_default.set(true);
+                    }
                 }
+                defaulted.push(open);
                 unifier.resolve(var).expect("the variable is bound")
             })
             .collect();
@@ -859,7 +877,11 @@ impl Lowerer<'_, '_> {
             .iter()
             .map(|term| unifier.resolve(term.expect("every node is visited")))
             .collect();
-        Ok((variables, nodes))
+        Ok(Unified {
+            variables,
+            defaulted,
+            nodes,
+        })
     }
 
     /// The term of `root`, computed after its operands'. A loop counts as no domain, and scheduling reports it.
@@ -1133,7 +1155,8 @@ impl Lowerer<'_, '_> {
         choices
     }
 
-    /// `ctr` for a named instance, else its module with the domains `unifier` knows so far.
+    /// `ctr` for a named instance, else its module with the domain
+    /// arguments `unifier` knows so far. A label that uses it gives the domain.
     fn instance_written(&self, index: usize, unifier: &mut Unifier) -> Symbol {
         let instance = &self.instances[index];
         if let Some(name) = &instance.name {
@@ -1150,6 +1173,7 @@ impl Lowerer<'_, '_> {
             }
         }
 
+        let params = params.without_default();
         params.written(&pending.item.signature.name.value, &self.elaborator.domains)
     }
 
@@ -1186,14 +1210,15 @@ impl Lowerer<'_, '_> {
                 && let Some(variable) = self.variables.get(var.0 as usize)
                 && let Some((domain, span)) = unifier.binding(term)
             {
+                let subject = match &variable.open {
+                    Open::Param(param) => format!("`{param}`"),
+                    Open::Default => "the domain".to_owned(),
+                };
+                let module = &variable.module;
+                let domain = self.domain_name(domain);
                 failure = failure.with_label(
                     span,
-                    format!(
-                        "`{}` of `{}` inferred as `{}` here",
-                        variable.param,
-                        variable.module,
-                        self.domain_name(domain)
-                    ),
+                    format!("{subject} of `{module}` inferred as `{domain}` here"),
                 );
             }
         }

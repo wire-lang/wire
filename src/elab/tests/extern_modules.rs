@@ -1007,7 +1007,7 @@ fn invalid_inout_ports() {
 
     let source = "module Pads(pad: inout bool) -> () {}
         #[top]
-        module Top() -> () { Pads(); }";
+        module Top(pad: inout bool) -> () { Pads(pad); }";
     assert_eq!(error_text(source), "inout");
     assert_eq!(
         lower_error(source),

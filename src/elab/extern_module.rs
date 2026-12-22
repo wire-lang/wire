@@ -17,7 +17,7 @@ use super::error::{
     ClockClash, ElabError, ElabErrorKind, ElabResult, GenericProblem, ModelProblem, TestProblem,
     error,
 };
-use super::generics::{NO_PARAMS, Params, Partial, Unbound};
+use super::generics::{NO_PARAMS, Open, Params, Partial, Unbound};
 use super::interface::Shape;
 use super::types::Ty;
 use super::value::{Comptime, to_bits};
@@ -137,6 +137,10 @@ pub(super) fn external_name_span(item: &ast::Item) -> Option<Span> {
 
 /// The extern module `item` with `params`: its ports, external name and
 /// parameters, and its model, elaborated now. `attributes` are the item's.
+/// Also whether its signature gives no default domain and it takes none.
+/// With `probe`, the default domain in `params` is a guess: only the
+/// ports, the external names and the parameters are checked, and nothing
+/// is returned if they have no error.
 pub(super) fn lower_extern<'a>(
     elaborator: &mut Elaborator<'a>,
     key: &Symbol,
@@ -144,16 +148,22 @@ pub(super) fn lower_extern<'a>(
     attributes: &'a [ast::Attribute],
     params: Params,
     budget: Budget,
-) -> ElabResult<(Module, Signature)> {
+    probe: bool,
+) -> ElabResult<Option<(Module, Signature, bool)>> {
     let signature = &item.signature;
-    let name = params.mangled(&signature.name.value, &elaborator.domains);
-    let written = params.written(&signature.name.value, &elaborator.domains);
+    let mut name = params.mangled(&signature.name.value, &elaborator.domains);
+    // A guessed domain is not part of the name.
+    let named = match probe {
+        true => &params.without_default(),
+        false => &params,
+    };
+    let mut written = named.written(&signature.name.value, &elaborator.domains);
     let domain = match &signature.domain {
         Some(domain) => {
             let names = elaborator.signature_names(key, &params, &budget, &written);
             names.domain(domain)?
         }
-        None => super::domain::SYS,
+        None => params.default_domain(),
     };
 
     let module = ModuleNames::new(item);
@@ -219,6 +229,19 @@ pub(super) fn lower_extern<'a>(
         }
     }
 
+    if probe {
+        if let Some(attribute) = find(attributes, "name") {
+            lowerer.external_name(attribute)?;
+        }
+        if let Some(attribute) = find(attributes, "params") {
+            lowerer.params(attribute)?;
+        }
+        if let Some(attribute) = find(attributes, "sim") {
+            lowerer.model(attribute, &ports, &[], true)?;
+        }
+        return Ok(None);
+    }
+
     let mut clocks: Vec<ClockPort> = Vec::new();
     // Where each clock or reset output is declared.
     let mut sourced: Vec<(Clocking, Span)> = Vec::new();
@@ -262,9 +285,19 @@ pub(super) fn lower_extern<'a>(
     };
 
     let model = match find(attributes, "sim") {
-        Some(attribute) => Some(lowerer.model(attribute, &ports, &clocks)?),
+        Some(attribute) => lowerer.model(attribute, &ports, &clocks, false)?,
         None => None,
     };
+
+    // An instance that takes its default domain nowhere is named without one.
+    let takes_default = ports.takes_default || lowerer.takes_default.get();
+    let free = signature.domain.is_none() && !takes_default;
+    if free && lowerer.params.has_default() {
+        let plain = lowerer.params.without_default();
+        let domains = &lowerer.elaborator.domains;
+        name = plain.mangled(&signature.name.value, domains);
+        written = plain.written(&signature.name.value, domains);
+    }
 
     let inputs: Vec<Port> = ports
         .inputs
@@ -371,7 +404,7 @@ pub(super) fn lower_extern<'a>(
         inherited: Vec::new(),
         reset_summary,
     };
-    Ok((module, ports))
+    Ok(Some((module, ports, free)))
 }
 
 /// The external names of an extern module's ports, by kind, in declaration order.
@@ -433,13 +466,15 @@ impl<'a> Lowerer<'a, '_> {
     }
 
     /// The model `#[sim(M)]` names, elaborated, checked against the extern
-    /// module's `ports` and `clocks`.
+    /// module's `ports` and `clocks`. With `probe`, the extern module's
+    /// domain is a guess: the model is probed, and nothing is returned.
     fn model(
         &mut self,
         attribute: &ast::Attribute,
         ports: &Signature,
         clocks: &[ClockPort],
-    ) -> ElabResult<Model> {
+        probe: bool,
+    ) -> ElabResult<Option<Model>> {
         let expr = super::attribute_argument(attribute, SIM_ARGUMENTS)?;
         let (target, arguments): (&ast::Expr, &[ast::GenericArg]) = match &expr.kind {
             ExprKind::Generic { target, arguments } => (target, arguments),
@@ -481,7 +516,7 @@ impl<'a> Lowerer<'a, '_> {
         let generics = &item.signature.generics;
         let partial = Partial::explicit(&name.value, &key, generics, arguments, self.names())?;
         let budget = Budget::default();
-        let params = {
+        let mut params = {
             let base = self
                 .elaborator
                 .signature_names(&key, &NO_PARAMS, &budget, &name.value);
@@ -490,17 +525,31 @@ impl<'a> Lowerer<'a, '_> {
             };
             partial.finish(Some(expr.span), Unbound::Missing, true, base, &trace)?
         };
-        if let Some(param) = params.inferred().next() {
-            let problem = GenericProblem::Missing(param.clone());
+        if let Some(Open::Param(param)) = params.inferred().next() {
+            let problem = GenericProblem::Missing(param);
             return Err(error(
                 ElabErrorKind::InvalidGenericArgument(problem),
                 expr.span,
             ));
         }
+        // A model that names no domain runs in the extern module's.
+        if item.signature.domain.is_none() {
+            params.bind_default(self.domain);
+        }
+        if probe {
+            let elaborator = &mut *self.elaborator;
+            elaborator.probe_instance(key, item, params, budget, expr.span)?;
+            return Ok(None);
+        }
+
         let id = self
             .elaborator
             .elaborate_instance(key, item, params, budget, Some(expr.span))?;
+        if self.elaborator.takes_default[id.0 as usize] {
+            self.takes_default.set(true);
+        }
         self.check_model(id, item, expr.span, ports, clocks)
+            .map(Some)
     }
 
     /// The port mapping of model `id`, whose item is `item`, if it is

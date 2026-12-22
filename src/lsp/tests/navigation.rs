@@ -811,3 +811,30 @@ fn the_server_answers_navigation_requests() {
     assert_eq!(names, ["Lamp"]);
     stop(&client, 11, serving);
 }
+
+#[test]
+fn hints_in_a_used_module_survive_an_error_in_its_user() {
+    let text = "\
+module Sum(a: u<8>) -> (y: u<9>) {
+    let sum = a + 1;
+    y = sum;
+}
+
+#[top]
+module Top(a: u<8>) -> (y: u<9>) {
+    let wide: u<4> = 300;
+    y = Sum(a);
+}
+";
+    let fixture = Fixture::new(text);
+    assert_eq!(fixture.analysis.diagnostics.len(), 1);
+    let file = &fixture.model().program.files[0];
+    let found: Vec<(String, String)> = hints::hints(&file.ast, &fixture.model().facts)
+        .into_iter()
+        .map(|hint| (fixture.written(hint.after).to_owned(), hint.label))
+        .collect();
+    assert!(
+        found.contains(&("sum".to_owned(), ": u<9>".to_owned())),
+        "{found:?}"
+    );
+}

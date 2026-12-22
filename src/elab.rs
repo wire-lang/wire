@@ -12,6 +12,7 @@ mod function;
 mod generate;
 mod generics;
 mod instance;
+mod instantiated;
 mod interface;
 mod literal;
 mod matching;
@@ -32,7 +33,7 @@ use num_bigint::BigInt;
 
 use crate::ast::{self, ExprKind, StmtKind};
 use crate::bits::Bits;
-use crate::elab::generics::{NO_PARAMS, Params, Partial, Unbound, check_no_domains};
+use crate::elab::generics::{NO_PARAMS, Open, Params, Partial, Unbound, check_no_domains};
 use crate::ir::{
     self, Clocking, ConstId, Design, DomainId, EnumId, Instance, Label, Module, ModuleId,
     ModuleKind, Node, NodeId, NodeKind, Output, Port, ReadDuringWrite, ReadKind, ResetKind,
@@ -48,7 +49,9 @@ use aggregate::{Destructured, PatternState, TypeItems, pattern_names};
 pub use assertion::TestSettings;
 use comb::{Comb, Local, Target};
 use comptime::{BODY, Budget, Constants, Mode, ModuleNames, Names, ScopeId};
-use domain::{Clockings, Domains, SYS, Term, Var, Variable};
+#[cfg(test)]
+use domain::SYS;
+use domain::{Clockings, Domains, Term, Var, Variable};
 pub use error::ElabError;
 use error::{
     DirectionProblem, ElabResult, GenericProblem, Limit, TestProblem, loop_error, reported,
@@ -231,6 +234,8 @@ struct Signature {
     ports: Vec<DeclaredPort>,
     /// A pipeline's latency.
     latency: Option<BigInt>,
+    /// Whether a port is in the module's default domain.
+    takes_default: bool,
 }
 
 impl Signature {
@@ -273,6 +278,7 @@ impl Signature {
             inouts: self.inouts.clone(),
             ports: self.ports.clone(),
             latency: self.latency.clone(),
+            takes_default: self.takes_default,
         }
     }
 }
@@ -331,7 +337,7 @@ struct PendingInstance<'a> {
     key: Symbol,
     item: &'a ast::ModuleItem,
     params: Params,
-    variables: Vec<(Symbol, Var)>,
+    variables: Vec<(Open, Var)>,
     /// The callee: `Inv` or `Inv::<_>`.
     site: Span,
     /// The instance's budget, which already counts its generic defaults' steps.
@@ -370,10 +376,17 @@ struct Elaborator<'a> {
     /// What each module's inputs must be where they assert async resets.
     glitches: reset::Glitches,
     ids: HashMap<(Symbol, Params), ModuleId>,
+    /// The instances that take their default domain nowhere, each without
+    /// one. Such an instance is the same whatever default domain is bound.
+    free: HashSet<(Symbol, Params)>,
+    /// Whether each module in `modules` takes a default domain that its signature does not give.
+    takes_default: Vec<bool>,
     /// Whether each module in `modules` has an error, or an instance that has one.
     broken: Vec<bool>,
     /// The instances whose ports have an error, which are not elaborated again.
     failed: HashSet<(Symbol, Params)>,
+    /// The instances that a probe found no error in.
+    probed: HashSet<(Symbol, Params)>,
     /// The errors found, in the order found.
     errors: Vec<ElabError>,
     /// Whether anything reads each declaration and assignment checked.
@@ -397,7 +410,10 @@ struct Lowerer<'a, 'd> {
     elaborator: &'d mut Elaborator<'a>,
     /// The file that declares the module.
     file: FileId,
+    /// The default domain. `default_domain` reads it.
     domain: DomainId,
+    /// Whether anything in the module is in its default domain.
+    takes_default: Cell<bool>,
     /// Whether the module is marked `#[crossing]`.
     crossing: bool,
     /// Whether the module is a test module.
@@ -512,6 +528,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             elaborator,
             file,
             domain,
+            takes_default: Cell::new(false),
             crossing,
             test,
             params,
@@ -1069,6 +1086,8 @@ fn elaborate(
         port_names: Vec::new(),
         glitches: reset::Glitches::default(),
         ids: HashMap::new(),
+        free: HashSet::new(),
+        takes_default: Vec::new(),
         naming: Vec::new(),
         started: 0,
         top_name: match choice {
@@ -1080,6 +1099,7 @@ fn elaborate(
         enum_ids: HashMap::new(),
         broken: Vec::new(),
         failed: HashSet::new(),
+        probed: HashSet::new(),
         errors: Vec::new(),
         usage: std::mem::take(usage),
         program,
@@ -1097,20 +1117,39 @@ fn elaborate(
         }
         Choice::Unreached(reached) => unreached(program, resolver, reached),
     };
+    // Checked on its own, a module that names no default domain and that
+    // the source instantiates is in a guessed domain, so it comes last and
+    // is only probed.
+    let guessed: Vec<bool> = match choice {
+        Choice::Top(..) | Choice::Test(_) => vec![false; roots.len()],
+        Choice::Unreached(_) => {
+            let instantiated = instantiated::instantiated(program, resolver);
+            let guessed = |key: &Symbol| {
+                let item = elaborator.items.get(key).expect("a root is a module");
+                item.signature.domain.is_none() && instantiated.contains(key)
+            };
+            roots.iter().map(guessed).collect()
+        }
+    };
+    let own = roots.iter().zip(&guessed).filter(|(_, guessed)| !**guessed);
+    let used = roots.iter().zip(&guessed).filter(|(_, guessed)| **guessed);
     let mut top = None;
-    for key in &roots {
-        let instantiated = elaborator.ids.keys().any(|(item, _)| item == key);
-        if instantiated || elaborator.failed.iter().any(|(item, _)| item == key) {
+    for (key, &probe) in own.chain(used) {
+        // A probed module is instantiated too, by a module with an error.
+        let ids = elaborator.ids.keys();
+        let mut instantiated = ids.chain(&elaborator.failed).chain(&elaborator.probed);
+        if instantiated.any(|(item, _)| item == key) {
             continue;
         }
         let item = *elaborator.items.get(key).expect("a top is a module");
-        match elaborator.instantiate_top(key, item, request) {
-            Ok(id) => top = Some(id),
+        match elaborator.instantiate_top(key, item, request, probe) {
+            Ok(id) => top = id.or(top),
             Err(failure) if failure.kind == ElabErrorKind::Reported => {}
             Err(failure) => elaborator.errors.push(failure),
         }
     }
-    let ids = elaborator.ids.keys().chain(&elaborator.failed);
+    let ids = elaborator.ids.keys();
+    let ids = ids.chain(&elaborator.failed).chain(&elaborator.probed);
     reached.extend(ids.map(|(key, _)| key.clone()));
     *usage = std::mem::take(&mut elaborator.usage);
 
@@ -1534,7 +1573,8 @@ impl<'a> Elaborator<'a> {
         key: &Symbol,
         item: &'a ast::ModuleItem,
         request: Option<&TopRequest>,
-    ) -> ElabResult<ModuleId> {
+        probe: bool,
+    ) -> ElabResult<Option<ModuleId>> {
         let arguments = request.map_or(&[][..], |request| &request.arguments);
         let budget = Budget::default();
         let owner = item.signature.name.value.clone();
@@ -1563,7 +1603,7 @@ impl<'a> Elaborator<'a> {
                     .with_label(failure.span, "the parameter"),
                 _ => failure,
             })?;
-        self.elaborate_instance(key.clone(), item, params, budget, None)
+        self.instantiate(key.clone(), item, params, budget, None, probe)
     }
 
     /// The file that declares the item `key`.
@@ -1610,16 +1650,61 @@ impl<'a> Elaborator<'a> {
         budget: Budget,
         site: Option<Span>,
     ) -> ElabResult<ModuleId> {
+        let elaborated = self.instantiate(item_key, item, params, budget, site, false)?;
+        Ok(elaborated.expect("only a probe stops early"))
+    }
+
+    /// Checks the instance of `item` with `params`, whose default domain is
+    /// a guess, up to domain inference, so that no error it reports depends
+    /// on the guess. The instance, if it has an error or is already
+    /// elaborated.
+    fn probe_instance(
+        &mut self,
+        item_key: Symbol,
+        item: &'a ast::ModuleItem,
+        params: Params,
+        budget: Budget,
+        site: Span,
+    ) -> ElabResult<Option<ModuleId>> {
+        self.instantiate(item_key, item, params, budget, Some(site), true)
+    }
+
+    /// `elaborate_instance`, or with `probe`, `probe_instance`.
+    fn instantiate(
+        &mut self,
+        item_key: Symbol,
+        item: &'a ast::ModuleItem,
+        params: Params,
+        budget: Budget,
+        site: Option<Span>,
+        probe: bool,
+    ) -> ElabResult<Option<ModuleId>> {
         let key = (item_key, params);
 
         if let Some(&id) = self.ids.get(&key) {
-            return Ok(id);
+            return Ok(Some(id));
+        }
+        if key.1.has_default() {
+            let plain = (key.0.clone(), key.1.without_default());
+            if self.free.contains(&plain) {
+                let id = self.ids[&plain];
+                self.ids.insert(key, id);
+                return Ok(Some(id));
+            }
         }
         if self.failed.contains(&key) {
             return Err(reported(site.unwrap_or(item.signature.name.span)));
         }
+        if probe && self.probed.contains(&key) {
+            return Ok(None);
+        }
 
-        let written = key.1.written(&item.signature.name.value, &self.domains);
+        // A guessed domain is not part of the name.
+        let named = match probe {
+            true => &key.1.without_default(),
+            false => &key.1,
+        };
+        let written = named.written(&item.signature.name.value, &self.domains);
 
         if self.active.contains(&key) {
             return Err(error(
@@ -1634,12 +1719,7 @@ impl<'a> Elaborator<'a> {
             ));
         }
 
-        let naming = Naming {
-            item: key.0.clone(),
-            generic: key.1 != NO_PARAMS,
-            start: self.started,
-            site: site.unwrap_or(item.signature.name.span),
-        };
+        let started = self.started;
         self.started += 1;
 
         let start = self.errors.len();
@@ -1648,23 +1728,26 @@ impl<'a> Elaborator<'a> {
         let lowered = match self.externs.get(&key.0).copied() {
             Some(definition) => {
                 let attributes = &definition.attributes;
-                extern_module::lower_extern(self, &key.0, item, attributes, key.1.clone(), budget)
-                    .map(|(module, signature)| {
+                let params = key.1.clone();
+                extern_module::lower_extern(self, &key.0, item, attributes, params, budget, probe)
+                    .map(|lowered| {
+                        let (module, signature, free) = lowered?;
                         // An extern module whose model has an error has one too.
                         let definition = module.as_extern();
                         let model = definition.and_then(|definition| definition.model.as_ref());
                         let broken =
                             model.is_some_and(|model| self.broken[model.module.0 as usize]);
-                        Lowered {
+                        Some(Lowered {
+                            free: free && !broken,
                             module,
                             signature,
                             sourced: Vec::new(),
                             ports: Vec::new(),
                             broken,
-                        }
+                        })
                     })
             }
-            None => lower(self, &key.0, item, key.1.clone(), budget),
+            None => lower(self, &key.0, item, key.1.clone(), budget, probe),
         };
         self.active.pop();
         // An instance that lowers without an error has settled its own.
@@ -1687,8 +1770,13 @@ impl<'a> Elaborator<'a> {
             sourced,
             ports,
             broken,
+            free,
         } = match lowered {
-            Ok(lowered) => lowered,
+            Ok(Some(lowered)) => lowered,
+            Ok(None) => {
+                self.probed.insert(key);
+                return Ok(None);
+            }
             Err(mut failure) => {
                 trace(&mut failure);
                 self.failed.insert(key);
@@ -1702,16 +1790,33 @@ impl<'a> Elaborator<'a> {
         };
 
         let id = ModuleId(self.modules.len() as u32);
+        // An instance that takes its default domain nowhere is the one without it.
+        let bound = key.clone();
+        let key = match free {
+            true => (key.0, key.1.without_default()),
+            false => key,
+        };
+        if free {
+            self.free.insert(key.clone());
+            self.ids.insert(bound, id);
+        }
+        self.written.push(module.written.clone());
         self.modules.push(module);
         self.signatures.push(signature);
-        self.written.push(written);
         self.spans.push(item.signature.name.span);
-        self.naming.push(naming);
+        self.naming.push(Naming {
+            item: key.0.clone(),
+            generic: key.1 != NO_PARAMS,
+            start: started,
+            site: site.unwrap_or(item.signature.name.span),
+        });
         self.sourced.push(sourced);
         self.port_names.push(ports);
         self.broken.push(broken);
+        self.takes_default
+            .push(item.signature.domain.is_none() && !free);
         self.ids.insert(key, id);
-        Ok(id)
+        Ok(Some(id))
     }
 
     /// Names the modules that `top` reaches through instances of modules
@@ -1883,25 +1988,33 @@ impl<'a> Elaborator<'a> {
 }
 
 /// Lowers module `item` with `params`. Returns the module, its ports, and
-/// the clocks and resets it or its instances source.
+/// the clocks and resets it or its instances source. With `probe`, the
+/// default domain in `params` is a guess: lowering stops before domain
+/// inference and returns nothing if it found no error.
 fn lower<'a>(
     elaborator: &mut Elaborator<'a>,
     key: &Symbol,
     item: &'a ast::ModuleItem,
     params: Params,
     budget: Budget,
-) -> ElabResult<Lowered> {
+    probe: bool,
+) -> ElabResult<Option<Lowered>> {
     let signature = &item.signature;
-    let name = params.mangled(&signature.name.value, &elaborator.domains);
-    let written = params.written(&signature.name.value, &elaborator.domains);
+    let mut name = params.mangled(&signature.name.value, &elaborator.domains);
+    // A guessed domain is not part of the name.
+    let named = match probe {
+        true => &params.without_default(),
+        false => &params,
+    };
+    let written = named.written(&signature.name.value, &elaborator.domains);
 
-    // The `@D` after the signature, else `Sys`.
+    // The `@D` after the signature, else the domain bound for this instance.
     let domain = match &signature.domain {
         Some(domain) => {
             let names = elaborator.signature_names(key, &params, &budget, &written);
             names.domain(domain)?
         }
-        None => SYS,
+        None => params.default_domain(),
     };
 
     let module = ModuleNames::new(item);
@@ -1918,6 +2031,9 @@ fn lower<'a>(
         lowerer.record(failure);
     }
     let ports = ports?;
+    if ports.takes_default {
+        lowerer.takes_default.set(true);
+    }
     let attributes = lowerer.elaborator.item_attributes.get(key).copied();
     let attributes = verilog_attribute::read(attributes.unwrap_or_default(), lowerer.names())?;
 
@@ -1991,8 +2107,12 @@ fn lower<'a>(
                 })
                 .map(|(port, _)| port)
                 .expect("a reset output is declared");
-            let domain = output.domain.known();
-            return Err(reset::missing_reset(domains, domain, port.ty.span));
+            // A probe guesses the domain of a port that names none.
+            let named = !matches!(extern_module::clock_type(&port.ty), Some((_, None)));
+            if !probe || named || signature.domain.is_some() {
+                let domain = output.domain.known();
+                return Err(reset::missing_reset(domains, domain, port.ty.span));
+            }
         }
         let wire = lowerer.push_placeholder_wire(output.ty, spans.1[index]);
         lowerer.outputs.push(OutputSlot {
@@ -2116,13 +2236,15 @@ fn lower<'a>(
                 return Err(failure);
             }
             $lowerer.record(failure);
-            return Ok(Lowered {
+            $lowerer.elaborate_unplaced();
+            return Ok(Some(Lowered {
                 module: placeholder,
                 signature: ports,
                 sourced: Vec::new(),
                 ports: Vec::new(),
                 broken: true,
-            });
+                free: false,
+            }));
         }};
     }
     macro_rules! checked {
@@ -2236,15 +2358,13 @@ fn lower<'a>(
         let reset = ports.outputs[outputs.len()].reset;
         let mut driver = signal.wire.node;
         if reset {
-            let domain = lowerer.elaborator.domains.get(domain);
-            let setting = domain
-                .reset
-                .as_ref()
-                .expect("a reset output's domain has a reset");
-            if setting.kind == ResetKind::Async {
+            // Only the domain a probe guesses can lack the reset.
+            let setting = lowerer.elaborator.domains.get(domain).reset.as_ref();
+            debug_assert!(probe || setting.is_some());
+            if setting.is_some_and(|setting| setting.kind == ResetKind::Async) {
                 reset_values.push((driver, signal.span));
             }
-            if setting.polarity == ResetPolarity::Low {
+            if setting.is_some_and(|setting| setting.polarity == ResetPolarity::Low) {
                 driver = lowerer.push(NodeKind::Not(driver), 1, signal.span);
             }
         }
@@ -2278,22 +2398,39 @@ fn lower<'a>(
         lowerer.record(failure);
     }
 
+    // A probe stops before anything depends on the domain.
+    if probe && !lowerer.failed {
+        lowerer.elaborate_unplaced();
+        if !lowerer.failed && !lowerer.has_broken_instance() {
+            if facts::recording() {
+                lowerer.record_facts();
+            }
+            return Ok(None);
+        }
+    }
+
     if lowerer.failed || lowerer.has_broken_instance() {
+        lowerer.elaborate_unplaced();
         if facts::recording() {
             lowerer.record_facts();
         }
         lowerer.failed = true;
-        return Ok(Lowered {
+        return Ok(Some(Lowered {
             module: placeholder,
             signature: ports,
             sourced: Vec::new(),
             ports: Vec::new(),
             broken: true,
-        });
+            free: false,
+        }));
     }
 
     let unified = lowerer.unify_domains(&inputs, &outputs, &output_names, &assignments, &elements);
-    let (inferred, node_domains) = checked!(lowerer, unified);
+    let domain::Unified {
+        variables: inferred,
+        defaulted,
+        nodes: node_domains,
+    } = checked!(lowerer, unified);
     for (node, domain) in lowerer.nodes.iter_mut().zip(node_domains) {
         node.domain = domain;
         // A sync read in another domain than its memory has no
@@ -2307,7 +2444,15 @@ fn lower<'a>(
         }
     }
     lowerer.resolve_assertion_domains();
-    let pending = lowerer.elaborate_pending(&inferred);
+    let pending = lowerer.elaborate_pending(&inferred, &defaulted);
+    // An instance that takes its default domain nowhere is named without one.
+    let free = signature.domain.is_none() && pending.is_ok() && !lowerer.takes_default.get();
+    if free && lowerer.params.has_default() {
+        let plain = lowerer.params.without_default();
+        let domains = &lowerer.elaborator.domains;
+        name = plain.mangled(&signature.name.value, domains);
+        lowerer.written = plain.written(&signature.name.value, domains);
+    }
     if facts::recording() {
         lowerer.record_facts();
     }
@@ -2428,21 +2573,23 @@ fn lower<'a>(
             return Err(failure);
         }
         elaborator.errors.push(failure);
-        return Ok(Lowered {
+        return Ok(Some(Lowered {
             module: placeholder,
             signature: ports,
             sourced: Vec::new(),
             ports: Vec::new(),
             broken: true,
-        });
+            free: false,
+        }));
     }
-    Ok(Lowered {
+    Ok(Some(Lowered {
         module,
         signature: ports,
         sourced,
         ports: flattened_names,
         broken: false,
-    })
+        free,
+    }))
 }
 
 /// What naming a module in Verilog needs to know about it.
@@ -2468,6 +2615,8 @@ struct Lowered {
     /// Whether it has an error, or an instance that has one. Its module
     /// then has no body.
     broken: bool,
+    /// Whether its signature gives no default domain and it takes none.
+    free: bool,
 }
 
 /// The name of the signal `name` is a part of: `s` for `s.valid` or `s[1]`.
@@ -2632,13 +2781,13 @@ fn item_outputs(item: &ast::ModuleItem) -> Vec<&ast::Port> {
 /// The ports of an instance of `item`, from its signature and body
 /// constants alone, with interface ports flattened. `names` sees the
 /// instance's parameters and constants, and `variables` stand for its
-/// domain parameters still to infer. Only an `external` item, an extern
+/// domain parameters and default domain still to infer. Only an `external` item, an extern
 /// module, has `clock` and `reset` ports. The errors of the module's
 /// constants are added to `errors`.
 fn module_ports(
     item: &ast::ModuleItem,
     names: Names,
-    variables: &[(Symbol, Var)],
+    variables: &[(Open, Var)],
     pipeline: Option<&ast::PipelineItem>,
     external: bool,
     errors: &mut Vec<ElabError>,
@@ -2652,7 +2801,9 @@ fn module_ports(
     }
 
     let domain = |name: &ast::Ident| {
-        let variable = variables.iter().find(|(param, _)| *param == name.value);
+        let variable = variables
+            .iter()
+            .find(|(open, _)| matches!(open, Open::Param(param) if *param == name.value));
         match variable {
             Some(&(_, var)) => Ok(Term::Var(var)),
             None => names.domain(name).map(Term::Domain),
@@ -2660,7 +2811,15 @@ fn module_ports(
     };
     let default = match &item.signature.domain {
         Some(name) => domain(name)?,
-        None => Term::Domain(SYS),
+        None => match variables.iter().find(|(open, _)| *open == Open::Default) {
+            Some(&(_, var)) => Term::Var(var),
+            None => Term::Domain(names.params.default_domain()),
+        },
+    };
+    let takes_default = Cell::new(false);
+    let take_default = || {
+        takes_default.set(true);
+        default
     };
 
     let mut inputs = Vec::new();
@@ -2688,7 +2847,7 @@ fn module_ports(
                     }
                     let domain = match written {
                         Some(written) => domain(written)?,
-                        None => default,
+                        None => take_default(),
                     };
                     clocks.push(SignatureClock {
                         name: port.name.value.clone(),
@@ -2740,7 +2899,7 @@ fn module_ports(
         {
             let port_domain = match written {
                 Some(written) => domain(written)?,
-                None => default,
+                None => take_default(),
             };
             let renamed = PortNames::read(&port.attributes, Ty::Bool, names)?;
             let (name, at) = renamed
@@ -2767,7 +2926,7 @@ fn module_ports(
         }
         let (ty, port_domain) = match &port.ty.kind {
             ast::TypeKind::Domain { ty, domain: name } => (ty.as_ref(), domain(name)?),
-            _ => (&port.ty, default),
+            _ => (&port.ty, take_default()),
         };
         let (ty, domains) = port_type(ty, names, &domain)?;
         if pipeline.is_some() && ty.is_interface() {
@@ -2826,6 +2985,7 @@ fn module_ports(
         inouts,
         ports,
         latency,
+        takes_default: takes_default.get(),
     })
 }
 
@@ -2869,6 +3029,12 @@ fn is_next(field: &ast::FieldName) -> bool {
 }
 
 impl<'a> Lowerer<'a, '_> {
+    /// The module's default domain, for something that is in it.
+    fn default_domain(&self) -> DomainId {
+        self.takes_default.set(true);
+        self.domain
+    }
+
     /// Adds a node. In a pipeline, its operands are first aligned to its stage.
     fn push(&mut self, kind: NodeKind, width: u32, span: Span) -> NodeId {
         let (kind, stage) = self.align_operands(kind);
@@ -4138,6 +4304,7 @@ mod tests {
     mod comptime;
     mod comptime_methods;
     mod comptime_values;
+    mod default_domain;
     mod diagnostics;
     mod domain;
     mod extern_modules;

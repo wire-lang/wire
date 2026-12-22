@@ -276,9 +276,10 @@ impl<'a> Lowerer<'a, '_> {
             _ => source.name.clone(),
         };
         let iteration = source.iteration.clone();
+        let domain = self.default_domain();
         let register = self.push(
             NodeKind::Reg {
-                domain: self.domain,
+                domain,
                 init: None,
                 next: previous,
                 reset: None,

@@ -12,7 +12,7 @@ use crate::source::Span;
 
 use super::aggregate::TypeItems;
 use super::comptime::{BODY, Comptime, Names, require_argument, require_value};
-use super::domain::Domains;
+use super::domain::{Domains, SYS};
 use super::error::{ElabError, ElabErrorKind, ElabResult, GenericProblem, error};
 use super::function::resolve_function;
 use super::types::{Ty, lower_port_type, lower_type};
@@ -64,14 +64,33 @@ impl Bound {
 
 /// The generic parameters of one instance, in declaration order.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
-pub(super) struct Params(Vec<(Symbol, Bound)>);
+pub(super) struct Params {
+    list: Vec<(Symbol, Bound)>,
+    /// The default domain bound for an instance of a module whose
+    /// signature gives none. `None` when the signature gives one, and when
+    /// the bound domain is `Sys`, so such an instance is the one a module
+    /// that writes `@Sys` has.
+    default: Option<Bound>,
+}
 
 /// The parameters of a scope outside any generic item.
-pub(super) static NO_PARAMS: Params = Params(Vec::new());
+pub(super) static NO_PARAMS: Params = Params {
+    list: Vec::new(),
+    default: None,
+};
+
+/// A domain of an instance that its connections determine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Open {
+    /// A domain parameter.
+    Param(Symbol),
+    /// The default domain of a module whose signature gives none.
+    Default,
+}
 
 impl Params {
     fn get(&self, name: &Symbol) -> Option<&Bound> {
-        self.0
+        self.list
             .iter()
             .find(|(param, _)| param == name)
             .map(|(_, bound)| bound)
@@ -110,21 +129,33 @@ impl Params {
 
     /// The bound values in declaration order.
     pub(super) fn bounds(&self) -> impl Iterator<Item = &Bound> {
-        self.0.iter().map(|(_, bound)| bound)
+        self.list.iter().map(|(_, bound)| bound)
     }
 
-    /// The domain parameters still to infer, in declaration order.
-    pub(super) fn inferred(&self) -> impl Iterator<Item = &Symbol> {
-        self.0
+    /// The domains still to infer: the domain parameters in declaration
+    /// order, then the default domain.
+    pub(super) fn inferred(&self) -> impl Iterator<Item = Open> {
+        let params = self
+            .list
             .iter()
             .filter(|(_, bound)| *bound == Bound::Inferred)
-            .map(|(param, _)| param)
+            .map(|(param, _)| Open::Param(param.clone()));
+        let default = (self.default == Some(Bound::Inferred)).then_some(Open::Default);
+        params.chain(default)
     }
 
-    /// Binds inferred domain parameter `param` to `domain`.
-    pub(super) fn infer(&mut self, param: &Symbol, domain: DomainId) {
+    /// Binds the inferred domain `open` to `domain`.
+    pub(super) fn infer(&mut self, open: &Open, domain: DomainId) {
+        let param = match open {
+            Open::Param(param) => param,
+            Open::Default => {
+                debug_assert_eq!(self.default, Some(Bound::Inferred));
+                self.default = (domain != SYS).then_some(Bound::Domain(domain));
+                return;
+            }
+        };
         let bound = self
-            .0
+            .list
             .iter_mut()
             .find(|(name, _)| name == param)
             .map(|(_, bound)| bound)
@@ -133,9 +164,47 @@ impl Params {
         *bound = Bound::Domain(domain);
     }
 
-    /// `Name::<8, u<4>, Board>`, a module or function as it is called.
+    /// Leaves the default domain to the instance's connections.
+    pub(super) fn infer_default(&mut self) {
+        self.default = Some(Bound::Inferred);
+    }
+
+    /// Binds the default domain to `domain`.
+    pub(super) fn bind_default(&mut self, domain: DomainId) {
+        self.default = (domain != SYS).then_some(Bound::Domain(domain));
+    }
+
+    /// Whether a default domain is bound or left to inference.
+    pub(super) fn has_default(&self) -> bool {
+        self.default.is_some()
+    }
+
+    /// These parameters without a default domain.
+    pub(super) fn without_default(&self) -> Self {
+        Self {
+            list: self.list.clone(),
+            default: None,
+        }
+    }
+
+    /// The default domain of a module whose signature gives none, once it is bound.
+    pub(super) fn default_domain(&self) -> DomainId {
+        match self.default {
+            Some(Bound::Domain(domain)) => domain,
+            _ => SYS,
+        }
+    }
+
+    /// `Name::<8, u<4>, Board>`, a module or function as it is called. A
+    /// bound default domain follows: `Name::<8> @Pixel`.
     pub(super) fn written(&self, name: &Symbol, domains: &Domains) -> Symbol {
-        self.listed(name, "::<", domains)
+        let listed = self.listed(name, "::<", domains);
+        match &self.default {
+            Some(Bound::Domain(domain)) => {
+                Symbol::from(format!("{listed} @{}", domains.get(*domain).name).as_str())
+            }
+            _ => listed,
+        }
     }
 
     /// `Name<8, u<4>>`, a struct or enum as a type is written.
@@ -146,7 +215,7 @@ impl Params {
     /// `Name<8, u<4>>`, an interface as messages name it: without its domain arguments.
     pub(super) fn interface_name(&self, name: &Symbol, domains: &Domains) -> Symbol {
         let arguments: Vec<String> = self
-            .0
+            .list
             .iter()
             .filter(|(_, bound)| !matches!(bound, Bound::Domain(_) | Bound::Inferred))
             .map(|(_, bound)| bound.written(domains))
@@ -160,27 +229,30 @@ impl Params {
     /// Domain arguments still to infer are left out at the end and `_` elsewhere.
     fn listed(&self, name: &Symbol, open: &str, domains: &Domains) -> Symbol {
         let known = self
-            .0
+            .list
             .iter()
             .rposition(|(_, bound)| *bound != Bound::Inferred)
             .map_or(0, |last| last + 1);
         if known == 0 {
             return name.clone();
         }
-        let arguments: Vec<String> = self.0[..known]
+        let arguments: Vec<String> = self.list[..known]
             .iter()
             .map(|(_, bound)| bound.written(domains))
             .collect();
         Symbol::from(format!("{name}{open}{}>", arguments.join(", ")).as_str())
     }
 
-    /// `Name__W_8__T_u4__D_Board`, a module instance's Verilog name. One
-    /// longer than `MAX_MANGLED_NAME` is `Name__h` and the hash of that
-    /// name.
+    /// `Name__W_8__T_u4__D_Board`, a module instance's Verilog name. A
+    /// bound default domain comes last, as `__domain_Pixel`. One longer
+    /// than `MAX_MANGLED_NAME` is `Name__h` and the hash of that name.
     pub(super) fn mangled(&self, name: &Symbol, domains: &Domains) -> Symbol {
         let mut mangled = name.to_string();
-        for (param, bound) in &self.0 {
+        for (param, bound) in &self.list {
             write!(mangled, "__{param}_{}", bound.mangled(domains)).unwrap();
+        }
+        if let Some(bound) = &self.default {
+            write!(mangled, "__domain_{}", bound.mangled(domains)).unwrap();
         }
         if mangled.len() > MAX_MANGLED_NAME {
             mangled = format!("{name}__h{:016x}", name_hash(mangled.as_bytes()));
@@ -191,7 +263,7 @@ impl Params {
     /// `4Name_8_u4`, a struct or enum's name in a Verilog name.
     pub(super) fn type_mangled(&self, name: &Symbol, domains: &Domains) -> Symbol {
         let mut mangled = format!("{}{name}", name.as_str().len());
-        for (_, bound) in &self.0 {
+        for (_, bound) in &self.list {
             write!(mangled, "_{}", bound.mangled(domains)).unwrap();
         }
         Symbol::from(mangled.as_str())
@@ -834,7 +906,7 @@ impl<'g> Partial<'g> {
                     }
                     (_, bound, _) => bound,
                 };
-                params.0.push((name.value.clone(), bound));
+                params.list.push((name.value.clone(), bound));
                 continue;
             }
 
@@ -885,7 +957,7 @@ impl<'g> Partial<'g> {
                     Bound::Type(ty.map_err(trace)?)
                 }
             };
-            params.0.push((name.value.clone(), bound));
+            params.list.push((name.value.clone(), bound));
         }
         Ok(params)
     }

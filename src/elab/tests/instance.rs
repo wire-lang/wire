@@ -297,7 +297,13 @@ fn unnamed_instances_read_as_their_module() {
         .iter()
         .map(|(_, label)| label.as_str())
         .collect();
-    assert_eq!(labels, ["`Counter.en` is in domain `Sys`"]);
+    assert_eq!(
+        labels,
+        [
+            "`Counter.en` is in domain `Sys`",
+            "the domain of `Counter` inferred as `Sys` here"
+        ]
+    );
 }
 
 #[test]
@@ -312,7 +318,13 @@ fn named_instances_read_as_their_name() {
         .iter()
         .map(|(_, label)| label.as_str())
         .collect();
-    assert_eq!(labels, ["`ctr.en` is in domain `Sys`"]);
+    assert_eq!(
+        labels,
+        [
+            "`ctr.en` is in domain `Sys`",
+            "the domain of `Counter` inferred as `Sys` here"
+        ]
+    );
 }
 
 #[test]

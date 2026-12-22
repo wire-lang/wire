@@ -1659,6 +1659,39 @@ pub(crate) mod tests {
 
     #[test]
     #[ignore = "needs Verilator 5"]
+    fn modules_without_a_domain_match_verilator() {
+        differential(
+            "domain Fast { clock: fclk, reset: frst sync high, period_ps: 5_000 }
+
+            module Counter(en: bool) -> (count: u<3>) {
+                reg c: u<3> = 0;
+                c.next = if en { c +% 1 } else { c };
+                count = c;
+            }
+
+            module Pair(en: bool) -> (sum: u<4>) {
+                let first = Counter(en);
+                let second = Counter(!en);
+                sum = first.count + second.count;
+            }
+
+            pipeline double(x: u<4>) -> u<5> latency 1 {
+                let y = x + x;
+                stage;
+                y
+            }
+
+            #[top]
+            module Top(en: bool, fast_en: bool @Fast) -> (slow: u<5>, fast: u<5> @Fast) {
+                slow = double(Pair(en).sum);
+                fast = double(Pair(fast_en).sum);
+            }",
+            500,
+        );
+    }
+
+    #[test]
+    #[ignore = "needs Verilator 5"]
     fn generate_matches_verilator() {
         differential(
             "module Shift<const N: uint>(d: u<8>) -> (q: u<8>) {

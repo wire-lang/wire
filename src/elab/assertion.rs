@@ -170,7 +170,10 @@ impl Lowerer<'_, '_> {
             let domain = nodes
                 .filter_map(|node| self.nodes[node.0 as usize].domain)
                 .next();
-            assertion.domain = domain.unwrap_or(self.domain);
+            assertion.domain = domain.unwrap_or_else(|| {
+                self.takes_default.set(true);
+                self.domain
+            });
         }
     }
 }
