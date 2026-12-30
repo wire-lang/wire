@@ -1134,23 +1134,29 @@ fn elaborate(
     let own = roots.iter().zip(&guessed).filter(|(_, guessed)| !**guessed);
     let used = roots.iter().zip(&guessed).filter(|(_, guessed)| **guessed);
     let mut top = None;
+    let mut placed: Option<HashSet<Symbol>> = None;
     for (key, &probe) in own.chain(used) {
-        // A probed module is instantiated too, by a module with an error.
-        let ids = elaborator.ids.keys();
-        let mut instantiated = ids.chain(&elaborator.failed).chain(&elaborator.probed);
-        if instantiated.any(|(item, _)| item == key) {
-            continue;
-        }
+        // What reads the signals of a module that one of `own` instantiated
+        // is known from there, and a probe doesn't find it.
+        let placed = probe && {
+            let placed = placed.get_or_insert_with(|| {
+                let instances = elaborator.instances();
+                instances.map(|(item, _)| item.clone()).collect()
+            });
+            placed.contains(key)
+        };
+        let usage = placed.then(|| std::mem::take(&mut elaborator.usage));
         let item = *elaborator.items.get(key).expect("a top is a module");
         match elaborator.instantiate_top(key, item, request, probe) {
             Ok(id) => top = id.or(top),
             Err(failure) if failure.kind == ElabErrorKind::Reported => {}
             Err(failure) => elaborator.errors.push(failure),
         }
+        if let Some(usage) = usage {
+            elaborator.usage = usage;
+        }
     }
-    let ids = elaborator.ids.keys();
-    let ids = ids.chain(&elaborator.failed).chain(&elaborator.probed);
-    reached.extend(ids.map(|(key, _)| key.clone()));
+    reached.extend(elaborator.instances().map(|(key, _)| key.clone()));
     *usage = std::mem::take(&mut elaborator.usage);
 
     if let (Choice::Top(..) | Choice::Test(_), Some(top)) = (choice, top)
@@ -1565,9 +1571,15 @@ fn invalid_attribute_arguments(attribute: &ast::Attribute, expected: &'static st
 }
 
 impl<'a> Elaborator<'a> {
+    /// Every instance so far, those with an error and those only probed included.
+    fn instances(&self) -> impl Iterator<Item = &(Symbol, Params)> {
+        self.ids.keys().chain(&self.failed).chain(&self.probed)
+    }
+
     /// The top module, with every generic parameter at its default but
     /// those `request` gives arguments for. Those are written in the root
-    /// package's file.
+    /// package's file. With `probe`, one already instantiated with these
+    /// arguments, in whatever default domain, is not elaborated again.
     fn instantiate_top(
         &mut self,
         key: &Symbol,
@@ -1603,6 +1615,12 @@ impl<'a> Elaborator<'a> {
                     .with_label(failure.span, "the parameter"),
                 _ => failure,
             })?;
+        let plain = params.without_default();
+        let same =
+            |(item, params): &(Symbol, Params)| item == key && params.without_default() == plain;
+        if probe && self.instances().any(same) {
+            return Ok(None);
+        }
         self.instantiate(key.clone(), item, params, budget, None, probe)
     }
 

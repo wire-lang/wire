@@ -449,3 +449,57 @@ fn types_nothing_uses_are_checked() {
         module Top(a: P) -> (y: P) { y = a; }";
     assert_eq!(errors(used), found(&[("UnknownName", "Missing")]));
 }
+
+#[test]
+fn an_unreached_module_is_checked_at_its_defaults_in_any_order() {
+    let top = "#[top] module Top(a: u<4>) -> (y: u<4>) @Sys { y = a; }";
+    let inner = "module Inner<const N: uint = 9>(a: u<N>) -> (y: u<8>) @Sys { y = a; }";
+    let outer = "module Outer(a: u<8>) -> (y: u<8>) @Sys { y = Inner::<8>(a); }";
+    let expected = found(&[("TypeMismatch", "a")]);
+    assert_eq!(errors(&format!("{top} {inner} {outer}")), expected);
+    assert_eq!(errors(&format!("{top} {outer} {inner}")), expected);
+
+    // The same for modules in a domain that is a guess.
+    let inner = inner.replace(" @Sys", "");
+    let outer = outer.replace(" @Sys", "");
+    let used = "module Used<const B: bool = false>(a: u<8>) -> (y: u<8>) { if B { y = Outer(a); } else { y = a; } }";
+    assert_eq!(errors(&format!("{top} {inner} {outer} {used}")), expected);
+    assert_eq!(errors(&format!("{top} {used} {outer} {inner}")), expected);
+}
+
+#[test]
+fn a_module_without_a_domain_is_checked_at_its_defaults_too() {
+    let source = |narrow: &str| {
+        format!(
+            "domain A {{ clock: aclk, reset: none }}
+            #[top] module Top(a: u<4>) -> (y: u<4>) @Sys {{ y = a; }}
+            module Inner<const N: uint = {narrow}>(a: u<N>, idle: bool) -> (y: u<8>) {{ y = a; }}
+            module Outer(a: u<8>) -> (y: u<8>) @A {{ y = Inner::<8>(a, true); }}"
+        )
+    };
+    assert_eq!(errors(&source("9")), found(&[("TypeMismatch", "a")]));
+    assert_eq!(errors(&source("8")), []);
+
+    // The check at the defaults hides no warning.
+    let sources = |text| {
+        [Source {
+            package: Vec::new(),
+            id: SourceId::new(0),
+            text,
+            directory: std::path::PathBuf::new(),
+            file: Symbol::from(""),
+        }]
+    };
+    let same = source("8");
+    let wide = source("4").replace("(y: u<8>) { y = a; }", "(y: u<8>) { y = a as u<8>; }");
+    for text in [&same, &wide] {
+        let checked = check_sources(&sources(text), None, None);
+        assert!(checked.errors.is_empty(), "{:?}", checked.errors);
+        let warnings: Vec<&str> = checked
+            .warnings
+            .iter()
+            .map(|warning| warning.message.as_str())
+            .collect();
+        assert_eq!(warnings, ["input `idle` is never read"]);
+    }
+}
