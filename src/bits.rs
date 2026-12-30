@@ -1,23 +1,24 @@
 //! Fixed-width bit vectors.
 
 use std::cmp::Ordering;
+use std::iter::repeat_n;
 
 use num_bigint::{BigInt, BigUint, Sign};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 /// `width` bits, least significant word first.
 /// Bits above `width` are always zero, so equal values have equal words.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Bits {
     width: u32,
-    words: SmallVec<[u64; 2]>,
+    words: SmallVec<u64, 2>,
 }
 
 impl Bits {
     pub fn zero(width: u32) -> Self {
         Self {
             width,
-            words: smallvec![0; word_count(width)],
+            words: repeat_n(0, word_count(width)).collect(),
         }
     }
 
@@ -56,7 +57,7 @@ impl Bits {
         assert_eq!(words.len(), word_count(width), "{width} bits");
         Self {
             width,
-            words: SmallVec::from_slice(words),
+            words: SmallVec::from(words),
         }
         .masked()
     }
@@ -176,7 +177,7 @@ impl Bits {
     pub fn mul(&self, other: &Self) -> Self {
         debug_assert_eq!(self.width, other.width);
         let count = self.words.len();
-        let mut words: SmallVec<[u64; 2]> = smallvec![0; count];
+        let mut words: SmallVec<u64, 2> = repeat_n(0, count).collect();
         for (i, &a) in self.words.iter().enumerate() {
             let mut carry = 0u128;
             for (j, &b) in other.words.iter().enumerate().take(count - i) {

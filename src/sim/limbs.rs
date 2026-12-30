@@ -222,6 +222,6 @@ pub fn repeat(dst: &mut [u64], src: &[u64], from: u32, to: u32) {
 /// padding above `width`, now at the bottom, dropped.
 pub fn reverse(dst: &mut [u64], src: &[u64], width: u32) {
     let padded = src.len() as u32 * 64;
-    let mirrored: SmallVec<[u64; 4]> = src.iter().rev().map(|word| word.reverse_bits()).collect();
+    let mirrored: SmallVec<u64, 4> = src.iter().rev().map(|word| word.reverse_bits()).collect();
     slice(dst, &mirrored, padded - width, width);
 }

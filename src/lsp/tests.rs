@@ -14,7 +14,7 @@ mod actions;
 mod navigation;
 
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
-use lsp_types::{NumberOrString, Position, PublishDiagnosticsParams, Url};
+use lsp_types::{NumberOrString, Position, PublishDiagnosticsParams, Uri};
 
 /// A client that expands snippets.
 const CLIENT: Completing = Completing {
@@ -1607,7 +1607,11 @@ fn serve() -> (Connection, std::thread::JoinHandle<()>) {
     (client, serving)
 }
 
-fn open(client: &Connection, uri: &Url, text: &str) {
+fn file_uri(path: impl AsRef<Path>) -> Uri {
+    super::uri::from_path(path.as_ref()).unwrap()
+}
+
+fn open(client: &Connection, uri: &Uri, text: &str) {
     notify(
         client,
         "textDocument/didOpen",
@@ -1617,7 +1621,7 @@ fn open(client: &Connection, uri: &Url, text: &str) {
     );
 }
 
-fn change(client: &Connection, uri: &Url, version: i32, text: &str) {
+fn change(client: &Connection, uri: &Uri, version: i32, text: &str) {
     notify(
         client,
         "textDocument/didChange",
@@ -1631,7 +1635,7 @@ fn change(client: &Connection, uri: &Url, version: i32, text: &str) {
 fn hover_at(
     client: &Connection,
     id: i32,
-    uri: &Url,
+    uri: &Uri,
     position: serde_json::Value,
 ) -> (String, Vec<PublishDiagnosticsParams>) {
     let (hover, published) = request(
@@ -1654,9 +1658,66 @@ fn stop(client: &Connection, id: i32, serving: std::thread::JoinHandle<()>) {
 }
 
 #[test]
+fn paths_survive_as_uris() {
+    for path in [
+        "/chip/top.wire",
+        "/a b/[c]|d^/\u{e9}%20#?.wire",
+        "/a:b@c!$&'()*+,;=~.wire",
+    ] {
+        let uri = file_uri(path);
+        assert_eq!(super::uri::to_path(&uri), Some(PathBuf::from(path)));
+    }
+    let untitled: Uri = "untitled:Untitled-1".parse().unwrap();
+    assert_eq!(super::uri::to_path(&untitled), None);
+}
+
+#[test]
+fn uris_with_unescaped_characters_are_accepted() {
+    let mut params = serde_json::json!({
+        "rootUri": "file:///a[b]",
+        "workspaceFolders": [{ "uri": "file:///a|b", "name": "file:///a[b]" }],
+        "textDocument": { "uri": "file:///a%20b/c.wire", "text": "file:///a[b]" },
+    });
+    super::uri::escape(&mut params);
+    assert_eq!(
+        params,
+        serde_json::json!({
+            "rootUri": "file:///a%5Bb%5D",
+            "workspaceFolders": [{ "uri": "file:///a%7Cb", "name": "file:///a[b]" }],
+            "textDocument": { "uri": "file:///a%20b/c.wire", "text": "file:///a[b]" },
+        })
+    );
+
+    let text = "#[top]\nmodule Top(a: bool) -> (b: bool) {\n    b = c;\n}\n";
+    let raw = "file:///virtual/[\u{e9}] x/top.wire";
+    let (client, serving) = serve();
+    notify(
+        &client,
+        "textDocument/didOpen",
+        serde_json::json!({ "textDocument": {
+            "uri": raw, "languageId": "wire", "version": 1, "text": text,
+        }}),
+    );
+    let (hover, published) = request(
+        &client,
+        1,
+        "textDocument/hover",
+        serde_json::json!({
+            "textDocument": { "uri": raw },
+            "position": position_after(text, "Top(", 0),
+        }),
+    );
+    assert!(!hover.is_null());
+    assert_eq!(published.len(), 1);
+    assert_eq!(published[0].uri, file_uri("/virtual/[\u{e9}] x/top.wire"));
+    assert_eq!(published[0].diagnostics.len(), 1);
+    stop(&client, 2, serving);
+}
+
+#[test]
 fn a_document_that_moves_into_a_spool_leaves_no_diagnostics_behind() {
     let root = scratch("moves");
-    let uri = Url::from_file_path(root.join("src/root.wire")).unwrap();
+    let uri = file_uri(root.join("src/root.wire"));
     let broken = "#[top]\nmodule Top(a: bool) -> (b: bool) {\n    b = c;\n}\n";
     let (client, serving) = serve();
 
@@ -1685,8 +1746,8 @@ fn a_document_that_moves_into_a_spool_leaves_no_diagnostics_behind() {
 #[test]
 fn requests_in_std_follow_the_program_changed_last() {
     let root = scratch("library");
-    let narrow = Url::from_file_path(root.join("narrow.wire")).unwrap();
-    let wide = Url::from_file_path(root.join("wide.wire")).unwrap();
+    let narrow = file_uri(root.join("narrow.wire"));
+    let wide = file_uri(root.join("wide.wire"));
     let top = |width: u32| {
         format!(
             "#[top]\nmodule Top(a: u<{width}>) -> (b: u<{width}>) {{\n    b = delay::<1>(a);\n}}\n"
@@ -1705,8 +1766,8 @@ fn requests_in_std_follow_the_program_changed_last() {
             "position": position_after(&top(8), "del", 0),
         }),
     );
-    let library: Url = serde_json::from_value(definition["uri"].clone()).unwrap();
-    let path = library.to_file_path().unwrap();
+    let library: Uri = serde_json::from_value(definition["uri"].clone()).unwrap();
+    let path = super::uri::to_path(&library).unwrap();
     let text = fs::read_to_string(&path).unwrap();
     let stages = position_after(&text, "reg sta", 0);
 
@@ -1811,7 +1872,7 @@ fn request(
     loop {
         match client.receiver.recv().unwrap() {
             Message::Response(response) if response.id == RequestId::from(id) => {
-                return (response.result.unwrap(), published);
+                return (response.response_result.unwrap(), published);
             }
             Message::Notification(notification) => {
                 published.push(serde_json::from_value(notification.params).unwrap());
@@ -1834,7 +1895,10 @@ fn request_error(
     loop {
         match client.receiver.recv().unwrap() {
             Message::Response(response) if response.id == RequestId::from(id) => {
-                return (response.error.expect("an error").message, published);
+                return (
+                    response.response_result.expect_err("an error").message,
+                    published,
+                );
             }
             Message::Notification(notification) => {
                 published.push(serde_json::from_value(notification.params).unwrap());
@@ -1871,7 +1935,7 @@ fn the_server_sends_templates_edits_and_documentation() {
                 .unwrap()
         })
     });
-    let uri = Url::from_file_path("/virtual/top.wire").unwrap();
+    let uri = file_uri("/virtual/top.wire");
     let typing = PLACES.replace("    c.next = c;", "    c.next = c;\n    re");
     notify(
         &client,
@@ -1976,7 +2040,7 @@ fn the_server_answers_from_the_last_analysis_that_parsed() {
                 .unwrap()
         })
     });
-    let uri = Url::from_file_path("/virtual/top.wire").unwrap();
+    let uri = file_uri("/virtual/top.wire");
     notify(
         &client,
         "textDocument/didOpen",
@@ -2097,7 +2161,7 @@ fn the_server_answers_from_the_last_analysis_that_parsed() {
 
 #[test]
 fn diagnostics_of_the_last_analysis_that_parsed_stay_while_typing() {
-    let uri = Url::from_file_path("/virtual/typing.wire").unwrap();
+    let uri = file_uri("/virtual/typing.wire");
     let parsed = "\
 #[top]
 module Top(a: bool) -> (b: bool) {
@@ -2365,7 +2429,7 @@ fn differences_fall_on_characters() {
 #[test]
 fn formatting_replaces_only_what_changes() {
     let root = scratch("formatting");
-    let uri = Url::from_file_path(root.join("main.wire")).unwrap();
+    let uri = file_uri(root.join("main.wire"));
     let text = "// \u{e9}\u{1f600}\nconst A: uint = 1;\nconst  B: uint =2;\n";
     let (client, serving) = serve();
     open(&client, &uri, text);

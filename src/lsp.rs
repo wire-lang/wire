@@ -14,6 +14,7 @@ mod symbols;
 #[cfg(test)]
 mod tests;
 mod text;
+mod uri;
 
 use std::cell::OnceCell;
 use std::collections::hash_map::DefaultHasher;
@@ -48,7 +49,7 @@ use lsp_types::{
     PositionEncodingKind, PrepareRenameResponse, PublishDiagnosticsParams, Range, ReferenceParams,
     RenameOptions, RenameParams, ServerCapabilities, SignatureHelp, SignatureHelpOptions,
     SignatureHelpParams, SignatureInformation, SymbolInformation, SymbolKind,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Url,
+    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind, TextEdit, Uri,
     WorkspaceEdit, WorkspaceSymbolParams, WorkspaceSymbolResponse,
 };
 
@@ -66,7 +67,8 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Serves the protocol on standard input and output until the client exits.
 pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let (connection, threads) = Connection::stdio();
-    let (id, params) = connection.initialize_start()?;
+    let (id, mut params) = connection.initialize_start()?;
+    uri::escape(&mut params);
     let no_active_parameter = params
         .pointer("/capabilities/textDocument/signatureHelp/signatureInformation/noActiveParameterSupport")
         .and_then(serde_json::Value::as_bool)
@@ -95,9 +97,9 @@ pub fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let folders: Vec<PathBuf> = match &params.workspace_folders {
         Some(folders) => folders
             .iter()
-            .filter_map(|folder| file_path(&folder.uri))
+            .filter_map(|folder| uri::to_path(&folder.uri))
             .collect(),
-        None => params.root_uri.iter().filter_map(file_path).collect(),
+        None => params.root_uri.iter().filter_map(uri::to_path).collect(),
     };
     let refresh_hints = params
         .capabilities
@@ -250,15 +252,19 @@ impl<'c> Server<'c> {
                 },
             };
             match message {
-                Message::Request(request) => {
+                Message::Request(mut request) => {
                     if self.connection.handle_shutdown(&request)? {
                         return Ok(());
                     }
                     self.analyze()?;
+                    uri::escape(&mut request.params);
                     let response = self.respond(request);
                     self.connection.sender.send(response.into())?;
                 }
-                Message::Notification(notification) => self.notified(notification),
+                Message::Notification(mut notification) => {
+                    uri::escape(&mut notification.params);
+                    self.notified(notification);
+                }
                 Message::Response(_) => {}
             }
         }
@@ -272,7 +278,7 @@ impl<'c> Server<'c> {
                 ) else {
                     return;
                 };
-                if let Some(path) = file_path(&params.text_document.uri) {
+                if let Some(path) = uri::to_path(&params.text_document.uri) {
                     self.changed(path, Some(params.text_document.text));
                 }
             }
@@ -287,7 +293,7 @@ impl<'c> Server<'c> {
                     .into_iter()
                     .last()
                     .map(|change| change.text);
-                if let (Some(path), Some(text)) = (file_path(&params.text_document.uri), text) {
+                if let (Some(path), Some(text)) = (uri::to_path(&params.text_document.uri), text) {
                     self.changed(path, Some(text));
                 }
             }
@@ -297,7 +303,7 @@ impl<'c> Server<'c> {
                 ) else {
                     return;
                 };
-                if let Some(path) = file_path(&params.text_document.uri) {
+                if let Some(path) = uri::to_path(&params.text_document.uri) {
                     self.changed(path, None);
                 }
             }
@@ -436,7 +442,7 @@ impl<'c> Server<'c> {
                 })
             })
             .collect::<Vec<_>>();
-        let path = location.uri.to_file_path().unwrap_or_default();
+        let path = uri::to_path(&location.uri).unwrap_or_default();
         let diagnostic = LspDiagnostic {
             range: location.range,
             severity: Some(match diagnostic.is_error() {
@@ -463,7 +469,7 @@ impl<'c> Server<'c> {
             .map(|path| (path.clone(), Vec::new()))
             .collect::<Vec<_>>();
         for (path, diagnostics) in diagnostics.into_iter().chain(cleared) {
-            let Ok(uri) = Url::from_file_path(&path) else {
+            let Some(uri) = uri::from_path(&path) else {
                 continue;
             };
             let params = PublishDiagnosticsParams::new(uri, diagnostics, None);
@@ -497,7 +503,7 @@ impl<'c> Server<'c> {
                 let mut response =
                     self.reply::<SignatureHelpRequest>(request, Self::signature_help);
                 if self.no_active_parameter
-                    && let Some(result) = &mut response.result
+                    && let Ok(result) = &mut response.response_result
                 {
                     no_active_parameter(result);
                 }
@@ -558,10 +564,10 @@ impl<'c> Server<'c> {
     /// offset of `position`: the latest, which must have parsed and resolved.
     fn renaming(
         &self,
-        uri: &Url,
+        uri: &Uri,
         position: Position,
     ) -> Result<(&Analysis, SourceId, u32), String> {
-        let path = file_path(uri).ok_or_else(|| "the document is not a file".to_owned())?;
+        let path = uri::to_path(uri).ok_or_else(|| "the document is not a file".to_owned())?;
         if self.in_library(&path).is_some() {
             return Err("the standard library is read-only".to_owned());
         }
@@ -603,7 +609,9 @@ impl<'c> Server<'c> {
             self.renaming(&position.text_document.uri, position.position)?;
         let edits = rename::edits(analysis, source, offset, &params.new_name)?;
         rename::check(analysis, &analysis.root, &self.documents, &edits)?;
-        let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
+        // `Uri` hashes and compares by its text, which its cells never change.
+        #[allow(clippy::mutable_key_type)]
+        let mut changes: HashMap<Uri, Vec<TextEdit>> = HashMap::new();
         for (span, text) in edits {
             let location = self
                 .location(analysis, span)
@@ -623,7 +631,7 @@ impl<'c> Server<'c> {
     /// replacement of the text that changes, none if nothing does or the
     /// document does not parse.
     fn format(&self, params: DocumentFormattingParams) -> Option<Vec<TextEdit>> {
-        let path = file_path(&params.text_document.uri)?;
+        let path = uri::to_path(&params.text_document.uri)?;
         let old = self.documents.get(&path)?;
         let new = crate::format::format_source(SourceId::new(0), old).ok()?;
         if new == *old {
@@ -643,7 +651,7 @@ impl<'c> Server<'c> {
     /// and resolved.
     fn code_actions(&self, params: CodeActionParams) -> Option<CodeActionResponse> {
         let uri = params.text_document.uri;
-        let path = file_path(&uri)?;
+        let path = uri::to_path(&uri)?;
         if self.in_library(&path).is_some() {
             return None;
         }
@@ -1011,8 +1019,8 @@ impl<'c> Server<'c> {
 
     /// The analysis that answers a request at `position` in the document
     /// `uri`, and the position in its text.
-    fn view(&self, uri: &Url, position: Position) -> Option<View<'_>> {
-        let path = file_path(uri)?;
+    fn view(&self, uri: &Uri, position: Position) -> Option<View<'_>> {
+        let path = uri::to_path(uri)?;
         if let Some(index) = self.in_library(&path) {
             let analysis = self
                 .recent
@@ -1100,7 +1108,7 @@ impl<'c> Server<'c> {
     fn located(&self, path: &Path, current: &str, start: u32, end: u32) -> Option<Location> {
         let lines = Lines::new(current);
         Some(Location {
-            uri: Url::from_file_path(path).ok()?,
+            uri: uri::from_path(path)?,
             range: Range::new(
                 lines.position(start, self.encoding),
                 lines.position(end, self.encoding),
@@ -1165,12 +1173,6 @@ struct View<'a> {
     /// The text the analysis analyzed.
     analyzed: &'a str,
     text: String,
-}
-
-fn file_path(uri: &Url) -> Option<PathBuf> {
-    (uri.scheme() == "file")
-        .then(|| uri.to_file_path().ok())
-        .flatten()
 }
 
 /// Writes `null` for an active parameter past the last parameter of the

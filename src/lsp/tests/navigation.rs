@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use crate::source::Span;
 
 use lsp_server::Connection;
-use lsp_types::Url;
 
 use super::super::Server;
 use super::super::analysis::{Analysis, Root};
@@ -17,7 +16,7 @@ use super::super::rename;
 use super::super::signature::{self, Help};
 use super::super::symbols::{self, Outline};
 use super::super::text::Encoding;
-use super::{CLIENT, Fixture, find, open, position_after, request, scratch, stop, write};
+use super::{CLIENT, Fixture, file_uri, find, open, position_after, request, scratch, stop, write};
 
 const DESIGN: &str = "\
 /// Counts enabled cycles.
@@ -686,7 +685,7 @@ fn the_server_answers_navigation_requests() {
         [("blocks::Blink".to_owned(), "blocks.wire".to_owned())]
     );
 
-    let uri = Url::from_file_path(root.join("src/root.wire")).unwrap();
+    let uri = file_uri(root.join("src/root.wire"));
     let text = fs::read_to_string(root.join("src/root.wire")).unwrap();
     open(&client, &uri, &text);
     let document = serde_json::json!({ "uri": uri });
@@ -794,7 +793,7 @@ fn the_server_answers_navigation_requests() {
             ),
         ],
     );
-    let lamp = Url::from_file_path(broken.join("src/root.wire")).unwrap();
+    let lamp = file_uri(broken.join("src/root.wire"));
     open(&client, &lamp, "module Top(\n");
     let (symbols, _) = request(
         &client,

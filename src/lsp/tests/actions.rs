@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use super::super::actions::{self, Action};
 use super::super::analysis::{Analysis, Root};
 use super::super::completion::{self, Completion};
-use super::{scratch, write};
+use super::{file_uri, scratch, write};
 
 const ALU: &str = "\
 /// An operation.
@@ -381,7 +381,7 @@ module Top(op: Op) -> (y: bool) {
 #[test]
 fn the_server_answers_code_actions_with_edits() {
     let root = super::scratch("action-server");
-    let uri = lsp_types::Url::from_file_path(root.join("main.wire")).unwrap();
+    let uri = file_uri(root.join("main.wire"));
     let text = "\
 module Inv(a: bool) -> (y: bool) { y = !a; }
 
