@@ -958,6 +958,10 @@ impl Lowerer<'_, '_> {
             };
 
             if let Err((left, right)) = unifier.unify(shared, term, node.span) {
+                // A `#[crossing]` module may call the function.
+                if self.uncalled && is_choice(kind) {
+                    return Ok(Term::None);
+                }
                 let clash = DomainClash::Operands(self.domain_name(left), self.domain_name(right));
                 let mismatch = error(ElabErrorKind::DomainMismatch(clash), node.span)
                     .with_label(

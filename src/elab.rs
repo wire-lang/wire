@@ -69,7 +69,7 @@ use literal::constant;
 use memory::MemorySlot;
 use pipeline::{Pipeline, pipeline_module};
 use types::{Ty, Types, lower_type};
-use unused::{Reads, SignalKind, allows_unused, checked_name, unused_signal};
+use unused::{Reads, Settled, SignalKind, allows_unused, checked_name, unused_signal};
 pub use unused::{Usage, Warning, WarningKind};
 
 /// An output or a value-less `let`: its wire, and where it is driven.
@@ -416,6 +416,8 @@ struct Lowerer<'a, 'd> {
     takes_default: Cell<bool>,
     /// Whether the module is marked `#[crossing]`.
     crossing: bool,
+    /// Whether this is no module but a function checked without a call.
+    uncalled: bool,
     /// Whether the module is a test module.
     test: bool,
     params: Params,
@@ -530,6 +532,7 @@ impl<'a, 'd> Lowerer<'a, 'd> {
             domain,
             takes_default: Cell::new(false),
             crossing,
+            uncalled: false,
             test,
             params,
             written,
@@ -588,8 +591,8 @@ struct Value {
 }
 
 /// Elaborates the program's top module and every module it instantiates.
-/// Adds the key of each item it instantiates to `reached`, and what it
-/// finds read to `usage`.
+/// Adds the key of each item it instantiates or calls to `reached`, and
+/// what it finds read to `usage`.
 pub fn lower_design(
     program: &Program,
     resolver: &Resolver,
@@ -604,8 +607,8 @@ pub fn lower_design(
 }
 
 /// Elaborates test module `test` as the top module, with its settings.
-/// Adds the key of each item it instantiates to `reached`, and what it
-/// finds read to `usage`.
+/// Adds the key of each item it instantiates or calls to `reached`, and
+/// what it finds read to `usage`.
 pub fn lower_test(
     program: &Program,
     resolver: &Resolver,
@@ -620,8 +623,8 @@ pub fn lower_test(
 
 /// Elaborates, as top modules, the modules, pipelines and extern modules of
 /// the spool's own files whose keys are not in `reached` and whose generic
-/// parameters all have defaults. Returns the errors found, and adds what
-/// it finds read to `usage`.
+/// parameters all have defaults, then checks such functions. Returns the
+/// errors found, and adds what it finds read to `usage`.
 pub fn check_unreached(
     program: &Program,
     resolver: &Resolver,
@@ -685,7 +688,7 @@ enum Choice<'r> {
     Test(ItemId),
     /// Each module, pipeline and extern module of the spool's own files
     /// whose key is not in the set and whose generic parameters all have
-    /// defaults. It gives no design.
+    /// defaults, and a check of each such function. It gives no design.
     Unreached(&'r HashSet<Symbol>),
 }
 
@@ -697,7 +700,7 @@ struct Declared<'a> {
 }
 
 /// Elaborates the chosen top modules, and adds the key of each item it
-/// instantiates to `reached`. Returns the design and, for a test, its
+/// instantiates or calls to `reached`. Returns the design and, for a test, its
 /// settings, or every error found.
 fn elaborate(
     program: &Program,
@@ -939,6 +942,16 @@ fn elaborate(
     };
     constants.evaluate_all(names, &mut errors);
 
+    // The functions that neither the constants nor what is in `reached` calls.
+    let uncalled = match choice {
+        Choice::Unreached(reached) => {
+            let mut called = functions.called();
+            called.extend(reached.iter().cloned());
+            uncalled(program, resolver, &called)
+        }
+        Choice::Top(..) | Choice::Test(_) => Vec::new(),
+    };
+
     // The types of the spool's own files that nothing uses are checked too.
     if let Choice::Unreached(_) = choice {
         for (_, info) in resolver.spool_items() {
@@ -1156,7 +1169,15 @@ fn elaborate(
             elaborator.usage = usage;
         }
     }
+    for key in uncalled {
+        // Without generic parameters, every call lowers the same body.
+        let function = elaborator.functions.get(&key).expect("a function's key");
+        if !function.generics.is_empty() || !elaborator.functions.is_called(&key) {
+            elaborator.check_function(&key);
+        }
+    }
     reached.extend(elaborator.instances().map(|(key, _)| key.clone()));
+    reached.extend(elaborator.functions.called());
     *usage = std::mem::take(&mut elaborator.usage);
 
     if let (Choice::Top(..) | Choice::Test(_), Some(top)) = (choice, top)
@@ -1199,14 +1220,35 @@ fn unreached(program: &Program, resolver: &Resolver, reached: &HashSet<Symbol>) 
                 ast::ItemKind::Pipeline(pipeline) => &pipeline.generics,
                 _ => return false,
             };
-            generics.iter().all(|generic| match &generic.kind {
-                ast::GenericParamKind::Type { default, .. } => default.is_some(),
-                ast::GenericParamKind::Const { default, .. } => default.is_some(),
-                ast::GenericParamKind::Domain { .. } => false,
-            })
+            all_defaults(generics)
         })
         .map(|(_, info)| info.key.clone())
         .collect()
+}
+
+/// The keys of the functions of the spool's own files that are not in
+/// `called` and whose generic parameters all have defaults, in declaration
+/// order.
+fn uncalled(program: &Program, resolver: &Resolver, called: &HashSet<Symbol>) -> Vec<Symbol> {
+    resolver
+        .spool_items()
+        .filter(|(_, info)| !called.contains(&info.key))
+        .filter(|(_, info)| {
+            let (file, index) = info.declared();
+            let item = &program.files[file.0 as usize].ast.items[index];
+            matches!(&item.kind, ast::ItemKind::Function(function) if all_defaults(&function.generics))
+        })
+        .map(|(_, info)| info.key.clone())
+        .collect()
+}
+
+/// Whether each of `generics` has a default, which a domain parameter never has.
+fn all_defaults(generics: &[ast::GenericParam]) -> bool {
+    generics.iter().all(|generic| match &generic.kind {
+        ast::GenericParamKind::Type { default, .. } => default.is_some(),
+        ast::GenericParamKind::Const { default, .. } => default.is_some(),
+        ast::GenericParamKind::Domain { .. } => false,
+    })
 }
 
 /// `InvalidTest` for a test module with ports or marked `#[top]` or `#[formal]`.
@@ -1769,7 +1811,7 @@ impl<'a> Elaborator<'a> {
         };
         self.active.pop();
         // An instance that lowers without an error has settled its own.
-        self.usage.settle(mark, None);
+        self.usage.settle(mark, Settled::Failed);
 
         let trace = |failure: &mut ElabError| {
             if let Some(site) = site {
@@ -2583,7 +2625,7 @@ fn lower<'a>(
         lowerer
             .elaborator
             .usage
-            .settle(usage, Some((&module, &decisions)));
+            .settle(usage, Settled::Module(&module, &decisions));
     }
     if let Err(failure) = checked {
         let elaborator = &mut *lowerer.elaborator;
@@ -4354,6 +4396,7 @@ mod tests {
     mod stdlib;
     mod test_clocks;
     mod type_parameters;
+    mod uncalled;
     mod unreachable;
     mod unused;
     mod verilog_attributes;

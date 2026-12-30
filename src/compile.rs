@@ -152,7 +152,7 @@ pub fn build_sources(
 
 /// Elaborates the top module of `program` that `top` names, if given,
 /// under the name `name` gives, if given. Adds the key of each item it
-/// instantiates to `reached`, and what it finds read to `usage`.
+/// instantiates or calls to `reached`, and what it finds read to `usage`.
 fn elaborate_reaching(
     program: &Program,
     resolver: &Resolver,
@@ -198,8 +198,9 @@ impl From<Vec<CompileError>> for Checked {
 /// Elaborates each top module of `tops`, each a top module path and a
 /// name, then each test module, then the modules, pipelines and extern
 /// modules of the spool's own files that none of them reaches and whose
-/// generic parameters all have defaults. Returns every error found, and
-/// the warnings about what none of them reads.
+/// generic parameters all have defaults, and checks such functions that
+/// none of them calls. Returns every error found, and the warnings about
+/// what none of them reads.
 pub fn check_program(
     program: &Program,
     resolver: &Resolver,

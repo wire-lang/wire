@@ -380,6 +380,17 @@ pub(super) struct ModuleNames<'a> {
 }
 
 impl<'a> ModuleNames<'a> {
+    /// The names of a module without any, for a function checked without a
+    /// call, whose body is `body`.
+    pub(super) fn empty(body: &'a ast::Block) -> Self {
+        let mut names = Self {
+            scopes: Vec::new(),
+            body,
+        };
+        names.open(None, None, &[]);
+        names
+    }
+
     pub(super) fn new(item: &'a ast::ModuleItem) -> Self {
         let mut names = Self {
             scopes: Vec::new(),
@@ -1358,16 +1369,33 @@ pub(super) fn call_function(
         let value = convert(value, &declared, Some(&param.name.value), span, names)?;
         locals.push((param.name.value.clone(), Local::Variable(value)));
     }
+    run_compile_time(key, function, locals, span, signature, &trace)
+}
+
+/// The value of `function`, the compile-time function `key`, called at
+/// `span` with its parameters in `locals`. `names` are its file's, with its
+/// generic arguments. `trace` labels its errors.
+pub(super) fn run_compile_time(
+    key: &Symbol,
+    function: &ast::FunctionItem,
+    locals: Vec<(Symbol, Local)>,
+    span: Span,
+    names: Names,
+    trace: &dyn Fn(ElabError) -> ElabError,
+) -> ElabResult<Comptime> {
+    let name = &function.name.value;
+    let written = names.params.written(name, names.domains);
     let returns = function
         .return_type
         .as_ref()
         .expect("a compile-time function returns a value");
-    let returns = declared_type(returns, signature).map_err(trace)?;
+    let returns = declared_type(returns, names).map_err(trace)?;
 
     // The body sees its parameters, its locals and the file's items.
     names.budget.enter(span)?;
+    names.functions.record_call(key);
     let mut runner = Runner {
-        names: signature,
+        names,
         mode: Mode::CompileTime,
         in_function: true,
         may_return: true,
@@ -1390,7 +1418,7 @@ pub(super) fn call_function(
         Ran::Return(None, at) => return Err(mismatch(at)),
         Ran::Runtime(_) => unreachable!("a function body reports what isn't compile-time"),
     };
-    convert(value, &returns, Some(name), at, signature).map_err(trace)
+    convert(value, &returns, Some(name), at, names).map_err(trace)
 }
 
 /// A compile-time argument's value, and its type if it names a constant with one.

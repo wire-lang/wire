@@ -1,7 +1,8 @@
 //! Functions: the file's `fn` items, calls to them, and running the
 //! statements of function bodies and value blocks.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use num_bigint::BigInt;
 
@@ -13,23 +14,29 @@ use super::aggregate::pattern_names;
 use super::assertion::check_static_assertions;
 use super::comb::Local;
 use super::comptime::{
-    self, BODY, BlockConstants, Comptime, Eval, Mode, Names, call_function, comptime_condition,
-    evaluate, is_compile_time, no_value, typed_argument,
+    self, BODY, BlockConstants, Budget, Comptime, Eval, Mode, ModuleNames, Names, call_function,
+    comptime_condition, evaluate, is_compile_time, no_value, run_compile_time, typed_argument,
 };
+use super::domain::SYS;
 use super::error::{ElabError, ElabErrorKind, ElabResult, Limit, error};
 use super::extern_module::check_names;
 use super::generate::loop_range;
 use super::generics::{NO_PARAMS, Params, Partial, Unbound};
 use super::matching::MatchKind;
 use super::types::{Ty, lower_type};
-use super::unused::allows_unused;
+use super::unused::{Settled, allows_unused};
 use super::value::{Function, Signature, convert, declared_type};
-use super::{Lowerer, Value, check_attributes, check_reserved_word, duplicate, single_name};
+use super::{
+    Elaborator, Lowerer, Value, check_attributes, check_reserved_word, duplicate, facts,
+    single_name,
+};
 
 /// The `fn` items of every file, by key.
 #[derive(Default)]
 pub(super) struct Functions<'a> {
     items: HashMap<Symbol, &'a ast::FunctionItem>,
+    /// The keys of the functions whose bodies have run.
+    called: RefCell<HashSet<Symbol>>,
 }
 
 impl<'a> Functions<'a> {
@@ -39,6 +46,22 @@ impl<'a> Functions<'a> {
 
     pub(super) fn get(&self, key: &Symbol) -> Option<&'a ast::FunctionItem> {
         self.items.get(key).copied()
+    }
+
+    /// Records that a call runs the body of function `key`.
+    pub(super) fn record_call(&self, key: &Symbol) {
+        if !self.called.borrow().contains(key) {
+            self.called.borrow_mut().insert(key.clone());
+        }
+    }
+
+    pub(super) fn is_called(&self, key: &Symbol) -> bool {
+        self.called.borrow().contains(key)
+    }
+
+    /// The keys of the functions called so far.
+    pub(super) fn called(&self) -> HashSet<Symbol> {
+        self.called.borrow().clone()
     }
 }
 
@@ -263,6 +286,84 @@ pub(super) struct FunctionCallee<'a> {
     pub(super) bound: Option<Function>,
 }
 
+impl Elaborator<'_> {
+    /// Checks function `key`, whose generic parameters all have defaults,
+    /// without a call, and records its error. Its body is lowered with
+    /// parameters that have no domain, unless one is `const`: such a
+    /// parameter has no value, so only the types of the signature are checked.
+    pub(super) fn check_function(&mut self, key: &Symbol) {
+        let mark = self.usage.mark();
+        let checked = self.lower_uncalled(key);
+        let settled = match checked {
+            Ok(()) => Settled::Function,
+            Err(_) => Settled::Failed,
+        };
+        self.usage.settle(mark, settled);
+        if let Err(failure) = checked
+            && failure.kind != ElabErrorKind::Reported
+        {
+            self.errors.push(failure);
+        }
+    }
+
+    fn lower_uncalled(&mut self, key: &Symbol) -> ElabResult<()> {
+        let function = self.functions.get(key).expect("a function's key");
+        let name = &function.name;
+        let untraced = |failure| failure;
+
+        let budget = Budget::default();
+        let base = self.signature_names(key, &NO_PARAMS, &budget, &name.value);
+        let partial = Partial::explicit(&name.value, key, &function.generics, &[], base)?;
+        let params = partial.finish(None, Unbound::Missing, true, base, &untraced)?;
+        let written = params.written(&name.value, &self.domains);
+        let names = self.signature_names(key, &params, &budget, &written);
+
+        let mut types = Vec::new();
+        for param in &function.parameters {
+            match param.is_const {
+                true => drop(declared_type(&param.ty, names)?),
+                false => types.push(lower_type(&param.ty, names)?),
+            }
+        }
+        let compile_time = is_compile_time(function);
+        match &function.return_type {
+            Some(returns) if compile_time => drop(declared_type(returns, names)?),
+            Some(returns) => drop(lower_type(returns, names)?),
+            None => {}
+        }
+        if types.len() < function.parameters.len() {
+            return Ok(());
+        }
+        if compile_time {
+            let locals = Vec::new();
+            return run_compile_time(key, function, locals, name.span, names, &untraced).map(drop);
+        }
+
+        let module = ModuleNames::empty(&function.body);
+        let mut lowerer = Lowerer::new(self, key, SYS, params.clone(), written, module, budget);
+        lowerer.uncalled = true;
+        let mut locals = Vec::new();
+        for (param, ty) in function.parameters.iter().zip(types) {
+            // A wire that nothing drives has no domain.
+            let value = lowerer.push_placeholder_wire(ty, param.name.span);
+            lowerer.read_local(param.name.span, value);
+            locals.push((param.name.value.clone(), Local::Value(value)));
+        }
+        let lowered = lowerer
+            .run_function(key, function, params, locals, name.span, &untraced)
+            .and_then(|_| lowerer.unify_domains(&[], &[], &[], &[], &[]))
+            .map(|unified| {
+                for (node, domain) in lowerer.nodes.iter_mut().zip(unified.nodes) {
+                    node.domain = domain;
+                }
+            });
+        if facts::recording() {
+            lowerer.record_facts();
+        }
+        lowered
+    }
+}
+
 impl<'a> Lowerer<'a, '_> {
     /// The function `callee` names, without generic arguments or with them,
     /// and the value it is if it is a function value.
@@ -418,9 +519,25 @@ impl<'a> Lowerer<'a, '_> {
         let (params, locals) = params_and_locals?;
         let written = params.written(name, &self.elaborator.domains);
         let trace = |failure| call_label(failure, &written, span);
+        self.run_function(&key, function, params, locals, span, &trace)
+    }
+
+    /// The value of `function`, the item `key`, called at `span` with generic
+    /// arguments `params` and its parameters in `locals`, or `None` if it
+    /// returns nothing. `trace` labels its errors.
+    fn run_function(
+        &mut self,
+        key: &Symbol,
+        function: &ast::FunctionItem,
+        params: Params,
+        locals: Vec<(Symbol, Local)>,
+        span: Span,
+        trace: &dyn Fn(ElabError) -> ElabError,
+    ) -> ElabResult<Option<Value>> {
+        let written = params.written(&function.name.value, &self.elaborator.domains);
         let names = Names {
             params: &params,
-            ..self.file_names(&key)
+            ..self.file_names(key)
         };
         let returns = match &function.return_type {
             Some(ty) => Some(lower_type(ty, names).map_err(trace)?),
@@ -429,6 +546,7 @@ impl<'a> Lowerer<'a, '_> {
 
         // The body sees its parameters, its locals and the file's items.
         self.budget.enter(span)?;
+        self.elaborator.functions.record_call(key);
         let called = Called {
             name: written.clone(),
             returns,
@@ -440,7 +558,7 @@ impl<'a> Lowerer<'a, '_> {
         let outer = self.function.replace(called);
         let loop_span = self.loop_span.take();
         let file = self.file;
-        self.file = self.elaborator.resolver.file_of_key(&key).unwrap_or(file);
+        self.file = self.elaborator.resolver.file_of_key(key).unwrap_or(file);
         let value = self.run_body(&function.body);
         self.file = file;
         self.comb = comb;
@@ -453,7 +571,7 @@ impl<'a> Lowerer<'a, '_> {
         let value = value.map_err(trace)?;
         if returns.is_some() && value.is_none() {
             let mismatch = ElabErrorKind::ReturnMismatch {
-                function: written.clone(),
+                function: written,
                 returns: true,
             };
             return Err(trace(error(mismatch, body_end(&function.body))));

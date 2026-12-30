@@ -237,7 +237,8 @@ fn value_item(
 
 /// Elaborates each target's top module, or the top module of a spool
 /// without targets, each test module, and the modules none of them
-/// reaches, and returns their errors and warnings.
+/// reaches, checks the functions none of them calls, and returns the
+/// errors and warnings.
 fn elaborate_all(spool: &Spool, program: &Program, resolver: &Resolver) -> Checked {
     let targets = spool
         .manifest

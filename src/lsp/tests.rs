@@ -258,6 +258,26 @@ fn hover_shows_each_instance_and_the_docs() {
 }
 
 #[test]
+fn hover_shows_types_in_a_function_nothing_calls() {
+    let fixture = Fixture::new(
+        "\
+fn widen(x: u<4>) -> u<5> {
+    let sum = x + x;
+    sum
+}
+
+module Top(a: u<4>) -> (y: u<4>) @Sys {
+    y = a;
+}
+",
+    );
+    assert_eq!(
+        fixture.hover("sum", 0),
+        "```wire\nlet sum: u<5>\n```\n5 bits\n"
+    );
+}
+
+#[test]
 fn hover_shows_the_written_type_where_nothing_elaborates() {
     let fixture = Fixture::new(
         "\

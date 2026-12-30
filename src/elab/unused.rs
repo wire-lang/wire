@@ -130,6 +130,18 @@ pub(super) enum Reads {
     Known(bool),
 }
 
+/// What tells whether the candidates of a module instance, or of a
+/// function checked without a call, are read.
+pub(super) enum Settled<'m> {
+    /// It has an error, so they count as read.
+    Failed,
+    /// The instance lowered to this module, whose `if`s and `match`es
+    /// decide on these nodes.
+    Module(&'m Module, &'m [(NodeId, Span)]),
+    /// The function has no error. Its candidates are all `Reads::Known`.
+    Function,
+}
+
 #[derive(Debug, Clone)]
 struct Candidate {
     warning: Warning,
@@ -183,19 +195,23 @@ impl Usage {
         self.pending.push(candidate);
     }
 
-    /// Settles the candidates from `mark` on, of an instance that lowered to
-    /// `module`, whose `if`s and `match`es decide on `decisions`. Without a
-    /// module, the instance has an error, and they count as read.
-    pub(super) fn settle(&mut self, mark: usize, module: Option<(&Module, &[(NodeId, Span)])>) {
+    /// Settles the candidates from `mark` on as `settled` tells.
+    pub(super) fn settle(&mut self, mark: usize, settled: Settled) {
         if self.pending.len() <= mark {
             return;
         }
-        let walked = module
-            .map(|(module, decisions)| (read_values(module), dead_conditions(module, decisions)));
+        let failed = matches!(settled, Settled::Failed);
+        let walked = match settled {
+            Settled::Module(module, decisions) => {
+                Some((read_values(module), dead_conditions(module, decisions)))
+            }
+            Settled::Failed | Settled::Function => None,
+        };
         for candidate in self.pending.split_off(mark) {
             let (read, condition) = match (&walked, candidate.reads) {
-                (None, _) => (true, None),
+                _ if failed => (true, None),
                 (_, Reads::Known(known)) => (known, None),
+                (None, _) => unreachable!("a function has no signals to check"),
                 (Some((read, conditions)), Reads::Nodes(ids)) => (
                     ids.iter().any(|id| read.node(*id).is_some()),
                     ids.iter().find_map(|id| conditions.node(*id)),
